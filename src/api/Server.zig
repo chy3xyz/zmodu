@@ -3518,14 +3518,6 @@ fn writeOverLimit503(stream: std.Io.net.Stream, write_timeout_ms: u32) void {
     sockread.writevAllBounded(stream, &.{ head, rendered.body }, write_timeout_ms) catch {};
 }
 
-/// Best-effort write that gives up on its own errors (`WriteTimeout` included —
-/// the caller has nothing to say to a peer that is not reading).
-fn writeRaw(stream: std.Io.net.Stream, bytes: []const u8) void {
-    sockread.writeFull(stream, bytes) catch |err| {
-        std.log.debug("[Server] raw write gave up: {s}", .{@errorName(err)});
-    };
-}
-
 /// Error response for requests that failed *before* routing (bad request line,
 /// oversized body, header flood). This runs outside the middleware chain, so a
 /// middleware cannot restyle it — `transport_error_renderer` is the hook.
