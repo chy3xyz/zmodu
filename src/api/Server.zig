@@ -3513,9 +3513,11 @@ fn writeOverLimit503(stream: std.Io.net.Stream, write_timeout_ms: u32) void {
     const rendered = renderTransportError(503, "Service Unavailable", &body_buf);
     var head_buf: [256]u8 = undefined;
     const head = std.fmt.bufPrint(&head_buf, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n", .{ rendered.content_type, rendered.body.len }) catch return;
-    // One writev under the same SO_SNDTIMEO budget — two writeRaw calls let a
-    // slow peer park the accept thread between head and body.
-    sockread.writevAllBounded(stream, &.{ head, rendered.body }, write_timeout_ms) catch {};
+    // One writev under the same SO_SNDTIMEO budget — splitting head/body lets a
+    // slow peer park the accept thread between the two writes.
+    sockread.writevAllBounded(stream, &.{ head, rendered.body }, write_timeout_ms) catch |err| {
+        std.log.debug("[Server] over-limit 503 write gave up: {s}", .{@errorName(err)});
+    };
 }
 
 /// Error response for requests that failed *before* routing (bad request line,
