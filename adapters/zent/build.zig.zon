@@ -1,0 +1,22 @@
+.{
+    .name = .zmodu_zent,
+    .version = "0.1.0",
+    .fingerprint = 0xdedbbf62bbe02b3c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Path into the zmodu monorepo. Consumers who vendor the whole tree use
+        // the same relative path; stand-alone apps path-depend this package and
+        // keep their own zmodu / zent pins in sync with the ones below.
+        .zmodu = .{ .path = "../.." },
+        .zent = .{
+            .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#1934308bf5ba64ed04b755bb485ce4ff2ee14fc4",
+            .hash = "zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

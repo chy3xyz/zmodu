@@ -63,10 +63,10 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 curl -s -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:18100/api/v1/products/1'
 ```
 
-## 泛型 CRUD（`zent_crud.CrudApi`）
+## 泛型 CRUD（`zmodu_zent.CrudApi`）
 
-手写 5 个 handler 由一行声明替代——`zent_crud.CrudApi(infos, ProductInfo, .{
-module_name, nest, tenant_col, tenant_source })` 生成标准的
+手写 5 个 handler 由一行声明替代——`zmodu_zent.CrudApi(infos, ProductInfo, .{
+module_name, nest, tenant_col, tenant_source })`（包 [`adapters/zent`](../../adapters/zent/)）生成标准的
 list/create/get/update/delete 五条路由（ComptimeRouter），内部包
 `zent.crud.CrudService`（租户过滤 + CrudEvent）。租户来源可配：
 `.attr`（JWT 中间件写 `tenant_id`，**本演示用这个**）或 `.query`（会信任客户端传的 tenant——只允许在公开 demo 里用）。
@@ -269,8 +269,7 @@ src/
   model.zig              # zent Schema("Tenant"|"Product")
   persistence.zig        # zent Client wrappers
   service.zig            # validation / Cmd
-  zent_crud.zig          # 泛型 CrudApi 适配器（包 zent CrudService）
-  api.zig                # 自定义端点（counts/search/bulk/SSE）
+  api.zig                # 自定义端点（counts/search/bulk/SSE；CRUD 走 zmodu_zent）
   module.zig             # zmodu module contract
 ```
 

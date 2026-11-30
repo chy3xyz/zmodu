@@ -1,5 +1,76 @@
 # Changelog
 
+## [Unreleased]
+
+### 新增：`adapters/zent`（`zmodu_zent`）— zmodu + zent 最佳实践适配层（**破坏性：否**）
+
+- 独立包 [`adapters/zent`](adapters/zent/)：应用同时依赖 `zmodu` + `zent` + `zmodu_zent`；
+  框架核心 `src/` 仍零 zent 依赖。
+- 表面：`CrudApi`、`privacyFromCtx`、`respondMasked` / `maskedArrayJson`、
+  `installStdLog`、`setMoneyFields` / `centsToDecimalText`，并再导出 `zent.helpers`
+  （`StoreEnv` / `TestEnv` / …）。
+- `examples/zent-modulith` 改用该包（删除本地 `zent_crud.zig`）；
+  `metaverse-creative` 接入 `installStdLog` + `privacyFromHttp`。
+- 文档：`ZENT.md` § Adapter、`AGENTS.md` 文档地图、`BEST_PRACTICES` §2.2。
+
+### 依赖：zent v0.97.2 → v0.97.4（**破坏性：否**）
+
+- 两个 zent 示例 pin：`zent-modulith` / `metaverse-creative` → **v0.97.4**
+  （`zig fetch` hash `zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_`）。
+- 消费方无 API 改动；行为修复见上游（`Only`+`joinEdge` eager、池释放路径持锁、
+  `PreparedCache` 冷 miss）。新能力：`OnlyIn(arena)`。文档：`ZENT.md` §11/§14、
+  `AGENTS.md`。
+- `zent-modulith` bulk upsert：显式写 `field.Decimal("price")`（BulkInsert 不补
+  列默认；缺省 → SQLite `NotNullViolation`）。smoke / batch 同步带 `price`。
+
+### 完善：libpq 游标非阻塞 + audit b17 误报收敛
+
+- **PG 流式游标**：`PQsetnonblocking(1)` + `PQflush`/`PQisBusy`/`PQconsumeInput` +
+  `poll` 等待（`pgAwaitInput` / `pgFlushOutbound`）；`PgCursor.deinit` 恢复阻塞。
+  同步 `PQexec*` 主路径不变（真全库异步仍属 v1.x / A-5 定界）。
+- **audit b17**：跨行 `queryRow(\n Type,` 保留绑定名；`catch`/`switch` 不拆
+  pending；多行 `struct {…}` 体扫描；`tx.queryRow(allocator, T, …)` 跳过首参
+  allocator。真实「有串未 free」仍报。
+
+### 完善：P0/P1/P2 评估项（scaffold、borrowed、写侧、Profile、bench）
+
+- **scaffold**：`zmodu_zon_hash` 对齐 **v0.43.9**（`zig fetch` 实测 hash）。
+- **请求头**：`Testkit` / 中间件测试 helper / Idempotency / Compression /
+  Auth 测试改走 `putRequestHeader`；新增 `Context.debugAssertHeadersMutable`。
+- **ConnReadBuf**：`header_limits.max_total_bytes` 超过默认栈槽（~17 KiB）时
+  按限额堆分配；`ensureHead` 续扫；**软环** `off`/`end`——`consume` 不再
+  `copyForwards`，满尾才 compact。
+- **响应**：`response_body_view` + `textBorrowed`/`jsonBorrowed`/`htmlBorrowed` /
+  `responseBody()`（非破坏）。stress `/ping`/`/json`/`/echo`；`writeResponse`
+  合并 validate+serialize；`writeOverLimit503` 单次 `writevAllBounded`。
+- **H2**：请求头/body 借用帧缓冲（`headers_borrowed`/`body_borrowed`），少 arena dupe。
+- **productionProfile**：可选 `body_timeout_ms` / `response_write_timeout_ms` /
+  `socket_buffer_bytes` / `max_body_size` / `ws_write_timeout_ms`；
+  **`ws_buffer_pool_max`** → `ProductionProfileState` 拥有 `BufferPool` 并
+  `setWsBufferPool`（WS 读缓冲复用，默认不建池）。
+- **热路径**：`Context.initFromParsed`；`connFiber` 直接接管已解析的
+  query/headers/body，免「先建空 map 再扔」；**H2 site adapter** 同样先组装
+  query/headers 再 `initFromParsed`（与文档一致）。
+- **stress**：`examples/http-stress-test` 在 `addRoute` 前挂
+  `productionProfile`（背压/超时/安全中间件；CI 安静 access_log）。
+- **ROADMAP**：`DistributedLock` `.mysql` 已由 CI `test-mysql` 实测，去掉
+  「仍待验证」表述。
+- **Grafana**：`docs/grafana/zigmodu-overview.json` 增加
+  `zigmodu_runtime_pool_wait_max_ms_*` /
+  `zigmodu_runtime_pool_starvation_events_*`（须恒 0）面板。
+- **bench**：默认 `BASE_REF=v0.43.8`；`WITH_POST`/`WITH_PIPELINE` 测 `/echo` 与
+  pipelined `/ping`。
+
+### 工具链：钉到 Zig 0.17.1（**破坏性：否**）
+
+- CI `ZIG_VERSION`、全仓 `minimum_zig_version`、README / QUICK-START / AGENTS 等
+  文档入口 → **0.17.1**（相对 0.17.0 仅上游缺陷修复，含 macOS arm64
+  `SafeAllocator` 死锁）。框架源码无 API 适配改动；`scripts/check-version.sh`
+  仍接受 `0.17.0`/`0.17.1` 作为历史合法钉。
+- `zmodu scaffold` 生成的 `build.zig.zon` / DNA、`mcp_server` 上报的 `zig_version`
+  同步为 **0.17.1**。本地 `zig build test`（`-Ddb=all` force-run）
+  **2488/2560** 通过（72 skipped）。
+
 ## [0.43.9] - 2026-11-20
 
 ### 完善：HTTP/1.1 零拷贝收尾 + productionProfile idle + 回归

@@ -8,6 +8,7 @@ const std = @import("std");
 const zmodu = @import("zmodu");
 const http = zmodu.http;
 const zent = @import("zent");
+const zmodu_zent = @import("zmodu_zent");
 
 /// Public-demo middleware: reads scope params from the query string and
 /// normalizes them into context attrs (real deployments source them from JWT
@@ -25,11 +26,6 @@ pub fn scopeMiddleware(ctx: *http.Context, next: http.HandlerFn, _: ?*anyopaque)
     try ctx.setAttr("self_dept_id", ctx.queryStr("self_dept_id", "0"));
     try ctx.setAttr("dept_ids", ctx.queryStr("dept_ids", ""));
     return next(ctx);
-}
-
-fn parseIntAttr(ctx: *const http.Context, key: []const u8) !i64 {
-    const s = ctx.getAttr(key) orelse return error.Unauthorized;
-    return std.fmt.parseInt(i64, s, 10) catch error.Unauthorized;
 }
 
 fn parseScope(s: []const u8) !zent.data_scope.DataScope {
@@ -74,8 +70,10 @@ pub fn DocApi(comptime Client: type) type {
         };
 
         fn list(ctx: *http.Context, self: *State) !void {
-            const user_id = try parseIntAttr(ctx, "user_id");
-            const tenant_id = try parseIntAttr(ctx, "tenant_id");
+            // Attrs come from scopeMiddleware (demo) or JWT Path A (production).
+            const pc = zmodu_zent.privacyFromCtx(ctx, .{ .require_user = true }) catch |err| return http.respondErr(ctx, err);
+            const user_id = pc.user_id.?;
+            const tenant_id = pc.tenant_id.?;
             const scope = parseScope(ctx.getAttr("data_scope") orelse "self_") catch |err| return http.respondErr(ctx, err);
             const self_dept_id = std.fmt.parseInt(i64, ctx.getAttr("self_dept_id") orelse "0", 10) catch 0;
             var dept_buf: [32]i64 = undefined;

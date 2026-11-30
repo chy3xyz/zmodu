@@ -45,6 +45,16 @@ pub fn build(b: *std.Build) void {
     zmodu_mod.addImport("build_options", build_options_mod);
     db_link.link(zmodu_mod, b, target, features);
 
+    // Share the same zmodu/zent module instances with the adapter so
+    // http.Context / Client types match across packages.
+    const glue_mod = b.createModule(.{
+        .root_source_file = b.path("../../adapters/zent/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    glue_mod.addImport("zmodu", zmodu_mod);
+    glue_mod.addImport("zent", zent_mod);
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -52,6 +62,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("zmodu", zmodu_mod);
     exe_mod.addImport("zent", zent_mod);
+    exe_mod.addImport("zmodu_zent", glue_mod);
 
     const exe = b.addExecutable(.{
         .name = "metaverse-creative",

@@ -407,6 +407,84 @@
           "legendFormat": "{{route}}"
         }
       ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Runtime pool claim wait (max ms)",
+      "datasource": "${DS_PROMETHEUS}",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 35
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 2
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "zigmodu_runtime_pool_wait_max_ms_high",
+          "legendFormat": "high"
+        },
+        {
+          "refId": "B",
+          "expr": "zigmodu_runtime_pool_wait_max_ms_normal",
+          "legendFormat": "normal"
+        },
+        {
+          "refId": "C",
+          "expr": "zigmodu_runtime_pool_wait_max_ms_low",
+          "legendFormat": "low"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Runtime pool starvation events (must stay 0)",
+      "datasource": "${DS_PROMETHEUS}",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 35
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 2
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "zigmodu_runtime_pool_starvation_events_high",
+          "legendFormat": "high"
+        },
+        {
+          "refId": "B",
+          "expr": "zigmodu_runtime_pool_starvation_events_normal",
+          "legendFormat": "normal"
+        },
+        {
+          "refId": "C",
+          "expr": "zigmodu_runtime_pool_starvation_events_low",
+          "legendFormat": "low"
+        }
+      ]
     }
   ],
   "refresh": "30s",

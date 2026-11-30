@@ -263,11 +263,9 @@ pub fn getAuth(ctx: *types.Context) ?*Rbac.AuthInfo {
 }
 
 fn testPutBearerAuth(ctx: *types.Context, token: []const u8) !void {
-    const k = try ctx.allocator.dupe(u8, "authorization");
-    errdefer ctx.allocator.free(k);
     const v = try ctx.allocator.print("Bearer {s}", .{token});
-    errdefer ctx.allocator.free(v);
-    try ctx.headers.put(k, v);
+    defer ctx.allocator.free(v);
+    try ctx.putRequestHeader("authorization", v);
 }
 
 test "jwtAuthWithPermissions loads permissions and passes requirePermission" {

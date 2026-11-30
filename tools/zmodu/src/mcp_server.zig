@@ -182,7 +182,7 @@ fn buildToolsCallResponse(io: Io, allocator: std.mem.Allocator, id: ?i64, params
 fn callVersion(allocator: std.mem.Allocator) ![]const u8 {
     var obj: std.json.ObjectMap = .{};
     try obj.put(allocator, "version", .{ .string = main_mod.ZMODU_VERSION });
-    try obj.put(allocator, "zig_version", .{ .string = "0.17.0" });
+    try obj.put(allocator, "zig_version", .{ .string = "0.17.1" });
     return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = obj }, .{});
 }
 

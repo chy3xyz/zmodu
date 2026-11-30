@@ -2,6 +2,8 @@
 //! Client is bound after Db is in its final stack location (Driver ptr must not dangle).
 const std = @import("std");
 const zent = @import("zent");
+const zmodu_zent = @import("zmodu_zent");
+const zmodu = @import("zmodu");
 const schema = @import("schema.zig");
 
 pub const DriverKind = enum { postgres, sqlite };
@@ -40,8 +42,14 @@ pub const Db = struct {
         const drv = self.driver();
         try zent.sql_schema.migrateSchema(self.allocator, drv, schema.infos);
         self.client = zent.codegen.client.makeClient(schema.infos, self.allocator, drv);
+        zmodu_zent.installStdLog(schema.infos, &self.client);
         self.client_ready = true;
         std.log.info("[db] migrated zent schema ({d} types)", .{schema.infos.len});
+    }
+
+    /// JWT/catalog attrs → zent PrivacyContext (for `accessor.withContext(...)`).
+    pub fn privacyFromHttp(ctx: *zmodu.http.Context) !zent.runtime.privacy.PrivacyContext {
+        return zmodu_zent.privacyFromCtx(ctx, .{});
     }
 
     pub fn deinit(self: *Db) void {

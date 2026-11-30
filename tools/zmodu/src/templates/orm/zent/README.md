@@ -2,6 +2,12 @@
 
 Embedded by `orm_tpl.zig` (`expandOrm`) via `@embedFile` (paths relative to `tools/zmodu/src/`).
 
+For HTTP CRUD / JWT→privacy / masked JSON / BulkInsert Decimal helpers, depend on
+the opt-in adapter package [`adapters/zent`](../../../../adapters/zent/)
+(`@import("zmodu_zent")`) — see `docs/reference/ZENT.md` § Adapter. These
+templates generate schema/client/module shells only; wiring `zmodu_zent.CrudApi`
+is application-side.
+
 ## Placeholders
 
 | Token | Example |

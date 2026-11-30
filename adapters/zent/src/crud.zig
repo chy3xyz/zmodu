@@ -1,23 +1,20 @@
-//! zent-backed generic CRUD API - the schema-as-code counterpart of
-//! `zmodu.http.CrudApi` (sqlx). One declaration generates the standard
-//! five ComptimeRouter routes (list / create / get / update / delete) over a
+//! zent-backed generic CRUD API — schema-as-code counterpart of
+//! `zmodu.http.CrudApi` (sqlx). One declaration generates the standard five
+//! ComptimeRouter routes (list / create / get / update / delete) over a
 //! `zent.crud.CrudService`, with tenant scoping and PageParams clamping.
 //!
-//! Usage (see main.zig / modules/catalog):
-//!   pub const ProductApi = zent_crud.CrudApi(infos, ProductInfo, .{
-//!       .module_name = "catalog",
-//!       .nest = .{"products"},
-//!       .tenant_col = "tenant_id",
-//!       .tenant_source = .attr, // JWT middleware writes it; .query trusts
-//!                               // the client and is dev-demo only
-//!   });
-//!   // main: ProductApi.init(&product_crud) where product_crud is a
-//!   // zent.crud.CrudService(infos, ProductInfo, "tenant_id").
+//! ```zig
+//! const zmodu_zent = @import("zmodu_zent");
+//! pub const ProductApi = zmodu_zent.CrudApi(infos, ProductInfo, .{
+//!     .module_name = "catalog",
+//!     .nest = .{"products"},
+//!     .tenant_col = "tenant_id",
+//!     .tenant_source = .attr, // production; .query is demo-only (audit b22)
+//! });
+//! ```
 //!
-//! Custom endpoints live in a sibling Api type with the same module_name/nest
-//! - the framework's assertNoDupes only rejects duplicate method+path pairs,
-//! so bespoke handlers (search, counts, bulk, SSE) coexist with the generic
-//! CRUD surface.
+//! Custom endpoints live in a sibling Api type with the same module_name/nest —
+//! assertNoDupes only rejects duplicate method+path pairs.
 
 const std = @import("std");
 const zmodu = @import("zmodu");
@@ -25,10 +22,9 @@ const http = zmodu.http;
 const zent = @import("zent");
 
 pub const TenantSource = enum {
-    /// Read `tenant_id` from the request context attr (JWT middleware).
+    /// Read tenant from the request context attr (JWT middleware).
     attr,
-    /// Read `tenant_id` from the query string. The client picks the tenant,
-    /// so this is only acceptable for public demos — never in production
+    /// Read tenant from the query string. Client-chosen — demos only
     /// (audit rule b22 flags it).
     query,
 };
@@ -53,8 +49,7 @@ pub fn CrudApi(
     const Entity = zent.codegen.entity(infos, info);
     const Service = zent.crud.CrudService(infos, info, opts.tenant_col);
 
-    // Request body = entity minus `id` and the tenant column (both are
-    // derived: id from insert/update, tenant from the request context).
+    // Request body = entity minus `id` and the tenant column.
     const Body = comptime blk: {
         var count: usize = 0;
         for (info.fields) |f| {
@@ -69,8 +64,6 @@ pub fn CrudApi(
             names[i] = (f.name)[0..f.name.len :0];
             types[i] = if (f.optional) ?f.zig_type else f.zig_type;
             attrs[i] = .{
-                // @Struct fields with a null default are treated as required
-                // by std.json - optional fields need an explicit null default.
                 .default_value_ptr = if (f.optional)
                     @ptrCast(&@as(?f.zig_type, null))
                 else
@@ -127,7 +120,6 @@ pub fn CrudApi(
             var e: Entity = undefined;
             e.id = 0;
             @field(e, opts.tenant_col) = tenant_id;
-            // Body is exactly "entity minus id minus tenant" by construction.
             inline for (comptime std.meta.fieldNames(Body)) |fname| {
                 @field(e, fname) = @field(body, fname);
             }
@@ -148,9 +140,6 @@ pub fn CrudApi(
         fn create(ctx: *http.Context, self: *State) !void {
             const tenant = try tenantId(ctx);
             const body = ctx.bindJson(Body) catch |err| return http.respondErr(ctx, err);
-            // zent v0.54.0: `CrudService.create(entity, tenant_id)` — the tenant is
-            // an argument now, not a field the interceptor fills. The old shape
-            // let a zero-valued tenant field overwrite the bound tenant.
             const id = self.svc.create(buildEntity(tenant, body), tenant) catch |err| return http.respondErr(ctx, err);
             try ctx.jsonStruct(201, .{ .id = id });
         }
@@ -158,19 +147,8 @@ pub fn CrudApi(
         fn get(ctx: *http.Context, self: *State) !void {
             const tenant = try tenantId(ctx);
             const id = try ctx.paramInt(i64, "id");
+            // getOwned → request-arena strings; do NOT deinitRow (client allocator mismatch).
             const found = self.svc.getOwned(ctx.allocator, tenant, id) catch |err| return http.respondErr(ctx, err);
-            // No deinitRow here, deliberately. `CrudService.getOwned` returns
-            // `ownedCopy(allocator, …)` — its strings belong to the allocator we
-            // passed (the request arena), not to the client's. `deinitRow` frees
-            // with the *client* allocator, which is a mismatched free of arena
-            // memory: SafeAllocator reports "free of invalid memory" and the
-            // server dies. (The arena reclaims it when the request ends; in Zig
-            // 0.17 `ArenaAllocator.free` is a no-op, which is why the older
-            // `deinitEntity(…, ctx.allocator)` form was harmless and why this
-            // only started crashing once it was migrated to `deinitRow`.)
-            // zent v0.73.0 made this unmistakable in the API itself: `get` is
-            // `getOwned`, and `client.<entity>.deinitRowWith(allocator, &e)` is
-            // the release for such a row.
             if (found) |e| {
                 try ctx.jsonStruct(200, e);
             } else {
@@ -197,4 +175,28 @@ pub fn CrudApi(
             try ctx.jsonStruct(200, .{ .ok = true });
         }
     };
+}
+
+test "CrudApi type instantiates with attr tenant source" {
+    const Api = comptime blk: {
+        const field = zent.core.field;
+        const Schema = zent.core.schema.Schema;
+        const Item = Schema("AdapterItem", .{
+            .fields = &.{
+                field.Int("tenant_id"),
+                field.String("name"),
+                field.Int("price_cents"),
+                field.Decimal("price"),
+            },
+        });
+        const graph = zent.codegen.graph.buildGraph(&.{Item});
+        break :blk CrudApi(graph.types, graph.types[0], .{
+            .module_name = "adapter_item",
+            .nest = &.{ "items" },
+            .tenant_source = .attr,
+            .public = true,
+        });
+    };
+    try std.testing.expectEqual(@as(usize, 5), Api.routes.len);
+    try std.testing.expectEqualStrings("adapter_item", Api.module_name);
 }

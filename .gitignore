@@ -10,6 +10,8 @@
 .zig-cache-*/
 zig-out/
 .zig-global-cache/
+# Labeled global caches (e.g. ZIG_GLOBAL_CACHE_DIR=.zig-global-cache-0171).
+.zig-global-cache-*/
 .cache/zig/
 build/
 build-*/

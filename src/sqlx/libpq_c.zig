@@ -83,6 +83,12 @@ pub extern "c" fn PQsetSingleRowMode(conn: ?*PGconn) c_int;
 pub extern "c" fn PQgetResult(conn: ?*PGconn) ?*PGresult;
 pub extern "c" fn PQconsumeInput(conn: ?*PGconn) c_int;
 pub extern "c" fn PQisBusy(conn: ?*PGconn) c_int;
+/// 1 = nonblocking (PQconsumeInput / PQflush / PQgetResult do not block).
+/// 0 = blocking (libpq default). Returns 0 on success.
+pub extern "c" fn PQsetnonblocking(conn: ?*PGconn, arg: c_int) c_int;
+/// Drain outbound buffer in nonblocking mode: 0 = done, 1 = more to send,
+/// -1 = error.
+pub extern "c" fn PQflush(conn: ?*PGconn) c_int;
 
 /// Snapshot `conn`'s cancel key. NULL when there is nothing to cancel with
 /// (NULL connection, or a connection whose socket is already invalid).

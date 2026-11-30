@@ -32,7 +32,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     env:
-      ZIG_VERSION: 0.17.0
+      ZIG_VERSION: 0.17.1
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4

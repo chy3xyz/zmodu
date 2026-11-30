@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v0.97.2** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.0**
+- zent **v0.97.4** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -20,7 +20,7 @@ The framework default is sqlx, not zent. Use zent per module; never mix drivers 
 | Parameterized SQL CRUD | `data.sqlx` / `Repository` | fluent query/create builders |
 | Redis, metrics, JWT, outbox | yes | no |
 
-Never put a `zent.sql_driver.Driver` inside `zmodu.data.Client`. Pools, dialects and migration tables stay separate. `examples/_shared/zent_helpers.zig` forwards to `zent.helpers` (`StoreEnv`, `TestEnv`, `PooledEnv`, `ShardedEnv`); it is example glue, not zmodu core.
+Never put a `zent.sql_driver.Driver` inside `zmodu.data.Client`. Pools, dialects and migration tables stay separate. Best-practice HTTP/privacy/JSON/log/bulk glue lives in the opt-in package [`adapters/zent`](../../adapters/zent/) (`@import("zmodu_zent")`) — see **§ Adapter** below. `examples/_shared/zent_helpers.zig` still forwards `zent.helpers` for older paths; new apps should prefer `zmodu_zent`.
 
 ## 2. When to use zent, when to use sqlx
 
@@ -164,10 +164,11 @@ Production: use `ConnPool` and pass `asDriver()` to `makeClient`; migrations are
 
 ### 6.1 Testing
 
-`TestEnv` creates one in-memory SQLite per test; `reset()` drops schema tables and re-migrates. It forwards `zent.helpers` through `examples/_shared/zent_helpers.zig`; it does not pull zent into zmodu core.
+`TestEnv` creates one in-memory SQLite per test; `reset()` drops schema tables and re-migrates. Prefer `zmodu_zent.TestEnv` (re-export of `zent.helpers`); the old `examples/_shared/zent_helpers` forwarder remains for compatibility and still does not pull zent into zmodu core.
 
 ```zig
-const Env = zent_helpers.TestEnv(infos);
+const zmodu_zent = @import("zmodu_zent");
+const Env = zmodu_zent.TestEnv(infos);
 var env = try Env.init(std.testing.allocator);
 defer env.deinit();
 try env.reset(); // next assertions start from a fresh schema
@@ -187,14 +188,12 @@ Do not leak individual pooled connections to modules. Ensure no borrow or query 
 
 ### 6.3 Observability
 
-`sql_logger.Logger` callbacks take no context, so forward to `std.log` (or an application `StructuredLogger`).
+`sql_logger.Logger` callbacks take no context, so forward to `std.log` (or an application `StructuredLogger`). Prefer the adapter one-liner:
 
 ```zig
-fn onQuery(c: zent.sql_logger.LogContext) void { std.log.debug("zent query [{s}] {s} ({d}us, {d} rows)", .{ c.table_name, c.sql, c.duration_us, c.rows_affected }); }
-fn onExec(c: zent.sql_logger.LogContext) void { std.log.debug("zent exec [{s}] {s} ({d}us, {d} rows)", .{ c.table_name, c.sql, c.duration_us, c.rows_affected }); }
-fn onError(c: zent.sql_logger.LogContext) void { std.log.err("zent SQL error [{s}] {s}: {any}", .{ c.table_name, c.sql, c.@"error" }); }
-const logger = zent.sql_logger.Logger{ .onQuery = onQuery, .onExec = onExec, .onError = onError };
-zent.codegen.client.SetLogger(infos, &client, logger);
+zmodu_zent.installStdLog(infos, &client);
+// equivalent hand-roll:
+// zent.codegen.client.SetLogger(infos, &client, zmodu_zent.stdLogLogger());
 ```
 
 Log metadata only; never log passwords, tokens or sensitive values. Put the application trace id in `LogContext.trace_id`.
@@ -285,6 +284,7 @@ pub const CatalogStore = struct {
 | Object | Rule |
 |--------|------|
 | `Query().All()` | `Managed(Entity)`; prefer `client.<entity>.deinitRows(&rows)`; `deinitEntity(infos, info, &e, alloc)` + `list.deinit()` still works |
+| `AllIn` / `FirstIn` / `OnlyIn` / `SaveIn` | Arena-owned; `arena.deinit()` releases — do **not** call `deinitEntity` / `deinitRows` on the result |
 | `Create()` builder | `defer builder.deinit()` |
 | `driver.Tx` / `TxClient` | Exactly one `deinit` after commit or rollback |
 | `deinitEntity` | Pass a mutable pointer (`&entity`) |
@@ -299,8 +299,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "https://github.com/chy3xyz/zent/archive/refs/tags/v0.97.2.tar.gz",
-    .hash = "<fill after zig fetch>",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#1934308bf5ba64ed04b755bb485ce4ff2ee14fc4",
+    .hash = "zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_",
 },
 ```
 
@@ -318,7 +318,28 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.97.1 → v0.97.2 was verified this way for both examples (`zent-modulith` smoke 44/0 with no leaks; `metaverse-creative` `zig build demo` reports `demo_ok`).
+Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.97.2 → v0.97.4 was verified this way for both examples (`zent-modulith` build + smoke; `metaverse-creative` `zig build`).
+
+## Adapter (`zmodu_zent`)
+
+Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu core: root `build.zig.zon` stays `.dependencies = .{}` so fetch-only-zmodu users never pull zent. Apps that want the combo depend on **three** packages and share the same `zmodu` / `zent` module instances (type identity for `http.Context`).
+
+```zon
+.zmodu = .{ .path = "…" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#…", .hash = "zent-0.97.4-…" },
+.zmodu_zent = .{ .path = "…/adapters/zent" },
+```
+
+| API | Role |
+|-----|------|
+| `CrudApi` / `CrudApiOpts` | Five ComptimeRouter CRUD routes over `zent.crud.CrudService` (sqlx `http.CrudApi` counterpart). Default `tenant_source = .attr`. |
+| `privacyFromCtx` | JWT/catalog attrs → `PrivacyContext` for `withContext` |
+| `respondMasked` / `maskedArrayJson` | `Sensitive()`-safe JSON (avoid `jsonStruct` on entities) |
+| `installStdLog` / `stdLogLogger` | `SetLogger` → `std.log` |
+| `setMoneyFields` / `centsToDecimalText` | BulkInsert / Create: write `price_cents` + Decimal `price` together |
+| `StoreEnv` / `TestEnv` / `PooledEnv` / `ShardedEnv` | Re-exports of `zent.helpers` |
+
+Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`installStdLog`, `CrudApi`, `privacyFromCtx`, `setMoneyFields`, masked JSON). Orthogonal-stack rules in §1–3 still apply — the adapter does not share transactions or drivers with `data.sqlx`.
 
 ## 12. Anti-patterns
 
@@ -354,6 +375,8 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v0.97.4 | **`OnlyIn(arena)`** (arena twin of `Only`, same contract as `AllIn`/`FirstIn`/`SaveIn` — do not `deinitEntity` the result). Pool no longer holds its mutex across leak-`ROLLBACK` / idle `ping` / `close()` (v0.97.3's remaining stall). `Only()` + `joinEdge` loads the eager edge before the singularity step (SQLite/MySQL used to drop it). `PreparedCache.takeOrPrepare` inserts on cold miss (SELECT hit rate was 0% with cache attached). String defaults with `'` are DDL-safe; Through edges outside the graph warn; alter/drop column SQL quotes identifiers. Zig pin **0.17.1**. | Prefer `OnlyIn` for arena scopes; if you use `Only`+`joinEdge`, re-check eager payloads after upgrade. |
+| v0.97.3 | Pool `Stats.oldest_borrow_ms` + clearer "no connection handed out" warnings (distinguish undersized pool vs abandoned borrow). | Optional ops metric; release before borrowing again. |
 | v0.97.2 | **The pool no longer holds its mutex across a connection handshake.** Opening a connection used to run under the pool mutex, so one slow handshake froze every borrower *and every `release`* — the shape where a request that already committed hangs after the commit, with the process idle and nothing in flight in PG. The ceiling is kept via a `pending_connects` reservation taken under the mutex and released before connecting. | None; repin and rebuild. |
 | v0.97.1 | Outbox clock reads are fail-closed: a failed `clock_gettime` now returns `error.ClockUnavailable` from `claim` / `requeueStale` instead of stamping `created_at = 0` (which sorted a row behind every other row forever). SQLite views converge when `view_sql` changes: dropped and re-created only if the stored definition differs. New public `zent.walltime.nowMilliChecked()`. | No API change for consumers; adopt `nowMilliChecked` where stamping 0 would be a data bug. |
 | v0.97 | Package graph is a DAG; export paths unchanged (`zent.base`, `zent.services`, `zent.migrate` are new names); comptime budgets centralized in `base/budget.zig` (`flat`, `graph(tables)`). | None; repin and rebuild. |

@@ -27,13 +27,12 @@ concurrency:
 
 env:
   # Pin the exact toolchain used for local development so fmt/build behavior
-  # is reproducible in CI. This is the 0.17.0 STABLE release tarball
+  # is reproducible in CI. This is the 0.17.1 STABLE patch tarball
   # (ziglang.org/download/…); a dev build here instead comes from
   # ziglang.org/builds/… (the Setup Zig steps branch on "dev" in the version).
-  # NOTE: ziglang mirrors garbage-collect old dev builds — dev.1567 404'd and
-  # broke Setup Zig; another reason to track the stable release now that one
-  # exists.
-  ZIG_VERSION: "0.17.0"
+  # NOTE: ziglang mirrors garbage-collect old dev builds — track stable.
+  # 0.17.1 is bugfix-only over 0.17.0 (incl. macOS arm64 SafeAllocator deadlock).
+  ZIG_VERSION: "0.17.1"
 
 jobs:
   # ── Windows cross-compile (no DB drivers) ──────

@@ -1,28 +1,18 @@
 const std = @import("std");
-const db_link = @import("db_link.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // zent demos use SQLite only — do not pull libpq/mysqlclient.
-    const features = db_link.Features.sqlite_only;
-    const build_options = b.addOptions();
-    db_link.addToOptions(build_options, features);
-    const build_options_mod = build_options.createModule();
+    // Same -Ddb= / driver flags the adapter package uses so Zig unifies the
+    // zmodu and zent modules (http.Context must be one type across packages).
+    const zmodu_dep = b.dependency("zmodu", .{
+        .target = target,
+        .optimize = optimize,
+        .db = "sqlite",
+    });
+    const zmodu_mod = zmodu_dep.module("zmodu");
 
-    // zent v0.76.0 lets a consumer say which drivers it links, so zent skips the
-    // `translate-c` pass for the others. These demos are SQLite-only (see
-    // `features` above) and `db_link` links no libpq/libmysqlclient, so
-    // PostgreSQL and MySQL bindings are turned off; turning one back on that we
-    // *do* import fails loudly at first use ("no module named 'pg_c'").
-    //
-    // Measured here (macOS aarch64, cold caches): no end-to-end change — 763 MiB
-    // / 80 s with the options off vs 723 MiB / 82 s with defaults. The saving is
-    // two skipped translate-c steps (23 s CPU / 30 MiB each, run in parallel with
-    // the ~597 MiB SQLite one), so it does not move wall time or the peak unless
-    // those driver translations dominate on the host — upstream measures ~26 s
-    // and ~590 MB *per driver* on theirs.
     const zent_dep = b.dependency("zent", .{
         .target = target,
         .optimize = optimize,
@@ -31,21 +21,11 @@ pub fn build(b: *std.Build) void {
     });
     const zent_mod = zent_dep.module("zent");
 
-    const zmodu_mod = b.addModule("zmodu", .{
-        .root_source_file = b.path("../../src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    zmodu_mod.addImport("build_options", build_options_mod);
-    db_link.link(zmodu_mod, b, target, features);
-
-    const helper_mod = b.createModule(.{
-        .root_source_file = b.path("../_shared/zent_helpers.zig"),
+    const glue_dep = b.dependency("zmodu_zent", .{
         .target = target,
         .optimize = optimize,
     });
-    helper_mod.addImport("zent", zent_mod);
+    const glue_mod = glue_dep.module("zmodu_zent");
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -54,7 +34,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("zmodu", zmodu_mod);
     exe_mod.addImport("zent", zent_mod);
-    exe_mod.addImport("zent_helpers", helper_mod);
+    exe_mod.addImport("zmodu_zent", glue_mod);
 
     const exe = b.addExecutable(.{
         .name = "zent-modulith",
@@ -68,8 +48,8 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // Runtime smoke suite. This example ships no Zig test blocks: `smoke.sh`
-    // boots the built server and asserts every demo route (43 checks), which is
-    // the only layer that catches a zent contract change.
+    // boots the built server and asserts every demo route, which is the only
+    // layer that catches a zent contract change.
     const smoke = b.addSystemCommand(&.{ "bash", "smoke.sh" });
     smoke.step.dependOn(b.getInstallStep());
     smoke.setEnvironmentVariable("ZENT_SMOKE_SKIP_BUILD", "1");

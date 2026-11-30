@@ -16,6 +16,7 @@
 | 模块间事件 / DI 注入 | `docs/guide/EVENTS_DI.md`（`initWith(ctx)` + `app.eventBus` + freeze） |
 | 多租户列名 | `docs/reference/ARCHITECTURE.md` § Multi-Tenancy |
 | zent ORM（电商/社交主推组合） | `docs/reference/ZENT.md`（勿与 sqlx 混事务；§4.8 场景能力矩阵） |
+| zmodu + zent 胶水 | `adapters/zent`（`@import("zmodu_zent")`）+ `docs/reference/ZENT.md` § Adapter |
 | SQLx 驱动链接 | `docs/guide/SQLX_DRIVERS.md`（`-Ddb=` / `.db=`） |
 | 生产接线 / 背压 / 编排 | `docs/reference/ROUTE_TABLE.md` §7.4 + `docs/guide/BEST_PRACTICES.md`「韧性」 |
 | 文件上传 / 内容校验 / 限额顺序 | `docs/guide/BEST_PRACTICES.md`「上传与 multipart」 |
@@ -458,7 +459,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 
 ## Version
 - Framework: **v0.43.9** (`build.zig.zon`)
-- Zig: **0.17.0（正式版）**（CI 同款锁定版本，见 `.github/workflows/ci.yml` → `ZIG_VERSION`；避免 fmt 行为漂移。stable tarball 走 `ziglang.org/download/0.17.0/…`，不会被镜像回收——旧 dev 构建会，dev.1567 已 404）
+- Zig: **0.17.1（正式版 patch）**（CI 同款锁定版本，见 `.github/workflows/ci.yml` → `ZIG_VERSION`；避免 fmt 行为漂移。stable tarball 走 `ziglang.org/download/0.17.1/…`，不会被镜像回收——旧 dev 构建会，dev.1567 已 404。0.17.1 相对 0.17.0 仅修缺陷，含 macOS arm64 `SafeAllocator` 死锁）
 - Tests: **以 `zig build test` 输出为准**（`ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test`）。
   本文件不再抄写具体数字：`-Ddb` 收窄、平台（Linux/macOS）、门控用例都会改变计数，
   抄下来的数字必然漂移。要在文档里写数字，先跑一次并与输出核对。
@@ -522,11 +523,11 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 
 ## Learned Workspace Facts
 
-- Package **v0.43.9** · Zig **0.17.0** · GitHub `chy3xyz/zmodu` · branch `master`.
+- Package **v0.43.9** · Zig **0.17.1** · GitHub `chy3xyz/zmodu` · branch `master`.
 - Sandbox cache：`ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test`.
 - Auth Path A + `CatalogPermLoadInput` 已落地；legacy JWT 只写 `auth_info`。
 - x402 fail-closed；OTLP/Vault 已支持 HTTPS（系统 CA）。
-- zent **v0.97.2**（示例按此验证；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
+- zent **v0.97.4**（示例按此验证；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布；**0.97.4** 补 `OnlyIn(arena)`、池释放路径不再持锁跨 `ROLLBACK`/`ping`/`close`、`Only`+`joinEdge` 不再丢 eager、`PreparedCache` 冷 miss 真正入库）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
 - SQLx 选择性链接：`-Ddb=` / `.db=`，默认 `all`；框架测试勿收窄；见 `docs/guide/SQLX_DRIVERS.md`。
 - `zmodu life` issue/release：`.life/` markdown 存储（`LI-%04d.md` frontmatter）；core 状态机在 `src/life/`（14 迁移、必填字段强制、终态无出边），CLI 经 `life_core` 模块 import 共享；`zmodu ci --life` 把失败门禁按 fingerprint 去重自动开单；spec：`docs/dev/superpowers/specs/2026-10-16-life-issue-release-design.md`（P1 已落地）。
 - WS：`WsMessageFn` 含 `WsFrameKind`；fiber/io_uring 分发 text+binary（OpenIM protobuf OK）。

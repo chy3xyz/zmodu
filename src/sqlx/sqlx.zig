@@ -562,6 +562,12 @@ const MySqlCursor = struct {
 /// Driver-native streaming cursor for PostgreSQL. Uses `PQsendQueryParams` +
 /// `PQsetSingleRowMode` so the server emits one row per result. The active `Row`
 /// is invalidated by the next `next()` call.
+///
+/// While the cursor is live the connection is in **nonblocking** mode: each
+/// `PQgetResult` is preceded by `pgAwaitInput` (consume + poll on `PQsocket`)
+/// so a slow server does not park the fiber inside an opaque libpq read. The
+/// socket still carries `SO_RCVTIMEO` from connect; `query_timeout_ms` bounds
+/// the poll loop. `deinit` restores blocking mode before returning the conn.
 const PgCursor = struct {
     conn: ?*libpq_c.PGconn,
     /// Row values only. `next` resets this arena on every call, so nothing that
@@ -577,6 +583,10 @@ const PgCursor = struct {
     row: Row,
     current: ?*libpq_c.PGresult,
     eof: bool,
+    /// Bound for `pgAwaitInput` while nonblocking (from `PostgresConn.query_timeout_ms`).
+    query_timeout_ms: u32 = DEFAULT_QUERY_TIMEOUT_MS,
+    /// True after `PQsetnonblocking(1)` until restore in `deinit`.
+    nonblocking: bool = false,
 
     fn deinit(self: *PgCursor) void {
         // Abandoning the cursor early must not leave the connection mid-stream:
@@ -601,6 +611,13 @@ const PgCursor = struct {
             // is nothing in flight to cancel, and a cancel nobody needs is a
             // wasted postmaster connection.
             if (!self.eof) cancelInFlight(conn);
+            // Drain may block; restore blocking first so leftover frames are
+            // read under the existing SO_RCVTIMEO rather than returning null
+            // spuriously from a nonblocking `PQgetResult`.
+            if (self.nonblocking) {
+                _ = libpq_c.PQsetnonblocking(conn, 0);
+                self.nonblocking = false;
+            }
             while (libpq_c.PQgetResult(conn)) |res| libpq_c.PQclear(res);
         } else if (self.current) |res| {
             libpq_c.PQclear(res);
@@ -659,7 +676,7 @@ const PgCursor = struct {
         // usual `row.get("col").?.int` decoding.
         if (libpq_c.PQntuples(res) == 0) {
             libpq_c.PQclear(res);
-            self.current = libpq_c.PQgetResult(self.conn);
+            self.current = try self.fetchNextResult();
             // If nothing else is pending the stream has ended, so record it:
             // `deinit` then has nothing to cancel and nothing to drain.
             if (self.current == null) self.eof = true;
@@ -676,10 +693,84 @@ const PgCursor = struct {
             .values = values,
         };
         libpq_c.PQclear(res);
-        self.current = libpq_c.PQgetResult(self.conn);
+        self.current = try self.fetchNextResult();
         return &self.row;
     }
+
+    fn fetchNextResult(self: *PgCursor) errors.ResultT(?*libpq_c.PGresult) {
+        const conn = self.conn orelse return null;
+        try pgAwaitInput(conn, self.query_timeout_ms);
+        return libpq_c.PQgetResult(conn);
+    }
 };
+
+/// Wait until `PQgetResult` would not block: `PQconsumeInput` + `poll(POLLIN)`
+/// on `PQsocket` while `PQisBusy`. Requires the connection already in
+/// nonblocking mode (otherwise `PQconsumeInput` itself can park). Bound by
+/// `timeout_ms` (same ceiling as SO_RCVTIMEO on this socket).
+fn pgAwaitInput(conn: *libpq_c.PGconn, timeout_ms: u32) errors.Result {
+    return pgPollWhile(conn, timeout_ms, .input);
+}
+
+/// Drain `PQflush` while nonblocking: poll for **writable** when flush returns 1.
+fn pgFlushOutbound(conn: *libpq_c.PGconn, timeout_ms: u32) errors.Result {
+    while (true) {
+        const flushed = libpq_c.PQflush(conn);
+        if (flushed == 0) return;
+        if (flushed < 0) {
+            std.log.warn("[sqlx] PG flush failed: {s}", .{cStrSpan(libpq_c.PQerrorMessage(conn))});
+            return error.DatabaseError;
+        }
+        try pgPollWhile(conn, timeout_ms, .output);
+    }
+}
+
+const PgPollKind = enum { input, output };
+
+fn pgPollWhile(conn: *libpq_c.PGconn, timeout_ms: u32, kind: PgPollKind) errors.Result {
+    const start_ms = Time.monotonicNowMilliseconds();
+    const budget: i64 = if (timeout_ms == 0) DEFAULT_QUERY_TIMEOUT_MS else timeout_ms;
+    while (true) {
+        // Check busy *before* consume: when the result is already buffered,
+        // there is nothing to wait for (and a stub/driver that returns 0 from
+        // `PQconsumeInput` must not fail a no-op await).
+        if (kind == .input and libpq_c.PQisBusy(conn) == 0) return;
+
+        const elapsed = Time.monotonicNowMilliseconds() - start_ms;
+        if (elapsed >= budget) return error.Timeout;
+        const remain: i32 = @intCast(@min(budget - elapsed, @as(i64, std.math.maxInt(i32))));
+
+        const fd = libpq_c.PQsocket(conn);
+        if (fd < 0) return error.DatabaseConnectionFailed;
+        const events: i16 = if (kind == .input) std.posix.POLL.IN else std.posix.POLL.OUT;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = @intCast(fd),
+            .events = events,
+            .revents = 0,
+        }};
+        const n = std.posix.poll(&fds, remain) catch |err| {
+            std.log.warn("[sqlx] PG poll failed: {s}", .{@errorName(err)});
+            return error.DatabaseError;
+        };
+        if (n == 0) return error.Timeout;
+        if (kind == .output) return; // one writable wake is enough; caller re-flushes
+        if (libpq_c.PQconsumeInput(conn) == 0) {
+            std.log.warn("[sqlx] PG consumeInput failed: {s}", .{cStrSpan(libpq_c.PQerrorMessage(conn))});
+            return error.DatabaseError;
+        }
+    }
+}
+
+test "pgAwaitInput returns immediately when libpq is not busy" {
+    // Only safe against the stub (`PQisBusy` → 0 without reading conn memory).
+    // With real libpq a fake pointer segfaults; live busy→ready coverage is
+    // CI `test-postgres` cursor traffic.
+    if (enable_postgres) return error.SkipZigTest;
+    var dummy: u8 = 0;
+    const conn: *libpq_c.PGconn = @ptrCast(@alignCast(&dummy));
+    try pgAwaitInput(conn, 1_000);
+    try pgFlushOutbound(conn, 1_000);
+}
 
 /// Classify a `PGresult` that is not usable data: the SQLSTATE decides, exactly
 /// as it does on the acquisition path (`queryFn` / `execFn`), so a failure that
@@ -2950,7 +3041,21 @@ pub const PostgresConn = struct {
             return error.DatabaseError;
         }
         _ = libpq_c.PQsetSingleRowMode(self.conn);
-        _ = libpq_c.PQconsumeInput(self.conn);
+
+        // Nonblocking for the cursor lifetime: send already completed above
+        // (blocking mode), so switch before waiting for the first result.
+        // `errdefer` restores blocking if acquisition fails mid-flight so the
+        // pool does not inherit a nonblocking socket for `PQexec*`.
+        if (libpq_c.PQsetnonblocking(self.conn, 1) != 0) {
+            std.log.warn("[sqlx] PG setnonblocking failed: {s}", .{cStrSpan(libpq_c.PQerrorMessage(self.conn))});
+            return error.DatabaseError;
+        }
+        errdefer _ = libpq_c.PQsetnonblocking(self.conn, 0);
+
+        // Flush any residual outbound bytes (usually none after a blocking send).
+        // `PQflush == 1` means wait for the socket to be **writable**, not readable.
+        try pgFlushOutbound(self.conn.?, self.query_timeout_ms);
+        try pgAwaitInput(self.conn.?, self.query_timeout_ms);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -2985,6 +3090,8 @@ pub const PostgresConn = struct {
             eof = true;
         }
 
+        // Successful handoff: PgCursor.deinit restores blocking. Cancel the
+        // acquisition-path errdefer by clearing the flag into the cursor.
         return Cursor{ .state = .{ .streaming_pg = .{
             .conn = self.conn,
             .arena = arena,
@@ -2993,6 +3100,8 @@ pub const PostgresConn = struct {
             .row = undefined,
             .current = first,
             .eof = eof,
+            .query_timeout_ms = self.query_timeout_ms,
+            .nonblocking = true,
         } } };
     }
 

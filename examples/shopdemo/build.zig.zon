@@ -2,7 +2,7 @@
     .name = .shopdemo,
     .version = "0.1.0",
     .fingerprint = 0x8d21664a27f9baa,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",

@@ -2,7 +2,7 @@
     .name = .tenant_mgmt,
     .version = "0.1.0",
     .fingerprint = 0x68c4d77b99f7302a,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",

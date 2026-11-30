@@ -1,6 +1,7 @@
 //! Persistence over zent Client — SQL stays inside zent builders.
 const std = @import("std");
 const zent = @import("zent");
+const zmodu_zent = @import("zmodu_zent");
 const model = @import("model.zig");
 
 const graph = zent.codegen.graph.buildGraph(&.{
@@ -55,6 +56,8 @@ pub const CatalogStore = struct {
         tenant_id: i64,
         name: []const u8,
         price_cents: i64,
+        /// Exact `field.Decimal("price")` text (NOT NULL; BulkInsert omits defaults).
+        price: []const u8,
     };
 
     pub fn freeProducts(self: *CatalogStore, rows: []ProductRow) void {
@@ -95,12 +98,15 @@ pub const CatalogStore = struct {
                 .tenant_id = p.tenant_id,
                 .name = try self.allocator.dupe(u8, p.name),
                 .price_cents = p.price_cents,
+                // Search response does not surface Decimal text; upsert callers set it.
+                .price = "",
             };
         }
         return out;
     }
 
     /// zent BulkInsert.SaveOrUpdate：批量 upsert，一次多行 SQL。
+    /// Money columns via `zmodu_zent.bulk.setMoneyFields` (Decimal has no default).
     pub fn upsertProducts(self: *CatalogStore, rows: []const ProductRow) !void {
         var b = try self.client.product.BulkInsert();
         defer b.deinit();
@@ -108,7 +114,10 @@ pub const CatalogStore = struct {
             _ = try b.setFieldValue("id", r.id);
             _ = try b.setFieldValue("tenant_id", r.tenant_id);
             _ = try b.setFieldValue("name", r.name);
-            _ = try b.setFieldValue("price_cents", r.price_cents);
+            try zmodu_zent.setMoneyFields(&b, self.allocator, .{
+                .cents = r.price_cents,
+                .price = if (r.price.len > 0) r.price else null,
+            }); // defaults: price_cents + price
             _ = try b.Next();
         }
         var ids = try b.SaveOrUpdate();

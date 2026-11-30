@@ -100,10 +100,16 @@ pub fn PQgetResult(_: ?*PGconn) ?*PGresult {
     return null;
 }
 pub fn PQconsumeInput(_: ?*PGconn) c_int {
-    return 0;
+    return 1; // success (libpq: 1 ok, 0 fail)
 }
 pub fn PQisBusy(_: ?*PGconn) c_int {
-    return 0;
+    return 0; // not busy — PQgetResult would not block
+}
+pub fn PQsetnonblocking(_: ?*PGconn, _: c_int) c_int {
+    return 0; // success
+}
+pub fn PQflush(_: ?*PGconn) c_int {
+    return 0; // nothing left to send
 }
 pub fn PQgetCancel(_: ?*PGconn) ?*PGcancel {
     return null;

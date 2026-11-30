@@ -338,7 +338,7 @@ fn compressResponse(ctx: *api.Context, config: *const CompressionConfig) !void {
     // up encoding it: `Vary` is set before any of the early returns below.
     try varyAcceptEncoding(ctx);
 
-    const body = ctx.response_body.items;
+    const body = ctx.responseBody();
     if (body.len < config.min_size) return;
     // Someone already encoded it (`br`, a pre-compressed asset, an application
     // that gzipped upstream). Encoding again would corrupt it.
@@ -366,6 +366,7 @@ fn compressResponse(ctx: *api.Context, config: *const CompressionConfig) !void {
         .gzip => "gzip",
         .deflate => "deflate",
     });
+    ctx.response_body_view = null;
     ctx.response_body.clearRetainingCapacity();
     ctx.response_body.appendSliceAssumeCapacity(encoded);
     // `writeResponse` derives `Content-Length` from the body it actually sends,
@@ -409,11 +410,7 @@ fn handlerFor(comptime content_type: []const u8, comptime payload: []const u8) a
 fn noopHandler(_: *api.Context) anyerror!void {}
 
 fn putRequestHeader(ctx: *api.Context, key: []const u8, value: []const u8) !void {
-    const k = try ctx.allocator.dupe(u8, key);
-    errdefer ctx.allocator.free(k);
-    const v = try ctx.allocator.dupe(u8, value);
-    errdefer ctx.allocator.free(v);
-    try ctx.headers.put(k, v);
+    try ctx.putRequestHeader(key, value);
 }
 
 /// Inflate `encoded` with `container` (caller owns the returned bytes).

@@ -3,7 +3,7 @@
     // Keep in sync with the root build.zig.zon — scripts/release.sh bumps both.
     .version = "0.43.9",
     .fingerprint = 0x331a61aac3b3213d,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",

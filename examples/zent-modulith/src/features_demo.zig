@@ -22,29 +22,7 @@ const std = @import("std");
 const zmodu = @import("zmodu");
 const http = zmodu.http;
 const zent = @import("zent");
-
-/// Serialize a zent entity array as a JSON array via zent's toMaskedJson —
-/// raw entities cannot go through ctx.jsonStruct: the injected json_arena /
-/// Allocator field makes std.json walk comptime-only fn pointers under
-/// zig 0.17.
-fn maskedArrayJson(
-    allocator: std.mem.Allocator,
-    comptime infos: []const zent.codegen.graph.TypeInfo,
-    comptime info: zent.codegen.graph.TypeInfo,
-    items: []const zent.codegen.entity(infos, info),
-) ![]u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, '[');
-    for (items, 0..) |item, i| {
-        if (i > 0) try buf.appendSlice(allocator, ",");
-        const piece = try zent.codegen.toMaskedJson(allocator, infos, info, item);
-        defer allocator.free(piece);
-        try buf.appendSlice(allocator, piece);
-    }
-    try buf.append(allocator, ']');
-    return try buf.toOwnedSlice(allocator);
-}
+const zmodu_zent = @import("zmodu_zent");
 const persist = @import("modules/catalog/persistence.zig");
 
 /// InventoryApi: GET /api/v1/inventory/{product_id} and
@@ -139,7 +117,7 @@ pub fn FeedApi(comptime Client: type) type {
             _ = try q.WithEdge("posts.comments");
             var rows = try q.All();
             defer self.client.author.deinitRows(&rows); // page + list, one call
-            const arr = try maskedArrayJson(self.client.allocator, persist.infos, persist.AuthorInfo, rows.items);
+            const arr = try zmodu_zent.maskedArrayJson(self.client.allocator, persist.infos, persist.AuthorInfo, rows.items);
             defer self.client.allocator.free(arr);
             const body = try self.client.allocator.print("{{\"authors\":{s}}}", .{arr});
             defer self.client.allocator.free(body);
@@ -177,7 +155,7 @@ pub fn FeedApi(comptime Client: type) type {
             defer self.client.comment.deinitRows(&rows);
             const CommentEntity = zent.codegen.entity(persist.infos, persist.CommentInfo);
             const last: ?CommentEntity = if (rows.items.len > 0) rows.items[rows.items.len - 1] else null;
-            const arr = try maskedArrayJson(self.client.allocator, persist.infos, persist.CommentInfo, rows.items);
+            const arr = try zmodu_zent.maskedArrayJson(self.client.allocator, persist.infos, persist.CommentInfo, rows.items);
             defer self.client.allocator.free(arr);
             const body = try self.client.allocator.print("{{\"items\":{s},\"next_cursor_ts\":{d},\"next_cursor_id\":{d}}}", .{
                 arr,
@@ -229,7 +207,7 @@ pub fn FeedApi(comptime Client: type) type {
             _ = q.WithTrashed();
             var rows = try q.All();
             defer self.client.post.deinitRows(&rows);
-            const arr = try maskedArrayJson(self.client.allocator, persist.infos, persist.PostInfo, rows.items);
+            const arr = try zmodu_zent.maskedArrayJson(self.client.allocator, persist.infos, persist.PostInfo, rows.items);
             defer self.client.allocator.free(arr);
             const body = try self.client.allocator.print("{{\"trashed\":{s}}}", .{arr});
             defer self.client.allocator.free(body);
@@ -267,7 +245,7 @@ pub fn SummaryApi(comptime Client: type) type {
                 for (rows.items) |*p| self.client.product.deinitRow(p);
                 rows.deinit();
             }
-            const arr = try maskedArrayJson(self.client.allocator, persist.infos, persist.ProductInfo, rows.items);
+            const arr = try zmodu_zent.maskedArrayJson(self.client.allocator, persist.infos, persist.ProductInfo, rows.items);
             defer self.client.allocator.free(arr);
             const body = try self.client.allocator.print("{{\"summaries\":{s}}}", .{arr});
             defer self.client.allocator.free(body);
@@ -296,6 +274,7 @@ pub fn BatchApi(comptime Crud: type) type {
             tenant_id: i64,
             name: []const u8,
             price_cents: i64,
+            price: []const u8 = "",
         };
 
         pub const routes = [_]http.RouteSpec(State){
@@ -325,7 +304,7 @@ pub fn BatchApi(comptime Crud: type) type {
                     .tenant_id = it.tenant_id,
                     .name = it.name,
                     .price_cents = it.price_cents,
-                    .price = "",
+                    .price = it.price,
                     .description = null,
                     .created_by = null,
                     .updated_by = null,
@@ -390,7 +369,7 @@ pub fn UpsertApi(comptime Client: type) type {
             // managedEntity (v0.31): teardown can't pick the wrong allocator.
             var m = zent.codegen.managedEntity(persist.infos, persist.SkuStockInfo, (try q.First()) orelse return http.respondErr(ctx, error.NotFound), self.client.allocator);
             defer m.deinit();
-            try ctx.json(200, try zent.codegen.toMaskedJson(ctx.allocator, persist.infos, persist.SkuStockInfo, m.entity));
+            try zmodu_zent.respondMasked(ctx, 200, persist.infos, persist.SkuStockInfo, m.entity);
         }
     };
 }
@@ -442,7 +421,7 @@ pub fn FeedModernApi(comptime Client: type) type {
                 copies[i] = try zent.codegen.dupeEntityTo(persist.infos, persist.AuthorInfo, a, arena);
             }
 
-            const arr = try maskedArrayJson(arena, persist.infos, persist.AuthorInfo, copies);
+            const arr = try zmodu_zent.maskedArrayJson(arena, persist.infos, persist.AuthorInfo, copies);
             const body = try arena.print("{{\"authors\":{s}}}", .{arr});
             try ctx.json(200, body);
         }
@@ -586,7 +565,7 @@ pub fn InterceptorApi(comptime Client: type) type {
                 for (rows.items) |*p| self.client.product.deinitRow(p);
                 rows.deinit();
             }
-            const arr = try maskedArrayJson(self.client.allocator, persist.infos, persist.ProductInfo, rows.items);
+            const arr = try zmodu_zent.maskedArrayJson(self.client.allocator, persist.infos, persist.ProductInfo, rows.items);
             defer self.client.allocator.free(arr);
             const body = try self.client.allocator.print("{{\"tenant\":{d},\"items\":{s}}}", .{ sentinel_tenant, arr });
             defer self.client.allocator.free(body);

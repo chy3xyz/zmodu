@@ -96,11 +96,7 @@ pub fn dispatchOpts(server: *Server, method: Method, path: []const u8, opts: Dis
     }
 
     for (opts.headers) |pair| {
-        const k = try allocator.dupe(u8, pair[0]);
-        errdefer allocator.free(k);
-        const v = try allocator.dupe(u8, pair[1]);
-        errdefer allocator.free(v);
-        try ctx.headers.put(k, v);
+        try ctx.putRequestHeader(pair[0], pair[1]);
     }
 
     for (opts.attrs) |pair| {
@@ -110,7 +106,7 @@ pub fn dispatchOpts(server: *Server, method: Method, path: []const u8, opts: Dis
     try server.handleForTest(&ctx);
 
     const status = ctx.status_code;
-    const response_body = try allocator.dupe(u8, ctx.response_body.items);
+    const response_body = try allocator.dupe(u8, ctx.responseBody());
 
     ctx.deinit();
 

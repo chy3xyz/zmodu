@@ -317,11 +317,7 @@ fn countingHandler(ctx: *api.Context) anyerror!void {
 }
 
 fn putRequestHeader(ctx: *api.Context, key: []const u8, value: []const u8) !void {
-    const k = try ctx.allocator.dupe(u8, key);
-    errdefer ctx.allocator.free(k);
-    const v = try ctx.allocator.dupe(u8, value);
-    errdefer ctx.allocator.free(v);
-    try ctx.headers.put(k, v);
+    try ctx.putRequestHeader(key, value);
 }
 
 test "idempotencyMiddleware default config replays on Idempotency-Key header" {

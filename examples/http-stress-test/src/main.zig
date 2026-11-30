@@ -104,6 +104,28 @@ fn mainFiber(io: *std.Io, allocator: std.mem.Allocator, environ: *const std.proc
         .max_requests_per_conn = 100_000,
     });
     defer server.deinit();
+
+    // Same one-call production wiring as flagship apps (must land before
+    // `addRoute`: middleware is snapshotted at registration). Quiet access log
+    // for CI; CORS origin set so the profile does not warn on `*`.
+    var profile = http.ProductionProfileState.init(allocator);
+    defer profile.deinit(allocator);
+    try http.productionProfile(&server, .{
+        .max_connections = 4096,
+        .over_limit_response = .close,
+        .header_timeout_ms = 10_000,
+        .idle_timeout_ms = 60_000,
+        .body_timeout_ms = 30_000,
+        .response_write_timeout_ms = 30_000,
+        .http = .{
+            .cors_origin = "http://127.0.0.1",
+            .access_log = false,
+            .metrics = true,
+        },
+        .dashboard = false,
+        .tracing = true,
+    }, &profile);
+
     server.setHttp2Enabled(true);
 
     // Setup routes
@@ -112,7 +134,7 @@ fn mainFiber(io: *std.Io, allocator: std.mem.Allocator, environ: *const std.proc
         .path = "/json",
         .handler = struct {
             fn handle(ctx: *Context) anyerror!void {
-                try ctx.json(200, "{\"status\":\"ok\",\"message\":\"Hello from stress test\"}");
+                try ctx.jsonBorrowed(200, "{\"status\":\"ok\",\"message\":\"Hello from stress test\"}");
             }
         }.handle,
     });
@@ -122,7 +144,7 @@ fn mainFiber(io: *std.Io, allocator: std.mem.Allocator, environ: *const std.proc
         .path = "/ping",
         .handler = struct {
             fn handle(ctx: *Context) anyerror!void {
-                try ctx.text(200, "pong");
+                try ctx.textBorrowed(200, "pong");
             }
         }.handle,
     });
@@ -139,6 +161,26 @@ fn mainFiber(io: *std.Io, allocator: std.mem.Allocator, environ: *const std.proc
                 var buf: [32]u8 = undefined;
                 const body = try std.fmt.bufPrint(&buf, "{d}", .{n});
                 try ctx.text(200, body);
+            }
+        }.handle,
+    });
+
+    // POST body borrow / cross-buffer path A/B (`scripts/bench-http-ab.sh` WITH_POST).
+    try server.addRoute(.{
+        .method = .POST,
+        .path = "/echo",
+        .handler = struct {
+            fn handle(ctx: *Context) anyerror!void {
+                const body = ctx.body orelse "";
+                // Borrow request body as the response when it outlives writeResponse
+                // (ConnReadBuf borrow is valid until dropBorrowedConnSlices after write).
+                if (ctx.body_borrowed) {
+                    try ctx.setBodyBorrowed(body);
+                    ctx.status_code = 200;
+                    try ctx.setHeader("Content-Type", "application/octet-stream");
+                } else {
+                    try ctx.text(200, body);
+                }
             }
         }.handle,
     });

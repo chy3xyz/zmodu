@@ -212,6 +212,13 @@ pub const Context = struct {
     /// before `ConnReadBuf.consume` — same poison hazard as `headers_borrowed`.
     body_borrowed: bool = false,
     response_body: std.ArrayList(u8),
+    /// When set, takes precedence over `response_body` for the octets that
+    /// `writeResponse` / compression / H2 bridge send. Lifetime: must remain
+    /// valid until the buffered response is written (string literals, request
+    /// arena, or caller-owned through handler return). Stack locals that die
+    /// when the handler returns are **not** safe — use `text`/`json`/`html`
+    /// (copy) or keep the bytes in `response_body`.
+    response_body_view: ?[]const u8 = null,
     status_code: u16 = 200,
     response_headers: std.StringHashMap([]const u8),
     responded: bool = false,
@@ -293,6 +300,8 @@ pub const Context = struct {
         self.freeStringMap(&self.response_headers);
         if (self.form) |*f| f.deinit();
         self.not_found_hint = null;
+        self.response_body_view = null;
+        self.response_body.clearRetainingCapacity();
     }
 
     /// The did-you-mean suggestion for a 404, or null when none was found.
@@ -380,6 +389,48 @@ pub const Context = struct {
         }
     }
 
+    /// Octets for the buffered response path (`writeResponse`, compression, H2).
+    pub fn responseBody(self: *const Context) []const u8 {
+        return self.response_body_view orelse self.response_body.items;
+    }
+
+    /// Debug-only: mutation sites that still touch `headers.put` directly must
+    /// call this first (or use `putRequestHeader`). Zero-copy borrow + owned
+    /// `put` mixes lifetimes.
+    pub fn debugAssertHeadersMutable(self: *const Context) void {
+        std.debug.assert(!self.headers_borrowed);
+    }
+
+    /// Borrow `data` as the response body (no ArrayList copy). Refuses when
+    /// streaming/chunked framing is already active.
+    pub fn setBodyBorrowed(self: *Context, data: []const u8) !void {
+        if (self.streaming or self.chunked_framing) return error.StreamingActive;
+        self.response_body.clearRetainingCapacity();
+        self.response_body_view = data;
+        self.responded = true;
+    }
+
+    /// Like `json` but skips copying `data` into `response_body`.
+    pub fn jsonBorrowed(self: *Context, status: u16, data: []const u8) !void {
+        self.status_code = status;
+        try self.setHeader("Content-Type", "application/json");
+        try self.setBodyBorrowed(data);
+    }
+
+    /// Like `text` but skips copying `data` into `response_body`.
+    pub fn textBorrowed(self: *Context, status: u16, data: []const u8) !void {
+        self.status_code = status;
+        try self.setHeader("Content-Type", "text/plain");
+        try self.setBodyBorrowed(data);
+    }
+
+    /// Like `html` but skips copying `data` into `response_body`.
+    pub fn htmlBorrowed(self: *Context, status: u16, data: []const u8) !void {
+        self.status_code = status;
+        try self.setHeader("Content-Type", "text/html; charset=utf-8");
+        try self.setBodyBorrowed(data);
+    }
+
     pub fn init(allocator: std.mem.Allocator, method: Method, path: []const u8) !Context {
         return Context{
             .allocator = allocator,
@@ -389,6 +440,37 @@ pub const Context = struct {
             .query = Params.init(allocator),
             .params = std.StringHashMap([]const u8).init(allocator),
             .headers = std.StringHashMap([]const u8).init(allocator),
+            .response_body = std.ArrayList(u8).empty,
+            .response_headers = std.StringHashMap([]const u8).init(allocator),
+            .attributes = std.StringHashMap([]const u8).init(allocator),
+        };
+    }
+
+    /// Hot-path constructor used by `connFiber` / H2 adapter: takes ownership of
+    /// the already-parsed `query`/`headers` (and optional body borrow) so the
+    /// empty maps `init` would allocate are never built then thrown away.
+    pub fn initFromParsed(
+        allocator: std.mem.Allocator,
+        method: Method,
+        path: []const u8,
+        raw_path: []const u8,
+        query: Params,
+        headers: std.StringHashMap([]const u8),
+        headers_borrowed: bool,
+        body: ?[]const u8,
+        body_borrowed: bool,
+    ) Context {
+        return Context{
+            .allocator = allocator,
+            .method = method,
+            .path = path,
+            .raw_path = raw_path,
+            .query = query,
+            .params = std.StringHashMap([]const u8).init(allocator),
+            .headers = headers,
+            .headers_borrowed = headers_borrowed,
+            .body = body,
+            .body_borrowed = body_borrowed,
             .response_body = std.ArrayList(u8).empty,
             .response_headers = std.StringHashMap([]const u8).init(allocator),
             .attributes = std.StringHashMap([]const u8).init(allocator),
@@ -908,26 +990,30 @@ pub const Context = struct {
         try self.response_body.appendSlice(self.allocator, "0\r\n\r\n");
     }
 
-    /// Set JSON response
+    /// Set JSON response (copies `data` into `response_body`). Prefer
+    /// `jsonBorrowed` for string literals / arena slices that outlive the handler.
     pub fn json(self: *Context, status: u16, data: []const u8) !void {
         self.status_code = status;
         try self.setHeader("Content-Type", "application/json");
+        self.response_body_view = null;
         try self.response_body.appendSlice(self.allocator, data);
         self.responded = true;
     }
 
-    /// Set plain text response
+    /// Set plain text response (copies `data`). Prefer `textBorrowed` for static slices.
     pub fn text(self: *Context, status: u16, data: []const u8) !void {
         self.status_code = status;
         try self.setHeader("Content-Type", "text/plain");
+        self.response_body_view = null;
         try self.response_body.appendSlice(self.allocator, data);
         self.responded = true;
     }
 
-    /// Set HTML response
+    /// Set HTML response (copies `data`). Prefer `htmlBorrowed` for static slices.
     pub fn html(self: *Context, status: u16, data: []const u8) !void {
         self.status_code = status;
         try self.setHeader("Content-Type", "text/html; charset=utf-8");
+        self.response_body_view = null;
         try self.response_body.appendSlice(self.allocator, data);
         self.responded = true;
     }
@@ -1190,6 +1276,7 @@ pub const Context = struct {
     pub fn jsonStruct(self: *Context, status: u16, value: anytype) !void {
         self.status_code = status;
         try self.setHeader("Content-Type", "application/json");
+        self.response_body_view = null;
         var aw: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &self.response_body);
         // Hand the list back on failure too: `aw` owns it while it is alive.
         errdefer self.response_body = aw.toArrayList();
@@ -1461,4 +1548,43 @@ test "putRequestHeader promotes borrowed headers before insert" {
     try std.testing.expect(!ctx.headers_borrowed);
     try std.testing.expectEqualStrings("example", ctx.headers.get("host").?);
     try std.testing.expectEqualStrings("1", ctx.headers.get("x-extra").?);
+}
+
+test "initFromParsed takes ownership without empty-map churn" {
+    const allocator = std.testing.allocator;
+    var query = Params.init(allocator);
+    try query.put("q", "1");
+    var headers = std.StringHashMap([]const u8).init(allocator);
+    try headers.put("host", "example");
+
+    var ctx = Context.initFromParsed(
+        allocator,
+        .GET,
+        "/x",
+        "/x?q=1",
+        query,
+        headers,
+        true,
+        "body",
+        true,
+    );
+    defer ctx.deinit();
+
+    try std.testing.expectEqualStrings("1", ctx.query.get("q").?);
+    try std.testing.expectEqualStrings("example", ctx.headers.get("host").?);
+    try std.testing.expect(ctx.headers_borrowed);
+    try std.testing.expectEqualStrings("body", ctx.body.?);
+    try std.testing.expect(ctx.body_borrowed);
+    try std.testing.expectEqualStrings("/x?q=1", ctx.raw_path);
+}
+
+test "textBorrowed skips response_body copy" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/ping");
+    defer ctx.deinit();
+
+    try ctx.textBorrowed(200, "pong");
+    try std.testing.expectEqualStrings("pong", ctx.responseBody());
+    try std.testing.expectEqual(@as(usize, 0), ctx.response_body.items.len);
+    try std.testing.expect(ctx.response_body_view != null);
 }

@@ -77,8 +77,8 @@ hit "product update"         '^200$' -H "$AUTH" -H "$JSON" -X PUT "$BASE/api/v1/
 hit "product get (missing)"  '^404$' -H "$AUTH" "$BASE/api/v1/products/99999"
 hit "product counts"         '^200$' -H "$AUTH" "$BASE/api/v1/products/counts"
 hit "product search"         '^200$' -H "$AUTH" "$BASE/api/v1/products/search?tenant_id=1&q=Widget"
-hit "product bulk (upsert)"  '^2..$' -H "$AUTH" -H "$JSON" -X POST "$BASE/api/v1/products/bulk" -d '[{"id":50,"tenant_id":1,"name":"BulkA","price_cents":100}]'
-hit "product batch"          '^2..$' -H "$AUTH" -H "$JSON" -X POST "$BASE/api/v1/products/batch" -d '[{"tenant_id":1,"name":"BatA","price_cents":300}]'
+hit "product bulk (upsert)"  '^2..$' -H "$AUTH" -H "$JSON" -X POST "$BASE/api/v1/products/bulk" -d '[{"id":50,"tenant_id":1,"name":"BulkA","price_cents":100,"price":"1.00"}]'
+hit "product batch"          '^2..$' -H "$AUTH" -H "$JSON" -X POST "$BASE/api/v1/products/batch" -d '[{"tenant_id":1,"name":"BatA","price_cents":300,"price":"3.00"}]'
 hit "products summary"       '^200$' -H "$AUTH" "$BASE/api/v1/products/summary"
 
 # ── commerce: atomic stock, sku upsert, transactional orders ───────────────

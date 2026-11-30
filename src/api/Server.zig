@@ -376,11 +376,16 @@ const max_body_drain_bytes: usize = 256 * 1024;
 const http2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Connection-scoped read buffer for HTTP/1.1: fill until `\r\n\r\n`, parse
-/// in place, keep pipelined leftovers via `consume`/`copyForwards`. Replaces
+/// in place, keep pipelined leftovers. Soft ring (`off`/`end`): `consume`
+/// advances the window without memmove; compact only when a read needs space
+/// at the end of `buf` (between requests — no borrowed aliases). Replaces
 /// per-line `StreamReader` traffic on the H1 hot path (lighting `serveConn`).
 const ConnReadBuf = struct {
     buf: []u8,
-    len: usize = 0,
+    /// Inclusive start of unread bytes in `buf`.
+    off: usize = 0,
+    /// Exclusive end of unread bytes in `buf`.
+    end: usize = 0,
     stream: std.Io.net.Stream,
     io: std.Io,
     timed_out: bool = false,
@@ -389,23 +394,42 @@ const ConnReadBuf = struct {
         return .{ .buf = buf, .stream = stream, .io = io };
     }
 
+    fn dataLen(self: *const ConnReadBuf) usize {
+        return self.end - self.off;
+    }
+
     fn available(self: *const ConnReadBuf) []const u8 {
-        return self.buf[0..self.len];
+        return self.buf[self.off..self.end];
     }
 
     fn availableMut(self: *ConnReadBuf) []u8 {
-        return self.buf[0..self.len];
+        return self.buf[self.off..self.end];
     }
 
     fn consume(self: *ConnReadBuf, n: usize) void {
         if (n == 0) return;
-        if (n >= self.len) {
-            self.len = 0;
+        if (n >= self.dataLen()) {
+            self.off = 0;
+            self.end = 0;
             return;
         }
-        const remain = self.len - n;
-        std.mem.copyForwards(u8, self.buf[0..remain], self.buf[n..self.len]);
-        self.len = remain;
+        // Soft ring: leave leftovers in place; compact on the next fill.
+        self.off += n;
+    }
+
+    /// Slide unread bytes to index 0 when the tail has no room to read.
+    fn compactIfNeeded(self: *ConnReadBuf) void {
+        if (self.off == 0) return;
+        if (self.end < self.buf.len) return;
+        const n = self.dataLen();
+        if (n == 0) {
+            self.off = 0;
+            self.end = 0;
+            return;
+        }
+        std.mem.copyForwards(u8, self.buf[0..n], self.buf[self.off..self.end]);
+        self.off = 0;
+        self.end = n;
     }
 
     fn readInto(self: *ConnReadBuf, out: []u8, deadline_ns: ?i96) !usize {
@@ -444,15 +468,22 @@ const ConnReadBuf = struct {
     /// once any byte arrives (or the buffer already had bytes), `header_timeout_ms`
     /// bounds the rest of the head (slowloris).
     fn ensureHead(self: *ConnReadBuf, idle_timeout_ms: u32, header_timeout_ms: u32, is_idle: bool) !usize {
-        if (std.mem.indexOf(u8, self.buf[0..self.len], "\r\n\r\n")) |i| return i;
+        // Index returned is relative to `available()` (soft-ring window).
+        // Resume search near the previous end so slowloris drip-feeds are not
+        // O(n²) over the whole buffer each read. Overlap by 3 so `\r\n\r\n`
+        // that straddles the prior scan point is still found.
+        var scan_from: usize = 0;
+        if (std.mem.indexOf(u8, self.available(), "\r\n\r\n")) |i| return i;
+        scan_from = self.dataLen();
 
         var header_deadline: ?i96 = null;
         var used_idle = false;
 
         while (true) {
-            if (self.len >= self.buf.len) return error.TooManyHeaders;
+            self.compactIfNeeded();
+            if (self.end >= self.buf.len) return error.TooManyHeaders;
 
-            const use_idle = is_idle and self.len == 0 and !used_idle;
+            const use_idle = is_idle and self.dataLen() == 0 and !used_idle;
             if (use_idle) {
                 used_idle = true;
             } else if (header_deadline == null) {
@@ -465,7 +496,7 @@ const ConnReadBuf = struct {
                 header_deadline;
 
             self.timed_out = false;
-            const n = self.readInto(self.buf[self.len..], deadline) catch |err| switch (err) {
+            const n = self.readInto(self.buf[self.end..], deadline) catch |err| switch (err) {
                 error.ReadFailed => {
                     // Idle quiet close: peer went away or idle budget spent —
                     // no 408 (nothing to answer). Header-phase timeout → 408.
@@ -474,9 +505,14 @@ const ConnReadBuf = struct {
                 },
                 error.EndOfStream => return error.EndOfStream,
             };
-            self.len += n;
+            self.end += n;
 
-            if (std.mem.indexOf(u8, self.buf[0..self.len], "\r\n\r\n")) |i| return i;
+            const avail = self.available();
+            const search_start = if (scan_from > 3) scan_from - 3 else 0;
+            if (std.mem.indexOf(u8, avail[search_start..], "\r\n\r\n")) |rel| {
+                return search_start + rel;
+            }
+            scan_from = avail.len;
         }
     }
 
@@ -497,8 +533,9 @@ const ConnReadBuf = struct {
     fn drainBody(self: *ConnReadBuf, head_bytes: usize, want: usize, timeout_ms: u32) void {
         if (want == 0) return;
         var discarded: usize = 0;
-        if (head_bytes < self.len) {
-            const from_buf = @min(self.len - head_bytes, want);
+        const buffered = self.dataLen();
+        if (head_bytes < buffered) {
+            const from_buf = @min(buffered - head_bytes, want);
             discarded = from_buf;
         }
         var tmp: [1024]u8 = undefined;
@@ -887,7 +924,7 @@ test "parseHeadFromBuffer then consume leaves a valid next request" {
         ("GET /a HTTP/1.1\r\nHost: x\r\n\r\n" ++
             "GET /b HTTP/1.1\r\nHost: y\r\nX-Id: 1\r\nConnection: close\r\n\r\n").*;
     var conn = ConnReadBuf.init(&raw_buf, undefined, undefined);
-    conn.len = raw_buf.len;
+    conn.end = raw_buf.len;
 
     const head1 = std.mem.indexOf(u8, conn.available(), "\r\n\r\n").?;
     var parser = RequestParser.init(allocator);
@@ -897,6 +934,9 @@ test "parseHeadFromBuffer then consume leaves a valid next request" {
     try std.testing.expectEqualStrings("/a", r1.path);
     try std.testing.expectEqualStrings("x", r1.headers.get("host").?);
     conn.consume(p1.bytes_consumed);
+    // Soft ring: leftover stays in place (no memmove until compactIfNeeded).
+    try std.testing.expect(conn.off == p1.bytes_consumed);
+    try std.testing.expect(conn.end == raw_buf.len);
 
     const head2 = std.mem.indexOf(u8, conn.available(), "\r\n\r\n").?;
     const p2 = try parser.parseHeadFromBuffer(conn.availableMut(), head2, .{}, 100);
@@ -1579,16 +1619,6 @@ fn writeResponse(
     write_body: bool,
     write_timeout_ms: u32,
 ) !void {
-    // Refuse first, write afterwards: a header the server will not put on the
-    // wire must not leave a half-written response behind (and the caller can
-    // still answer 500, because nothing has been sent yet). The map can be
-    // filled directly, so this is checked here and not only in
-    // `Context.setHeader`.
-    var precheck = headers.iterator();
-    while (precheck.next()) |entry| {
-        try validateResponseField(entry.key_ptr.*, entry.value_ptr.*);
-    }
-
     const status_text = getStatusText(status);
 
     // The framing field, decided before the map is written.
@@ -1618,11 +1648,10 @@ fn writeResponse(
     else
         declared_length != null);
 
-    // Fast path (lighting / std.Io lesson): serialize the field section into one
-    // contiguous stack buffer, then emit `[headers, body]` with a single
-    // `sendmsg` under one `SO_SNDTIMEO` arm. Fragmented iovecs or separate
-    // header/body writes multiply syscalls; a few hundred bytes of memcpy is
-    // cheaper than an extra kernel transition.
+    // Fast path (lighting / std.Io lesson): validate + serialize the field
+    // section in one pass into a stack buffer, then emit `[headers, body]` with
+    // a single `sendmsg` under one `SO_SNDTIMEO` arm. Validation failures
+    // return before any write (caller can still answer 500).
     var head_buf: [response_head_buffer_bytes]u8 = undefined;
     var h_len: usize = 0;
     var fits = true;
@@ -1647,6 +1676,7 @@ fn writeResponse(
     if (fits) {
         var hiter = headers.iterator();
         while (hiter.next()) |entry| {
+            try validateResponseField(entry.key_ptr.*, entry.value_ptr.*);
             if (!keep_declared_length and std.ascii.eqlIgnoreCase(entry.key_ptr.*, "content-length")) continue;
             if (!appendPrint(&head_buf, &h_len, "{s}: {s}\r\n", .{ entry.key_ptr.*, entry.value_ptr.* })) {
                 fits = false;
@@ -1680,9 +1710,14 @@ fn writeResponse(
         return;
     }
 
-    // Overflow path: a field section larger than the stack scratch (rare —
-    // one max-sized value already nearly fills it). Stream through
-    // BoundedWriter; timeout already armed above (`timeout_ms = 0`).
+    // Overflow path: field section larger than the stack scratch. Finish
+    // validating every field *before* the first write, then stream.
+    {
+        var check = headers.iterator();
+        while (check.next()) |entry| {
+            try validateResponseField(entry.key_ptr.*, entry.value_ptr.*);
+        }
+    }
     var w = sockread.BoundedWriter.init(stream, &head_buf, 0);
     try w.print("HTTP/1.1 {d} {s}\r\n", .{ status, status_text });
     var hiter = headers.iterator();
@@ -2076,11 +2111,11 @@ pub const Server = struct {
         defer arena.deinit();
         const arena_alloc = arena.allocator();
 
-        var ctx = try Context.init(arena_alloc, method, path_only);
-        errdefer ctx.deinit();
-
+        // Build query/headers before Context so we can `initFromParsed` (same
+        // as H1 `connFiber`) and skip the empty-map churn of `Context.init`.
+        var query = Params.init(arena_alloc);
         if (query_start) |q| {
-            parseQueryInto(&ctx.query, path[q + 1 ..], arena_alloc, server.max_params) catch |err| {
+            parseQueryInto(&query, path[q + 1 ..], arena_alloc, server.max_params) catch |err| {
                 // H1 fails such a request instead of routing it with a
                 // half-parsed query. Refuse here too — quietly answering the
                 // route with the parameters missing is the divergence class
@@ -2088,10 +2123,10 @@ pub const Server = struct {
                 // The *kind* of failure decides the status, exactly as on H1:
                 // an over-limit query string is the client's 400, an arena that
                 // refused an allocation is the server's 500.
+                query.deinit();
                 const status = paramParseFailureStatus(err);
                 std.log.warn("[Server] HTTP/2 query string refused: {s}", .{@errorName(err)});
                 const refusal = try allocator.dupe(u8, getStatusText(status));
-                ctx.deinit();
                 return .{
                     .status = status,
                     .content_type = "text/plain",
@@ -2099,6 +2134,35 @@ pub const Server = struct {
                 };
             };
         }
+
+        var headers_map = std.StringHashMap([]const u8).init(arena_alloc);
+        {
+            errdefer {
+                query.deinit();
+                headers_map.deinit();
+            }
+            // Borrow H2 frame-buffer slices for the request lifetime (handler +
+            // form parse). The adapter keeps `body`/`headers` alive until this
+            // function returns; `headers_borrowed` skips Allocator.free on teardown.
+            for (headers) |h| {
+                if (h.name.len == 0 or h.name[0] == ':') continue;
+                try headers_map.put(h.name, h.value);
+            }
+        }
+
+        const body_slice: ?[]const u8 = if (body.len > 0) body else null;
+        var ctx = Context.initFromParsed(
+            arena_alloc,
+            method,
+            path_only,
+            path, // whole target; `path_only` is the split half
+            query,
+            headers_map,
+            true,
+            body_slice,
+            body_slice != null,
+        );
+        errdefer ctx.deinit();
 
         // The same two arms the H1 dispatch performs before routing (see
         // `connFiber`: "Arm the request budget once, here" / `ctx.io =
@@ -2116,17 +2180,6 @@ pub const Server = struct {
         // instead of being handed a stream that would corrupt the response —
         // and nothing on this path may dereference `ctx.stream` (it is `null`
         // here, not on H1).
-        ctx.raw_path = path; // the whole target; `ctx.path` above is the split
-
-        if (body.len > 0) {
-            ctx.body = try arena_alloc.dupe(u8, body);
-        }
-        for (headers) |h| {
-            if (h.name.len == 0 or h.name[0] == ':') continue;
-            const k = try arena_alloc.dupe(u8, h.name);
-            const v = try arena_alloc.dupe(u8, h.value);
-            try ctx.headers.put(k, v);
-        }
 
         // ── Path rewriter, then the urlencoded form parse ──
         // Both are steps `connFiber` runs between taking the request apart and
@@ -2188,7 +2241,7 @@ pub const Server = struct {
         const ctype_src = headerLookup(ctx.response_headers, "content-type") orelse "application/octet-stream";
         const ctype = try allocator.dupe(u8, ctype_src);
         errdefer allocator.free(ctype);
-        const resp_body = try allocator.dupe(u8, ctx.response_body.items);
+        const resp_body = try allocator.dupe(u8, ctx.responseBody());
         errdefer allocator.free(resp_body);
         // Everything else the handler put in the map travels too. On H1
         // `writeResponse` writes the whole map, so dropping these on H2 is a
@@ -2905,14 +2958,27 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    // Connection read buffer on the fiber stack (pipelining leftovers +
-    // zero-copy header values). Heap-allocating it would take a chunk-sized
-    // request through the process allocator on every accept — and an OOM
-    // trap there would close the socket with no status line. Sized to the
-    // default `HeaderLimits.max_total_bytes` (+1 KiB); a raised limit that
-    // exceeds this still ends at `TooManyHeaders` when the buffer fills.
-    var conn_storage: [16 * 1024 + 1024]u8 = undefined;
-    var conn = ConnReadBuf.init(&conn_storage, stream, server.io);
+    // Connection read buffer: default head budget stays on the fiber stack
+    // (pipelining leftovers + zero-copy header/body borrows). When the
+    // operator raises `header_limits.max_total_bytes` past the stack slot,
+    // allocate once from the process allocator so the limit is honored —
+    // never realloc after borrow (aliases would dangle). OOM on the oversized
+    // path closes with no status (same as accept-path OOM).
+    const conn_stack_cap = 16 * 1024 + 1024;
+    const conn_need = server.header_limits.max_total_bytes + 1024;
+    var conn_stack: [conn_stack_cap]u8 = undefined;
+    var conn_heap: ?[]u8 = null;
+    defer if (conn_heap) |h| server.allocator.free(h);
+    const conn_buf: []u8 = if (conn_need <= conn_stack_cap)
+        conn_stack[0..]
+    else blk: {
+        conn_heap = server.allocator.alloc(u8, conn_need) catch {
+            stream.close(server.io);
+            return;
+        };
+        break :blk conn_heap.?;
+    };
+    var conn = ConnReadBuf.init(conn_buf, stream, server.io);
 
     // StreamReader is only for H2 / h2c handoff (frame loop expects Io.Reader).
     var reader: StreamReader = undefined;
@@ -2943,16 +3009,19 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
         // HTTP/2 prior-knowledge preface (may share the first `\r\n\r\n` with ensureHead).
         if (server.enable_http2 and std.mem.startsWith(u8, conn.available(), "PRI * HTTP/2.0\r\n\r\n")) {
             const deadline = conn.deadlineFromTimeout(server.header_timeout_ms);
-            while (conn.len < http2_preface.len) {
-                if (conn.len >= conn.buf.len) return;
+            while (conn.dataLen() < http2_preface.len) {
+                conn.compactIfNeeded();
+                if (conn.end >= conn.buf.len) return;
                 conn.timed_out = false;
-                const n = conn.readInto(conn.buf[conn.len..], deadline) catch return;
-                conn.len += n;
+                const n = conn.readInto(conn.buf[conn.end..], deadline) catch return;
+                conn.end += n;
             }
-            if (!std.mem.eql(u8, conn.buf[0..http2_preface.len], http2_preface)) return;
+            const preface_window = conn.available();
+            if (!std.mem.eql(u8, preface_window[0..http2_preface.len], http2_preface)) return;
             reader.clearReadDeadline();
-            reader.seedFromSlice(conn.buf[http2_preface.len..conn.len]);
-            conn.len = 0;
+            reader.seedFromSlice(preface_window[http2_preface.len..]);
+            conn.off = 0;
+            conn.end = 0;
             Http2Server.serveAfterPrefacePrefetchReader(
                 server.io,
                 stream,
@@ -2967,8 +3036,9 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
         }
 
         const first_line_for_errors = blk: {
-            const nl = std.mem.indexOfScalar(u8, conn.buf[0..head_end], '\n') orelse head_end;
-            break :blk conn.buf[0..nl];
+            const window = conn.available();
+            const nl = std.mem.indexOfScalar(u8, window[0..head_end], '\n') orelse head_end;
+            break :blk window[0..nl];
         };
 
         const parsed = parser.parseHeadFromBuffer(conn.availableMut(), head_end, server.header_limits, server.max_params) catch |err| {
@@ -2995,10 +3065,11 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                 return;
             }
             if (content_len > 0) {
-                const extra: usize = if (conn.len > head_bytes) conn.len - head_bytes else 0;
+                const window = conn.available();
+                const extra: usize = if (window.len > head_bytes) window.len - head_bytes else 0;
                 if (extra >= content_len) {
                     // Entire body already buffered — borrow until consume.
-                    request.body = conn.buf[head_bytes..][0..content_len];
+                    request.body = window[head_bytes..][0..content_len];
                     request.body_borrowed = true;
                     body_from_buf = content_len;
                 } else {
@@ -3010,7 +3081,7 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                     // bytes were never in conn.buf.
                     body_from_buf = extra;
                     if (body_from_buf > 0) {
-                        @memcpy(body_buf[0..body_from_buf], conn.buf[head_bytes..][0..body_from_buf]);
+                        @memcpy(body_buf[0..body_from_buf], window[head_bytes..][0..body_from_buf]);
                     }
                     conn.readExactFromSocket(body_buf[body_from_buf..], server.body_timeout_ms) catch |err| {
                         // Spent body budget → 408. Peer half-close / short body
@@ -3038,10 +3109,30 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
 
         std.log.debug("[HC] {s} {s}", .{ request.method.toString(), request.path });
 
-        var ctx = Context.init(arena_alloc, request.method, request.path) catch |err| {
-            std.log.err("Context init error: {any}", .{err});
-            return;
-        };
+        // Steal query/headers/body into Context without building empty maps first
+        // (`init` then deinit+replace was ~4 HashMap shells per keep-alive request).
+        const stolen_query = request.query;
+        request.query = Params.init(arena_alloc);
+        const stolen_headers = request.headers;
+        const stolen_headers_borrowed = request.headers_borrowed;
+        request.headers = std.StringHashMap([]const u8).init(arena_alloc);
+        request.headers_borrowed = false;
+        const stolen_body = request.body;
+        const stolen_body_borrowed = request.body_borrowed;
+        request.body = null;
+        request.body_borrowed = false;
+
+        var ctx = Context.initFromParsed(
+            arena_alloc,
+            request.method,
+            request.path,
+            request.raw_path,
+            stolen_query,
+            stolen_headers,
+            stolen_headers_borrowed,
+            stolen_body,
+            stolen_body_borrowed,
+        );
         defer ctx.deinit();
 
         // Arm the request budget once, here: `request_timeout_ms` used to be a
@@ -3056,27 +3147,6 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
         // The streaming/SSE writes below happen *inside* the handler, long after
         // `writeResponse` could apply a bound — this is where they get one.
         ctx.write_timeout_ms = server.response_write_timeout_ms;
-
-        // Transfer ownership: steal the query/headers containers from request
-        // to avoid re-duplicating every key-value pair (saves ~10 allocs/req).
-        // Both use arena_alloc so lifetimes are consistent.
-        ctx.query.deinit();
-        ctx.query = request.query;
-        request.query = Params.init(arena_alloc);
-
-        ctx.headers.deinit();
-        ctx.headers = request.headers;
-        // Propagate borrow flag: Context.deinit must not Allocator.free these
-        // slices (memset-undefined would poison ConnReadBuf after consume).
-        ctx.headers_borrowed = request.headers_borrowed;
-        request.headers = std.StringHashMap([]const u8).init(arena_alloc);
-        request.headers_borrowed = false;
-
-        ctx.body = request.body;
-        ctx.body_borrowed = request.body_borrowed;
-        request.body = null;
-        request.body_borrowed = false;
-        ctx.raw_path = request.raw_path;
 
         // ── Path rewriter (runs before route matching) ──
         if (server.path_rewriter) |rewriter| {
@@ -3135,7 +3205,8 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                 // Do not `consume` first: upgrade_headers borrow conn_buf until
                 // the session copies them.
                 const h2_leftover_start = head_bytes + body_from_buf;
-                const h2_leftover = if (h2_leftover_start < conn.len) conn.buf[h2_leftover_start..conn.len] else &[_]u8{};
+                const window = conn.available();
+                const h2_leftover = if (h2_leftover_start < window.len) window[h2_leftover_start..] else &[_]u8{};
                 reader.clearReadDeadline();
                 reader.seedFromSlice(h2_leftover);
 
@@ -3344,7 +3415,7 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                 stream,
                 ctx.status_code,
                 ctx.response_headers,
-                ctx.response_body.items,
+                ctx.responseBody(),
                 // `HEAD`: the response ends at the field section. Every route
                 // reached through here — a handler's 200, `sendError`'s 404/408
                 // — gets the same treatment, and the declared `Content-Length`
@@ -3423,14 +3494,14 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
 
         if (peer_wants_close) return;
         // Quiet wait only when nothing is already buffered for the next request.
-        is_idle = conn.len == 0;
+        is_idle = conn.dataLen() == 0;
     }
 }
 
-/// Write an error response directly to the connection stream
-/// Minimal 503 for over-limit connections. Raw `write` syscalls only — it runs
-/// on the accept thread, where an io-path write could stall the accept loop.
-/// The body follows `transport_error_renderer` when one is installed.
+/// Minimal 503 for over-limit connections. Runs on the accept thread — uses
+/// `writevAllBounded` (not the Io path) so a slow peer cannot park accept
+/// between head and body. The body follows `transport_error_renderer` when one
+/// is installed.
 ///
 /// Bounded like every other response write (`write_timeout_ms`, 0 = unbounded):
 /// a peer that stops reading must not own the **accept loop**, which is worse
@@ -3442,10 +3513,9 @@ fn writeOverLimit503(stream: std.Io.net.Stream, write_timeout_ms: u32) void {
     const rendered = renderTransportError(503, "Service Unavailable", &body_buf);
     var head_buf: [256]u8 = undefined;
     const head = std.fmt.bufPrint(&head_buf, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n", .{ rendered.content_type, rendered.body.len }) catch return;
-    sockread.setSendTimeout(stream, write_timeout_ms);
-    defer if (write_timeout_ms != 0) sockread.clearSendTimeout(stream);
-    writeRaw(stream, head);
-    writeRaw(stream, rendered.body);
+    // One writev under the same SO_SNDTIMEO budget — two writeRaw calls let a
+    // slow peer park the accept thread between head and body.
+    sockread.writevAllBounded(stream, &.{ head, rendered.body }, write_timeout_ms) catch {};
 }
 
 /// Best-effort write that gives up on its own errors (`WriteTimeout` included —
@@ -7504,9 +7574,10 @@ test "a response header the server refuses is answered with 500, not dropped" {
 // --- H2 adapter parity (h2c over loopback) ---
 //
 // `connFiber` performs a fixed sequence between receiving a request and routing
-// it: split the query off the request target, arm the budget and `io`, take
-// `.body`, copy headers, run `path_rewriter`, parse a urlencoded form body,
-// match. `http2RouterSiteHandler` is the H2 twin of that sequence, and every
+// it: split the query off the request target, arm the budget and `io`, steal
+// query/headers/body into `Context.initFromParsed`, run `path_rewriter`, parse
+// a urlencoded form body, match. `http2RouterSiteHandler` is the H2 twin of
+// that sequence (also `initFromParsed` after building query/headers), and every
 // step it skips is a difference the application can see — handler code reads
 // `ctx.path` / `ctx.requestParam` the same way on both protocols. These tests
 // drive a real h2c exchange, so what is asserted is the bytes the client gets,

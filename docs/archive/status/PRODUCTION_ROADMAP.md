@@ -1,6 +1,6 @@
 # zmodu 生产级路线图（修订版）
 
-**版本口径**: v0.43.9 · Zig 0.17.0  
+**版本口径**: v0.43.9 · Zig 0.17.1  
 **最后更新**: 2026-08-27  
 **原则**: `sqlx.zig` / `Server.zig` **不物理拆分**；用分区注释 + 冻结边界 + 测试门禁维持可维护性。
 
@@ -195,14 +195,17 @@ gRPC 的价值与**通信距离**成正比，modulith 的核心通信都在**进
   指标按 `ctx.route_template` 受限基数打标签。
 - ✅ 故障注入测试（熔断/限流走完整 HTTP 链路）与契约门禁模板
   （`src/test/FaultInjection.zig` · `src/test/ContractGate.zig`）。
-- ✅ `DistributedLock` 的 `.postgres` 方言在真实 PG 上验证（`ZMODU_TEST_PG=1`，
-  CI `test-postgres` 已接入）；`.mysql` 仍待真实库验证。
+- ✅ `DistributedLock` 真实库验证：`.postgres`（`ZMODU_TEST_PG=1`，CI
+  `test-postgres`）与 `.mysql`（`DB=mysql`，CI `test-mysql`，
+  `SqlLock claims and reaps locks on a real MySQL`）。
 - ✅ 旗舰示例 `tenant-mgmt` 改为 `productionProfile`；CI 增加夜间 soak job。
 
 **P1（质量/正确性）**
 - ConnPool 等待完整 async 化（现为 50ms 分段缓解，M:N worker 耗尽未根治）。
-- libpq 非阻塞化（`PQsetnonblocking`+轮询；现 SO_RCVTIMEO 有界超时仍占 worker）。
-- b17 剩余误报收敛（命名标量/多行 struct body 边界，22 处，真实泄漏已清零）。
+- libpq：流式游标路径已 `PQsetnonblocking` + poll await（`pgAwaitInput`）；
+  同步 `PQexec*` 主路径仍靠 SO_RCVTIMEO（全库真异步 = v1.x，A-5 定界不变）。
+- b17：跨行绑定名 / 多行 struct / `allocator` 首参误报已在检测器侧收敛
+  （真实有串未 free 仍报）；若业务树仍有告警再对账。
 - Migration barrel 导出（F2）→ 弃用业务侧自研 migrate.sh（已补 `pub const migration`）。
 
 **P2（增强/按需）**

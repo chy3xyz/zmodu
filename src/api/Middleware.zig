@@ -2260,19 +2260,13 @@ test "jwtAuth middleware rejects missing authorization" {
 }
 
 fn putRequestHeader(ctx: *api.Context, key: []const u8, value: []const u8) !void {
-    const k = try ctx.allocator.dupe(u8, key);
-    errdefer ctx.allocator.free(k);
-    const v = try ctx.allocator.dupe(u8, value);
-    errdefer ctx.allocator.free(v);
-    try ctx.headers.put(k, v);
+    try ctx.putRequestHeader(key, value);
 }
 
 fn putBearerAuth(ctx: *api.Context, token: []const u8) !void {
-    const k = try ctx.allocator.dupe(u8, "authorization");
-    errdefer ctx.allocator.free(k);
     const v = try ctx.allocator.print("Bearer {s}", .{token});
-    errdefer ctx.allocator.free(v);
-    try ctx.headers.put(k, v);
+    defer ctx.allocator.free(v);
+    try ctx.putRequestHeader("authorization", v);
 }
 
 test "jwtAuth middleware accepts valid token" {

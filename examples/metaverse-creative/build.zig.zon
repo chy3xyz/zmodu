@@ -2,14 +2,14 @@
     .name = .metaverse_creative,
     .version = "0.2.0",
     .fingerprint = 0xe59c3d8c04d4c4f,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // Pinned to the released zent v0.97.2 (git tag). For local development
+        // Pinned to the released zent v0.97.4 (git tag). For local development
         // against a sibling checkout, replace with:
         //   .zent = .{ .path = "../../../zent" }.
         .zent = .{
-            .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.2#ac62cb5c0a4f6ad83941dfdb185a81fc4e61a688",
-            .hash = "zent-0.97.2-oiur-_IzMACETjNCHHa6NsC2_LySBFPIjCS86U8MLTXh",
+            .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#1934308bf5ba64ed04b755bb485ce4ff2ee14fc4",
+            .hash = "zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_",
         },
     },
     .paths = .{

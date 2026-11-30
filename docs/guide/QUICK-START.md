@@ -4,14 +4,14 @@ This guide walks through installing the toolchain, creating a zmodu application,
 
 ## 1. Prerequisites
 
-zmodu requires **Zig 0.17.0** (matching `ZIG_VERSION` in `.github/workflows/ci.yml`).
+zmodu requires **Zig 0.17.1** (matching `ZIG_VERSION` in `.github/workflows/ci.yml`).
 
-Install Zig 0.17.0 using [zigup](https://github.com/marler8997/zigup) or download the official tarball from [ziglang.org](https://ziglang.org/download/):
+Install Zig 0.17.1 using [zigup](https://github.com/marler8997/zigup) or download the official tarball from [ziglang.org](https://ziglang.org/download/):
 
 ```bash
-zigup 0.17.0
+zigup 0.17.1
 zig version
-# Expected: 0.17.0
+# Expected: 0.17.1
 ```
 
 If your application uses SQLite, PostgreSQL, or MySQL, install the corresponding C client libraries (optional when building with `-Ddb=none`):
@@ -72,7 +72,7 @@ Declare `zmodu` as a dependency. On the first `zig build`, Zig prints the expect
     .name = .myapp,
     .version = "0.1.0",
     .fingerprint = 0x0, // Replace with the value suggested by `zig build`
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         // Local checkout:
         .zmodu = .{ .path = "../zmodu" },

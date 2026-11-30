@@ -129,6 +129,10 @@ histogram_quantile(0.99, sum(rate(http_request_duration_milliseconds_bucket[5m])
 | High Latency | P95 > 500 ms for 10m | Check `db_pool_waiters` and downstream dependencies |
 | Outbox Backlog | `outbox_pending` growing for 5m or `outbox_failed_total` > 0 | Check downstream broker connectivity and dead-letter rows |
 | Pool Saturation | `db_pool_waiters > 0` for 1m | Increase pool capacity or optimize slow queries |
+| Runtime pool starvation | any `zigmodu_runtime_pool_starvation_events_* > 0` | Fairness contract broken — inspect pooled-worker load / priority mix; must stay 0 |
+| Runtime pool claim wait | `zigmodu_runtime_pool_wait_max_ms_*` rising under load | Cap concurrent `.pooled` workers or raise pool size; see `docs/grafana/zigmodu-overview.json` panels |
+
+Import `docs/grafana/zigmodu-overview.json` for golden signals plus runtime pool fairness (`pool_wait_max_ms_*` / `pool_starvation_events_*`).
 
 ## 6. Logs, Tracing & Panic Attribution
 

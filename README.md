@@ -24,10 +24,10 @@ Applications that do not call `app.runtime()` spawn zero background runtime thre
 
 ### 1. Prerequisites
 
-Install Zig `0.17.0` (pinned in `.github/workflows/ci.yml`):
+Install Zig `0.17.1` (pinned in `.github/workflows/ci.yml`):
 
 ```bash
-zigup 0.17.0
+zigup 0.17.1
 zig version
 ```
 
@@ -40,7 +40,7 @@ Add `zmodu` to `build.zig.zon`:
     .name = .myapp,
     .version = "0.1.0",
     .fingerprint = 0x0, // Replace with the fingerprint suggested by the first `zig build`
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zmodu = .{ .path = "../zmodu" },
     },

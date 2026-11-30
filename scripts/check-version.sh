@@ -119,7 +119,7 @@ in_test_block() {
 allowed_version() {
   case "$1" in
     "$VERSION") return 0 ;;
-    0.17.0) return 0 ;;                      # Zig toolchain requirement
+    0.17.0 | 0.17.1) return 0 ;;             # Zig toolchain (0.17.1 = current CI pin)
     0.1.0) return 0 ;;                       # version of the generated project itself
     0.2.0) return 0 ;;                       # .life evolve sample versions
     0.13.1) return 0 ;;                      # historical note ("wildcard ... after v0.13.1")

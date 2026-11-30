@@ -1,1 +1,1 @@
-.{ .name = .http_stress_test, .version = "0.1.0", .fingerprint = 0xe0637bbad7dbdf59, .minimum_zig_version = "0.17.0", .dependencies = .{ .zmodu = .{ .path = "../.." } }, .paths = .{ "build.zig", "build.zig.zon", "src" } }
+.{ .name = .http_stress_test, .version = "0.1.0", .fingerprint = 0xe0637bbad7dbdf59, .minimum_zig_version = "0.17.1", .dependencies = .{ .zmodu = .{ .path = "../.." } }, .paths = .{ "build.zig", "build.zig.zon", "src" } }

@@ -786,6 +786,15 @@ fn lintFile(
     // `queryRow(\n struct {cnt: i64}, …)`); resolved there (cross-line inline
     // struct → scalar check; otherwise count normally).
     var pending_qr_open_line: usize = 0;
+    // Binding from the open line (`const tenant = …queryRow(\n`) — carried so
+    // the next-line type resolution can still name the QrItem (and so
+    // `return tenant;` after a `catch` can mark ownership transfer).
+    var pending_qr_open_bound: ?[]const u8 = null;
+    // Multi-line `struct { … }` body started on a line without `}`: accumulate
+    // until the closing brace, then apply the same `[]const u8` heuristic.
+    var pending_qr_struct_line: usize = 0;
+    var pending_qr_struct_has_string = false;
+    var pending_qr_struct_bound: ?[]const u8 = null;
     while (lines.next()) |line| : (idx += 1) {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "//")) continue;
@@ -1008,6 +1017,10 @@ fn lintFile(
                 qr_free_lines.clearRetainingCapacity();
                 pending_qr_var = null;
                 pending_qr_item = 0;
+                pending_qr_open_line = 0;
+                pending_qr_open_bound = null;
+                pending_qr_struct_line = 0;
+                pending_qr_struct_bound = null;
             } else {
                 // Delegate pattern: `const x = queryRow(...); return x;` —
                 // the following line(s) decide whether ownership transfers
@@ -1035,23 +1048,69 @@ fn lintFile(
                         // alias until it is returned (or used elsewhere). Still
                         // the same allocation, so the QrItem is unchanged.
                         pending_qr_var = if (isWholeVarAssign(line, v)) alias else null;
-                    } else {
+                    } else if (!isOwnedQueryContinuation(trimmed)) {
                         pending_qr_var = null;
+                    }
+                }
+                // `return name;` after a `catch`/`switch` that cleared the
+                // pending pointer — still ownership transfer for that binding.
+                if (std.mem.startsWith(u8, trimmed, "return ")) {
+                    for (qr_items.items, 0..) |*item, i| {
+                        if (item.name) |n| {
+                            if (isReturnVar(trimmed, n)) {
+                                item.returned = true;
+                                pending_qr_item = i;
+                                pending_qr_var = null;
+                            }
+                        }
                     }
                 }
                 if (std.mem.indexOf(u8, line, "freeScanned") != null) {
                     try qr_free_lines.append(allocator, line);
                 }
+                // Multi-line inline struct body: keep scanning until `}`.
+                if (pending_qr_struct_line > 0) {
+                    if (std.mem.indexOf(u8, trimmed, "[]const u8") != null) pending_qr_struct_has_string = true;
+                    if (std.mem.indexOfScalar(u8, trimmed, '}') != null) {
+                        if (pending_qr_struct_has_string) {
+                            const bound = pending_qr_struct_bound;
+                            try qr_items.append(allocator, .{ .line = pending_qr_struct_line, .name = bound, .returned = false });
+                            if (bound) |name| {
+                                pending_qr_item = qr_items.items.len - 1;
+                                pending_qr_var = name;
+                            }
+                        }
+                        pending_qr_struct_line = 0;
+                        pending_qr_struct_bound = null;
+                        pending_qr_struct_has_string = false;
+                    }
+                }
                 // Cross-line queryRow* call: first argument starts next line.
                 if (pending_qr_open_line > 0) {
-                    if (std.mem.startsWith(u8, trimmed, "struct {")) {
-                        if (!isScalarInlineStruct(line)) {
-                            try qr_items.append(allocator, .{ .line = pending_qr_open_line, .name = null, .returned = isReturnOfOwnedQueryRow(trimmed) });
-                        }
-                    } else if (!namedTypeHasNoString(line, config.model_symbols)) {
-                        try qr_items.append(allocator, .{ .line = pending_qr_open_line, .name = null, .returned = isReturnOfOwnedQueryRow(trimmed) });
-                    }
+                    const open_line = pending_qr_open_line;
+                    const bound = pending_qr_open_bound;
                     pending_qr_open_line = 0;
+                    pending_qr_open_bound = null;
+                    if (std.mem.startsWith(u8, trimmed, "struct {")) {
+                        if (std.mem.indexOfScalar(u8, trimmed, '}') == null) {
+                            // `struct {\n … \n},` — defer scalar check.
+                            pending_qr_struct_line = open_line;
+                            pending_qr_struct_bound = bound;
+                            pending_qr_struct_has_string = std.mem.indexOf(u8, trimmed, "[]const u8") != null;
+                        } else if (!isScalarInlineStruct(line)) {
+                            try qr_items.append(allocator, .{ .line = open_line, .name = bound, .returned = false });
+                            if (bound) |name| {
+                                pending_qr_item = qr_items.items.len - 1;
+                                pending_qr_var = name;
+                            }
+                        }
+                    } else if (!namedArgTypeHasNoString(trimmed, config.model_symbols)) {
+                        try qr_items.append(allocator, .{ .line = open_line, .name = bound, .returned = false });
+                        if (bound) |name| {
+                            pending_qr_item = qr_items.items.len - 1;
+                            pending_qr_var = name;
+                        }
+                    }
                 }
                 if (isOwnedQueryRowCall(line)) {
                     if (queryRowFirstArgOpen(line)) {
@@ -1059,7 +1118,13 @@ fn lintFile(
                         // `return try …queryRow(` transfers ownership outright,
                         // regardless of where the type lands; don't cancel the
                         // delegation by deferring to the next line.
-                        pending_qr_open_line = if (isReturnOfOwnedQueryRow(trimmed)) 0 else idx;
+                        if (isReturnOfOwnedQueryRow(trimmed)) {
+                            pending_qr_open_line = 0;
+                            pending_qr_open_bound = null;
+                        } else {
+                            pending_qr_open_line = idx;
+                            pending_qr_open_bound = constAssignedVar(line);
+                        }
                     } else if (isScalarInlineStruct(line) or namedTypeHasNoString(line, config.model_symbols)) {
                         // Inline `struct { … }` without `[]const u8` fields
                         // (e.g. `struct { count: i64 }`, `[]i64` slices), or a
@@ -1082,6 +1147,10 @@ fn lintFile(
                     qr_free_lines.clearRetainingCapacity();
                     in_return_assembly = false;
                     pending_qr_open_line = 0;
+                    pending_qr_open_bound = null;
+                    pending_qr_struct_line = 0;
+                    pending_qr_struct_bound = null;
+                    pending_qr_struct_has_string = false;
                     pending_qr_var = null;
                     pending_qr_item = 0;
                 }
@@ -1445,22 +1514,59 @@ fn constAssignedVar(line: []const u8) ?[]const u8 {
     return name;
 }
 
-/// True when the line passes an inline anonymous struct to a query call that
-/// has no slice/string fields — e.g. `queryRow(struct { count: i64 }, …)`.
-/// Heuristic: slice/string types always contain `[`; scalar types never do.
-/// Multi-line struct literals are not recognized (conservatively reported).
 /// True when the inline anonymous struct passed to a query call has NO
 /// `[]const u8` string fields — the only fields `freeScanned` ever frees.
 /// `[]i64`, `[]u8`, scalars, etc. own nothing, so such rows cannot leak.
 /// Heuristic: `[]const u8` (incl. `?[]const u8` / `[]const []const u8`) is the
 /// exact string-slice spelling; anything else is not a freed string field.
-/// Multi-line struct literals are not recognized (conservatively reported).
+/// Same-line bodies only; multi-line `struct {\n … \n}` is handled by the
+/// `pending_qr_struct_*` state in the scanner.
 fn isScalarInlineStruct(line: []const u8) bool {
     const start = std.mem.indexOf(u8, line, "struct {") orelse return false;
     const brace = start + "struct {".len - 1; // position of '{'
     const close = std.mem.indexOfScalarPos(u8, line, brace + 1, '}') orelse return false;
     const body = line[brace + 1 .. close];
     return std.mem.indexOf(u8, body, "[]const u8") == null;
+}
+
+/// Lines that continue a `const x = …queryRow(\n … ) catch …` expression so
+/// the pending binding must not be cleared mid-statement.
+fn isOwnedQueryContinuation(trimmed: []const u8) bool {
+    if (trimmed.len == 0) return true;
+    if (std.mem.startsWith(u8, trimmed, "catch")) return true;
+    if (std.mem.startsWith(u8, trimmed, "switch")) return true;
+    if (std.mem.startsWith(u8, trimmed, "else")) return true;
+    if (std.mem.startsWith(u8, trimmed, "error.")) return true;
+    if (trimmed[0] == ')' or trimmed[0] == '{' or trimmed[0] == '}' or trimmed[0] == '|') return true;
+    if (trimmed[0] == '"' or trimmed[0] == '.' or trimmed[0] == '&') return true;
+    return false;
+}
+
+/// Type name on a cross-line first-arg line: `model.Tenant,` / `Tenant,` /
+/// `allocator,` (skipped — caller should look further; this helper only
+/// extracts an identifier-shaped type).
+fn typeNameFromArgLine(line: []const u8) ?[]const u8 {
+    var trimmed = std.mem.trim(u8, line, " \t\r");
+    if (std.mem.endsWith(u8, trimmed, ",")) trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " \t");
+    if (std.mem.eql(u8, trimmed, "allocator") or std.mem.endsWith(u8, trimmed, ".allocator")) return null;
+    if (std.mem.startsWith(u8, trimmed, "struct")) return null;
+    const dot = std.mem.lastIndexOfScalar(u8, trimmed, '.') orelse {
+        if (!isIdent(trimmed)) return null;
+        return trimmed;
+    };
+    const name = trimmed[dot + 1 ..];
+    if (!isIdent(name)) return null;
+    return name;
+}
+
+/// Like `namedTypeHasNoString`, but for a bare type-arg line (no `.queryRow(`).
+fn namedArgTypeHasNoString(line: []const u8, symbols: ?*const std.StringHashMap(bool)) bool {
+    const symbols_ptr = symbols orelse return false;
+    const type_name = typeNameFromArgLine(line) orelse return false;
+    if (symbols_ptr.get(type_name)) |has_string| {
+        return !has_string;
+    }
+    return false;
 }
 
 /// True when `name` is assigned whole inside a return assembly, e.g.
@@ -1484,8 +1590,9 @@ fn isWholeVarAssign(line: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Extract the first-argument type name of a queryRow* call: `model.Product`
-/// → `Product`. Returns null for inline `struct { … }` args (handled by
+/// Extract the row-type argument of a queryRow* call: `model.Product` →
+/// `Product`. Skips a leading allocator (`tx.queryRow(allocator, T, …)`).
+/// Returns null for inline `struct { … }` args (handled by
 /// `isScalarInlineStruct`) and non-identifier args.
 fn queryRowTypeName(line: []const u8) ?[]const u8 {
     const needles = [_][]const u8{ ".queryRowOwned(", ".queryRowPartialOwned(", ".queryRowPartial(", ".queryRow(" };
@@ -1497,8 +1604,23 @@ fn queryRowTypeName(line: []const u8) ?[]const u8 {
         }
     }
     const s = arg_start orelse return null;
-    const after = line[s..];
+    var after = line[s..];
     if (std.mem.startsWith(u8, after, "struct")) return null;
+    // `Transaction.queryRow(allocator, T, …)` — first arg is not the type.
+    if (std.mem.startsWith(u8, after, "allocator,") or std.mem.startsWith(u8, after, "allocator ,")) {
+        const skip = std.mem.indexOfScalar(u8, after, ',') orelse return null;
+        after = std.mem.trimStart(u8, after[skip + 1 ..], " \t");
+        if (std.mem.startsWith(u8, after, "struct")) return null;
+    } else if (std.mem.indexOf(u8, after, ".allocator,") != null or std.mem.indexOf(u8, after, ".allocator ,") != null) {
+        // Only treat as allocator-first when the first comma-separated token
+        // ends with `.allocator`.
+        const comma0 = std.mem.indexOfScalar(u8, after, ',') orelse return null;
+        const first = std.mem.trim(u8, after[0..comma0], " \t");
+        if (std.mem.endsWith(u8, first, ".allocator")) {
+            after = std.mem.trimStart(u8, after[comma0 + 1 ..], " \t");
+            if (std.mem.startsWith(u8, after, "struct")) return null;
+        }
+    }
     const comma = std.mem.indexOfScalar(u8, after, ',') orelse return null;
     const arg = std.mem.trim(u8, after[0..comma], " \t");
     const dot = std.mem.lastIndexOfScalar(u8, arg, '.') orelse {
@@ -2666,6 +2788,102 @@ test "audit b17 honors named model symbol table" {
     try lintFile(allocator, "service.zig", "pub fn getScalar(self: *@This(), id: i64) !i64 {\n    const s = try self.db.queryRow(model.ScalarOnly, \"SELECT * FROM scalars WHERE id = ?\", &.{.{ .int = id }});\n    return s.id;\n}\n", "src/modules/x/service.zig", &cfg, &violations);
     // Named type with a string field, never freed → still flagged.
     try lintFile(allocator, "service.zig", "pub fn getUser(self: *@This(), id: i64) !i64 {\n    const u = try self.db.queryRow(model.User, \"SELECT * FROM users WHERE id = ?\", &.{.{ .int = id }});\n    return u.id;\n}\n", "src/modules/x/service.zig", &cfg, &violations);
+
+    var rules = std.StringHashMap(usize).init(allocator);
+    defer rules.deinit();
+    for (violations.items) |v| {
+        const gop = try rules.getOrPut(v.rule);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), rules.get("b17").?);
+}
+
+test "audit b17 cross-line named type keeps binding and return" {
+    const allocator = std.testing.allocator;
+    var symbols = std.StringHashMap(bool).init(allocator);
+    defer {
+        var kit = symbols.iterator();
+        while (kit.next()) |e| allocator.free(e.key_ptr.*);
+        symbols.deinit();
+    }
+    try symbols.put(try allocator.dupe(u8, "Tenant"), true);
+    try symbols.put(try allocator.dupe(u8, "ScalarOnly"), false);
+
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+    cfg.model_symbols = &symbols;
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    // Cross-line + catch + `return tenant` — ownership transfers (no FP).
+    try lintFile(allocator, "persistence.zig",
+        \\pub fn findById(self: *@This(), id: i64) !?model.Tenant {
+        \\    const tenant = self.db.queryRowPartial(
+        \\        model.Tenant,
+        \\        "SELECT id, name FROM tenants WHERE id = ?1",
+        \\        &.{.{ .int = id }},
+        \\    ) catch |err| switch (err) {
+        \\        error.NotFound => return null,
+        \\        else => return err,
+        \\    };
+        \\    return tenant;
+        \\}
+    , "src/modules/x/persistence.zig", &cfg, &violations);
+
+    // Cross-line named scalar — no string fields, no free needed.
+    try lintFile(allocator, "persistence.zig",
+        \\pub fn count(self: *@This()) !i64 {
+        \\    const row = try self.db.queryRow(
+        \\        model.ScalarOnly,
+        \\        "SELECT COUNT(*) AS id FROM t",
+        \\        &.{},
+        \\    );
+        \\    return row.id;
+        \\}
+    , "src/modules/x/persistence.zig", &cfg, &violations);
+
+    // Multi-line inline scalar struct — no []const u8.
+    try lintFile(allocator, "service.zig",
+        \\pub fn getCnt(self: *@This(), id: i64) !i64 {
+        \\    const r = try self.db.queryRow(
+        \\        struct {
+        \\            cnt: i64,
+        \\        },
+        \\        "SELECT COUNT(*) AS cnt FROM products WHERE id = ?",
+        \\        &.{.{ .int = id }},
+        \\    );
+        \\    return r.cnt;
+        \\}
+    , "src/modules/x/service.zig", &cfg, &violations);
+
+    // Multi-line inline struct WITH string — still flagged when not freed.
+    try lintFile(allocator, "service.zig",
+        \\pub fn getName(self: *@This(), id: i64) !i64 {
+        \\    const r = try self.db.queryRow(
+        \\        struct {
+        \\            id: i64,
+        \\            name: []const u8,
+        \\        },
+        \\        "SELECT id, name FROM products WHERE id = ?",
+        \\        &.{.{ .int = id }},
+        \\    );
+        \\    return r.id;
+        \\}
+    , "src/modules/x/service.zig", &cfg, &violations);
+
+    // tx.queryRow(allocator, ScalarOnly, …) — allocator is not the type.
+    try lintFile(allocator, "persistence.zig",
+        \\pub fn getScalarTx(self: *@This(), allocator: std.mem.Allocator, id: i64) !i64 {
+        \\    const s = try self.tx.queryRow(allocator, model.ScalarOnly, "SELECT id FROM scalars WHERE id = ?", &.{.{ .int = id }});
+        \\    return s.id;
+        \\}
+    , "src/modules/x/persistence.zig", &cfg, &violations);
 
     var rules = std.StringHashMap(usize).init(allocator);
     defer rules.deinit();

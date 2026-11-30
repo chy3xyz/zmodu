@@ -1,21 +1,41 @@
 #!/usr/bin/env bash
-# A/B HTTP throughput: BASE_REF (default v0.43.7) vs HEAD.
+# A/B HTTP throughput: BASE_REF (default v0.43.8) vs HEAD.
+# Default baseline is after writev+smp (0.43.7) so deltas isolate ConnReadBuf
+# zero-copy / response borrow work. Use BASE_REF=v0.43.7 to include writev.
 # Interleaved rounds + median to cut thermal / scheduling noise.
 #
 # Env:
-#   BASE_REF=v0.43.7   git ref for the baseline binary
+#   BASE_REF=v0.43.8   git ref for the baseline binary
 #   ROUNDS=5           interleaved round count
 #   DURATION=8s        wrk -d per path
 #   PORT=18082
+#   WITH_POST=1        also bench POST /echo (body borrow path); 0 to skip
+#   WITH_PIPELINE=1    also bench pipelined GET /ping (wrk lua); 0 to skip
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PORT="${PORT:-18082}"
 OUT="$ROOT/.tmp/bench-http-ab-results.txt"
-BASE_REF="${BASE_REF:-v0.43.7}"
+BASE_REF="${BASE_REF:-v0.43.8}"
 WT="$ROOT/.tmp/wt-bench-base"
 ROUNDS="${ROUNDS:-5}"
 DURATION="${DURATION:-8s}"
+WITH_POST="${WITH_POST:-1}"
+WITH_PIPELINE="${WITH_PIPELINE:-1}"
 : > "$OUT"
+
+POST_LUA="$ROOT/.tmp/bench-post-echo.lua"
+PIPELINE_LUA="$ROOT/.tmp/bench-pipeline-ping.lua"
+cat >"$POST_LUA" <<'LUA'
+wrk.method = "POST"
+wrk.body   = "abcdefghijklmnopqrstuvwxyz0123456789"
+wrk.headers["Content-Type"] = "application/octet-stream"
+LUA
+cat >"$PIPELINE_LUA" <<'LUA'
+local path = "/ping"
+request = function()
+  return wrk.format("GET", path) .. wrk.format("GET", path)
+end
+LUA
 
 need() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -155,7 +175,15 @@ for i in $(seq 1 "$ROUNDS"); do
     json=$(wrk_rps /json || true)
     # /headers may be absent on old baselines — treat missing as 0.
     headers=$(wrk_rps /headers "${HDR_ARGS[@]}" || true)
-    echo "$label round$i ping_rps=$ping json_rps=$json headers_rps=$headers" | tee -a "$OUT"
+    echo_rps=0
+    pipe_rps=0
+    if [[ "$WITH_POST" == "1" ]]; then
+      echo_rps=$(wrk_rps /echo -s "$POST_LUA" || true)
+    fi
+    if [[ "$WITH_PIPELINE" == "1" ]]; then
+      pipe_rps=$(wrk_rps /ping -s "$PIPELINE_LUA" || true)
+    fi
+    echo "$label round$i ping_rps=$ping json_rps=$json headers_rps=$headers echo_rps=$echo_rps pipe_rps=$pipe_rps" | tee -a "$OUT"
     stop_server
   done
 done
@@ -177,7 +205,8 @@ stop_server
 BENCH_OUT="$OUT" BASE_REF="$BASE_REF" python3 - <<'PY' | tee -a "$OUT"
 from pathlib import Path
 import os, statistics
-rows = {"BASE": {"ping": [], "json": [], "headers": []}, "HEAD": {"ping": [], "json": [], "headers": []}}
+keys = ("ping", "json", "headers", "echo", "pipe")
+rows = {"BASE": {k: [] for k in keys}, "HEAD": {k: [] for k in keys}}
 for line in Path(os.environ["BENCH_OUT"]).read_text().splitlines():
     if "ping_rps=" not in line:
         continue
@@ -197,6 +226,8 @@ for line in Path(os.environ["BENCH_OUT"]).read_text().splitlines():
         rows[label]["ping"].append(d["ping_rps"])
         rows[label]["json"].append(d.get("json_rps", 0.0))
         rows[label]["headers"].append(d.get("headers_rps", 0.0))
+        rows[label]["echo"].append(d.get("echo_rps", 0.0))
+        rows[label]["pipe"].append(d.get("pipe_rps", 0.0))
 
 def med(xs):
     return statistics.median(xs) if xs else float("nan")
@@ -204,18 +235,20 @@ def med(xs):
 base = os.environ.get("BASE_REF", "BASE")
 print("---- summary (median of interleaved rounds) ----")
 for label in ("BASE", "HEAD"):
-    for key in ("ping", "json", "headers"):
+    for key in keys:
         xs = rows[label][key]
-        if not xs:
+        if not xs or all(x == 0 for x in xs):
             print(f"{label:4s}  {key:7s} (no samples)")
             continue
         print(f"{label:4s}  {key:7s} median={med(xs):.1f}  mean={statistics.fmean(xs):.1f}  min={min(xs):.1f}  max={max(xs):.1f}  n={len(xs)}")
-bp, hp = med(rows["BASE"]["ping"]), med(rows["HEAD"]["ping"])
-bj, hj = med(rows["BASE"]["json"]), med(rows["HEAD"]["json"])
-bh, hh = med(rows["BASE"]["headers"]), med(rows["HEAD"]["headers"])
 def pct(a, b):
     return ((b / a) - 1) * 100 if a and a == a and a > 0 else float("nan")
-print(f"HEAD vs BASE ({base}): ping {pct(bp, hp):+.1f}%  json {pct(bj, hj):+.1f}%  headers {pct(bh, hh):+.1f}%  (median)")
+bits = []
+for key in keys:
+    a, b = med(rows["BASE"][key]), med(rows["HEAD"][key])
+    if a == a and a > 0:
+        bits.append(f"{key} {pct(a, b):+.1f}%")
+print(f"HEAD vs BASE ({base}): " + "  ".join(bits) + "  (median)")
 PY
 
 echo "bench-http-ab done $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$OUT"

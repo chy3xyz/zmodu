@@ -2,7 +2,7 @@
     .name = .zmodu,
     .version = "0.43.9",
     .fingerprint = 0xde7987a02b121580,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     // What a downstream `zig build` actually needs. Three of these were missing
     // and the package did not build on its own:

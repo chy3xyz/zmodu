@@ -397,9 +397,7 @@ test "lastEventId reads lowercase header" {
     var ctx = try Context.init(allocator, .GET, "events");
     defer ctx.deinit();
 
-    const k = try allocator.dupe(u8, "last-event-id");
-    const v = try allocator.dupe(u8, "42");
-    try ctx.headers.put(k, v);
+    try ctx.putRequestHeader("last-event-id", "42");
 
     try std.testing.expectEqualStrings("42", lastEventId(&ctx).?);
 }

@@ -286,7 +286,7 @@ const zmodu_zon_url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v" ++ 
 /// "expected .hash = ..." hint is printed verbatim. (`zig fetch <the same url>`
 /// prints the same string directly and is what was used for the last refresh —
 /// `--fetch` alone did not surface the hint unless the dependency was built.)
-const zmodu_zon_hash = "zmodu-0.43.6-gBUSKy8jtgD9sKXFh5yBZxEk0KvwWN-ai76hq8fIw_Q_";
+const zmodu_zon_hash = "zmodu-0.43.9-gBUSK6vjtgC6AaVISgrZ2fiYIAy0rqmMKp7YhW4Qt5Nr";
 
 comptime {
     // The pinned hash can only be computed **after** the tag for its version
@@ -1643,7 +1643,7 @@ fn generateBuildZonImpl(allocator: std.mem.Allocator, project_name: []const u8, 
         \\    .name = .{s},
         \\    .version = "0.1.0",
         \\    .fingerprint = 0x{x},
-        \\    .minimum_zig_version = "0.17.0",
+        \\    .minimum_zig_version = "0.17.1",
         \\    .dependencies = .{{
         \\        .zmodu = .{{
         \\            .url = "{s}",
@@ -8784,7 +8784,7 @@ fn generateLifeDir(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
     defer allocator.free(dp);
     var dna: std.ArrayList(u8) = .empty;
     defer dna.deinit(allocator);
-    try dna.print(allocator, "# {s}\ngenesis: zmodu scaffold\ntables: {d}\nmodules: {d}\nframework: zmodu v{s}\nzig: 0.17.0\n", .{ project_name, table_count, module_count, ZMODU_VERSION });
+    try dna.print(allocator, "# {s}\ngenesis: zmodu scaffold\ntables: {d}\nmodules: {d}\nframework: zmodu v{s}\nzig: 0.17.1\n", .{ project_name, table_count, module_count, ZMODU_VERSION });
     try safeWrite(io, allocator, dp, dna.items, gen_opts);
 
     // manifest.json — compact

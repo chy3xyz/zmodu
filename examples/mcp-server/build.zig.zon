@@ -2,7 +2,7 @@
     .name = .mcp_server_example,
     .version = "0.1.0",
     .fingerprint = 0x9b5aa92e49a797e8,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zmodu = .{ .path = "../.." },
     },

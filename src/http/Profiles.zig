@@ -27,6 +27,7 @@ const HealthEndpoint = HealthEndpointMod.HealthEndpoint;
 const tracingMiddleware = @import("../api/middleware/Tracing.zig").tracing;
 const Dashboard = @import("Dashboard.zig");
 const dashboardRoutesWith = Dashboard.registerRoutesWith;
+const BufferPool = @import("../im/BufferPool.zig").BufferPool;
 
 pub const Server = server_mod.Server;
 
@@ -197,6 +198,25 @@ pub const ProductionConfig = struct {
     /// Set higher than the header budget when long-lived clients should not be
     /// closed by the slowloris timer while idle between requests.
     idle_timeout_ms: u32 = 0,
+    /// Body-phase deadline (`Server.Config.body_timeout_ms`). `null` = leave
+    /// the Server default (30 s). `0` disables the bound.
+    body_timeout_ms: ?u32 = null,
+    /// Buffered-response send bound (`Server.Config.response_write_timeout_ms`).
+    /// `null` = leave Server default (30 s). `0` = unbounded.
+    response_write_timeout_ms: ?u32 = null,
+    /// `SO_RCVBUF`/`SO_SNDBUF` hint (`Server.Config.socket_buffer_bytes`).
+    /// `null` = leave Server default (2048). `0` = OS defaults.
+    socket_buffer_bytes: ?u32 = null,
+    /// Request body ceiling (`Server.Config.max_body_size`). `null` = leave as-is.
+    max_body_size: ?usize = null,
+    /// WS frame send bound (`Server.Config.ws_write_timeout_ms`). `null` = leave
+    /// (inherit response write budget). Explicit `0` = unbounded WS writes.
+    ws_write_timeout_ms: ?u32 = null,
+    /// Cap for the shared 4 KiB WS read-buffer pool (`Server.setWsBufferPool`).
+    /// `null` = do not own a pool (WS fibers fall back to per-connection alloc).
+    /// Set when the app serves WebSocket traffic so frames reuse pooled slices
+    /// instead of allocating ~4 KiB per live connection.
+    ws_buffer_pool_max: ?usize = null,
     /// Overrides `Server.request_timeout_ms` when set (handler-stage budget).
     request_timeout_ms: ?u32 = null,
 
@@ -224,7 +244,8 @@ pub const ProductionConfig = struct {
 };
 
 /// Owns everything `productionProfile` allocates. The caller keeps it on the
-/// stack; it must outlive the Server (CORS backing storage, probe handlers).
+/// stack; it must outlive the Server (CORS backing storage, probe handlers,
+/// optional WS `BufferPool`).
 pub const ProductionProfileState = struct {
     http_state: HttpProfileState = .{},
     prometheus: ?PrometheusMetrics = null,
@@ -235,6 +256,10 @@ pub const ProductionProfileState = struct {
     /// Data feed for the dashboard routes: the live server (route / middleware
     /// counts) and, when `http.metrics` is on, the shared HttpMetricsCollector.
     dashboard_source: Dashboard.DataSource = .{},
+    /// Owned WS read-buffer pool when `ProductionConfig.ws_buffer_pool_max` is set.
+    /// Wired via `Server.setWsBufferPool`; must outlive the Server (caller
+    /// `defer state.deinit` after `server.deinit`).
+    ws_buffer_pool: ?BufferPool = null,
 
     pub fn init(allocator: std.mem.Allocator) ProductionProfileState {
         _ = allocator;
@@ -245,6 +270,7 @@ pub const ProductionProfileState = struct {
         if (self.signals) |sg| allocator.destroy(sg);
         if (self.prometheus) |*p| p.deinit();
         if (self.health) |*h| h.deinit();
+        if (self.ws_buffer_pool) |*pool| pool.deinit();
         self.http_state.deinit(allocator);
         self.* = undefined;
     }
@@ -256,7 +282,16 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
     server.over_limit_response = cfg.over_limit_response;
     server.header_timeout_ms = cfg.header_timeout_ms;
     server.idle_timeout_ms = cfg.idle_timeout_ms;
+    if (cfg.body_timeout_ms) |t| server.body_timeout_ms = t;
+    if (cfg.response_write_timeout_ms) |t| server.response_write_timeout_ms = t;
+    if (cfg.socket_buffer_bytes) |n| server.socket_buffer_bytes = n;
+    if (cfg.max_body_size) |n| server.max_body_size = n;
+    if (cfg.ws_write_timeout_ms) |t| server.ws_write_timeout_ms = t;
     if (cfg.request_timeout_ms) |t| server.request_timeout_ms = t;
+    if (cfg.ws_buffer_pool_max) |max| {
+        state.ws_buffer_pool = BufferPool.init(server.allocator, server.io, max);
+        server.setWsBufferPool(&state.ws_buffer_pool.?);
+    }
     if (cfg.max_connections == 0) {
         std.log.warn("[profile] productionProfile: max_connections=0 (unlimited) — set it to cap accept floods", .{});
     }
@@ -454,6 +489,12 @@ test "productionProfile applies backpressure, metrics and probes" {
         .over_limit_response = .unavailable,
         .header_timeout_ms = 4000,
         .idle_timeout_ms = 120_000,
+        .body_timeout_ms = 45_000,
+        .response_write_timeout_ms = 20_000,
+        .socket_buffer_bytes = 4096,
+        .max_body_size = 2 * 1024 * 1024,
+        .ws_write_timeout_ms = 10_000,
+        .ws_buffer_pool_max = 64,
         .request_timeout_ms = 15_000,
         .dashboard = true,
     }, &state);
@@ -464,7 +505,15 @@ test "productionProfile applies backpressure, metrics and probes" {
     try std.testing.expectEqual(Server.OverLimitResponse.unavailable, server.over_limit_response);
     try std.testing.expectEqual(@as(u32, 4000), server.header_timeout_ms);
     try std.testing.expectEqual(@as(u32, 120_000), server.idle_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 45_000), server.body_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 20_000), server.response_write_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 4096), server.socket_buffer_bytes);
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), server.max_body_size);
+    try std.testing.expectEqual(@as(u32, 10_000), server.ws_write_timeout_ms);
     try std.testing.expectEqual(@as(u32, 15_000), server.request_timeout_ms);
+    try std.testing.expect(server.ws_buffer_pool != null);
+    try std.testing.expect(state.ws_buffer_pool != null);
+    try std.testing.expectEqual(@as(usize, 64), state.ws_buffer_pool.?.max);
 
     // Middleware: security basics + security headers + tracing + request counter.
     try std.testing.expect(server.global_middleware.items.len >= 7);

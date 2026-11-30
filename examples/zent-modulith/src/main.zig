@@ -1,8 +1,7 @@
 const std = @import("std");
 const zmodu = @import("zmodu");
 const zent = @import("zent");
-const zent_helpers = @import("zent_helpers");
-const zent_crud = @import("zent_crud.zig");
+const zmodu_zent = @import("zmodu_zent");
 const dev_auth = @import("dev_auth.zig");
 const outbox_demo = @import("outbox_demo.zig");
 const data_scope_demo = @import("data_scope_demo.zig");
@@ -57,8 +56,9 @@ pub fn main(init: std.process.Init) !void {
 
     // --- zent: open SQLite + migrate schema-as-code ---
     const sqlite_path = init.environ_map.get("ZENT_SQLITE") orelse ":memory:";
-    var env = try zent_helpers.StoreEnv(zent.sql_sqlite.SQLiteDriver, catalog.persistence.infos).open(allocator, sqlite_path);
+    var env = try zmodu_zent.StoreEnv(zent.sql_sqlite.SQLiteDriver, catalog.persistence.infos).open(allocator, sqlite_path);
     defer env.deinit();
+    zmodu_zent.installStdLog(catalog.persistence.infos, &env.client);
     std.log.info("[zent] migrated schema at {s}", .{sqlite_path});
 
     var store = catalog.persistence.CatalogStore.init(allocator, env.client);
@@ -66,14 +66,11 @@ pub fn main(init: std.process.Init) !void {
     const CatalogApiT = catalog.api.CatalogApi(@TypeOf(catalog_svc));
     var catalog_api = CatalogApiT.init(&catalog_svc);
 
-    // Generic CRUD: one declaration = the five standard routes over the zent
-    // CrudService. Tenant comes from the JWT `aud` claim → `tenant_id` attr
-    // (jwtAuthFromCatalog below); `.query` would let any client pick a tenant.
-    // The client carries a privacy context so AuditMixin auto-fills
-    // created_by/updated_by.
+    // Generic CRUD via zmodu_zent.CrudApi. Tenant from JWT aud → tenant_id attr
+    // (jwtAuthFromCatalog below). PrivacyContext seeds AuditMixin created_by.
     const ProductCrud = zent.crud.CrudService(catalog.persistence.infos, catalog.persistence.ProductInfo, "tenant_id");
     var product_crud = ProductCrud.init(allocator, store.client.product.withContext(.{ .user_id = 1 }));
-    const ProductApiT = zent_crud.CrudApi(catalog.persistence.infos, catalog.persistence.ProductInfo, .{
+    const ProductApiT = zmodu_zent.CrudApi(catalog.persistence.infos, catalog.persistence.ProductInfo, .{
         .module_name = "catalog",
         .nest = &.{"products"},
         .tenant_col = "tenant_id",

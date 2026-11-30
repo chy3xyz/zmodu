@@ -1,0 +1,74 @@
+//! Bridge JWT / catalog attrs on `http.Context` into a zent `PrivacyContext`.
+//!
+//! Production Path A writes `user_id` / `tenant_id` (and optionally roles) as
+//! attrs; zent privacy / AuditMixin read `PrivacyContext` via `withContext`.
+
+const std = @import("std");
+const zmodu = @import("zmodu");
+const http = zmodu.http;
+const zent = @import("zent");
+
+pub const PrivacyFromCtxOpts = struct {
+    /// Attr holding the tenant id (JWT `aud` → attr via catalog middleware).
+    tenant_attr: []const u8 = "tenant_id",
+    /// Attr holding the subject / user id.
+    user_attr: []const u8 = "user_id",
+    /// Optional attr for a single role string (portal / coarse identity).
+    role_attr: ?[]const u8 = null,
+    /// When true, missing/unparseable tenant → `error.Unauthorized`.
+    require_tenant: bool = true,
+    /// When true, missing/unparseable user → `error.Unauthorized`.
+    require_user: bool = false,
+};
+
+/// Build a `PrivacyContext` from request attrs. Does not call `withContext` —
+/// the caller binds it onto the entity accessor they need.
+pub fn privacyFromCtx(ctx: *http.Context, opts: PrivacyFromCtxOpts) !zent.runtime.privacy.PrivacyContext {
+    var out: zent.runtime.privacy.PrivacyContext = .{};
+
+    if (ctx.getAttr(opts.tenant_attr)) |s| {
+        out.tenant_id = std.fmt.parseInt(i64, s, 10) catch {
+            if (opts.require_tenant) return error.Unauthorized;
+            return out;
+        };
+    } else if (opts.require_tenant) {
+        return error.Unauthorized;
+    }
+
+    if (ctx.getAttr(opts.user_attr)) |s| {
+        out.user_id = std.fmt.parseInt(i64, s, 10) catch blk: {
+            if (opts.require_user) return error.Unauthorized;
+            break :blk null;
+        };
+    } else if (opts.require_user) {
+        return error.Unauthorized;
+    }
+
+    if (opts.role_attr) |attr| {
+        out.role = ctx.getAttr(attr);
+    }
+
+    return out;
+}
+
+test "privacyFromCtx reads tenant and user attrs" {
+    const allocator = std.testing.allocator;
+    var ctx = try http.Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+
+    try ctx.setAttr("tenant_id", "42");
+    try ctx.setAttr("user_id", "7");
+    try ctx.setAttr("roles", "portal:user");
+
+    const pc = try privacyFromCtx(&ctx, .{ .role_attr = "roles" });
+    try std.testing.expectEqual(@as(i64, 42), pc.tenant_id.?);
+    try std.testing.expectEqual(@as(i64, 7), pc.user_id.?);
+    try std.testing.expectEqualStrings("portal:user", pc.role.?);
+}
+
+test "privacyFromCtx require_tenant" {
+    const allocator = std.testing.allocator;
+    var ctx = try http.Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try std.testing.expectError(error.Unauthorized, privacyFromCtx(&ctx, .{}));
+}

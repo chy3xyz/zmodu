@@ -2,7 +2,7 @@
     .name = .llm_policies_example,
     .version = "0.1.0",
     .fingerprint = 0xf3fa6cf85b3012d5,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zmodu = .{ .path = "../.." },
     },

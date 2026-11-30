@@ -403,11 +403,7 @@ test "ApiKeyConfig defaults" {
 
 /// Request header whose key/value are owned by the context (freed by `deinit`).
 fn testPutHeader(ctx: *types.Context, name: []const u8, value: []const u8) !void {
-    const k = try ctx.allocator.dupe(u8, name);
-    errdefer ctx.allocator.free(k);
-    const v = try ctx.allocator.dupe(u8, value);
-    errdefer ctx.allocator.free(v);
-    try ctx.headers.put(k, v);
+    try ctx.putRequestHeader(name, value);
 }
 
 const Reached = struct {

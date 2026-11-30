@@ -1,1 +1,1 @@
-.{ .name = .distributed_example, .version = "0.1.0", .fingerprint = 0x2276fda6e8480fc9, .minimum_zig_version = "0.17.0", .dependencies = .{ .zmodu = .{ .path = "../.." } }, .paths = .{ "build.zig", "build.zig.zon", "src" } }
+.{ .name = .distributed_example, .version = "0.1.0", .fingerprint = 0x2276fda6e8480fc9, .minimum_zig_version = "0.17.1", .dependencies = .{ .zmodu = .{ .path = "../.." } }, .paths = .{ "build.zig", "build.zig.zon", "src" } }

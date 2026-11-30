@@ -1,1 +1,1 @@
-.{ .name = .quant_replay, .version = "0.1.0", .fingerprint = 0x74b99358b40de65d, .minimum_zig_version = "0.17.0", .dependencies = .{ .zmodu = .{ .path = "../.." } }, .paths = .{ "build.zig", "build.zig.zon", "src" } }
+.{ .name = .quant_replay, .version = "0.1.0", .fingerprint = 0x74b99358b40de65d, .minimum_zig_version = "0.17.1", .dependencies = .{ .zmodu = .{ .path = "../.." } }, .paths = .{ "build.zig", "build.zig.zon", "src" } }

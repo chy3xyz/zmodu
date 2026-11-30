@@ -24,10 +24,10 @@ zmodu 在单一库中提供两个正交平面：
 
 ### 1. 环境要求
 
-安装 Zig `0.17.0`（与 `.github/workflows/ci.yml` 中的 `ZIG_VERSION` 一致）：
+安装 Zig `0.17.1`（与 `.github/workflows/ci.yml` 中的 `ZIG_VERSION` 一致）：
 
 ```bash
-zigup 0.17.0
+zigup 0.17.1
 zig version
 ```
 
@@ -40,7 +40,7 @@ zig version
     .name = .myapp,
     .version = "0.1.0",
     .fingerprint = 0x0, // 首次运行 `zig build` 后替换为提示的 fingerprint
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zmodu = .{ .path = "../zmodu" },
     },

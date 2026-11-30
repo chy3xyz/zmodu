@@ -112,6 +112,22 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.9 (unreleased batch)
+
+1. **Toolchain pin**: CI / `minimum_zig_version` / docs → **Zig 0.17.1** (bugfix over 0.17.0; macOS arm64 `SafeAllocator` deadlock fixed upstream). No zmodu API break observed; rebuild with `zigup 0.17.1`.
+2. **`zmodu scaffold` / MCP**: generated `build.zig.zon` / DNA and MCP `zig_version` now say `0.17.1`; scaffold `zmodu_zon_hash` refreshed for **v0.43.9**.
+3. **Request headers**: mutate with `ctx.putRequestHeader` / `ensureHeadersOwned` when the H1 path may have `headers_borrowed` — bare `headers.put` of owned slices mixes lifetimes. Prefer `debugAssertHeadersMutable` at remaining direct-put sites.
+4. **Response borrow (opt-in)**: `textBorrowed` / `jsonBorrowed` / `htmlBorrowed` / `setBodyBorrowed` skip the ArrayList copy; `data` must outlive `writeResponse` (literals / arena OK; stack locals that die at handler return are not). Existing `text`/`json`/`html` still copy.
+5. **`productionProfile`**: optional `body_timeout_ms` / `response_write_timeout_ms` / `socket_buffer_bytes` / `max_body_size` / `ws_write_timeout_ms` (`null` keeps Server defaults); optional **`ws_buffer_pool_max`** owns a 4 KiB WS `BufferPool` on `ProductionProfileState` and wires `setWsBufferPool` (`null` = no pool, per-connection alloc as before). Keep `defer state.deinit` after `server.deinit`.
+6. **`header_limits`**: raising `max_total_bytes` past ~17 KiB now grows the connection read buffer (heap) so the limit is enforceable.
+7. **Bench**: `scripts/bench-http-ab.sh` defaults to `BASE_REF=v0.43.8` (isolate post-writev deltas); set `BASE_REF=v0.43.7` for the older baseline. `WITH_POST=1` / `WITH_PIPELINE=1` (default on) exercise `/echo` and pipelined `/ping`.
+8. **Grafana**: overview dashboard adds runtime pool fairness panels (`pool_wait_max_ms_*`, `pool_starvation_events_*`).
+9. **HTTP stress example**: wires `productionProfile` before routes (same snapshot rule as apps).
+10. **PG streaming cursors**: temporarily nonblocking for the cursor lifetime (`PQsetnonblocking`); `deinit` restores blocking. Sync `PQexec*` unchanged. Timeouts still honor `query_timeout_ms` via poll + existing `SO_RCVTIMEO`.
+11. **`zmodu audit` b17**: fewer false positives on cross-line `queryRow` / multi-line scalar structs / `tx.queryRow(allocator, T, …)` — re-run audit if you suppressed with `ignore b17`.
+12. **zent**: example pins **v0.97.2 → v0.97.4** (no consumer API break). Prefer `OnlyIn(arena)` beside `AllIn`/`FirstIn`; if you rely on `Only`+`joinEdge`, re-check eager payloads (upstream fixed a dropped edge on SQLite/MySQL). Delete `.zig-cache` after repin.
+13. **`zmodu_zent` adapter** (new, opt-in): [`adapters/zent`](../../adapters/zent/) — `CrudApi` / `privacyFromCtx` / masked JSON / `installStdLog` / `setMoneyFields`. Core stays free of zent. `zent-modulith` dropped local `zent_crud.zig`; import `@import("zmodu_zent")` instead. See `ZENT.md` § Adapter.
+
 ## v0.43.9
 
 1. **HTTP/1.1 header names and fully-buffered bodies** borrow from the connection buffer.
@@ -321,7 +337,7 @@ const self: *MyApi = ctx.state(MyApi) catch return null;
 ## v0.24.0
 
 - `examples/testing/`, `examples/deprecated/`, `examples/cluster-demo/` and `examples/example_tests.zig` are removed; their content moved into `examples/basic/src/tests.zig` and `examples/distributed/README.md`. `zig build test -Dexample=testing` → `zig build test -Dexample=basic`.
-- `build.zig.zon` sets `minimum_zig_version` to `0.17.0`; older toolchains are rejected by Zig.
+- `build.zig.zon` sets `minimum_zig_version` to `0.17.1`; older toolchains are rejected by Zig.
 
 ## v0.23.0
 

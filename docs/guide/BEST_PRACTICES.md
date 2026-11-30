@@ -1,6 +1,6 @@
 # Engineering Best Practices
 
-Version: zmodu **v0.43.9** · Zig 0.17.0
+Version: zmodu **v0.43.9** · Zig 0.17.1
 
 This guide consolidates the architectural, security, concurrency, resilience, and testing practices for building production services with zmodu.
 
@@ -55,6 +55,7 @@ Every domain module under `src/modules/<name>/` separates concerns across five f
 | Query style | Parameterized SQL + `Repository(T)` + `Tx` | Fluent type-safe query builder + `joinEdge` |
 | Transactions | `client.beginTx()` (`sqlx.Transaction`) | `zent` client transactions (do not mix with `sqlx` transactions) |
 | Driver linking | `-Ddb=sqlite\|postgres\|mysql\|all` | Set `.db = "none"` on `zmodu` dependency if all DB access goes through `zent` |
+| HTTP CRUD / privacy / masked JSON | `http.CrudApi` + sqlx | Prefer opt-in [`adapters/zent`](../../adapters/zent/) (`zmodu_zent.CrudApi`, `privacyFromCtx`, …) — see [`ZENT.md`](../reference/ZENT.md) § Adapter |
 
 ### 2.3 Propagating Request Deadlines to SQL
 
@@ -145,8 +146,9 @@ Run `zmodu.Preflight.run(...)` before `server.start()` to verify required enviro
 3. **No `@panic` or `catch unreachable` in request paths**: Enforced by `zmodu audit` rules `b19`–`b21`.
 4. **Freeze shared maps before serving**: Use `zmodu.FrozenMap` / `FrozenStringMap` for shared registries initialized at boot and read concurrently by workers or request fibers.
 5. **Lock discipline**: Never perform network I/O, disk I/O, or unbounded allocations while holding a mutex.
-6. **High-QPS process root**: use `std.heap.smp_allocator` (not `init.gpa`) when many `std.Io` connection fibers allocate concurrently — GPA lock convoy shows up under `wrk` before route logic does. Flagship / HTTP examples and `zmodu scaffold` already do. Keep the default `Server.Config.socket_buffer_bytes = 2048` unless large responses need OS-sized send buffers (`0`). Set `idle_timeout_ms` (or `ProductionConfig.idle_timeout_ms` via `productionProfile`) above `header_timeout_ms` for long keep-alive clients (`0` inherits the header budget).
-7. **HTTP throughput expectations**: the big loopback win is writev + `smp_allocator` + `socket_buffer_bytes=2048` (v0.43.7). Connection-buffer zero-copy parse (v0.43.8+) mainly helps multi-header / pipelined loads; warm tiny `/ping` is often already ceiling-bound. Compare with `bash scripts/bench-http-ab.sh` (`BASE_REF=v0.43.7` default; reports `/ping` `/json` `/headers` medians).
+6. **High-QPS process root**: use `std.heap.smp_allocator` (not `init.gpa`) when many `std.Io` connection fibers allocate concurrently — GPA lock convoy shows up under `wrk` before route logic does. Flagship / HTTP examples and `zmodu scaffold` already do. Keep the default `Server.Config.socket_buffer_bytes = 2048` unless large responses need OS-sized send buffers (`0`). Set `idle_timeout_ms` (or `ProductionConfig.idle_timeout_ms` via `productionProfile`) above `header_timeout_ms` for long keep-alive clients (`0` inherits the header budget). Wire Slow-POST / write / WS budgets through `ProductionConfig.body_timeout_ms` / `response_write_timeout_ms` / `socket_buffer_bytes` / `ws_write_timeout_ms` (`null` keeps Server defaults). Apps with WebSocket traffic should also set `ws_buffer_pool_max` so `productionProfile` owns a shared 4 KiB read-buffer pool (`Server.setWsBufferPool`); omit it for pure HTTP.
+7. **HTTP throughput expectations**: the big loopback win is writev + `smp_allocator` + `socket_buffer_bytes=2048` (v0.43.7). Connection-buffer zero-copy parse (v0.43.8+) mainly helps multi-header / pipelined loads; warm tiny `/ping` is often already ceiling-bound — use `textBorrowed`/`jsonBorrowed` for static bodies to skip the ArrayList copy. Compare with `bash scripts/bench-http-ab.sh` (default `BASE_REF=v0.43.8`; reports `/ping` `/json` `/headers` plus optional `/echo` + pipelined `/ping`).
+8. **Borrowed request headers**: after H1 zero-copy parse, mutate with `ctx.putRequestHeader` (or `ensureHeadersOwned` first). Bare `headers.put` of owned slices while `headers_borrowed` mixes lifetimes.
 
 ## 6. Testing & Verification
 

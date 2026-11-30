@@ -9,6 +9,7 @@ const std = @import("std");
 const zmodu = @import("zmodu");
 const http = zmodu.http;
 const zent = @import("zent");
+const zmodu_zent = @import("zmodu_zent");
 const persist = @import("modules/catalog/persistence.zig");
 
 /// OrderApi: POST /api/v1/orders?product_id=&qty= places an order inside an
@@ -205,9 +206,7 @@ pub fn AccountApi(comptime Client: type) type {
             _ = try q.Where(.{self.client.account.predicates.idEQ(.{ .string = id })});
             var row = (try q.First()) orelse return http.respondErr(ctx, error.NotFound);
             defer self.client.account.deinitRow(&row);
-            const masked = try zent.codegen.toMaskedJson(ctx.allocator, persist.infos, persist.AccountInfo, row);
-            defer ctx.allocator.free(masked);
-            try ctx.json(200, masked);
+            try zmodu_zent.respondMasked(ctx, 200, persist.infos, persist.AccountInfo, row);
         }
     };
 }
