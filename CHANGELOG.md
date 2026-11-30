@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.10] - 2026-12-01
 
 ### 新增：`adapters/zent`（`zmodu_zent`）— zmodu + zent 最佳实践适配层（**破坏性：否**）
 

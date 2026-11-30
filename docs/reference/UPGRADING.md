@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.9 (unreleased batch)
+## v0.43.10
 
 1. **Toolchain pin**: CI / `minimum_zig_version` / docs → **Zig 0.17.1** (bugfix over 0.17.0; macOS arm64 `SafeAllocator` deadlock fixed upstream). No zmodu API break observed; rebuild with `zigup 0.17.1`.
 2. **`zmodu scaffold` / MCP**: generated `build.zig.zon` / DNA and MCP `zig_version` now say `0.17.1`; scaffold `zmodu_zon_hash` refreshed for **v0.43.9**.
