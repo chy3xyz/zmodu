@@ -1,3 +1,4 @@
+const std = @import("std");
 const persist = @import("persistence.zig");
 
 pub const CatalogService = struct {
@@ -16,12 +17,8 @@ pub const CatalogService = struct {
         self.store.freeProducts(rows);
     }
 
-    pub fn countProductsByTenant(self: *CatalogService) ![]persist.CatalogStore.CountRow {
+    pub fn countProductsByTenant(self: *CatalogService) !std.array_list.Managed(persist.CatalogStore.CountRow) {
         return try self.store.countProductsByTenant();
-    }
-
-    pub fn freeCounts(self: *CatalogService, rows: []persist.CatalogStore.CountRow) void {
-        self.store.freeCounts(rows);
     }
 
     pub fn searchProducts(self: *CatalogService, tenant_id: i64, needle: []const u8) ![]persist.CatalogStore.ProductRow {

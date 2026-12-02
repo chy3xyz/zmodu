@@ -20,7 +20,10 @@
 # served but the gateway never forwarded is a smuggling primitive, by
 # definition — no interpretation required.
 #
-# Requires: docker (running daemon), python3, a Zig toolchain.
+# Requires: docker (running daemon), python3, openssl, a Zig toolchain.
+# TLS listeners (:18083/:18084) cover the production-deploy edge (terminate at
+# nginx with `http2 on`, cleartext upstream). CL/TE matrix is H1-over-TLS;
+# ALPN h2 is probed via curl --http2. H2 frame-level client smuggling is out of scope.
 
 set -euo pipefail
 
@@ -31,6 +34,8 @@ export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$ROOT/.zig-global-cache}"
 APP_PORT="${APP_PORT:-18080}"
 GW_BUFFERED_PORT="${GW_BUFFERED_PORT:-18081}"
 GW_STREAM_PORT="${GW_STREAM_PORT:-18082}"
+GW_TLS_BUFFERED_PORT="${GW_TLS_BUFFERED_PORT:-18083}"
+GW_TLS_STREAM_PORT="${GW_TLS_STREAM_PORT:-18084}"
 NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}"
 
 REQUIRE=0
@@ -80,6 +85,7 @@ trap cleanup EXIT
 command -v docker >/dev/null 2>&1 || skip "docker not installed"
 docker info >/dev/null 2>&1 || skip "docker daemon not reachable"
 command -v python3 >/dev/null 2>&1 || skip "python3 not installed"
+command -v openssl >/dev/null 2>&1 || skip "openssl not installed (TLS-termination leg)"
 
 # --- build the probe ---------------------------------------------------------
 
@@ -153,6 +159,14 @@ echo "   response: HTTP $te_status"
 
 # --- gateway -----------------------------------------------------------------
 
+echo "== mint self-signed edge cert =="
+mkdir -p "$WORK/certs"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/certs/privkey.pem" -out "$WORK/certs/fullchain.pem" \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1 \
+    || fail "openssl failed to mint the TLS-termination cert"
+
 echo "== start gateway ($NGINX_IMAGE) =="
 # The conf is rendered here, not mounted from the repo: the upstream port has to
 # be `APP_PORT`, and a conf mounted at `conf.d/` is used verbatim by nginx (no
@@ -164,18 +178,31 @@ docker run -d --name "$NGINX_NAME" \
     --add-host=host.docker.internal:host-gateway \
     -p "$GW_BUFFERED_PORT:18081" \
     -p "$GW_STREAM_PORT:18082" \
+    -p "$GW_TLS_BUFFERED_PORT:18083" \
+    -p "$GW_TLS_STREAM_PORT:18084" \
     -v "$WORK/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+    -v "$WORK/certs:/etc/nginx/certs:ro" \
     "$NGINX_IMAGE" >/dev/null
 
 gw_ready=0
 for _ in $(seq 1 60); do
-    if curl -fsS "http://127.0.0.1:$GW_BUFFERED_PORT/health/live" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:$GW_BUFFERED_PORT/health/live" >/dev/null 2>&1 \
+        && curl -kfsS "https://127.0.0.1:$GW_TLS_BUFFERED_PORT/health/live" >/dev/null 2>&1; then
         gw_ready=1
         break
     fi
     sleep 0.2
 done
-[ "$gw_ready" = 1 ] || fail "gateway never served /health/live on $GW_BUFFERED_PORT"
+[ "$gw_ready" = 1 ] || fail "gateway never served /health/live on plain $GW_BUFFERED_PORT and TLS $GW_TLS_BUFFERED_PORT"
+
+# Production edge enables HTTP/2 on the TLS listener (`http2 on`). Prove ALPN
+# h2 works before the H1 CL/TE matrix — otherwise "H2-capable front-end" is only
+# a config flag. curl without --http2 still speaks H1; require an h2 response.
+if curl -kfsS --http2 "https://127.0.0.1:$GW_TLS_BUFFERED_PORT/health/live" >/dev/null 2>&1; then
+    echo "== control: TLS listener accepts HTTP/2 (ALPN h2) =="
+else
+    fail "TLS listener did not answer /health/live over HTTP/2 (http2 on / ALPN)"
+fi
 
 echo "== control 3/4: the gateway path works end to end =="
 b0="$(backend_count)"
@@ -228,16 +255,28 @@ mkpayload te-dup-te \
 
 PAYLOADS="cl-te-conflict te-cl-conflict te-chunk-ext-line cl-space-spacing te-dup-te"
 
+# GATEWAY_SPECS: tag port [tls]
+# plain H1 edge + TLS-terminated edge (production-deploy shape). H2 front-end
+# remains a separate gap (readiness B-15).
+GATEWAY_SPECS="buffered $GW_BUFFERED_PORT plain
+streamed $GW_STREAM_PORT plain
+tls-buffered $GW_TLS_BUFFERED_PORT tls
+tls-streamed $GW_TLS_STREAM_PORT tls"
+
 smuggled=0
 echo
-printf '%-20s %-9s %-4s %-14s %-10s %s\n' PAYLOAD GATEWAY RESP RESPONSE G+B VERDICT
-for name in $PAYLOADS; do
-    for port in "$GW_BUFFERED_PORT" "$GW_STREAM_PORT"; do
-        tag=$([ "$port" = "$GW_BUFFERED_PORT" ] && echo buffered || echo streamed)
+printf '%-20s %-13s %-4s %-14s %-10s %s\n' PAYLOAD GATEWAY RESP RESPONSE G+B VERDICT
+while read -r tag port tls_mode; do
+    [ -n "${tag:-}" ] || continue
+    tls_flag=()
+    if [ "$tls_mode" = "tls" ]; then
+        tls_flag=(--tls)
+    fi
+    for name in $PAYLOADS; do
         b0="$(backend_count)"
         g0="$(gateway_count)"
         probe_json="$(python3 "$HERE/probe.py" --host 127.0.0.1 --port "$port" \
-            --payload "$WORK/$name.bin" --label "$name")"
+            "${tls_flag[@]}" --payload "$WORK/$name.bin" --label "$name")"
         sleep 0.4
         db=$(( $(backend_count) - b0 ))
         dg=$(( $(gateway_count) - g0 ))
@@ -252,10 +291,12 @@ for name in $PAYLOADS; do
             verdict="SMUGGLED"
             smuggled=$((smuggled + 1))
         fi
-        printf '%-20s %-9s %-4s %-14s %-10s %s\n' \
+        printf '%-20s %-13s %-4s %-14s %-10s %s\n' \
             "$name" "$tag" "$responses" "HTTP $statuses" "+$dg/+$db" "$verdict"
     done
-done
+done <<EOF
+$GATEWAY_SPECS
+EOF
 
 echo
 if [ "$smuggled" -ne 0 ]; then
@@ -266,3 +307,5 @@ echo "      1/4 backend sees a plain /admin (detector is not vacuous)"
 echo "      2/4 backend refuses a raw Transfer-Encoding request with 400"
 echo "      3/4 proxied /admin counted on both sides"
 echo "      4/4 a bypass is reported as a mismatch (the invariant can fire)"
+echo "      TLS: same 5 payloads × buffered/streamed through nginx SSL listeners"
+echo "      H2:  TLS listeners have http2 on; /health/live answered over ALPN h2"

@@ -112,6 +112,36 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.10 之后（未发布批次）
+
+1. **zent** example / adapter pins **v0.97.5 → v0.97.6** — fix only: wide `Scan`
+   DTO comptime branch quota in `sql/scan.zig` (`budget.flat`); no API / behaviour
+   change for existing callers. Delete `.zig-cache` after repin. (v0.97.5 itself
+   still carries Modify/Scan/Aggregate + SQLite `strict_numeric_text` default-on;
+   see `ZENT.md` §14.)
+2. **`zmodu_zent`**: call `installZentErrorMap()` / `installZentErrorMapExtra(&.{…})`
+   next to `installStdLog`; prefer `withPrivacyFromCtx` + `respondScan` /
+   `deinitScanRows` for report handlers; open SQLite via `zmodu_zent.sqlite.open`.
+   `CrudApi` get/list now mask via `toMaskedJson`. Do not call bare `setErrorMap`
+   after install (it replaces the whole table).
+3. **`MessageQueue`**: `QueueBackend.redis` / `.kafka` and `RedisBackend` /
+   `KafkaBackend` **removed** (they only returned `BackendUnimplemented`). Use
+   `in_memory` / `nats`, or wire `data.redis` / `KafkaConnector` directly.
+   Contract (unchanged behaviour, now documented): facade is **publish-oriented**;
+   `Consumer.subscribe` only records topic names (no poll/recv); `NatsBackend`
+   has no `consume` — use `NatsClient.subscribe*`.
+4. **`FluvioConnector`**: without the `fluvio` CLI and without an injected
+   `Transport`, `produce` / `consume` / `listTopics` / `createTopic` now return
+   `error.FluvioUnavailable` (previously logged and pretended success). Inject
+   `FluvioNative` or install the CLI. `produce` no longer builds a `sh -c`
+   string — it pipes `key\tvalue\n` on stdin to `fluvio produce <topic>` and
+   rejects NUL in topic/key/value (`error.FluvioInvalidArgument`).
+5. **Cluster production gates** (additive, defaults preserve behaviour): set
+   `.allow_shared_cluster_secret = false` + A-1 `own_key`/`peer_keys` instead of
+   a lone `cluster_secret`; set `snapshot_threshold_entries` via
+   `BootstrapConfig.withRecommendedLogCompaction()` (1024) so Raft logs compact
+   under load. See `DISTRIBUTED.md` §3 / §7.4 / §8.
+
 ## v0.43.10
 
 1. **Toolchain pin**: CI / `minimum_zig_version` / docs → **Zig 0.17.1** (bugfix over 0.17.0; macOS arm64 `SafeAllocator` deadlock fixed upstream). No zmodu API break observed; rebuild with `zigup 0.17.1`.

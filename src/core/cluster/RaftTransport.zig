@@ -991,16 +991,13 @@ pub const ElectionTransportImpl = TransportImpl(0);
 /// needs to — `decode*` / `encode*` — touch only allocator-local buffers and
 /// `raft.local_id`, which is written once in `init` and freed in `deinit`.
 ///
-/// **This paragraph states a principle the outbound half does not yet follow:**
-/// `RaftElection.tick`'s replication round calls `sendAppendEntries` below
-/// *inside* `RaftLock`. Both ends of that RPC are bounded now — the dial
-/// (`dialTo` → `connectTimeout`) and the reply wait (`sockread.setRecvTimeout`,
-/// `ElectionConfig.rpc_timeout_ms`) — but a *bounded* IO under a spin lock is
-/// still IO under a spin lock, and `rpc_timeout_ms` is a budget a busy node can
-/// still spend in full with the lock held.
-/// `docs/reference/DISTRIBUTED.md` §"出站 IO 与锁" holds the three-phase design that closes
-/// it, with the obligations (self-contained requests, stale-response guard) any
-/// implementation has to meet.
+/// **Outbound half (closed):** `RaftElection.tick` is one `flushOutgoing` —
+/// stage under `RaftLock` → deliver unlocked (`deliverStagedRound` / transport
+/// `sendAppendEntries`) → apply under the lock. Dial and reply waits
+/// (`connectTimeout`, `sockread.setRecvTimeout`, `rpc_timeout_ms`) therefore run
+/// **outside** the spin lock. Obligations (self-contained staged requests,
+/// stale-response guard) and guards live in
+/// `docs/reference/DISTRIBUTED.md` §7.3「出站 IO 与锁」.
 pub fn handleConnection(raft: *RaftElection, addresses: ?*const AddressBook, conn: *NetworkTransport.ClusterConnection) void {
     // **Bound the inbound read** — the mirror of what the outbound side already
     // does (`TransportImpl.sendAppendEntries`). The accept loop serves one

@@ -1,24 +1,27 @@
-//! Message queue abstraction over pluggable backends.
+//! Message queue facade over pluggable backends — **publish-oriented**, not a
+//! full broker client.
 //!
-//! Positioning: user-facing primitive; no in-tree consumer. The framework's own
-//! messaging paths are the transactional `outbox` and the typed event buses, so
-//! nothing under `src/` constructs a `MessageQueue`.
+//! Positioning: user-facing convenience; **no in-tree consumer**. The
+//! framework's own messaging paths are the transactional `outbox` and the typed
+//! event buses, so nothing under `src/` constructs a `MessageQueue`.
 //!
 //! Backend status:
-//! - `in_memory` — publish and consume implemented (per-topic FIFO in process).
-//! - `nats` — publish implemented; requires a live NATS server.
-//! - `redis` — **publish not implemented**: `Producer.publish` returns
-//!   `error.BackendUnimplemented` (the backend carries no client). Nothing is
-//!   sent, and the failure is explicit rather than a silently dropped message.
-//! - `kafka` — **publish not implemented**, same contract as `redis`.
+//! - `in_memory` — `publish` + `InMemoryBackend.consume` (per-topic FIFO in
+//!   process). Pull is on the backend, not on `Consumer`.
+//! - `nats` — **publish only** (forwards to `NatsClient.publish`). Needs a live
+//!   NATS server. For subscribe/queue-group delivery use `NatsClient` directly.
 //!
-//! `Consumer.subscribe` only records topic names on every backend; there is no
-//! delivery loop here.
+//! Redis / Kafka arms were removed: they only returned
+//! `error.BackendUnimplemented`. Wire `data.redis` / `KafkaConnector` instead.
+//!
+//! `Consumer` is a **topic-name registry only**: `subscribe` dupes strings into
+//! an ArrayList. There is no poll/recv/delivery loop on any backend. Do not
+//! treat `createConsumer` as a working subscriber.
 
 const std = @import("std");
 const Nats = @import("Nats.zig");
 
-/// Message queue abstraction over pluggable in-memory, NATS, Redis and Kafka backends.
+/// Publish-oriented queue facade (`in_memory` / `nats`). Not a Kafka/Redis client.
 pub const MessageQueue = struct {
     const Self = @This();
 
@@ -38,8 +41,6 @@ pub const MessageQueue = struct {
     pub const QueueBackend = union(enum) {
         in_memory: *InMemoryBackend,
         nats: *NatsBackend,
-        redis: RedisBackend,
-        kafka: KafkaBackend,
     };
 
     /// Producer handle: publishes messages to the queue backend.
@@ -47,22 +48,19 @@ pub const MessageQueue = struct {
         backend: *QueueBackend,
 
         /// Publishes `msg` through the configured backend.
-        ///
-        /// The `redis` and `kafka` backends are not implemented: they return
-        /// `error.BackendUnimplemented` and the message is *not* delivered. The
-        /// error is propagated, never swallowed, so a caller cannot mistake a
-        /// dropped message for a delivered one.
         pub fn publish(self: *Producer, msg: Message) !void {
             switch (self.backend.*) {
                 .in_memory => |backend| try backend.publish(msg),
                 .nats => |backend| try backend.publish(msg),
-                .redis => |*backend| try backend.publish(msg),
-                .kafka => |*backend| try backend.publish(msg),
             }
         }
     };
 
-    /// Consumer handle: tracks the topics subscribed on the queue backend.
+    /// Topic-name registry only — **not** a delivery handle.
+    ///
+    /// `subscribe` records names for the caller's bookkeeping. It does not talk
+    /// to NATS, does not drain `InMemoryBackend`, and exposes no `poll`/`recv`.
+    /// Pull from `InMemoryBackend.consume`, or use `NatsClient.subscribe*`.
     pub const Consumer = struct {
         allocator: std.mem.Allocator,
         backend: *QueueBackend,
@@ -84,6 +82,7 @@ pub const MessageQueue = struct {
             self.* = undefined;
         }
 
+        /// Records `topic` locally. Does not register with the backend.
         pub fn subscribe(self: *Consumer, topic: []const u8) !void {
             const topic_copy = try self.allocator.dupe(u8, topic);
             try self.topics.append(self.allocator, topic_copy);
@@ -127,36 +126,9 @@ pub const MessageQueue = struct {
         }
     };
 
-    /// Redis queue backend — declared but has no client.
+    /// NATS publish-only backend (default: localhost:4222).
     ///
-    /// `publish` always fails with `error.BackendUnimplemented`; sending is not
-    /// supported yet, and this backend never silently drops a message.
-    pub const RedisBackend = struct {
-        host: []const u8,
-        port: u16,
-
-        pub fn publish(self: *RedisBackend, msg: Message) !void {
-            _ = self;
-            _ = msg;
-            return error.BackendUnimplemented;
-        }
-    };
-
-    /// Kafka queue backend — declared but has no client.
-    ///
-    /// `publish` always fails with `error.BackendUnimplemented`; sending is not
-    /// supported yet, and this backend never silently drops a message.
-    pub const KafkaBackend = struct {
-        brokers: []const []const u8,
-
-        pub fn publish(self: *KafkaBackend, msg: Message) !void {
-            _ = self;
-            _ = msg;
-            return error.BackendUnimplemented;
-        }
-    };
-
-    /// NATS message queue backend (default: localhost:4222).
+    /// No `consume` here — use `Nats.NatsClient.subscribe` / `subscribeGroup`.
     pub const NatsBackend = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -189,6 +161,7 @@ pub const MessageQueue = struct {
         return .{ .backend = &self.backend };
     }
 
+    /// Returns a topic-name registry. See `Consumer` — not a live subscriber.
     pub fn createConsumer(self: *Self) Consumer {
         return Consumer.init(self.allocator, &self.backend);
     }
@@ -245,28 +218,37 @@ test "MessageQueue Producer and Consumer" {
     try std.testing.expectEqualStrings("hello", consumed.?.payload);
 }
 
-test "MessageQueue unimplemented backends fail publish explicitly" {
+test "MessageQueue Consumer is a name registry only — no poll/recv/delivery API" {
+    // Pin the honesty contract: createConsumer must not grow a fake delivery
+    // surface. Pull stays on InMemoryBackend; NATS subscribe stays on NatsClient.
+    try std.testing.expect(!@hasDecl(MessageQueue.Consumer, "poll"));
+    try std.testing.expect(!@hasDecl(MessageQueue.Consumer, "recv"));
+    try std.testing.expect(!@hasDecl(MessageQueue.Consumer, "next"));
+    try std.testing.expect(!@hasDecl(MessageQueue.Consumer, "consume"));
+    try std.testing.expect(!@hasDecl(MessageQueue.NatsBackend, "consume"));
+
     const allocator = std.testing.allocator;
+    var backend = MessageQueue.InMemoryBackend.init(allocator);
+    defer backend.deinit();
 
-    const msg = MessageQueue.Message{
-        .id = "msg-unimpl",
-        .topic = "events",
-        .payload = "must-not-be-dropped-silently",
+    var mq = MessageQueue.init(allocator, .{ .in_memory = &backend });
+    var producer = mq.createProducer();
+    var consumer = mq.createConsumer();
+    defer consumer.deinit();
+
+    try consumer.subscribe("orders");
+    try producer.publish(.{
+        .id = "m1",
+        .topic = "orders",
+        .payload = "x",
         .headers = std.StringHashMap([]const u8).init(allocator),
-        .timestamp = 0,
-    };
+        .timestamp = 1,
+    });
 
-    var redis_backend = MessageQueue.RedisBackend{ .host = "127.0.0.1", .port = 6379 };
-    try std.testing.expectError(error.BackendUnimplemented, redis_backend.publish(msg));
-
-    var redis_mq = MessageQueue.init(allocator, .{ .redis = redis_backend });
-    var redis_producer = redis_mq.createProducer();
-    try std.testing.expectError(error.BackendUnimplemented, redis_producer.publish(msg));
-
-    var kafka_backend = MessageQueue.KafkaBackend{ .brokers = &.{"127.0.0.1:9092"} };
-    try std.testing.expectError(error.BackendUnimplemented, kafka_backend.publish(msg));
-
-    var kafka_mq = MessageQueue.init(allocator, .{ .kafka = kafka_backend });
-    var kafka_producer = kafka_mq.createProducer();
-    try std.testing.expectError(error.BackendUnimplemented, kafka_producer.publish(msg));
+    // subscribe did not drain or bind the backend — the message is still there
+    // for an explicit backend.consume (the only in-process pull path).
+    try std.testing.expectEqual(@as(usize, 1), consumer.topics.items.len);
+    const still = try backend.consume("orders");
+    try std.testing.expect(still != null);
+    try std.testing.expectEqualStrings("m1", still.?.id);
 }

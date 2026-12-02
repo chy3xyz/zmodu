@@ -26,7 +26,7 @@ pub const Db = struct {
         switch (kind) {
             .sqlite => {
                 const path = env.get("SQLITE_PATH") orelse ":memory:";
-                self.sqlite = try zent.sql_sqlite.SQLiteDriver.open(allocator, path);
+                self.sqlite = try zmodu_zent.sqlite.open(allocator, path);
                 std.log.info("[db] sqlite at {s}", .{path});
             },
             .postgres => {
@@ -43,6 +43,7 @@ pub const Db = struct {
         try zent.sql_schema.migrateSchema(self.allocator, drv, schema.infos);
         self.client = zent.codegen.client.makeClient(schema.infos, self.allocator, drv);
         zmodu_zent.installStdLog(schema.infos, &self.client);
+        zmodu_zent.installZentErrorMap();
         self.client_ready = true;
         std.log.info("[db] migrated zent schema ({d} types)", .{schema.infos.len});
     }

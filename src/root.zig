@@ -443,6 +443,9 @@ pub const ModuleTestContext = @import("test/ModuleTest.zig").ModuleTestContext;
 pub const createMockModule = @import("test/ModuleTest.zig").createMockModule;
 /// Loopback TCP probe for socket tests in restricted sandboxes.
 pub const NetworkProbe = @import("test/NetworkProbe.zig");
+/// Shared by `soak_cluster` / history writers — import via `zmodu`, never a
+/// path `@import` from a second module root (Zig 0.17 dual-module rule).
+pub const run_history = @import("test/run_history.zig");
 
 // ============================================================
 // ============================================================

@@ -65,21 +65,19 @@ pub const CatalogStore = struct {
         self.allocator.free(rows);
     }
 
-    pub const CountRow = struct { tenant_id: i64, count: i64 };
+    /// Report DTO for `GroupBy` + `Aggregate` + `ScanStrict` (zent ≥0.97.5).
+    /// Field names must match SELECT aliases (`tenant_id`, `count`).
+    pub const CountRow = struct { tenant_id: i64, count: i64 = 0 };
 
-    /// zent CountBy(): 单条 GROUP BY 替代 N 次 Count。
-    pub fn countProductsByTenant(self: *CatalogStore) ![]CountRow {
+    /// Per-tenant product counts via Aggregate+ScanStrict (prefer over CountBy
+    /// when the page is a multi-agg DTO). Caller frees with
+    /// `zmodu_zent.deinitScanRows(CountRow, &rows)`.
+    pub fn countProductsByTenant(self: *CatalogStore) !std.array_list.Managed(CountRow) {
         var q = self.client.product.Query();
         defer q.deinit();
-        var counts = try q.CountBy("tenant_id");
-        defer counts.deinit();
-        const out = try self.allocator.alloc(CountRow, counts.items.len);
-        for (counts.items, 0..) |g, i| out[i] = .{ .tenant_id = g.key, .count = g.count };
-        return out;
-    }
-
-    pub fn freeCounts(self: *CatalogStore, rows: []CountRow) void {
-        self.allocator.free(rows);
+        _ = try q.GroupBy(&.{"tenant_id"});
+        _ = try q.Aggregate(&.{zent.codegen.AggExpr.count("count")});
+        return try q.ScanStrict(CountRow);
     }
 
     /// zent ContainsEscaped：LIKE 通配符在渲染期转义，用户输入 % _ 按字面匹配。

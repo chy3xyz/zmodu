@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v0.97.4** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
+- zent **v0.97.6** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -91,14 +91,31 @@ Simple CRUD, existing SQL and reports go to sqlx; dense graphs with tenant row i
 | Masking and projection | `zent.codegen.toMaskedJson(...)`, `q.Select(&.{"id","name"})` | `Sensitive()` renders `"***"`; projection skips large text/blob columns. |
 | Restore and bulk delete | `DeleteBuilder.Restore(id)` / `BulkDelete` + `IN` | Restore clears `deleted_at`; bulk soft delete is one UPDATE. |
 | Transaction from a pool | `zent.codegen.beginTxFromDriver(infos, pool.asDriver(), alloc)` | Typed `TxClient` without a root client; re-entry degrades to savepoint (§6.4). |
-| Aggregate DTO columns | `sql.SelectExpr("COUNT(*)", "like_count")` + `Selector.addColumn` + `Row.columnIndex("like_count")` | Counts return with the main query; pair with `sql.OrderExprSql`. |
+| Aggregate DTO columns | `sql.SelectExpr("COUNT(*)", "like_count")` + `Selector.addColumn` + `Row.columnIndex("like_count")` | Counts return with the main query; pair with `sql.OrderExprSql`. Prefer **v0.97.5** `GroupBy`+`Aggregate`+`ScanStrict` for multi-agg DTOs. |
+| Report Modify / Scan (v0.97.5) | `Query.Modify` + `Scan`/`ScanStrict`/`ScanInt`; `Update.Modify` + `as`/`join`; `zent.scope.appendForClient` | Ent-style reports without JoinRow; joined tables opt-in scoped. Free with `respondScan` / `deinitScanRows` (not on `ScanIn`). |
 | Request-scoped entities | `codegen.ManagedEntity` / `managedEntity` + `dupeEntityTo(arena, …)` | Allocator-bound entities; deep copies (typed JSON, two edge levels) live in the request arena. |
 | NULL-safe reads | `Row.tryGetInt/tryGetText/…` | Returns `error.NullColumn` instead of a silent zero. |
 | Owned strings and LIKE escaping | `crud_helpers.freeOwnedStrings`, `ContainsEscaped` | Frees owned strings in batches; MySQL ESCAPE is `!` because `\` is MySQL's string escape and corrupts patterns. |
 
 ### 4.7 Reports and the join boundary
 
-zent is ent-style: relations use edge preloading, not ad-hoc cross-table joins. Prefer `client.product.Query()` plus `WithEdge`, or single-table aggregates (`CountBy`, `Sum`, `GroupBy`). For complex reports use zent driver raw SQL (`client.driver.query(...)`) or a separate zmodu `data.sqlx` connection, never sharing a transaction across stacks. Give reports their own `report/` module with its own `sqlx.Client`.
+zent is ent-style: relations use edge preloading, not ad-hoc cross-table joins. Prefer `client.product.Query()` plus `WithEdge`, or single-table aggregates (`CountBy`, `Sum`, `GroupBy`). Same-table or admissible-edge report DTOs (v0.97.5+): `GroupBy`+`Aggregate`+`Scan`, or `Query().Modify(…).Scan(Row)` / `joinEdge`+`GroupBy`+`Aggregate`+`Scan`. For still-arbitrary SQL use zent driver raw (`client.driver.query(...)`) or a separate zmodu `data.sqlx` connection, never sharing a transaction across stacks. Give reports their own `report/` module with its own `sqlx.Client`.
+
+**Report recipe (v0.97.5+, handler-side via adapter):**
+
+```zig
+const Report = struct { tenant_id: i64, n: i64 = 0 };
+var products = try zmodu_zent.withPrivacyFromCtx(client.product, ctx, .{});
+var q = products.Query();
+defer q.deinit();
+_ = try q.GroupBy(&.{"tenant_id"});
+_ = try q.Aggregate(&.{zent.codegen.AggExpr.count("n")});
+var rows = try q.ScanStrict(Report); // prefer Strict for report DTOs
+try zmodu_zent.respondScan(ctx, 200, Report, &rows);
+// Scan / ScanStrict → respondScan (or deinitScanRows). ScanIn → arena.deinit only.
+```
+
+`Modify` joins are **not** auto-scoped (ent parity). Prefer `joinEdge` when the edge is admissible; otherwise opt in with `zent.scope.appendForClient(infos, "order", &client.order, selector, .{ .alias = "o" })` inside the Modify callback (mirror `appendUpdateForClient` for `Update.Modify`). Do not call `paged` after registering a Modify (`error.PagedIncompatibleWithModify`).
 
 Raw SQL does not carry soft-delete, privacy or interceptor predicates, so `client.driver.query()` silently skips tenant filtering. Splice the same contract in with `zent.scope`:
 
@@ -154,13 +171,17 @@ Minimal path:
 
 ```zig
 const graph = comptime zent.codegen.graph.buildGraph(&.{ Tenant, Product });
-var drv = try zent.sql_sqlite.SQLiteDriver.open(alloc, path);
+// Prefer the adapter wrapper so `strict_numeric_text` (default on since zent
+// v0.97.5) stays visible at the call site:
+var drv = try zmodu_zent.sqlite.open(alloc, path);
 defer drv.close();
 try zent.sql_schema.migrateSchema(alloc, drv.asDriver(), graph.types);
 var client = zent.codegen.client.makeClient(graph.types, alloc, drv.asDriver());
+zmodu_zent.installStdLog(graph.types, &client);
+zmodu_zent.installZentErrorMap(); // PrivacyDenied→403, UniqueViolation→409, …
 ```
 
-Production: use `ConnPool` and pass `asDriver()` to `makeClient`; migrations are conservative by default (`drop_columns` and `allow_data_loss` need explicit `MigrateOptions`); `:memory:` means one connection. Order: open/pool → `migrateSchema` → `makeClient` → inject persistence → start modules → listen.
+Production: use `ConnPool` and pass `asDriver()` to `makeClient`; migrations are conservative by default (`drop_columns` and `allow_data_loss` need explicit `MigrateOptions`; opt in `reject_cross_graph_edges = true` when a single-graph migration must fail closed). `:memory:` means one connection. Order: open/pool → `migrateSchema` → `makeClient` → `installStdLog` / `installZentErrorMap` → inject persistence → start modules → listen.
 
 ### 6.1 Testing
 
@@ -299,8 +320,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#1934308bf5ba64ed04b755bb485ce4ff2ee14fc4",
-    .hash = "zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.6#a80b44cc29bd63027184dd612c1cbe4376709a3e",
+    .hash = "zent-0.97.6-oiur-_r8MwBE01274g2uZ8cpLT0sjrvKXgpFA8w4Fxz7",
 },
 ```
 
@@ -318,7 +339,7 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.97.2 → v0.97.4 was verified this way for both examples (`zent-modulith` build + smoke; `metaverse-creative` `zig build`).
+Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.97.5 → v0.97.6 was verified this way for both examples (`zent-modulith` build + smoke; `metaverse-creative` `zig build`).
 
 ## Adapter (`zmodu_zent`)
 
@@ -326,20 +347,23 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 
 ```zon
 .zmodu = .{ .path = "…" },
-.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#…", .hash = "zent-0.97.4-…" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.6#…", .hash = "zent-0.97.6-…" },
 .zmodu_zent = .{ .path = "…/adapters/zent" },
 ```
 
 | API | Role |
 |-----|------|
 | `CrudApi` / `CrudApiOpts` | Five ComptimeRouter CRUD routes over `zent.crud.CrudService` (sqlx `http.CrudApi` counterpart). Default `tenant_source = .attr`. |
-| `privacyFromCtx` | JWT/catalog attrs → `PrivacyContext` for `withContext` |
-| `respondMasked` / `maskedArrayJson` | `Sensitive()`-safe JSON (avoid `jsonStruct` on entities) |
+| `privacyFromCtx` / `withPrivacyFromCtx` | JWT/catalog attrs → `PrivacyContext`; latter returns `accessor.withContext(...)` |
+| `installZentErrorMap` / `installZentErrorMapExtra` | zent/driver → HTTP; Extra merges comptime app rows (do not `setErrorMap` after) |
+| `respondScan` / `respondScanOne` / `deinitScanRows` | `Scan`/`ScanStrict` pages and single-row ownership helpers |
+| `respondMasked` / `maskedArrayJson` | `Sensitive()`-safe JSON (`CrudApi` get/list use these) |
 | `installStdLog` / `stdLogLogger` | `SetLogger` → `std.log` |
-| `setMoneyFields` / `centsToDecimalText` | BulkInsert / Create: write `price_cents` + Decimal `price` together |
+| `setMoneyFields` / `setMoneyFieldsNamed` / `centsToDecimalText` | BulkInsert / Create: cents + Decimal text |
+| `sqlite.open` / `openWithOptions` | SQLite open with explicit `strict_numeric_text` (default on) |
 | `StoreEnv` / `TestEnv` / `PooledEnv` / `ShardedEnv` | Re-exports of `zent.helpers` |
 
-Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`installStdLog`, `CrudApi`, `privacyFromCtx`, `setMoneyFields`, masked JSON). Orthogonal-stack rules in §1–3 still apply — the adapter does not share transactions or drivers with `data.sqlx`.
+Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`installStdLog`, `installZentErrorMapExtra`, `CrudApi` masked list/get, `products/counts` via Aggregate+`ScanStrict`, `setMoneyFields`). Orthogonal-stack rules in §1–3 still apply — the adapter does not share transactions or drivers with `data.sqlx`.
 
 ## 12. Anti-patterns
 
@@ -348,6 +372,9 @@ Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`in
 | Building queries in `api` with `import zent` | Call a service, then persistence |
 | Mixing a zent driver and a sqlx client, or one transaction across stacks | Separate pools and modules; same stack or an outbox |
 | Missing `deinitEntity` on a list | Fixed `defer` template |
+| `deinitScanRows` on a `ScanIn` page (or `freeDto` after arena) | Arena pages: `arena.deinit()` only; Managed pages: `respondScan` / `deinitScanRows` |
+| `All` / `paged` after `Aggregate` / Modify | Use `Scan` / `ScanStrict`; `paged` + Modify → `PagedIncompatibleWithModify` |
+| Modify JOIN without scope | Prefer `joinEdge`; else `zent.scope.appendForClient` / `appendUpdateForClient` |
 | Business workflow entirely in hooks | Hooks are cross-cutting; orchestration lives in services |
 | No privacy policy and no `tenant_id` | Enforce one of the two |
 | `allow_data_loss` by default | Explicit, auditable `MigrateOptions` |
@@ -356,10 +383,11 @@ Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`in
 ## 13. Checklist
 
 - [ ] Schema lives in `model.zig`; HTTP does not import `zent.sql_*`
-- [ ] Startup: open/pool → `migrateSchema` → `makeClient`; production uses `ConnPool` and conservative migrations
-- [ ] Lists: `client.<entity>.deinitRows(&rows)` with `var rows`; builders and transactions `defer deinit`
-- [ ] Tenant: predicate or `PrivacyContext`
-- [ ] Public return values are DTOs, not zent entity lifetimes
+- [ ] Startup: open/pool → `migrateSchema` → `makeClient` → `installStdLog` + `installZentErrorMap`/`Extra`; production uses `ConnPool` and conservative migrations
+- [ ] SQLite via `zmodu_zent.sqlite.open` (or accept `strict_numeric_text` default on)
+- [ ] Lists: `deinitRows` / `respondScan`+`deinitScanRows` / `ScanIn`+`arena.deinit` — never mix
+- [ ] Tenant: predicate or `PrivacyContext` (`withPrivacyFromCtx`); CRUD `tenant_source = .attr`
+- [ ] Public JSON: DTOs or `respondMasked` / `maskedArrayJson` (not raw `jsonStruct` on entities)
 - [ ] No zent driver passed into a sqlx client
 - [ ] Same transaction across modules means the same stack; cross-domain uses the event bus or outbox
 
@@ -375,6 +403,8 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v0.97.6 | **`sql/scan.zig` comptime branch quota** — row scanners (`scanRow*`, `zeroInit`/`defaultInit`, `freeScannedFields`/`freeDto`, …) set `@setEvalBranchQuota(budget.flat)` so wide `Scan` DTOs (≈120 fields) no longer fail with `evaluation exceeded 1000 backwards branches`. | None; repin and rebuild. Wide-struct `Scan`/`ScanStrict` pages that failed comptime on 0.97.5 should compile. |
+| v0.97.5 | **`Query.Modify` / `Scan` / `ScanStrict` / `GroupBy`+`Aggregate`+`Scan`**, `Update.Modify` / `setExpr`, `select_values` + `zent.selectValue`, opt-in `zent.scope.appendToSelector` / `appendToUpdate` for Modify-joined neighbours. `QueryError` / `Update.Save` gain Modify/Aggregate members (`ModifyRemovedPredicates`, `ModifyFailed`, `AggregateRequiresScan`, `PagedIncompatibleWithModify`; `JoinWithGroupBy` now only when `joinEdge`+`GroupBy` without `Aggregate`). **SQLite `strict_numeric_text` defaults to on** (`open` / `openWithOptions(.{})`). Optional `MigrateOptions.reject_cross_graph_edges`. | Exhaustive `QueryError` / `Save` switches need new arms (or `else`). If you relied on SQLite coercing `"12.34"` → `12` into an integer field, pass `.{ .strict_numeric_text = false }` or fix the DTO. Prefer `Modify`+`Scan` for report DTOs instead of inventing JoinRow. |
 | v0.97.4 | **`OnlyIn(arena)`** (arena twin of `Only`, same contract as `AllIn`/`FirstIn`/`SaveIn` — do not `deinitEntity` the result). Pool no longer holds its mutex across leak-`ROLLBACK` / idle `ping` / `close()` (v0.97.3's remaining stall). `Only()` + `joinEdge` loads the eager edge before the singularity step (SQLite/MySQL used to drop it). `PreparedCache.takeOrPrepare` inserts on cold miss (SELECT hit rate was 0% with cache attached). String defaults with `'` are DDL-safe; Through edges outside the graph warn; alter/drop column SQL quotes identifiers. Zig pin **0.17.1**. | Prefer `OnlyIn` for arena scopes; if you use `Only`+`joinEdge`, re-check eager payloads after upgrade. |
 | v0.97.3 | Pool `Stats.oldest_borrow_ms` + clearer "no connection handed out" warnings (distinguish undersized pool vs abandoned borrow). | Optional ops metric; release before borrowing again. |
 | v0.97.2 | **The pool no longer holds its mutex across a connection handshake.** Opening a connection used to run under the pool mutex, so one slow handshake froze every borrower *and every `release`* — the shape where a request that already committed hangs after the commit, with the process idle and nothing in flight in PG. The ceiling is kept via a `pending_connects` reservation taken under the mutex and released before connecting. | None; repin and rebuild. |

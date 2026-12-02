@@ -3,14 +3,14 @@
     .version = "0.1.0",
     .fingerprint = 0xc54e175ac68cb232,
     .minimum_zig_version = "0.17.1",
-    // Pinned to the released zent v0.97.4 (git tag). For local development
+    // Pinned to the released zent v0.97.6 (git tag). For local development
     // against a sibling checkout, replace with:
     //   .zent = .{ .path = "../../../zent" }.
     .dependencies = .{
         .zmodu = .{ .path = "../.." },
         .zent = .{
-            .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#1934308bf5ba64ed04b755bb485ce4ff2ee14fc4",
-            .hash = "zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_",
+            .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.6#a80b44cc29bd63027184dd612c1cbe4376709a3e",
+            .hash = "zent-0.97.6-oiur-_r8MwBE01274g2uZ8cpLT0sjrvKXgpFA8w4Fxz7",
         },
         .zmodu_zent = .{ .path = "../../adapters/zent" },
     },

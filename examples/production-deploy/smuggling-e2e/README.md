@@ -12,13 +12,17 @@ cd examples/production-deploy/smuggling-e2e
 ./run.sh --require    # 没有 docker 算失败（CI 用）
 ```
 
-需要：docker（守护进程在跑）、python3、Zig 工具链。
-
-端口：`APP_PORT`（探针，默认 18080）/ `GW_BUFFERED_PORT`（默认 18081）/
-`GW_STREAM_PORT`（默认 18082）。`nginx.conf.template` 里的上游端口用 `@APP_PORT@`
-占位，`run.sh` 渲染一份到临时目录再挂进去 —— nginx 不展开环境变量，而挂在
+端口：`APP_PORT`（探针，默认 18080）/ `GW_BUFFERED_PORT`（18081）/
+`GW_STREAM_PORT`（18082）/ `GW_TLS_BUFFERED_PORT`（18083）/
+`GW_TLS_STREAM_PORT`（18084）。后两个是 **TLS 终结**腿（自签证书由 `run.sh`
+现铸，探针经 `probe.py --tls` 打入；TLS 监听开 `http2 on`，`run.sh` 用
+`curl --http2` 确认 ALPN h2）——覆盖 readiness B-15「TLS 终结 + H2-capable 边」。
+CL/TE 载荷仍是 H1-over-TLS；H2 帧级客户端走私不做。`nginx.conf.template` 里的上游端口用 `@APP_PORT@` 占位，
+`run.sh` 渲染一份到临时目录再挂进去 —— nginx 不展开环境变量，而挂在
 `conf.d/` 的配置是逐字节使用的，所以**不能**直接挂模板（第一次跑 CI 就是这么
 "连不上 18080"的：探针在 18180，nginx 转发到 18080）。
+
+需要：docker、python3、openssl、Zig 工具链。
 
 ## 断言是什么
 
@@ -49,10 +53,12 @@ cd examples/production-deploy/smuggling-e2e
 | `cl-space-spacing` | `Content-Length:5`（无空格）+ 尾随请求 |
 | `te-dup-te` | 两个 `Transfer-Encoding` |
 
-两个网关端口，因为定界行为取决于网关是否缓冲请求体：
+四个网关端口：明文 × 缓冲开/关，再加 TLS 终结 × 缓冲开/关：
 
-- `:18081` `proxy_request_buffering on`（nginx 默认）
-- `:18082` `proxy_request_buffering off`
+- `:18081` 明文，`proxy_request_buffering on`（nginx 默认）
+- `:18082` 明文，`proxy_request_buffering off`
+- `:18083` TLS，`proxy_request_buffering on`
+- `:18084` TLS，`proxy_request_buffering off`
 
 ## 实测（2026-09-21，macOS，nginx:1.27-alpine）
 

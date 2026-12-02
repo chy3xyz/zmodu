@@ -17,11 +17,13 @@
 //! `scripts/soak_trend.py` reads it back. A failed run writes nothing.
 
 const std = @import("std");
-const RouteRegistrar = @import("api/RouteRegistrar.zig").RouteRegistrar;
 const zmodu = @import("zmodu");
 const http = zmodu.http;
 const build_options = @import("build_options");
-const history = @import("test/run_history.zig");
+// Via zmodu — a path `@import("test/run_history.zig")` collides with the
+// zmodu module root (Zig 0.17 dual-module rule). Same for RouteRegistrar.
+const history = zmodu.run_history;
+const RouteRegistrar = http.RouteRegistrar;
 
 const clients: usize = build_options.soak_clients;
 const iterations: usize = build_options.soak_iterations;

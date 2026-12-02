@@ -1,5 +1,74 @@
 # Changelog
 
+## [Unreleased]
+
+### 依赖：zent v0.97.5 → v0.97.6（**破坏性：否**）
+
+- 示例与 `adapters/zent` pin → **v0.97.6**
+  （`zig fetch` hash `zent-0.97.6-oiur-_r8MwBE01274g2uZ8cpLT0sjrvKXgpFA8w4Fxz7`）。
+- 上游修复：宽 struct `Scan`/`ScanStrict` 行扫描器设 `@setEvalBranchQuota(budget.flat)`，
+  不再因 ~120 字段 DTO 触发 `evaluation exceeded 1000 backwards branches`。
+- 适配层 API 无改；文档：`ZENT.md` §14、`UPGRADING`、`AGENTS`。
+
+### 完善：集群生产闸门 + 日志压缩推荐值 + MessageQueue/Fluvio 收口（**破坏性：假后端/静默 stub**）
+
+- **A-1**：`BootstrapConfig.allow_shared_cluster_secret`（默认 `true`）；生产设
+  `false` 时仅配 `cluster_secret` → `error.SharedClusterSecretForbidden`，须
+  `own_key`/`peer_keys`。`soak-cluster` 改为生产形态（每节点 `own_key`/
+  `peer_keys`，无共享 `cluster_secret`）。
+- **A-4**：`recommended_snapshot_threshold_entries = 1024` +
+  `BootstrapConfig.withRecommendedLogCompaction()`；字段默认仍为 `0`。
+  `soak-cluster` 以阈值 64 打开自动压缩（行使 InstallSnapshot）。
+- **A-3 核对**：`revokePeerKey` / `dropPreviousPeerKey` 双平面 + wire 回归已齐
+  （`RaftTransport` / `DistributedEventBus` 窗口关闭后旧 key 必拒）；本批无改代码。
+- **MessageQueue**：移除从未实现的 `redis`/`kafka` 后端（编译期收口）；保留
+  `in_memory` / `nats`。Kafka/Redis 请用 `KafkaConnector` / `data.redis`。
+- **FluvioConnector**：无 CLI 且无注入 `Transport` 时返回 `error.FluvioUnavailable`
+  （删除 log-and-succeed stub）；`produce` 改 argv + stdin 管道（去掉 `sh -c`
+  插值），拒绝 NUL；测试钉 fail-closed / 元字符经 transport 原样到达。
+- **soak 双模块 import**：`run_history` / `RouteRegistrar` 经 `zmodu`/`http` 导出，
+  修 Zig 0.17「file exists in two modules」阻 `soak-compile`。
+- **A-8 连接期**：`DistributedEventBus` / `NetworkTransport.ClusterServer` /
+  `WebSocketServer` 补 ConcurrentError 连接拒绝专测（有界 io + 真 TCP）；
+  `ClusterServer` 再补「拒绝 → 释放 holder → 下一连可 dispatch」瞬时恢复专测；
+  `DISTRIBUTED.md` §6 同步（连接四处专测齐 + 恢复形状）。
+- 文档：`DISTRIBUTED.md` §3/§7.4/§8、`AGENTS.md` DO/DON'T、`UPGRADING`。
+- **MessageQueue 定位收口**（行为不变）：钉为 publish 向 facade——`Consumer` 只记
+  topic 名（无 poll/recv）、`NatsBackend` 无 consume；专测锁
+  `@hasDecl` +「subscribe 不抽干 backend」；`AGENTS` / `DISTRIBUTED` §8 /
+  `UPGRADING` 同步。**不**回补 redis/kafka 臂。
+- **readiness 今天读数表**：`v1.0-readiness-v0.35.md` 顶部加 A-1…B-15 相对快照的
+  当前态（A-8/A-9/B-11 等），避免只看 §二旧「未关」；§六 HTTPS / 双实例 gate 行
+  标为快照过时（跟进注已关）。
+- **B-15 TLS / H2-capable 边**：`smuggling-e2e` 增 nginx `:18083`/`:18084` SSL
+  （`http2 on`，对齐生产 `nginx.conf`）+ 现铸自签；`probe.py --tls`；`curl --http2`
+  探针；同 5 载荷 × buffered/streamed 经 TLS 终结断言不变式。CL/TE 仍为 H1-over-TLS；
+  H2 帧级客户端走私不做。
+- **文档对账**：`DISTRIBUTED.md` §7.4 删除过时「follower 侧主动压缩未实现」——与
+  `maybeCompactLog` 全角色 `tick()`（第 153 批）及 follower 压缩专测一致；dial 节删
+  「Windows 回落无界」——与批 151 `connectTimeoutWindows` 对齐（`v1.0-gap.md` 同步）；
+  `RaftTransport.handleConnection` 头注释去掉「出站仍在 RaftLock 内做 IO」——三段
+  `flushOutgoing` 已关（§7.3）；`AGENTS` 部署地图挂上 smuggling-e2e/envoy。
+
+### 完善：`zmodu_zent` 对齐 zent v0.97.5（Modify/Scan / 错误映射 / SQLite）（**破坏性：否**）
+
+- 适配层：`installZentErrorMap` / `installZentErrorMapExtra`、`withPrivacyFromCtx`、
+  `respondScan` / `deinitScanRows`、`sqlite.open*`；`CrudApi` get/list 改走
+  `respondMasked` / `maskedArrayJson`；导出 `setMoneyFieldsNamed`。
+- 示例：`products/counts` → `GroupBy`+`Aggregate`+`ScanStrict`；modulith
+  `installZentErrorMapExtra`（`InvalidQuantity`/`InvalidScope`）；metaverse
+  `installZentErrorMap` + `sqlite.open`；cron SQLite 同入口。
+- 文档：`ZENT.md` §4.7/§6/§13/Adapter、`BEST_PRACTICES` §2.2、UPGRADING。
+
+### 依赖：zent v0.97.4 → v0.97.5（**破坏性：行为收紧 / 错误集扩员**）
+
+- 示例与 `adapters/zent` pin → **v0.97.5**
+  （`zig fetch` hash `zent-0.97.5-oiur-znfMwCvISy18zLQKhYkRJHxm846Kpjd1OGF41i8`）。
+- 新能力（消费方可选用）：`Query.Modify` / `Scan*` / `GroupBy`+`Aggregate`+`Scan`、
+  `Update.Modify` / `setExpr`、`select_values` + `zent.selectValue`。
+- 行为：SQLite `strict_numeric_text` **默认开启**；穷举 `QueryError` / `Update.Save`
+  的应用需加 Modify/Aggregate 成员臂（或 `else`）。文档：`ZENT.md` §11/§14。
+
 ## [0.43.10] - 2026-12-01
 
 ### 新增：`adapters/zent`（`zmodu_zent`）— zmodu + zent 最佳实践适配层（**破坏性：否**）

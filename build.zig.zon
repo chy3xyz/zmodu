@@ -4,15 +4,6 @@
     .fingerprint = 0xde7987a02b121580,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
-    // What a downstream `zig build` actually needs. Three of these were missing
-    // and the package did not build on its own:
-    //   · `scripts` — build.zig:150/:155 use `b.path("scripts/test-runner.zig")`
-    //     as a module root, so `zig build test` cannot even compile without it.
-    //   · `docs` — `zig build docs`, the DocSnippets test, and the 门禁 scripts
-    //     all read from it.
-    //   · `examples/basic` — the minimal example referenced by README quick start
-    //     and by `scripts/` gates. (The other examples are standalone packages
-    //     with their own `build.zig.zon` and are fetched from source, not shipped.)
     .paths = .{
         "build.zig",
         "build.zig.zon",

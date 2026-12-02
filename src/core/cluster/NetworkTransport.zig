@@ -257,6 +257,134 @@ fn closeOnlyHandler(context: ?*anyopaque, conn: ClusterConnection) void {
     c.deinit();
 }
 
+/// Parks on a framed read so the concurrent unit stays occupied until the peer
+/// closes (A-8 connection-site holder).
+fn parkOnRecvHandler(context: ?*anyopaque, conn: ClusterConnection) void {
+    _ = context;
+    var c = conn;
+    defer c.deinit();
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(c.allocator);
+    _ = c.recv(&buf) catch {};
+}
+
+test "ClusterServer connection that cannot be dispatched is closed, accept loop stays up" {
+    const allocator = std.testing.allocator;
+    if (!@import("../../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    // Accept loop runs on start()'s thread (not a concurrent unit). One unit
+    // for the first handler; the second dispatch must fail closed.
+    var threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = ClusterServer.init(allocator, io, 0);
+    const t = try std.Thread.spawn(.{}, ClusterServer.start, .{ &server, parkOnRecvHandler, null });
+    defer {
+        server.stop();
+        t.join();
+        server.deinit();
+    }
+
+    var spins: usize = 0;
+    while (!server.running.load(.monotonic) and spins < 2000) : (spins += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(server.running.load(.monotonic));
+    try std.testing.expect(server.port != 0);
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", server.port);
+
+    // Holder: accepted first, parks in recv, occupies the only unit.
+    var holder = try addr.connect(io, .{ .mode = .stream });
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .real) catch {};
+
+    var rejected = try addr.connect(io, .{ .mode = .stream });
+    var pfds = [_]std.posix.pollfd{.{ .fd = rejected.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = try std.posix.poll(&pfds, 2000);
+    try std.testing.expect(ready > 0);
+    var buf: [64]u8 = undefined;
+    const n = std.posix.read(rejected.socket.handle, &buf) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), n);
+
+    try std.testing.expect(server.running.load(.monotonic));
+
+    rejected.close(io);
+    holder.close(io);
+}
+
+test "ClusterServer: after a rejected connection, freeing the holder lets the next accept dispatch" {
+    const allocator = std.testing.allocator;
+    if (!@import("../../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    // Transient exhaustion, then recovery: one unit, first handler parks, second
+    // dispatch fails closed, closing the holder frees the unit, third dispatch
+    // succeeds. Pins the A-8 shape DISTRIBUTED §6 still called uncovered.
+    var threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var entered: std.atomic.Value(usize) = .init(0);
+    const countingPark = struct {
+        fn h(context: ?*anyopaque, conn: ClusterConnection) void {
+            const counter: *std.atomic.Value(usize) = @ptrCast(@alignCast(context.?));
+            _ = counter.fetchAdd(1, .monotonic);
+            var c = conn;
+            defer c.deinit();
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(c.allocator);
+            _ = c.recv(&buf) catch {};
+        }
+    }.h;
+
+    var server = ClusterServer.init(allocator, io, 0);
+    const t = try std.Thread.spawn(.{}, ClusterServer.start, .{ &server, countingPark, @as(?*anyopaque, @ptrCast(&entered)) });
+    defer {
+        server.stop();
+        t.join();
+        server.deinit();
+    }
+
+    var spins: usize = 0;
+    while (!server.running.load(.monotonic) and spins < 2000) : (spins += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(server.running.load(.monotonic));
+    try std.testing.expect(server.port != 0);
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", server.port);
+
+    var holder = try addr.connect(io, .{ .mode = .stream });
+    spins = 0;
+    while (entered.load(.monotonic) < 1 and spins < 2000) : (spins += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), entered.load(.monotonic));
+
+    var rejected = try addr.connect(io, .{ .mode = .stream });
+    var pfds = [_]std.posix.pollfd{.{ .fd = rejected.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = try std.posix.poll(&pfds, 2000);
+    try std.testing.expect(ready > 0);
+    var buf: [64]u8 = undefined;
+    const n = std.posix.read(rejected.socket.handle, &buf) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expectEqual(@as(usize, 1), entered.load(.monotonic));
+    rejected.close(io);
+
+    // Free the concurrent unit; the next accept must dispatch again.
+    holder.close(io);
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+
+    var recovered = try addr.connect(io, .{ .mode = .stream });
+    defer recovered.close(io);
+    spins = 0;
+    while (entered.load(.monotonic) < 2 and spins < 2000) : (spins += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 2), entered.load(.monotonic));
+    try std.testing.expect(server.running.load(.monotonic));
+}
+
 test "ClusterServer stop vs the accept thread's own listener close: no race, port published" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

@@ -52,10 +52,15 @@ Every domain module under `src/modules/<name>/` separates concerns across five f
 | Criteria | `data.sqlx` / `data.Repository` (Built-in) | `zent` ORM (External Package) |
 |----------|--------------------------------------------|-------------------------------|
 | Schema definition | SQL DDL + Zig structs (`zmodu scaffold`) | Schema-as-code in Zig (`zent` codegen) |
-| Query style | Parameterized SQL + `Repository(T)` + `Tx` | Fluent type-safe query builder + `joinEdge` |
+| Query style | Parameterized SQL + `Repository(T)` + `Tx` | Fluent type-safe query builder + `joinEdge` / `Modify`+`Scan` (v0.97.5+) |
 | Transactions | `client.beginTx()` (`sqlx.Transaction`) | `zent` client transactions (do not mix with `sqlx` transactions) |
 | Driver linking | `-Ddb=sqlite\|postgres\|mysql\|all` | Set `.db = "none"` on `zmodu` dependency if all DB access goes through `zent` |
-| HTTP CRUD / privacy / masked JSON | `http.CrudApi` + sqlx | Prefer opt-in [`adapters/zent`](../../adapters/zent/) (`zmodu_zent.CrudApi`, `privacyFromCtx`, …) — see [`ZENT.md`](../reference/ZENT.md) § Adapter |
+| HTTP CRUD / privacy / masked JSON | `http.CrudApi` + sqlx | Prefer opt-in [`adapters/zent`](../../adapters/zent/) (`zmodu_zent`) — see [`ZENT.md`](../reference/ZENT.md) § Adapter |
+| Report DTOs | Hand-written SQL + `queryRows` | `GroupBy`+`Aggregate`+`ScanStrict` or `Modify`+`Scan`; respond with `zmodu_zent.respondScan` |
+| Error → HTTP | Built-in `respondErr` + app `setErrorMap` | Also call `zmodu_zent.installZentErrorMap()` (privacy / constraints / pool / Modify) |
+| SQLite TEXT numerics | Driver-specific | zent ≥0.97.5: `strict_numeric_text` **on** by default; open via `zmodu_zent.sqlite.open` |
+
+**zent handler checklist (adapter):** `installStdLog` + `installZentErrorMap` at startup → `withPrivacyFromCtx` per request → typed `Query` / `ScanStrict` → `respondScan` or `respondMasked`. Never mix `Scan` ownership with `ScanIn` arenas. Full recipes: [`ZENT.md`](../reference/ZENT.md) §4.7 / §6 / § Adapter.
 
 ### 2.3 Propagating Request Deadlines to SQL
 

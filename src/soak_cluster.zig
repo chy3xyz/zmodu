@@ -31,8 +31,9 @@
 //! documents: a real outbound raft transport (per-slot statics, the same shape
 //! as `RaftTransport.TransportImpl` — several nodes share this process, so the
 //! bare function pointers reach their instance through a comptime slot), the
-//! cluster port authenticated with one `cluster_secret`, each node's bus
-//! listener on its own port with per-node `own_key`/`peer_keys`, full mesh.
+//! cluster **and** bus ports on A-1 per-node `own_key`/`peer_keys` (production
+//! shape: `.allow_shared_cluster_secret = false`, no shared `cluster_secret`),
+//! automatic §7 log compaction via `snapshot_threshold_entries`, full mesh.
 //! One driver thread per node calls `cluster.tick()` (gossip + view + raft);
 //! the leader additionally appends log entries at a fixed pace, so election,
 //! heartbeat, replication and conflict truncation all run against live bus
@@ -149,18 +150,17 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zmodu = @import("zmodu");
 const build_options = @import("build_options");
-const history = @import("test/run_history.zig");
-
 const io = std.testing.io;
 const Time = zmodu.time;
 const RaftWire = zmodu.RaftTransport;
 const DistributedEventBus = zmodu.DistributedEventBus;
 const ClusterBootstrap = zmodu.ClusterBootstrap;
 // Through the zmodu module, not a path import: a path import would compile
-// netdial.zig into this module while the zmodu module already owns it
-// ("file exists in modules 'root' and 'zmodu'"). Same discipline as the
-// RaftElection note below — one instance, reached through the public surface.
+// the file into this module while the zmodu module already owns it
+// ("file exists in modules 'root' and 'zmodu'"). Same discipline for
+// `netdial`, `run_history`, and Raft types — one instance, public surface.
 const netdial = zmodu.netdial;
+const history = zmodu.run_history;
 
 // ── sizing (build options) ──────────────────────────────────────────────────
 
@@ -236,15 +236,21 @@ const ids = [node_count][]const u8{ "sc-a", "sc-b", "sc-c" };
 const topic = "soak.events";
 const raft_rpc_timeout_ms: u32 = 100;
 
-/// One secret source for the whole cluster, exactly what the facade's gate
-/// asks for: `cluster_secret` authenticates the raft port; per-node own/peer
-/// keys drive the bus handshake. Test values, not real secrets.
-const cluster_secret: [32]u8 = @splat(0x5c);
-const bus_keys = [node_count][32]u8{
+/// A-1 per-node keys — one per soak node, used on **both** the Raft port and
+/// the bus (Bootstrap forwards them when there is no `cluster_secret`). Test
+/// values, not real secrets.
+const node_keys = [node_count][32]u8{
     @splat(0x41),
     @splat(0x52),
     @splat(0x63),
 };
+/// Element type of `BootstrapConfig.peer_keys` — derived so this harness does
+/// not need a separate `PeerKey` re-export (same trick as `cluster_node.zig`).
+const BootstrapConfig = @typeInfo(@TypeOf(ClusterBootstrap.init)).@"fn".param_types[2].?;
+const PeerKeyElem = @typeInfo(@FieldType(BootstrapConfig, "peer_keys")).pointer.child;
+/// Harness value (not the production 1024): small enough that a default soak
+/// append cadence trips `maybeCompactLog` / InstallSnapshot under load.
+const soak_snapshot_threshold_entries: usize = 64;
 
 // ── raft RPC types, named without a second `@import` ────────────────────────
 //
@@ -497,8 +503,8 @@ const PeerAddr = struct {
 /// statics; three nodes in one process need three slots. Unlike
 /// `TransportImpl` this variant takes no `*RaftElection` at init: the facade
 /// creates the raft inside `start()`, after the transport has to be handed
-/// over, and the only two things the impl read off it (`rpc_timeout_ms`,
-/// `cluster_secret`) are constants of this harness anyway.
+/// over, and the A-1 keys (`own_key` / peer table) plus `rpc_timeout_ms` are
+/// constants of this harness anyway.
 ///
 /// `slot_id` is load-bearing: with the parameter unused, this Zig build
 /// memoizes the generic into ONE type for every slot (measured: `Impl(0) ==
@@ -515,7 +521,8 @@ fn SoakTransport(comptime slot: usize) type {
         var bound: ?*anyopaque = null;
 
         allocator: std.mem.Allocator,
-        secret: [32]u8,
+        /// A-1: this node's signing key (matches `BootstrapConfig.own_key`).
+        own_key: [32]u8,
         rpc_timeout_ms: u32,
         peers: []const PeerAddr,
         /// Which node this instance drives — every drop reason logs it, or a
@@ -537,14 +544,14 @@ fn SoakTransport(comptime slot: usize) type {
         fn init(
             self: *Self,
             allocator: std.mem.Allocator,
-            secret: [32]u8,
+            own_key: [32]u8,
             rpc_timeout_ms: u32,
             peers: []const PeerAddr,
             name: []const u8,
         ) void {
             self.* = .{
                 .allocator = allocator,
-                .secret = secret,
+                .own_key = own_key,
                 .rpc_timeout_ms = rpc_timeout_ms,
                 .peers = peers,
                 .name = name,
@@ -557,6 +564,17 @@ fn SoakTransport(comptime slot: usize) type {
         /// restarts a node).
         fn transport(self: *Self) zmodu.RaftElection.ElectionTransport {
             return @ptrCast(&self.vtable);
+        }
+
+        /// A-1 verify key for a dial target — same material that peer put in
+        /// `BootstrapConfig.own_key` / our `peer_keys`. Missing id → drop
+        /// (fail-closed, same as `RaftTransport.outboundKeys`).
+        fn peerVerifyKey(_: *const Self, peer_id: ?[]const u8) ?[32]u8 {
+            const id = peer_id orelse return null;
+            for (ids, node_keys) |nid, key| {
+                if (std.mem.eql(u8, nid, id)) return key;
+            }
+            return null;
         }
 
         fn resolve(self: *Self, peer_id: ?[]const u8, address: []const u8) ?RaftWire.Endpoint {
@@ -597,7 +615,7 @@ fn SoakTransport(comptime slot: usize) type {
             };
             defer stream.close(io);
             setSockTimeoutMs(stream.socket.handle, std.posix.SO.SNDTIMEO, self.rpc_timeout_ms);
-            writeSignedFrame(stream, self.secret, frame.items) catch |err| {
+            writeSignedFrame(stream, self.own_key, frame.items) catch |err| {
                 std.log.debug("[soak-cluster] write to {s}:{d} failed, vote dropped ({})", .{ ep.host, ep.port, err });
             };
         }
@@ -608,6 +626,7 @@ fn SoakTransport(comptime slot: usize) type {
         fn sendAppendEntries(self: *Self, peer_id: ?[]const u8, address: []const u8, req: AppendEntriesRequest) AppendEntriesResponse {
             const lost: AppendEntriesResponse = .{ .term = 0, .success = false, .match_index = 0 };
             const ep = self.resolve(peer_id, address) orelse return lost;
+            const verify = self.peerVerifyKey(peer_id) orelse return lost;
 
             var frame = std.ArrayList(u8).empty;
             defer frame.deinit(self.allocator);
@@ -618,11 +637,11 @@ fn SoakTransport(comptime slot: usize) type {
             defer stream.close(io);
             setSockTimeoutMs(stream.socket.handle, std.posix.SO.SNDTIMEO, self.rpc_timeout_ms);
             setSockTimeoutMs(stream.socket.handle, std.posix.SO.RCVTIMEO, self.rpc_timeout_ms);
-            writeSignedFrame(stream, self.secret, frame.items) catch return lost;
+            writeSignedFrame(stream, self.own_key, frame.items) catch return lost;
 
             const reply = recvFrameAlloc(self.allocator, stream) catch return lost;
             defer self.allocator.free(reply);
-            const body = verifyFrameMac(self.secret, reply) orelse return lost;
+            const body = verifyFrameMac(verify, reply) orelse return lost;
             return RaftWire.decodeAppendEntriesResponse(body) catch lost;
         }
 
@@ -638,12 +657,12 @@ fn SoakTransport(comptime slot: usize) type {
 
         /// The §7 mirror of `sendAppendEntries` — synchronous, same-connection
         /// reply, every failure mode the same "lost message" answer
-        /// (`term = 0`). The soak never compacts (threshold is 0 by default), so
-        /// this exists for the vtable contract, not because a snapshot is
-        /// expected.
+        /// (`term = 0`). With `soak_snapshot_threshold_entries` the leader
+        /// actually fires InstallSnapshot under load; this path is load-bearing.
         fn sendInstallSnapshot(self: *Self, peer_id: ?[]const u8, address: []const u8, req: InstallSnapshotRequest) InstallSnapshotResponse {
             const lost: InstallSnapshotResponse = .{ .term = 0 };
             const ep = self.resolve(peer_id, address) orelse return lost;
+            const verify = self.peerVerifyKey(peer_id) orelse return lost;
 
             var frame = std.ArrayList(u8).empty;
             defer frame.deinit(self.allocator);
@@ -654,11 +673,11 @@ fn SoakTransport(comptime slot: usize) type {
             defer stream.close(io);
             setSockTimeoutMs(stream.socket.handle, std.posix.SO.SNDTIMEO, self.rpc_timeout_ms);
             setSockTimeoutMs(stream.socket.handle, std.posix.SO.RCVTIMEO, self.rpc_timeout_ms);
-            writeSignedFrame(stream, self.secret, frame.items) catch return lost;
+            writeSignedFrame(stream, self.own_key, frame.items) catch return lost;
 
             const reply = recvFrameAlloc(self.allocator, stream) catch return lost;
             defer self.allocator.free(reply);
-            const body = verifyFrameMac(self.secret, reply) orelse return lost;
+            const body = verifyFrameMac(verify, reply) orelse return lost;
             return RaftWire.decodeInstallSnapshotResponse(body) catch lost;
         }
 
@@ -1004,29 +1023,36 @@ fn startNode(comptime i: usize, allocator: std.mem.Allocator) !void {
         ids[i], raft_ports[i], bus_ports[i],
     });
     const t = transportRef(i);
-    t.init(allocator, cluster_secret, raft_rpc_timeout_ms, peer_addrs[i][0..], ids[i]);
+    t.init(allocator, node_keys[i], raft_rpc_timeout_ms, peer_addrs[i][0..], ids[i]);
+    // Peer-key table for this node (everyone except self). Lives for `start()`;
+    // raft deep-copies, bus takes the same material via Bootstrap forward.
+    var peer_keys_buf: [node_count - 1]PeerKeyElem = undefined;
+    var pk_n: usize = 0;
+    inline for (0..node_count) |j| {
+        if (j == i) continue;
+        peer_keys_buf[pk_n] = .{ .id = ids[j], .key = node_keys[j] };
+        pk_n += 1;
+    }
     cluster_storage[i] = try ClusterBootstrap.init(allocator, io, .{
         .node_id = ids[i],
         .port = raft_ports[i],
         .peers = peer_string_lists[i],
         .raft_cluster_size = node_count,
         .transport = t.transport(),
-        .cluster_secret = cluster_secret,
+        .own_key = node_keys[i],
+        .peer_keys = peer_keys_buf[0..pk_n],
+        // Production shape: refuse shared-only auth (we supply A-1 keys).
+        .allow_shared_cluster_secret = false,
+        .snapshot_threshold_entries = soak_snapshot_threshold_entries,
     });
     try cluster_storage[i].start();
     std.log.warn("[soak-cluster] boot: node {s} raft listener up after {d}ms", .{
         ids[i], Time.monotonicNowMilliseconds() - boot_t0,
     });
     const bus = cluster_storage[i].getEventBus().?;
-    // The bus is a separate inbound surface with its own handshake: the
-    // cluster secret selects the authenticated path (set by `start()`), and
-    // these are the credentials that path needs — before any dial, and before
-    // `start(port)` warns about a keyless authenticated bus.
-    bus.setOwnKey(bus_keys[i]);
-    inline for (0..node_count) |j| {
-        if (j == i) continue;
-        try bus.setPeerKey(ids[j], bus_keys[j]);
-    }
+    // No `cluster_secret`: Bootstrap already forwarded `own_key`/`peer_keys` to
+    // the bus. Assert the production shape rather than re-setting.
+    try std.testing.expect(bus.own_key != null);
     try bus.subscribe(topic, subscriberFor(i));
     std.log.warn("[soak-cluster] boot: node {s} bus start begin (port {d})", .{ ids[i], bus_ports[i] });
     try bus.start(bus_ports[i]);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const zmodu = @import("zmodu");
 const http = zmodu.http;
+const zmodu_zent = @import("zmodu_zent");
 const service = @import("service.zig");
 const persist = @import("persistence.zig");
 
@@ -73,19 +74,10 @@ pub fn CatalogApi(comptime Service: type) type {
         }
 
         fn countProducts(ctx: *http.Context, self: *State) !void {
-            const rows = self.svc.countProductsByTenant() catch |err| return http.respondErr(ctx, err);
-            defer self.svc.freeCounts(rows); // allocated by the store allocator, not the request arena
-            var buf = std.ArrayList(u8).empty;
-            defer buf.deinit(ctx.allocator);
-            try buf.appendSlice(ctx.allocator, "{\"counts\":[");
-            for (rows, 0..) |r, i| {
-                if (i > 0) try buf.appendSlice(ctx.allocator, ",");
-                const entry = try ctx.allocator.print("{{\"tenant_id\":{d},\"count\":{d}}}", .{ r.tenant_id, r.count });
-                defer ctx.allocator.free(entry);
-                try buf.appendSlice(ctx.allocator, entry);
-            }
-            try buf.appendSlice(ctx.allocator, "]}");
-            try ctx.json(200, buf.items);
+            // zent ≥0.97.5: GroupBy + Aggregate + ScanStrict → Managed DTO page.
+            var rows = self.svc.countProductsByTenant() catch |err| return http.respondErr(ctx, err);
+            defer zmodu_zent.deinitScanRows(persist.CatalogStore.CountRow, &rows);
+            try ctx.jsonStruct(200, .{ .counts = rows.items });
         }
 
         fn searchProducts(ctx: *http.Context, self: *State) !void {

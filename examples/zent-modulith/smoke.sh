@@ -75,7 +75,16 @@ hit "product get (found)"    '^200$' -H "$AUTH" "$BASE/api/v1/products/1"
 hit "product list"           '^200$' -H "$AUTH" "$BASE/api/v1/products?page_size=10"
 hit "product update"         '^200$' -H "$AUTH" -H "$JSON" -X PUT "$BASE/api/v1/products/1" -d '{"name":"Widget Pro","price_cents":2199,"price":"21.99"}'
 hit "product get (missing)"  '^404$' -H "$AUTH" "$BASE/api/v1/products/99999"
+# Aggregate+ScanStrict report (zent ≥0.97.5); body must carry the DTO aliases.
 hit "product counts"         '^200$' -H "$AUTH" "$BASE/api/v1/products/counts"
+counts_body=$(curl -s -m 10 -H "$AUTH" "$BASE/api/v1/products/counts")
+n=$((n + 1))
+if printf '%s' "$counts_body" | grep -q '"counts"' && printf '%s' "$counts_body" | grep -q 'tenant_id'; then
+  printf 'ok   %-40s body\n' "product counts shape"
+else
+  bad=$((bad + 1))
+  printf 'FAIL %-40s missing counts/tenant_id in %s\n' "product counts shape" "${counts_body:0:120}"
+fi
 hit "product search"         '^200$' -H "$AUTH" "$BASE/api/v1/products/search?tenant_id=1&q=Widget"
 hit "product bulk (upsert)"  '^2..$' -H "$AUTH" -H "$JSON" -X POST "$BASE/api/v1/products/bulk" -d '[{"id":50,"tenant_id":1,"name":"BulkA","price_cents":100,"price":"1.00"}]'
 hit "product batch"          '^2..$' -H "$AUTH" -H "$JSON" -X POST "$BASE/api/v1/products/batch" -d '[{"tenant_id":1,"name":"BatA","price_cents":300,"price":"3.00"}]'

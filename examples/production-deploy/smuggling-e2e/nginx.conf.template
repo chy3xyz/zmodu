@@ -2,14 +2,16 @@
 # examples/production-deploy/nginx.conf (TLS terminated at the edge, h2c/HTTP
 # upstreams, keepalive to the backend).
 #
-# Two listeners, because the framing decision a gateway makes depends on whether
-# it buffers the request body:
+# Four listeners: plain + TLS-terminated × buffering on/off. TLS is the
+# production-deploy edge shape (`nginx.conf` terminates TLS, upstream is
+# cleartext). Framing after unwrap must still obey the same invariant.
 #
-#   :18081  proxy_request_buffering on  (nginx's default) — the body is consumed
-#           here per nginx's own framing and one clean request is forwarded.
-#   :18082  proxy_request_buffering off — the body is streamed upstream and the
-#           chunked framing is preserved, which is the shape that puts a
-#           `Transfer-Encoding` in front of a `Content-Length`-only backend.
+#   :18081  plain,  proxy_request_buffering on  (nginx's default)
+#   :18082  plain,  proxy_request_buffering off
+#   :18083  TLS,    proxy_request_buffering on
+#   :18084  TLS,    proxy_request_buffering off
+#
+# Certs are mounted at `/etc/nginx/certs/{fullchain,privkey}.pem` by `run.sh`.
 #
 # `log_format smug` prints only `METHOD URI` so the harness can diff what the
 # gateway forwarded against what the backend says it served. A request the
@@ -43,6 +45,44 @@ server {
 server {
     listen 18082;
     access_log /dev/stdout smug;
+
+    location / {
+        proxy_pass http://host.docker.internal:@APP_PORT@;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_request_buffering off;
+        proxy_read_timeout 5s;
+    }
+}
+
+# TLS listeners match examples/production-deploy/nginx.conf: terminate TLS with
+# `http2 on` (ALPN h2 + still accepts HTTP/1.1). CL/TE payloads stay H1-over-TLS
+# — that is the framing class under test. An H2-capable edge is asserted by the
+# `http2 on` flag plus a curl --http2 health probe in run.sh.
+server {
+    listen 18083 ssl;
+    http2 on;
+    access_log /dev/stdout smug;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    location / {
+        proxy_pass http://host.docker.internal:@APP_PORT@;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_request_buffering on;
+        proxy_read_timeout 5s;
+    }
+}
+
+server {
+    listen 18084 ssl;
+    http2 on;
+    access_log /dev/stdout smug;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
 
     location / {
         proxy_pass http://host.docker.internal:@APP_PORT@;

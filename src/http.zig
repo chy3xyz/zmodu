@@ -14,6 +14,10 @@ const server_mod = @import("api/Server.zig");
 pub const http_server = server_mod;
 /// The HTTP server: routing, middleware chain, listener, graceful shutdown.
 pub const Server = server_mod.Server;
+/// Runtime route group (prefix + middleware); prefer `Router`/`routes` for
+/// catalog auth. Exported so soak/apps do not path-import `api/RouteRegistrar.zig`
+/// (Zig 0.17 dual-module rule vs the zmodu package root).
+pub const RouteRegistrar = @import("api/RouteRegistrar.zig").RouteRegistrar;
 /// Request/response types live in their own module (see `http/types.zig`):
 /// middleware helpers and `security/` depend on these, not on the server
 /// implementation.

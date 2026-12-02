@@ -300,7 +300,9 @@ pub const ElectionConfig = struct {
     /// this many entries, `tick()` compacts the committed prefix into a
     /// snapshot — the leader folds what it commits, a follower folds what the
     /// leader's `leader_commit` advanced it to. `0` disables it — the default,
-    /// so an existing cluster's behaviour does not change. Compaction never
+    /// so an existing cluster's behaviour does not change. Production should set
+    /// `recommended_snapshot_threshold_entries` (1024) or call
+    /// `BootstrapConfig.withRecommendedLogCompaction`. Compaction never
     /// crosses `commit_index`: an uncommitted entry is never folded into a
     /// snapshot.
     snapshot_threshold_entries: usize = 0,
@@ -352,6 +354,13 @@ pub const ElectionConfig = struct {
 /// Default for `ElectionConfig.snapshot_chunk_bytes`, named so
 /// `BootstrapConfig` can share it instead of restating the number.
 pub const default_snapshot_chunk_bytes: usize = 16 * 1024;
+
+/// Suggested production value for `ElectionConfig.snapshot_threshold_entries`.
+/// The field default stays `0` (off) so existing clusters keep pre-feature
+/// behaviour; production wiring should set this (or
+/// `BootstrapConfig.withRecommendedLogCompaction`) so the live log cannot grow
+/// without bound under load.
+pub const recommended_snapshot_threshold_entries: usize = 1024;
 
 /// Default for `ElectionConfig.max_snapshot_bytes` — 256 MiB, named so a
 /// wrapper config can share it instead of restating the number (the same

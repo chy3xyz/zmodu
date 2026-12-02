@@ -16,7 +16,7 @@
 | 模块间事件 / DI 注入 | `docs/guide/EVENTS_DI.md`（`initWith(ctx)` + `app.eventBus` + freeze） |
 | 多租户列名 | `docs/reference/ARCHITECTURE.md` § Multi-Tenancy |
 | zent ORM（电商/社交主推组合） | `docs/reference/ZENT.md`（勿与 sqlx 混事务；§4.8 场景能力矩阵） |
-| zmodu + zent 胶水 | `adapters/zent`（`@import("zmodu_zent")`）+ `docs/reference/ZENT.md` § Adapter |
+| zmodu + zent 胶水 | `adapters/zent`（`@import("zmodu_zent")`：`CrudApi` / `withPrivacyFromCtx` / `installZentErrorMap` / `respondScan` / `sqlite.open`）+ `docs/reference/ZENT.md` § Adapter · §4.7 |
 | SQLx 驱动链接 | `docs/guide/SQLX_DRIVERS.md`（`-Ddb=` / `.db=`） |
 | 生产接线 / 背压 / 编排 | `docs/reference/ROUTE_TABLE.md` §7.4 + `docs/guide/BEST_PRACTICES.md`「韧性」 |
 | 文件上传 / 内容校验 / 限额顺序 | `docs/guide/BEST_PRACTICES.md`「上传与 multipart」 |
@@ -29,7 +29,7 @@
 | 改 `src/ai/**` 前（它只能依赖领域缝） | `docs/reference/AI_BOUNDARY.md` + `src/test/AiBoundary.zig`（驱动层 import 数只减不增） |
 | Agent 能做什么（默认不能执行） | `docs/reference/AGENT_RUNTIME.md` + `ai.Guard` / `ai.AgentSpec` / `ai.ProposalPipeline` / `ai.AgentWorker`（闸门已接进 `Agent.run`；Agent 可跑成运行时 worker） |
 | 观测 / 告警 / Grafana | `docs/reference/OBSERVABILITY.md`（黄金信号 + 阈值 + dashboard JSON；夜间 `zig build soak` 见 CI `soak` job） |
-| 部署拓扑（TLS 边车/探针/守护；集群 mTLS 边车） | `examples/production-deploy/`（nginx · Envoy · k8s · systemd · **cluster-sidecar**） |
+| 部署拓扑（TLS 边车/探针/守护；集群 mTLS 边车） | `examples/production-deploy/`（nginx · Envoy · k8s · systemd · **cluster-sidecar**）；CL/TE 走私证据：`smuggling-e2e`（明文 + TLS/`http2 on`）· `smuggling-envoy` |
 | Extract / SSE / Testkit / Outbox | `docs/archive/status/FRAMEWORK_BACKLOG.md` |
 | 故障注入 / 契约门禁模板 | `src/test/FaultInjection.zig` · `src/test/ContractGate.zig` |
 | 升级注意事项（breaking / 影响面 / 改法） | `docs/reference/UPGRADING.md` |
@@ -100,7 +100,7 @@ CI、`scripts/ci-*.sh`、本文件都用那个。`cd tools/zmodu && zig build` �
 | WS 路由：`ws_routes` 每项**显式** `.meta.auth = .public`（`ComptimeRouter.zig:734-758` 强制；非 public 或省掉 `.meta` 都是**编译错**，`permission`/`roles` 也被拒） | 省掉 `.meta`（`.auth` 默认 `.inherit` → 编译不过）；给 WS 路由挂 `permission`/`roles` |
 | CSPRNG：`std.Io.randomSecure(io, buf)`（失败即 `error.EntropyUnavailable`，无回落；细则与审计豁免见 §Security「CSPRNG」） | `std.crypto.random`（本工具链无此声明）；`std.Io.random`（失败回落 pid+墙钟）；播种非加密 PRNG 取 challenge/令牌/盐 |
 | sqlx：`Client.open` 后注意 pool/client 指针；CB 传 `io` | 在 ConnPool 上缓存失效的 `*Client` |
-| 阻塞 TCP dial：`zmodu.netdial.connectBlocking(io, addr)`（std `posixConnect` 的 EINTR 重试撞 EISCONN 会 `errnoBug` panic —— 信号落进 dial 窗口 = 进程死；第 112 批） | 新代码直接 `addr.connect(io, .{ .mode = .stream })`（生产路径全已换走；需超时要 `RaftTransport.connectTimeout`，其非阻塞主路径本免疫） |
+| 阻塞 TCP dial：`zmodu.netdial.connectBlocking(io, addr)`（std `posixConnect` 的 EINTR 重试撞 EISCONN 会 `errnoBug` panic —— 信号落进 dial 窗口 = 进程死；第 112 批）；**有超时**走 `netdial.connectTimeout` / `RaftTransport.connectTimeout`（POSIX + Windows/`connectTimeoutWindows` 同形有界；勿信 std `ConnectOptions.timeout`） | 新代码直接 `addr.connect(io, .{ .mode = .stream })`；或以为 Windows dial 仍无界 / 用 std 的 timeout 字段（工具链会 `@panic`） |
 | sqlx 驱动链接：`-Ddb=sqlite\|postgres\|mysql\|all`（默认 `all`）；数据层不在 `data.sqlx`（zent 等）→ `.db = "none"` | 小系统用 `.db = "sqlite"`，勿默认三库全链；勿把自定义 options 模块 addImport 到 zmodu 模块上（`.db=` 才是唯一旋钮） |
 | Runtime 监督树：`rt.spawnGroup(.one_for_one\|.one_for_all\|.rest_for_one\|.stop_group)` + `Supervision.group`；重建是原地 `deinit`+`init`（`docs/reference/RUNTIME.md` §14） | 让 handler 自己 `catch` 装作没事（错误预算就废了）；把声明 `run` 的 worker 放进会重建的组（spawn 报 `NotRestartable`） |
 | Agent：`AgentSpec{.guard=…}` + 技能声明 `.action`（默认 `execute`）；`ai.ProposalPipeline` 走提议→风险→执行 | 裸 `Agent{}` 不设 `guard`（= **无界**）；用 `MemoryStore.formatContext` 给 agent 喂记忆（`0` = 任意 = 跨租户） |
@@ -125,6 +125,9 @@ CI、`scripts/ci-*.sh`、本文件都用那个。`cd tools/zmodu && zig build` �
 | 模块依赖靠 `build(.{...})` 的编译期图检查拦住（环/缺失/自依赖/重名，报错带环路径） | 用 `@import` 跨模块直接引用对方内部文件（`zmodu doctor` 会报纠缠 + 文件:行） |
 | 交付前跑 `zmodu doctor`（阻断项 exit 1，可直接进 CI） | 声明无法执行的架构规则（如"domain 不许 import db"却只在文档里写 —— 编译期看不到 import，交 `doctor`） |
 | 集群读侧：`view.acquire()` → 用 → `release()`；选节点 `view.pick(key)`（rendezvous） | 在 handler 里直接读 `ClusterMembership` 的可变表（那是维护循环的状态），或为读它加锁 |
+| 多节点 Raft：`own_key`/`peer_keys` + `.allow_shared_cluster_secret = false`；`snapshot_threshold_entries` 用 `recommended_snapshot_threshold_entries`（或 `withRecommendedLogCompaction`） | 生产只配一把 `cluster_secret`（持钥可冒充任意节点）；阈值保持默认 0 让日志无界增长 |
+| `MessageQueue`：只用 `in_memory` / `nats`（**publish 向**；`Consumer` 只记 topic 名，无投递循环；NATS 臂无 consume）——拉取走 `InMemoryBackend.consume` / `NatsClient.subscribe*`；Kafka 走 `KafkaConnector`，Redis 走 `data.redis` | 指望已删除的 `.redis`/`.kafka` stub 臂；把 `createConsumer` 当活订阅 |
+| Fluvio：装 CLI 或注入 `Transport`（`FluvioNative`）；无后端 → `error.FluvioUnavailable` | 假定无 CLI 时 produce 仍“成功”（旧 stub 已删） |
 | 发布是单写者整份替换；`error.ReadersBusy` 当作"下个 tick 再发" | 把 `ReadersBusy` 当致命错误重试到死（读者卡住时该跳过这次发布） |
 | 取参数：路由占位 `pathParam`；form/query 用 `requestParam`（form 优先）或 `nestedParam`（点号路径） | 以为 `ctx.param` 会回退到 query/form（它只读路由占位符） |
 | 应用 root 接 `pub const panic = zmodu.panicHook`（panic 时输出当前请求 METHOD/path） | 请求路径 `catch unreachable` / `@panic`（audit b19–b21 拦截） |
@@ -527,7 +530,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 - Sandbox cache：`ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test`.
 - Auth Path A + `CatalogPermLoadInput` 已落地；legacy JWT 只写 `auth_info`。
 - x402 fail-closed；OTLP/Vault 已支持 HTTPS（系统 CA）。
-- zent **v0.97.4**（示例按此验证；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布；**0.97.4** 补 `OnlyIn(arena)`、池释放路径不再持锁跨 `ROLLBACK`/`ping`/`close`、`Only`+`joinEdge` 不再丢 eager、`PreparedCache` 冷 miss 真正入库）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
+- zent **v0.97.6**（示例按此验证；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布；**0.97.4** 补 `OnlyIn(arena)`、池释放路径不再持锁跨 `ROLLBACK`/`ping`/`close`、`Only`+`joinEdge` 不再丢 eager、`PreparedCache` 冷 miss 真正入库；**0.97.5** 加 `Query.Modify`/`Scan`/`GroupBy`+`Aggregate`、`Update.Modify`，SQLite `strict_numeric_text` 默认开；**0.97.6** 宽 `Scan` DTO 的 `sql/scan` comptime 配额）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
 - SQLx 选择性链接：`-Ddb=` / `.db=`，默认 `all`；框架测试勿收窄；见 `docs/guide/SQLX_DRIVERS.md`。
 - `zmodu life` issue/release：`.life/` markdown 存储（`LI-%04d.md` frontmatter）；core 状态机在 `src/life/`（14 迁移、必填字段强制、终态无出边），CLI 经 `life_core` 模块 import 共享；`zmodu ci --life` 把失败门禁按 fingerprint 去重自动开单；spec：`docs/dev/superpowers/specs/2026-10-16-life-issue-release-design.md`（P1 已落地）。
 - WS：`WsMessageFn` 含 `WsFrameKind`；fiber/io_uring 分发 text+binary（OpenIM protobuf OK）。

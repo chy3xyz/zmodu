@@ -59,6 +59,10 @@ pub fn main(init: std.process.Init) !void {
     var env = try zmodu_zent.StoreEnv(zent.sql_sqlite.SQLiteDriver, catalog.persistence.infos).open(allocator, sqlite_path);
     defer env.deinit();
     zmodu_zent.installStdLog(catalog.persistence.infos, &env.client);
+    zmodu_zent.installZentErrorMapExtra(&[_]zmodu.http.ErrorMapping{
+        .{ .err = error.InvalidQuantity, .status = 400 },
+        .{ .err = error.InvalidScope, .status = 400 },
+    });
     std.log.info("[zent] migrated schema at {s}", .{sqlite_path});
 
     var store = catalog.persistence.CatalogStore.init(allocator, env.client);
@@ -242,7 +246,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, sqlite_path, ":memory:")) {
         std.log.warn("[cron] in-memory DB: outbox cron disabled (set ZENT_SQLITE=/path/db.sqlite to enable)", .{});
     } else {
-        cron_driver = try zent.sql_sqlite.SQLiteDriver.open(allocator, sqlite_path);
+        cron_driver = try zmodu_zent.sqlite.open(allocator, sqlite_path);
         cron_client = zent.codegen.client.makeClient(catalog.persistence.infos, allocator, cron_driver.?.asDriver());
     }
     const CronCtx = struct {

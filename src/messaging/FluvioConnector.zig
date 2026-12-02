@@ -1,7 +1,9 @@
 //! Fluvio streaming platform connector.
 //!
-//! Interfaces with Fluvio via the `fluvio` CLI binary.
-//! Falls back to a log-based stub when the CLI is unavailable.
+//! Interfaces with Fluvio via the `fluvio` CLI binary, or via an injected
+//! `Transport` (see `FluvioNative.zig`). Without either, every operation
+//! returns `error.FluvioUnavailable` — there is no log-and-succeed stub
+//! (same honesty contract as the removed `MessageQueue` redis/kafka arms).
 //!
 //! Fluvio produces key-value records to topics; this connector wraps
 //! produce, consume, and topic management operations.
@@ -66,22 +68,25 @@ pub const FluvioConnector = struct {
         return self.cli_available;
     }
 
-    /// Produce a record to a topic. Format: key \t value per line.
+    /// Produce a record to a topic. Format: key \t value per line on stdin.
+    ///
+    /// CLI path uses `fluvio produce <topic>` with an argv array and pipes the
+    /// record on stdin — never `sh -c` interpolation (key/value/topic are
+    /// untrusted application data).
     pub fn produce(self: *Self, topic: []const u8, key: []const u8, value: []const u8) !void {
         if (self.transport) |t| {
             return t.produceFn(t.ptr, self.allocator, self.io, topic, key, value);
         }
-        if (!self.cli_available) {
-            return self.stubProduce(topic, key, value);
-        }
+        if (!self.cli_available) return error.FluvioUnavailable;
+        if (std.mem.indexOfScalar(u8, topic, 0) != null or
+            std.mem.indexOfScalar(u8, key, 0) != null or
+            std.mem.indexOfScalar(u8, value, 0) != null)
+            return error.FluvioInvalidArgument;
 
-        // Use shell pipe: echo "key\tvalue" | fluvio produce <topic>
-        const shell_cmd = try self.allocator.print("echo \"{s}\\t{s}\" | fluvio produce {s}", .{ key, value, topic });
-        defer self.allocator.free(shell_cmd);
+        const line = try self.allocator.print("{s}\t{s}\n", .{ key, value });
+        defer self.allocator.free(line);
 
-        const result = try std.process.run(self.allocator, self.io, .{
-            .argv = &.{ "sh", "-c", shell_cmd },
-        });
+        const result = try runWithStdin(self.allocator, self.io, &.{ "fluvio", "produce", topic }, line);
         defer {
             self.allocator.free(result.stdout);
             self.allocator.free(result.stderr);
@@ -100,9 +105,7 @@ pub const FluvioConnector = struct {
         if (self.transport) |t| {
             return t.consumeFn(t.ptr, self.allocator, self.io, topic, offset);
         }
-        if (!self.cli_available) {
-            return self.stubConsume(offset);
-        }
+        if (!self.cli_available) return error.FluvioUnavailable;
 
         var offset_buf: [32]u8 = undefined;
         const offset_str = try std.fmt.bufPrint(&offset_buf, "{d}", .{offset});
@@ -129,9 +132,7 @@ pub const FluvioConnector = struct {
         if (self.transport) |t| {
             return t.listTopicsFn(t.ptr, self.allocator, self.io);
         }
-        if (!self.cli_available) {
-            return self.stubListTopics();
-        }
+        if (!self.cli_available) return error.FluvioUnavailable;
 
         const result = try std.process.run(self.allocator, self.io, .{
             .argv = &.{ "fluvio", "topic", "list" },
@@ -154,9 +155,7 @@ pub const FluvioConnector = struct {
         if (self.transport) |t| {
             return t.createTopicFn(t.ptr, self.allocator, self.io, name, partitions);
         }
-        if (!self.cli_available) {
-            return self.stubCreateTopic(name, partitions);
-        }
+        if (!self.cli_available) return error.FluvioUnavailable;
 
         var part_buf: [16]u8 = undefined;
         const part_str = try std.fmt.bufPrint(&part_buf, "{d}", .{partitions});
@@ -175,27 +174,6 @@ pub const FluvioConnector = struct {
         }
     }
 
-    // ── Stub implementations (log-based, no-op) ──
-
-    fn stubProduce(self: *Self, topic: []const u8, key: []const u8, value: []const u8) !void {
-        _ = self;
-        std.log.info("[Fluvio-stub] produce topic={s} key={s} value={s}", .{ topic, key, value });
-    }
-
-    fn stubConsume(self: *Self, offset: i64) ![]Record {
-        _ = offset;
-        return try self.allocator.alloc(Record, 0);
-    }
-
-    fn stubListTopics(self: *Self) ![]const []const u8 {
-        return try self.allocator.alloc([]const u8, 0);
-    }
-
-    fn stubCreateTopic(self: *Self, name: []const u8, partitions: u16) !void {
-        _ = self;
-        std.log.info("[Fluvio-stub] create topic={s} partitions={d}", .{ name, partitions });
-    }
-
     fn detectFluvioCli(allocator: std.mem.Allocator, io: std.Io) bool {
         const result = std.process.run(allocator, io, .{
             .argv = &.{ "which", "fluvio" },
@@ -207,6 +185,52 @@ pub const FluvioConnector = struct {
         return result.term.success() and result.stdout.len > 0;
     }
 };
+
+/// Like `std.process.run`, but feeds `stdin_bytes` on a pipe then closes it
+/// before draining stdout/stderr. Used so produce never builds a shell string.
+fn runWithStdin(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    stdin_bytes: []const u8,
+) !std.process.RunResult {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    // Reap on any early return; after a successful `wait` this is a no-op.
+    defer child.kill(io);
+
+    const stdin = child.stdin orelse return error.FluvioError;
+    child.stdin = null;
+    defer stdin.close(io);
+    try stdin.writeStreamingAll(io, stdin_bytes);
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    while (multi_reader.fill(64, .none)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
+
+    const term = try child.wait(io);
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    errdefer allocator.free(stdout_slice);
+    const stderr_slice = try multi_reader.toOwnedSlice(1);
+    errdefer allocator.free(stderr_slice);
+
+    return .{
+        .stdout = stdout_slice,
+        .stderr = stderr_slice,
+        .term = term,
+    };
+}
 
 // ── CLI output parsers ──
 
@@ -314,22 +338,71 @@ test "FluvioConnector init and deinit" {
     _ = connector.isAvailable();
 }
 
-test "FluvioConnector stub produce and consume" {
+test "FluvioConnector fails closed without CLI or transport" {
     const allocator = std.testing.allocator;
     var connector = try FluvioConnector.init(allocator, std.testing.io, .{});
     defer connector.deinit();
+    // Force the no-backend shape even when a host happens to have `fluvio`.
+    connector.cli_available = false;
+    connector.transport = null;
 
-    // Stub operations should always work
-    try connector.stubProduce("test-topic", "key1", "value1");
-    const records = try connector.stubConsume(0);
-    defer allocator.free(records);
-    try std.testing.expectEqual(@as(usize, 0), records.len);
+    try std.testing.expectError(error.FluvioUnavailable, connector.produce("t", "k", "v"));
+    try std.testing.expectError(error.FluvioUnavailable, connector.consume("t", 0));
+    try std.testing.expectError(error.FluvioUnavailable, connector.listTopics());
+    try std.testing.expectError(error.FluvioUnavailable, connector.createTopic("t", 1));
+}
 
-    const topics = try connector.stubListTopics();
-    defer allocator.free(topics);
-    try std.testing.expectEqual(@as(usize, 0), topics.len);
+test "FluvioConnector produce rejects NUL in topic/key/value before spawning" {
+    const allocator = std.testing.allocator;
+    var connector = try FluvioConnector.init(allocator, std.testing.io, .{});
+    defer connector.deinit();
+    // Pretend CLI is present so we exercise the argument gate, not Unavailable.
+    connector.cli_available = true;
+    connector.transport = null;
 
-    try connector.stubCreateTopic("new-topic", 3);
+    try std.testing.expectError(error.FluvioInvalidArgument, connector.produce("t\x00x", "k", "v"));
+    try std.testing.expectError(error.FluvioInvalidArgument, connector.produce("t", "k\x00", "v"));
+    try std.testing.expectError(error.FluvioInvalidArgument, connector.produce("t", "k", "v\x00"));
+}
+
+test "FluvioConnector produce via transport never shells out" {
+    const allocator = std.testing.allocator;
+    const Ctx = struct {
+        topic: []const u8 = "",
+        key: []const u8 = "",
+        value: []const u8 = "",
+        fn produce(ptr: *anyopaque, _: std.mem.Allocator, _: std.Io, topic: []const u8, key: []const u8, value: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.topic = topic;
+            self.key = key;
+            self.value = value;
+        }
+        fn consume(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: i64) anyerror![]Record {
+            return error.FluvioUnavailable;
+        }
+        fn listTopics(_: *anyopaque, _: std.mem.Allocator, _: std.Io) anyerror![]const []const u8 {
+            return error.FluvioUnavailable;
+        }
+        fn createTopic(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: u16) anyerror!void {
+            return error.FluvioUnavailable;
+        }
+    };
+    var ctx: Ctx = .{};
+    var connector = try FluvioConnector.init(allocator, std.testing.io, .{});
+    defer connector.deinit();
+    connector.cli_available = false;
+    connector.transport = .{
+        .ptr = &ctx,
+        .produceFn = Ctx.produce,
+        .consumeFn = Ctx.consume,
+        .listTopicsFn = Ctx.listTopics,
+        .createTopicFn = Ctx.createTopic,
+    };
+    // Metacharacters that would be dangerous under `sh -c` must arrive intact.
+    try connector.produce("orders; rm -rf /", "k`id`", "v$(whoami)");
+    try std.testing.expectEqualStrings("orders; rm -rf /", ctx.topic);
+    try std.testing.expectEqualStrings("k`id`", ctx.key);
+    try std.testing.expectEqualStrings("v$(whoami)", ctx.value);
 }
 
 test "FluvioConnector list topics" {

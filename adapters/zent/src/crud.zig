@@ -20,6 +20,7 @@ const std = @import("std");
 const zmodu = @import("zmodu");
 const http = zmodu.http;
 const zent = @import("zent");
+const json = @import("json.zig");
 
 pub const TenantSource = enum {
     /// Read tenant from the request context attr (JWT middleware).
@@ -134,7 +135,13 @@ pub fn CrudApi(
             });
             var paged = self.svc.list(tenant, params.page, params.page_size) catch |err| return http.respondErr(ctx, err);
             defer paged.deinit();
-            try http.sendPaged(ctx, paged.items.items, @intCast(paged.total), params, .items);
+            // Mask Sensitive() fields; raw jsonStruct walks Allocator/fn pointers.
+            const items_json = try json.maskedArrayJson(ctx.allocator, infos, info, paged.items.items);
+            const body = try ctx.allocator.print(
+                "{{\"code\":0,\"items\":{s},\"total\":{d}}}",
+                .{ items_json, paged.total },
+            );
+            try ctx.json(200, body);
         }
 
         fn create(ctx: *http.Context, self: *State) !void {
@@ -150,7 +157,7 @@ pub fn CrudApi(
             // getOwned → request-arena strings; do NOT deinitRow (client allocator mismatch).
             const found = self.svc.getOwned(ctx.allocator, tenant, id) catch |err| return http.respondErr(ctx, err);
             if (found) |e| {
-                try ctx.jsonStruct(200, e);
+                try json.respondMasked(ctx, 200, infos, info, e);
             } else {
                 return http.respondErr(ctx, error.NotFound);
             }

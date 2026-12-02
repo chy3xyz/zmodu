@@ -4428,6 +4428,56 @@ test "a bus whose loops cannot be dispatched fails start() instead of hanging" {
     defer listener.deinit(io);
 }
 
+test "a connection that cannot be dispatched is closed, accept loop stays up" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    // acceptLoop + heartbeatLoop take both concurrent units; the first inbound
+    // `handleConnection` dispatch must then fail. Under `Group.async` that
+    // failure would run the handler on the accept thread and freeze accepts.
+    var threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(2) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var bus = try DistributedEventBus.init(allocator, io, "conn-reject");
+    defer bus.deinit();
+
+    var port: u16 = 0;
+    var attempt: usize = 0;
+    while (true) {
+        port = try deadLoopbackPort(io);
+        if (bus.start(port)) |_| break else |err| switch (err) {
+            error.AddressInUse => {
+                attempt += 1;
+                if (attempt >= 5) return err;
+                continue;
+            },
+            else => return err,
+        }
+    }
+    defer bus.stop();
+
+    // Give the accept fiber a moment to enter `accept`.
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .real) catch {};
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    var rejected = try addr.connect(io, .{ .mode = .stream });
+    defer rejected.close(io);
+
+    var pfds = [_]std.posix.pollfd{.{ .fd = rejected.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = try std.posix.poll(&pfds, 2000);
+    try std.testing.expect(ready > 0);
+    var buf: [64]u8 = undefined;
+    const n = std.posix.read(rejected.socket.handle, &buf) catch 0;
+    // Closed with no payload: acceptLoop rejected the dispatch instead of
+    // handing the socket to handleConnection.
+    try std.testing.expectEqual(@as(usize, 0), n);
+
+    // Accept loop survived — still listening.
+    try std.testing.expect(bus.is_running);
+    try std.testing.expect(bus.listener != null);
+}
+
 test "a bare frame on an authenticated port is not delivered" {
     const allocator = std.testing.allocator;
     const peer_key: [32]u8 = @splat(0x81);

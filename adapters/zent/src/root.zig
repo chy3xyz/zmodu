@@ -11,6 +11,9 @@ pub const privacy = @import("privacy.zig");
 pub const json = @import("json.zig");
 pub const log = @import("log.zig");
 pub const bulk = @import("bulk.zig");
+pub const errors = @import("errors.zig");
+pub const scan = @import("scan.zig");
+pub const sqlite = @import("sqlite.zig");
 
 // Re-export environment assemblers so apps need one glue import.
 pub const StoreEnv = zent.helpers.StoreEnv;
@@ -23,6 +26,7 @@ pub const CrudApiOpts = crud.CrudApiOpts;
 pub const TenantSource = crud.TenantSource;
 
 pub const privacyFromCtx = privacy.privacyFromCtx;
+pub const withPrivacyFromCtx = privacy.withPrivacyFromCtx;
 pub const PrivacyFromCtxOpts = privacy.PrivacyFromCtxOpts;
 
 pub const respondMasked = json.respondMasked;
@@ -33,6 +37,19 @@ pub const installStdLog = log.installStdLog;
 
 pub const centsToDecimalText = bulk.centsToDecimalText;
 pub const setMoneyFields = bulk.setMoneyFields;
+pub const setMoneyFieldsNamed = bulk.setMoneyFieldsNamed;
+pub const MoneyArgs = bulk.MoneyArgs;
+
+pub const installZentErrorMap = errors.installZentErrorMap;
+pub const installZentErrorMapExtra = errors.installZentErrorMapExtra;
+pub const zentErrorMappings = errors.zentErrorMappings;
+pub const zent_error_map = errors.zent_error_map;
+
+pub const deinitScanRows = scan.deinitScanRows;
+pub const freeScanRow = scan.freeScanRow;
+pub const respondScan = scan.respondScan;
+pub const respondScanOne = scan.respondScanOne;
+pub const respondScanBorrowed = scan.respondScanBorrowed;
 
 test {
     _ = crud;
@@ -40,4 +57,7 @@ test {
     _ = json;
     _ = log;
     _ = bulk;
+    _ = errors;
+    _ = scan;
+    _ = sqlite;
 }

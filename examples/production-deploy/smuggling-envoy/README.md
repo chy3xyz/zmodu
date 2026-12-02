@@ -78,6 +78,7 @@ CL+TE 冲突与重复 TE 默认拒绝；唯一过境的 TE 形状被后端自己
 
 - **没有 HTTP/2 前端**：这里是明文 HTTP/1.1 反代（`codec_type: HTTP1`）。h2 前端的
   走私面是另一类（`:authority`/伪头混淆），不在此断言。
-- **没有 TLS 终结那一层**：直连 Envoy 的明文 18291，绕过证书。
+- **没有 TLS 终结那一层**：直连 Envoy 的明文 18291，绕过证书。TLS 终结腿在
+  `../smuggling-e2e`（nginx `:18083`/`:18084`）覆盖。
 - 只跑 IPv4 环回、单机；Envoy 只测默认配置（没开 `allow_chunked_length` 之类的开关 —
   那正是要断言的默认值）。

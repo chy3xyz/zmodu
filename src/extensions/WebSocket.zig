@@ -1997,6 +1997,60 @@ test "WebSocketServer: a start() that cannot dispatch the accept loop reports it
     defer listener.deinit(io);
 }
 
+test "WebSocketServer: a connection that cannot be dispatched is closed, accept loop stays up" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    // acceptLoop takes the only concurrent unit; the first inbound
+    // handleConnection dispatch must then fail. Under `Group.async` that
+    // failure would run the handler on the accept thread and freeze accepts.
+    var threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    var attempt: usize = 0;
+    var server: WebSocketServer = undefined;
+    while (true) {
+        port = try freeLoopbackPort(io);
+        server = WebSocketServer.init(allocator, io, port);
+        if (server.start()) |_| break else |err| switch (err) {
+            error.AddressInUse => {
+                server.deinit();
+                attempt += 1;
+                if (attempt >= 5) return err;
+                continue;
+            },
+            else => {
+                server.deinit();
+                return err;
+            },
+        }
+    }
+    defer {
+        server.stop();
+        server.deinit();
+    }
+
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .real) catch {};
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    var rejected = try addr.connect(io, .{ .mode = .stream });
+    defer rejected.close(io);
+
+    var pfds = [_]std.posix.pollfd{.{ .fd = rejected.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = try std.posix.poll(&pfds, 2000);
+    try std.testing.expect(ready > 0);
+    var buf: [64]u8 = undefined;
+    const n = std.posix.read(rejected.socket.handle, &buf) catch 0;
+    // Closed with no payload: acceptLoop rejected the dispatch instead of
+    // handing the socket to handleConnection.
+    try std.testing.expectEqual(@as(usize, 0), n);
+
+    try std.testing.expect(server.is_running);
+    try std.testing.expect(server.server != null);
+}
+
 test "WebSocketMonitor: an update loop that cannot be dispatched fails start(), and the server half comes back down" {
     const allocator = std.testing.allocator;
     // Exactly one concurrent unit, and the WebSocket server's accept loop takes

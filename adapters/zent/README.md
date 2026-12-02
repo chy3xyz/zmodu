@@ -4,7 +4,7 @@ Best-practice glue for apps that combine **zmodu** (HTTP / JWT / modules) with
 **zent** (schema-as-code ORM). The framework core stays free of a zent
 dependency; this package is opt-in.
 
-Pin the same **zent** tag the adapter uses (currently **v0.97.4**). See
+Pin the same **zent** tag the adapter uses (currently **v0.97.6**). See
 [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) § Adapter.
 
 ## Depend
@@ -13,8 +13,8 @@ Pin the same **zent** tag the adapter uses (currently **v0.97.4**). See
 .dependencies = .{
     .zmodu = .{ .path = "…" }, // or git tag
     .zent = .{
-        .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.4#1934308bf5ba64ed04b755bb485ce4ff2ee14fc4",
-        .hash = "zent-0.97.4-oiur-2LkMACO4I0SLxKdALnXhAzqzuhHvLH8vLeFWgN_",
+        .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.6#a80b44cc29bd63027184dd612c1cbe4376709a3e",
+        .hash = "zent-0.97.6-oiur-_r8MwBE01274g2uZ8cpLT0sjrvKXgpFA8w4Fxz7",
     },
     .zmodu_zent = .{ .path = "…/adapters/zent" },
 },
@@ -34,15 +34,31 @@ Use the **same** `zmodu` / `zent` dependency instances the adapter resolves so
 
 | Import | Role |
 |--------|------|
-| `zmodu_zent.crud.CrudApi` | Five ComptimeRouter CRUD routes over `zent.crud.CrudService` |
-| `zmodu_zent.privacy.privacyFromCtx` | JWT attrs → `PrivacyContext` |
-| `zmodu_zent.json.respondMasked` / `maskedArrayJson` | `Sensitive()`-safe JSON |
-| `zmodu_zent.log.installStdLog` | `SetLogger` → `std.log` |
-| `zmodu_zent.bulk.setMoneyFields` / `centsToDecimalText` | BulkInsert Decimal + cents |
-| `zmodu_zent.StoreEnv` / `TestEnv` / … | Re-export of `zent.helpers` |
+| `CrudApi` | Five ComptimeRouter CRUD routes (get/list masked) |
+| `privacyFromCtx` / `withPrivacyFromCtx` | JWT attrs → `PrivacyContext` / accessor |
+| `installZentErrorMap` / `installZentErrorMapExtra` | zent/driver (+ app) → HTTP |
+| `respondScan` / `respondScanOne` / `deinitScanRows` | `Scan`/`ScanStrict` ownership + JSON |
+| `respondMasked` / `maskedArrayJson` | `Sensitive()`-safe JSON |
+| `installStdLog` | `SetLogger` → `std.log` |
+| `setMoneyFields` / `setMoneyFieldsNamed` | BulkInsert Decimal + cents |
+| `sqlite.open` | SQLite (`strict_numeric_text` on by default) |
+| `StoreEnv` / `TestEnv` / … | Re-export of `zent.helpers` |
+
+## Startup (recommended)
+
+```zig
+zmodu_zent.installStdLog(infos, &client);
+zmodu_zent.installZentErrorMapExtra(&.{
+    .{ .err = error.InvalidQuantity, .status = 400 },
+});
+```
 
 ## Rules that stay in force
 
 - Never share a transaction or driver between zent and `data.sqlx`.
 - Production CRUD: `tenant_source = .attr` (audit b22 rejects `.query`).
 - `getOwned` rows belong to the request allocator — do not `deinitRow` them.
+- `Scan` / `ScanStrict` → `respondScan` / `deinitScanRows`; `ScanIn*` →
+  `arena.deinit()` only (never mix).
+- Modify-joined tables are unscoped by default — prefer `joinEdge`, else
+  `zent.scope.appendForClient`.

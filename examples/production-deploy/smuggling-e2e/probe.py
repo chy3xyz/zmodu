@@ -17,6 +17,7 @@ like a capability regression in the results below.
 import argparse
 import json
 import socket
+import ssl
 import sys
 import time
 
@@ -35,16 +36,35 @@ def check_free(host: str, port: int) -> int:
     return 1
 
 
-def send(host: str, port: int, payload: bytes, label: str, read_timeout: float) -> int:
+def send(
+    host: str,
+    port: int,
+    payload: bytes,
+    label: str,
+    read_timeout: float,
+    *,
+    use_tls: bool = False,
+) -> int:
     result = {
         "label": label,
         "responses": 0,
         "statuses": [],
         "bytes": 0,
         "error": None,
+        "tls": use_tls,
     }
     try:
-        s = socket.create_connection((host, port), timeout=3.0)
+        raw = socket.create_connection((host, port), timeout=3.0)
+        if use_tls:
+            # Same posture as production clients against a local self-signed
+            # edge: verify off. We are measuring framing after TLS unwrap, not
+            # certificate policy.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            s = ctx.wrap_socket(raw, server_hostname=host)
+        else:
+            s = raw
     except OSError as exc:
         result["error"] = f"connect: {exc}"
         print(json.dumps(result))
@@ -91,6 +111,11 @@ def main() -> int:
     ap.add_argument("--label", default="")
     ap.add_argument("--read-timeout", type=float, default=2.0)
     ap.add_argument("--check-free", action="store_true")
+    ap.add_argument(
+        "--tls",
+        action="store_true",
+        help="wrap the raw socket in TLS (nginx TLS-termination leg)",
+    )
     args = ap.parse_args()
 
     if args.check_free:
@@ -100,7 +125,14 @@ def main() -> int:
         ap.error("--payload is required unless --check-free")
     with open(args.payload, "rb") as fh:
         payload = fh.read()
-    return send(args.host, args.port, payload, args.label or args.payload, args.read_timeout)
+    return send(
+        args.host,
+        args.port,
+        payload,
+        args.label or args.payload,
+        args.read_timeout,
+        use_tls=args.tls,
+    )
 
 
 if __name__ == "__main__":

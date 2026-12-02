@@ -43,6 +43,7 @@ const InstallSnapshotResponse = @import("RaftElection.zig").InstallSnapshotRespo
 const Snapshotter = @import("RaftElection.zig").Snapshotter;
 const default_snapshot_chunk_bytes = @import("RaftElection.zig").default_snapshot_chunk_bytes;
 const default_max_snapshot_bytes = @import("RaftElection.zig").default_max_snapshot_bytes;
+const raft_recommended_snapshot_threshold_entries = @import("RaftElection.zig").recommended_snapshot_threshold_entries;
 const ClusterMetrics = @import("ClusterMetrics.zig").ClusterMetrics;
 const ClusterHealth = @import("ClusterHealth.zig");
 const MembershipView = @import("../../cluster/MembershipView.zig").MembershipView;
@@ -118,10 +119,18 @@ pub const BootstrapConfig = struct {
     /// Loud acknowledgement that a multi-node cluster runs **unauthenticated**.
     /// Same idiom as `allow_stub_raft_transport`: refuse unless set.
     allow_unauthenticated_cluster: bool = false,
+    /// When false, a multi-node cluster with a real transport may not authenticate
+    /// with **only** `cluster_secret` (shared MAC — any holder can appear as any
+    /// peer). Production should set this false and supply `own_key` /
+    /// `peer_keys` (A-1). Default true keeps shared-secret deployments that
+    /// already ship. Same loud-ack idiom as `allow_unauthenticated_cluster`.
+    allow_shared_cluster_secret: bool = true,
     /// §7 log compaction, automatic trigger on every role — forwarded to
     /// `ElectionConfig.snapshot_threshold_entries`. `0` (the default) keeps the
     /// pre-feature behaviour: the log grows until the app calls
-    /// `getRaft().?.compactLog(...)` itself.
+    /// `getRaft().?.compactLog(...)` itself. Production should set
+    /// `recommended_snapshot_threshold_entries` (or call
+    /// `withRecommendedLogCompaction`) so the log cannot grow without bound.
     snapshot_threshold_entries: usize = 0,
     /// Where snapshot bytes come from when the threshold fires — forwarded to
     /// `ElectionConfig.snapshotter`. When null the framework stores a
@@ -139,6 +148,22 @@ pub const BootstrapConfig = struct {
     /// misbehaving leader can otherwise grow a follower's `pending_snapshot`
     /// without limit.
     max_snapshot_bytes: usize = default_max_snapshot_bytes,
+
+    /// Suggested production value for `snapshot_threshold_entries`. The field
+    /// default stays `0` (off) so existing clusters do not suddenly compact;
+    /// call sites that want the production shape set this explicitly (or via
+    /// `withRecommendedLogCompaction`).
+    pub const recommended_snapshot_threshold_entries: usize =
+        raft_recommended_snapshot_threshold_entries;
+
+    /// Copy of `self` with `snapshot_threshold_entries` set to
+    /// `recommended_snapshot_threshold_entries`. Opt-in; the struct default
+    /// remains `0`.
+    pub fn withRecommendedLogCompaction(self: BootstrapConfig) BootstrapConfig {
+        var c = self;
+        c.snapshot_threshold_entries = recommended_snapshot_threshold_entries;
+        return c;
+    }
 };
 
 pub const ClusterBootstrap = struct {
@@ -278,6 +303,27 @@ pub const ClusterBootstrap = struct {
                 .{ self.config.node_id, self.config.raft_cluster_size },
             );
             return error.ClusterAuthRequired;
+        }
+        // Stronger honesty for A-1: a shared `cluster_secret` authenticates
+        // frames but binds no identity — any holder can appear as any peer.
+        // Production must opt into that weaker shape (default true keeps the
+        // shared-secret deployments that already ship). Per-node credentials
+        // (`own_key` / `peer_keys`) satisfy this gate; when both are set the
+        // transport already prefers per-node and ignores the shared key.
+        {
+            const has_per_node = self.config.own_key != null or self.config.peer_keys.len > 0;
+            if (self.config.transport != null and self.config.raft_cluster_size > 1 and
+                self.config.cluster_secret != null and !has_per_node and
+                !self.config.allow_shared_cluster_secret)
+            {
+                std.log.warn(
+                    "[ClusterBootstrap] refusing to start node {s}: raft_cluster_size={d} authenticates with only " ++
+                        "`cluster_secret` (shared MAC — any key holder can impersonate any peer). Supply A-1 " ++
+                        "`own_key`/`peer_keys`, or acknowledge with `.allow_shared_cluster_secret = true`.",
+                    .{ self.config.node_id, self.config.raft_cluster_size },
+                );
+                return error.SharedClusterSecretForbidden;
+            }
         }
         // The third thing a multi-node cluster cannot infer: **who its peers are**.
         // Raft counts a granted ballot against `self.peers[].id` (`peerId` in
@@ -863,6 +909,59 @@ test "ClusterBootstrap starts a multi-node cluster that has a cluster secret" {
     // and its own wire format: leaving it keyless would keep the third call site
     // of §3.3 unauthenticated.
     try std.testing.expectEqual(secret, authed.getEventBus().?.cluster_secret.?);
+}
+
+test "ClusterBootstrap refuses shared-only cluster_secret when allow_shared_cluster_secret is false" {
+    const allocator = std.testing.allocator;
+
+    // A-1 production gate: shared MAC authenticates frames but binds no
+    // identity. Opting out of that weaker shape must refuse before the
+    // inbound listener starts (no socket needed — same as ClusterAuthRequired).
+    const secret: [32]u8 = @splat(0x2c);
+    var refusing = try ClusterBootstrap.init(allocator, std.testing.io, .{
+        .node_id = "shared-forbidden-node",
+        .port = 19016,
+        .peers = &.{"peer-node@127.0.0.1:19017"},
+        .raft_cluster_size = 3,
+        .transport = gateTransport(),
+        .cluster_secret = secret,
+        .allow_shared_cluster_secret = false,
+    });
+    defer refusing.deinit();
+    try std.testing.expectError(error.SharedClusterSecretForbidden, refusing.start());
+
+    // Per-node credentials satisfy the same gate without acknowledging shared.
+    const own: [32]u8 = @splat(0xa2);
+    const peer: [32]u8 = @splat(0xb3);
+    const peer_keys = [_]PeerKey{.{ .id = "peer-node", .key = peer }};
+    var keyed = try ClusterBootstrap.init(allocator, std.testing.io, .{
+        .node_id = "shared-forbidden-ok",
+        .port = 19018,
+        .peers = &.{"peer-node@127.0.0.1:19019"},
+        .raft_cluster_size = 3,
+        .transport = gateTransport(),
+        .own_key = own,
+        .peer_keys = &peer_keys,
+        .allow_shared_cluster_secret = false,
+    });
+    defer keyed.deinit();
+    if (!@import("../../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+    try keyed.start();
+    try std.testing.expectEqual(own, keyed.getRaft().?.config.own_key.?);
+}
+
+test "BootstrapConfig.withRecommendedLogCompaction sets the production threshold" {
+    const base = BootstrapConfig{
+        .node_id = "compact-helper",
+        .snapshot_threshold_entries = 0,
+    };
+    try std.testing.expectEqual(@as(usize, 0), base.snapshot_threshold_entries);
+    const prod = base.withRecommendedLogCompaction();
+    try std.testing.expectEqual(
+        BootstrapConfig.recommended_snapshot_threshold_entries,
+        prod.snapshot_threshold_entries,
+    );
+    try std.testing.expectEqual(@as(usize, 1024), prod.snapshot_threshold_entries);
 }
 
 test "ClusterBootstrap starts a multi-node cluster on per-node keys without a cluster secret" {

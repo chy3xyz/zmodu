@@ -51,6 +51,18 @@ pub fn privacyFromCtx(ctx: *http.Context, opts: PrivacyFromCtxOpts) !zent.runtim
     return out;
 }
 
+/// Bind JWT/catalog attrs onto an entity accessor (`withContext`). Typical
+/// handler shape:
+/// ```zig
+/// var products = try zmodu_zent.withPrivacyFromCtx(client.product, ctx, .{});
+/// var q = products.Query();
+/// ```
+/// Does not mutate the root client — returns a copy with `privacy_ctx` set.
+pub fn withPrivacyFromCtx(accessor: anytype, ctx: *http.Context, opts: PrivacyFromCtxOpts) !@TypeOf(accessor) {
+    const pc = try privacyFromCtx(ctx, opts);
+    return accessor.withContext(pc);
+}
+
 test "privacyFromCtx reads tenant and user attrs" {
     const allocator = std.testing.allocator;
     var ctx = try http.Context.init(allocator, .GET, "/");
