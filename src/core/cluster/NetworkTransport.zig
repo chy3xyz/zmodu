@@ -265,7 +265,9 @@ fn parkOnRecvHandler(context: ?*anyopaque, conn: ClusterConnection) void {
     defer c.deinit();
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(c.allocator);
-    _ = c.recv(&buf) catch {};
+    _ = c.recv(&buf) catch |err| {
+        std.log.debug("[ClusterServer] parkOnRecv ended: {s}", .{@errorName(err)});
+    };
 }
 
 test "ClusterServer connection that cannot be dispatched is closed, accept loop stays up" {
