@@ -335,7 +335,9 @@ test "ClusterServer: after a rejected connection, freeing the holder lets the ne
             defer c.deinit();
             var buf = std.ArrayList(u8).empty;
             defer buf.deinit(c.allocator);
-            _ = c.recv(&buf) catch {};
+            _ = c.recv(&buf) catch |err| {
+                std.log.debug("[ClusterServer] countingPark ended: {s}", .{@errorName(err)});
+            };
         }
     }.h;
 
