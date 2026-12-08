@@ -410,13 +410,33 @@ pub const recordIdempotencyResponse = @import("http/Idempotency.zig").recordIdem
 
 /// Request utility helpers.
 pub const RequestUtil = struct {
-    /// Get client real IP (X-Real-IP > X-Forwarded-For > remote).
+    /// Get client real IP. Resolution order:
+    ///   1. `X-Real-IP` / `X-Forwarded-For` attrs (set by a trusted proxy or tests),
+    ///   2. the `X-Real-IP` request header,
+    ///   3. the first hop of the `X-Forwarded-For` request header,
+    ///   4. the literal "unknown".
+    /// The header fallback matters because the production request path parses
+    /// HTTP headers into `ctx.headers` but never populates the attrs above, so
+    /// an attr-only implementation returns "unknown" for every real request.
     pub fn getRealIp(ctx: *Context) []const u8 {
+        // 1) Attrs first — a trusted proxy or the test kit puts them there.
         if (ctx.getAttr("X-Real-IP")) |ip| return ip;
         if (ctx.getAttr("X-Forwarded-For")) |fwd| {
             if (std.mem.indexOf(u8, fwd, ",")) |pos| return std.mem.trim(u8, fwd[0..pos], &std.ascii.whitespace);
             return fwd;
         }
+        // 2) X-Real-IP request header (case-insensitive lookup).
+        if (ctx.header("X-Real-IP")) |ip| {
+            const trimmed = std.mem.trim(u8, ip, &std.ascii.whitespace);
+            if (trimmed.len > 0) return trimmed;
+        }
+        // 3) First hop of X-Forwarded-For request header.
+        if (ctx.header("X-Forwarded-For")) |fwd| {
+            const candidate = if (std.mem.indexOf(u8, fwd, ",")) |pos| fwd[0..pos] else fwd;
+            const trimmed = std.mem.trim(u8, candidate, &std.ascii.whitespace);
+            if (trimmed.len > 0) return trimmed;
+        }
+        // 4) Nothing usable.
         return "unknown";
     }
     /// Check if AJAX/XMLHttpRequest.
@@ -447,3 +467,65 @@ pub const RenderExt = struct {
         } });
     }
 };
+
+// ========================================
+// RequestUtil.getRealIp tests (issue #9)
+// ========================================
+
+test "getRealIp: falls back to X-Real-IP request header" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    // Production path stores headers lowercased; header() is case-insensitive.
+    try ctx.putRequestHeader("x-real-ip", "10.1.2.3");
+    try std.testing.expectEqualStrings("10.1.2.3", RequestUtil.getRealIp(&ctx));
+}
+
+test "getRealIp: attr wins over header" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try ctx.setAttr("X-Real-IP", "1.1.1.1");
+    try ctx.putRequestHeader("x-real-ip", "10.1.2.3");
+    try std.testing.expectEqualStrings("1.1.1.1", RequestUtil.getRealIp(&ctx));
+}
+
+test "getRealIp: first hop of X-Forwarded-For header" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try ctx.putRequestHeader("x-forwarded-for", "203.0.113.7, 70.41.3.18, 150.172.238.178");
+    try std.testing.expectEqualStrings("203.0.113.7", RequestUtil.getRealIp(&ctx));
+}
+
+test "getRealIp: X-Real-IP header wins over X-Forwarded-For" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try ctx.putRequestHeader("x-real-ip", "10.0.0.1");
+    try ctx.putRequestHeader("x-forwarded-for", "203.0.113.7");
+    try std.testing.expectEqualStrings("10.0.0.1", RequestUtil.getRealIp(&ctx));
+}
+
+test "getRealIp: trims whitespace from header values" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try ctx.putRequestHeader("x-real-ip", "  192.168.1.1  ");
+    try std.testing.expectEqualStrings("192.168.1.1", RequestUtil.getRealIp(&ctx));
+}
+
+test "getRealIp: empty X-Real-IP header falls through to unknown" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try ctx.putRequestHeader("x-real-ip", "   ");
+    try std.testing.expectEqualStrings("unknown", RequestUtil.getRealIp(&ctx));
+}
+
+test "getRealIp: returns unknown when nothing is set" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try std.testing.expectEqualStrings("unknown", RequestUtil.getRealIp(&ctx));
+}
