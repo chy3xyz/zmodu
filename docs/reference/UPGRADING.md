@@ -114,19 +114,23 @@ The full removed list for framework contributors, including POSIX signals and `c
 
 ## v0.43.13 之后（未发布批次）
 
-对应 CHANGELOG `[Unreleased]`。无破坏性 API 删除。
+对应 CHANGELOG `[Unreleased]`。zmodu 自身无破坏性 API 删除；zent pin 有一处窄破坏（见下）。
 
-1. **`OutboundConfig.drain_batch` (#15)**：默认 `1`（与 v0.43.13 相同）。要冲
+1. **zent v0.98.0 → v0.99.0**：示例 / `adapters/zent` 已 pin。若应用调用了
+   `ReadWritePool.read()` / `readIndex()`，改为 `try` 并处理
+   `error.ReplicaUnavailable`。可选启用副本/分片熔断与
+   `Bridge.writePrometheusLabeled`。删 `.zig-cache` 后重建。
+2. **`OutboundConfig.drain_batch` (#15)**：默认 `1`（与 v0.43.13 相同）。要冲
    10k msg/s 时建议 `64`（或更高，≤`max_drain_batch` 1024），与
    `queue_capacity` 一并经 `setOutboundConfig` / `BootstrapConfig.outbound`。
-2. **Per-peer 出站可观测**：`bus.snapshotPeerOutboxes(allocator)`（用完
+3. **Per-peer 出站可观测**：`bus.snapshotPeerOutboxes(allocator)`（用完
    `freePeerOutboxSnapshots`）；Prometheus 另有 ≤32 peer 的
    `zigmodu_cluster_bus_peer_*{peer=…}` 与合计 `bus_drained_total`。
-3. **Sidecar 总线 E2E (#17)**：`cluster-node` 打 `CN BUS_PUBLISH` /
+4. **Sidecar 总线 E2E (#17)**：`cluster-node` 打 `CN BUS_PUBLISH` /
    `CN BUS_RECV … latency_ms=`（topic `cn.e2e`）；`run.sh` 在 MESH 后断言并打印
    latency 样例。另：`probe-gates.sh`（明文闸门单测）、`rotate-node-certs.sh`
    （叶子轮换）。无应用 API 变更。
-4. **WS 容量 (#14)**：`PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh`
+5. **WS 容量 (#14)**：`PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh`
    打印 10k 配方；仍无框架侧实测宣称。
 
 ## v0.43.13

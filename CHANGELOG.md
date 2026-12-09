@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### 依赖：zent v0.98.0 → v0.99.0（**破坏性：窄** — 仅 `ReadWritePool.read*`）
+
+- 示例与 `adapters/zent` pin → **v0.99.0**
+  （`zig fetch` hash `zent-0.99.0-oiur-zS8NAD88Cw22EerNdKwQyNZxdjiPox_Rdq6Z0Hr`）。
+- 上游新增：`ReadWritePool` 副本熔断（`on_replica_error` / `probeReplicas`）+
+  `PoolSet` 分片熔断；`Bridge.writePrometheusLabeled`。
+- **窄破坏**：`ReadWritePool.read()` / `readIndex()` 现可失败
+  （`error.ReplicaUnavailable`）；本仓适配层/示例未调用。Fluent CRUD 无改。
+- 文档：`ZENT.md` §14 / 版本口径、`UPGRADING`、`AGENTS`。
+
 ### 完善：#15 — outbox `drain_batch` + per-peer 指标（**破坏性：否**，默认不变）
 
 - `OutboundConfig.drain_batch`（默认 `1`，上限 `1024`）：共享 drain 每 peer

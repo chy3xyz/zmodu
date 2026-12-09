@@ -1,6 +1,6 @@
 # zent-modulith — zmodu + zent
 
-Demonstrates **zmodu** (Application / HTTP / **ComptimeRouter**) with **[zent](https://github.com/chy3xyz/zent)** v0.98.0 as the schema-as-code data layer (demos span v0.21–v0.98 capabilities).
+Demonstrates **zmodu** (Application / HTTP / **ComptimeRouter**) with **[zent](https://github.com/chy3xyz/zent)** v0.99.0 as the schema-as-code data layer (demos span v0.21–v0.99 capabilities).
 
 See framework guides: [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) · [`docs/reference/ROUTE_TABLE.md`](../../docs/reference/ROUTE_TABLE.md).
 
@@ -9,7 +9,7 @@ See framework guides: [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) �
 
 - Zig ≥ 0.17
 - No sibling checkout needed: `build.zig.zon` pins the released tag
-  `v0.98.0` via `git+https` (fetched by the build). For local development
+  `v0.99.0` via `git+https` (fetched by the build). For local development
   against a sibling checkout, replace it with
   `.zent = .{ .path = "../../../zent" }`.
 
