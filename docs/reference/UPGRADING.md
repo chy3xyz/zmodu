@@ -112,6 +112,23 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.13 之后（未发布批次）
+
+对应 CHANGELOG `[Unreleased]`。无破坏性 API 删除。
+
+1. **`OutboundConfig.drain_batch` (#15)**：默认 `1`（与 v0.43.13 相同）。要冲
+   10k msg/s 时建议 `64`（或更高，≤`max_drain_batch` 1024），与
+   `queue_capacity` 一并经 `setOutboundConfig` / `BootstrapConfig.outbound`。
+2. **Per-peer 出站可观测**：`bus.snapshotPeerOutboxes(allocator)`（用完
+   `freePeerOutboxSnapshots`）；Prometheus 另有 ≤32 peer 的
+   `zigmodu_cluster_bus_peer_*{peer=…}` 与合计 `bus_drained_total`。
+3. **Sidecar 总线 E2E (#17)**：`cluster-node` 打 `CN BUS_PUBLISH` /
+   `CN BUS_RECV … latency_ms=`（topic `cn.e2e`）；`run.sh` 在 MESH 后断言并打印
+   latency 样例。另：`probe-gates.sh`（明文闸门单测）、`rotate-node-certs.sh`
+   （叶子轮换）。无应用 API 变更。
+4. **WS 容量 (#14)**：`PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh`
+   打印 10k 配方；仍无框架侧实测宣称。
+
 ## v0.43.13
 
 对应 CHANGELOG `[0.43.13]`。行为收紧/可观测，无破坏性 API 删除。

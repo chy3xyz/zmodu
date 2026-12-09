@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# WS / HTTP connection capacity — planning notes + optional small smoke.
+# WS / HTTP connection capacity — planning notes + optional smokes (GitHub #14).
 #
-# Full 10k / 50k WS soak is NOT claimed here (GitHub #14). This script prints
-# the contract knobs and, when RUN_HTTP_SMOKE=1, runs examples/http-stress-test
-# as a cheap regression that the accept path still completes under modest load.
+# Full Linux 10k / 50k WS soak numbers are NOT claimed here. This script prints
+# the contract, optional modest HTTP smoke, and a Linux soak recipe zim (or CI)
+# can run on a real host to fill the evidence gap.
 #
 # Usage:
 #   bash scripts/ws-capacity-notes.sh
 #   RUN_HTTP_SMOKE=1 bash scripts/ws-capacity-notes.sh
+#   PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,15 +31,39 @@ Rough budget (validate on YOUR host — not a published bench):
   planning thumb: 1k idle WS ≈ 1k fd + pool×4KiB + your handler state
   for 10k–50k: raise ulimit -n, somaxconn/backlog; set max_connections < fd ceil
 
+Known external baseline (zim, macOS Intel, ReleaseFast, #14 comment):
+  1,100/1,100 WS soak 10m, 0 errors, p99 handshake 33 ms — NOT a 10k claim.
+
 TLS: terminate at LB/sidecar for capacity runs (examples/production-deploy/).
 Docs: docs/reference/ROUTE_TABLE.md §5.1 · docs/guide/BEST_PRACTICES.md §4 item 9
 HTTP smoke example: examples/http-stress-test (32×50 requests, not WS)
 
 EOF
 
+if [[ "${PRINT_LINUX_SOAK:-0}" == "1" ]]; then
+  cat <<'EOF'
+=== Linux 10k/50k soak recipe (fill #14 evidence; run on a Linux host) ===
+
+  # 1) kernel / process budget
+  ulimit -n 65535
+  # optional: net.core.somaxconn / net.ipv4.tcp_max_syn_backlog
+
+  # 2) server: max_connections=12000, ws_buffer_pool_max=4096,
+  #    productionProfile, TLS at LB — see examples/http-stress-test / zim WS
+
+  # 3) client (zim can drive the same shape):
+  #    python scripts/load_test.py --conns 10000 --ws-rate 1 --hold 600
+  #    record: RSS, fd (ls /proc/$pid/fd | wc), p99 handshake, p99 push, errors
+
+  # 4) paste numbers back into GitHub #14 (machine specs + zig version + flags)
+  #    Nightly: add a CI job only when the runner class matches the baseline host.
+
+EOF
+fi
+
 if [[ "${RUN_HTTP_SMOKE:-0}" == "1" ]]; then
   echo "=== RUN_HTTP_SMOKE=1 → examples/http-stress-test ==="
   (cd examples/http-stress-test && zig build run)
 else
-  echo "(set RUN_HTTP_SMOKE=1 to run examples/http-stress-test)"
+  echo "(set RUN_HTTP_SMOKE=1 for http-stress-test; PRINT_LINUX_SOAK=1 for 10k recipe)"
 fi

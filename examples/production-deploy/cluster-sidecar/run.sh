@@ -10,6 +10,9 @@
 #      `VIEW members=3` — so raft traffic really flows through the sidecars;
 #   2. every node's bus reports `MESH peer=<id> state=connected` for BOTH
 #      peers — so bus traffic also flows through the sidecars;
+#   2b. each node `CN BUS_PUBLISH topic=cn.e2e … ok` and remote peers log
+#       `CN BUS_RECV` — a real publish/subscribe payload crossed the mTLS hop
+#       (MESH connected alone is not enough; GitHub #17);
 #   3. plaintext bypass is CLOSED: a probe container on the same docker
 #      network cannot open the framework's plaintext raft port (9501) on any
 #      node — the sidecar's iptables lockdown drops it;
@@ -98,6 +101,44 @@ if [ "$pass" != 1 ]; then
   exit 1
 fi
 echo "PASS: one leader (${leaders# }), members=3 on all nodes, full bus mesh, zero refused frames (over mTLS sidecars)"
+
+# ── bus publish/subscribe over the same mTLS hop (#17) ──────────────────────
+# MESH connected only proves dial/handshake. Each node publishes once on
+# `cn.e2e` after its peer mesh is up; remote `BUS_RECV` proves framed payload
+# transit (sidecar → peer → sidecar → node). Local echo is not logged.
+echo "==> wait for bus E2E publish/subscribe (cn.e2e)"
+deadline=$(( $(date +%s) + 60 ))
+bus_pass=0
+pubs=0
+recvs=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  ${COMPOSE[@]} logs --no-color node1 node2 node3 >"$LOGDIR/nodes.log" 2>&1 || true
+  pubs="$(grep -cE 'CN BUS_PUBLISH topic=cn\.e2e .* ok' "$LOGDIR/nodes.log" 2>/dev/null || true)"
+  recvs="$(grep -cE 'CN BUS_RECV topic=cn\.e2e from=' "$LOGDIR/nodes.log" 2>/dev/null || true)"
+  # 3 publishers; each of 3 nodes should see 2 remote frames → 6. Allow a
+  # little slack for mesh timing (need at least one full cross-delivery).
+  if [ "$pubs" -ge 3 ] && [ "$recvs" -ge 4 ]; then
+    bus_pass=1
+    break
+  fi
+  sleep 2
+done
+if [ "$bus_pass" != 1 ]; then
+  echo "FAIL: bus E2E did not complete within 60s (pubs=$pubs recvs=$recvs; want pubs>=3 recvs>=4)" >&2
+  grep -E 'CN BUS_|CN MESH' "$LOGDIR/nodes.log" | tail -40 >&2 || true
+  exit 1
+fi
+echo "PASS: bus E2E cn.e2e (pubs=$pubs recvs=$recvs over mTLS sidecars)"
+
+# One-way latency sample from BUS_RECV latency_ms=… (publish mono embedded in
+# payload). Demo numbers only — not a published benchmark.
+if grep -qE 'CN BUS_RECV topic=cn\.e2e .* latency_ms=' "$LOGDIR/nodes.log" 2>/dev/null; then
+  lat_line="$(grep -oE 'latency_ms=[0-9]+' "$LOGDIR/nodes.log" | sed 's/latency_ms=//' | sort -n)"
+  lat_n="$(printf '%s\n' "$lat_line" | grep -c . || true)"
+  lat_min="$(printf '%s\n' "$lat_line" | head -1)"
+  lat_max="$(printf '%s\n' "$lat_line" | tail -1)"
+  echo "PASS: bus E2E latency_ms sample n=$lat_n min=$lat_min max=$lat_max (loopback+mTLS sidecar; not a bench)"
+fi
 
 # ── negative probe 1: plaintext bypass must be refused ─────────────────────
 # A hostile workload on the same L2 tries the framework's plaintext raft port

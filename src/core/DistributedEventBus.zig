@@ -167,7 +167,29 @@ pub const OutboundConfig = struct {
     /// outbox per peer and a shared drain fiber.
     queue_capacity: u32 = 0,
     overflow: @import("eventbus/OutboundQueue.zig").OverflowPolicy = .drop_oldest,
+    /// Frames drained per peer per round-robin pass (#15). `0`/`1` = one frame
+    /// (pre-#15 shape). Raise (e.g. 32–128) so a shared drain can clear ~10k/s
+    /// without per-peer fibers. Clamped to `max_drain_batch` in `setOutboundConfig`.
+    drain_batch: u32 = 1,
 };
+
+/// Hard cap for `OutboundConfig.drain_batch` (avoids a misconfig stalling the
+/// drain fiber on one peer for too long under `outbound_send_timeout_ms`).
+pub const max_drain_batch: u32 = 1024;
+
+/// One peer's outbox view for operators / zim (#15). `peer_id` is allocator-owned
+/// when returned from `snapshotPeerOutboxes`; free via `freePeerOutboxSnapshots`.
+pub const PeerOutboxSnapshot = struct {
+    peer_id: []u8,
+    depth: u64,
+    oldest_queued_ms: u64,
+    dropped_queue_full: u64,
+};
+
+pub fn freePeerOutboxSnapshots(allocator: std.mem.Allocator, snaps: []PeerOutboxSnapshot) void {
+    for (snaps) |s| allocator.free(s.peer_id);
+    allocator.free(snaps);
+}
 
 /// Distributed Event Bus for cross-node communication
 /// Allows events to be published and subscribed across multiple processes/machines
@@ -642,8 +664,11 @@ pub const DistributedEventBus = struct {
     /// `queue_capacity > 0`, existing registry entries that lack an outbox get one.
     pub fn setOutboundConfig(self: *Self, cfg: OutboundConfig) !void {
         if (self.is_running) return error.AlreadyStarted;
-        self.outbound = cfg;
-        if (cfg.queue_capacity == 0) return;
+        var normalized = cfg;
+        if (normalized.drain_batch == 0) normalized.drain_batch = 1;
+        if (normalized.drain_batch > max_drain_batch) normalized.drain_batch = max_drain_batch;
+        self.outbound = normalized;
+        if (normalized.queue_capacity == 0) return;
 
         try self.lockNodes();
         defer self.nodes_lock.unlock(self.io);
@@ -659,6 +684,33 @@ pub const DistributedEventBus = struct {
 
     pub fn droppedQueueFull(self: *const Self) u64 {
         return self.dropped_queue_full.load(.monotonic);
+    }
+
+    /// Copy per-peer outbox depth / age / drop counters (#15). Empty when
+    /// outbox mode is off. Caller owns the slice — `freePeerOutboxSnapshots`.
+    pub fn snapshotPeerOutboxes(self: *Self, allocator: std.mem.Allocator) ![]PeerOutboxSnapshot {
+        try self.lockNodes();
+        defer self.nodes_lock.unlock(self.io);
+
+        var list: std.ArrayList(PeerOutboxSnapshot) = .empty;
+        errdefer {
+            for (list.items) |s| allocator.free(s.peer_id);
+            list.deinit(allocator);
+        }
+
+        const now = Time.monotonicNowMilliseconds();
+        for (self.nodes.items) |node| {
+            const box = node.outbox orelse continue;
+            const id_copy = try allocator.dupe(u8, node.id);
+            errdefer allocator.free(id_copy);
+            try list.append(allocator, .{
+                .peer_id = id_copy,
+                .depth = box.depth(),
+                .oldest_queued_ms = box.oldestQueuedMs(now) orelse 0,
+                .dropped_queue_full = box.dropped_full.load(.monotonic),
+            });
+        }
+        return try list.toOwnedSlice(allocator);
     }
 
     /// Unwind a `start()` that could not dispatch one of its loops, so a failed
@@ -2139,8 +2191,8 @@ pub const DistributedEventBus = struct {
         _ = self.drainOutboundPass();
     }
 
-    /// One round-robin pass: at most one frame per peer. Returns true if any
-    /// frame was sent (or attempted).
+    /// One round-robin pass: up to `outbound.drain_batch` frames per peer.
+    /// Returns true if any frame was sent (or attempted).
     fn drainOutboundPass(self: *Self) bool {
         var stack_buf: [64]*Node = undefined;
         var heap_buf: ?[]*Node = null;
@@ -2164,19 +2216,29 @@ pub const DistributedEventBus = struct {
         self.nodes_lock.unlock(self.io);
         defer for (targets) |node| self.releaseNode(node);
 
+        var batch = self.outbound.drain_batch;
+        if (batch == 0) batch = 1;
+        if (batch > max_drain_batch) batch = max_drain_batch;
+
         var any = false;
         for (targets) |node| {
             const box = node.outbox orelse continue;
-            const frame = box.tryPop() orelse continue;
-            defer frame.deinit(self.allocator);
-            any = true;
-            _ = self.sendToNode(node, frame.topic, frame.payload, frame.timestamp);
+            var sent: u32 = 0;
+            while (sent < batch) : (sent += 1) {
+                const frame = box.tryPop() orelse break;
+                defer frame.deinit(self.allocator);
+                any = true;
+                if (self.sendToNode(node, frame.topic, frame.payload, frame.timestamp)) {
+                    if (self.metrics) |m| m.incBusDrained();
+                }
+            }
         }
         if (any) self.refreshBusQueueGauges();
         return any;
     }
 
-    /// Snapshot outbox depths into `ClusterMetrics` gauges (sum / max / oldest).
+    /// Snapshot outbox depths into `ClusterMetrics` gauges (sum / max / oldest)
+    /// plus a capped per-peer table for Prometheus / operators (#15).
     fn refreshBusQueueGauges(self: *Self) void {
         const m = self.metrics orelse return;
         self.lockNodes() catch return;
@@ -2186,16 +2248,27 @@ pub const DistributedEventBus = struct {
         var sum: u64 = 0;
         var max_d: u64 = 0;
         var oldest_ms: u64 = 0;
+        var peer_buf: [ClusterMetrics.max_peer_bus_stats]ClusterMetrics.PeerBusStatView = undefined;
+        var peer_n: usize = 0;
         for (self.nodes.items) |node| {
             const box = node.outbox orelse continue;
             const d = box.depth();
             sum += d;
             if (d > max_d) max_d = d;
-            if (box.oldestQueuedMs(now)) |age| {
-                if (age > oldest_ms) oldest_ms = age;
+            const age: u64 = box.oldestQueuedMs(now) orelse 0;
+            if (age > oldest_ms) oldest_ms = age;
+            if (peer_n < peer_buf.len) {
+                peer_buf[peer_n] = .{
+                    .peer_id = node.id,
+                    .depth = d,
+                    .oldest_queued_ms = age,
+                    .dropped_queue_full = box.dropped_full.load(.monotonic),
+                };
+                peer_n += 1;
             }
         }
         m.setBusQueueDepth(sum, max_d, oldest_ms);
+        m.setPeerBusStats(peer_buf[0..peer_n]);
     }
 
     /// Send one event to a single node as a framed message. Returns true
@@ -6578,6 +6651,76 @@ test "outbound enqueue updates ClusterMetrics gauges" {
     try std.testing.expectEqual(@as(u64, 2), metrics.bus_queue_depth_max.load(.monotonic));
 
     while (node.outbox.?.tryPop()) |frame| frame.deinit(allocator);
+}
+
+test "drain_batch pops multiple frames per peer in one pass" {
+    // #15: shared drain used to send 1 frame/peer/pass (~6k/s ceiling).
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "batch");
+    defer bus.deinit();
+    try bus.setOutboundConfig(.{ .queue_capacity = 16, .overflow = .drop_oldest, .drain_batch = 8 });
+    try std.testing.expectEqual(@as(u32, 8), bus.outboundConfig().drain_batch);
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 6);
+    const node = try bus.registerNode("peer", addr, null);
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        bus.enqueueOutbound(node, "t", "x", 0);
+    }
+    try std.testing.expectEqual(@as(usize, 10), node.outbox.?.depth());
+
+    // No live socket: sendToNode fails, but frames are still consumed (at-most-once).
+    const did = bus.drainOutboundPass();
+    try std.testing.expect(did);
+    try std.testing.expectEqual(@as(usize, 2), node.outbox.?.depth());
+
+    _ = bus.drainOutboundPass();
+    try std.testing.expectEqual(@as(usize, 0), node.outbox.?.depth());
+}
+
+test "snapshotPeerOutboxes reports per-peer depth and drops" {
+    const allocator = std.testing.allocator;
+    var metrics = ClusterMetrics.init(allocator);
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "snap");
+    defer bus.deinit();
+    bus.setMetrics(&metrics);
+    try bus.setOutboundConfig(.{ .queue_capacity = 4, .overflow = .drop_oldest, .drain_batch = 1 });
+
+    const a1 = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 7);
+    const a2 = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 8);
+    const slow = try bus.registerNode("slow", a1, null);
+    const ok = try bus.registerNode("ok", a2, null);
+
+    var i: usize = 0;
+    while (i < 6) : (i += 1) bus.enqueueOutbound(slow, "t", "s", 0);
+    bus.enqueueOutbound(ok, "t", "o", 0);
+
+    const snaps = try bus.snapshotPeerOutboxes(allocator);
+    defer freePeerOutboxSnapshots(allocator, snaps);
+    try std.testing.expectEqual(@as(usize, 2), snaps.len);
+
+    var saw_slow = false;
+    var saw_ok = false;
+    for (snaps) |s| {
+        if (std.mem.eql(u8, s.peer_id, "slow")) {
+            saw_slow = true;
+            try std.testing.expectEqual(@as(u64, 4), s.depth);
+            try std.testing.expect(s.dropped_queue_full >= 2);
+        } else if (std.mem.eql(u8, s.peer_id, "ok")) {
+            saw_ok = true;
+            try std.testing.expectEqual(@as(u64, 1), s.depth);
+        }
+    }
+    try std.testing.expect(saw_slow and saw_ok);
+
+    bus.refreshBusQueueGauges();
+    const prom = try metrics.toPrometheus(allocator);
+    defer allocator.free(prom);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "peer=\"slow\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "peer=\"ok\"") != null);
+
+    while (slow.outbox.?.tryPop()) |frame| frame.deinit(allocator);
+    while (ok.outbox.?.tryPop()) |frame| frame.deinit(allocator);
 }
 
 test "queued publish stays fast when peer would block on write" {

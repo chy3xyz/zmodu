@@ -219,6 +219,11 @@ pub const WAL = @import("core/eventbus/WAL.zig").WAL;
 pub const WALConfig = @import("core/eventbus/WAL.zig").WALConfig;
 /// Opt-in per-peer outbound queue for `DistributedEventBus` (1.1 / #11).
 pub const OutboundConfig = @import("core/DistributedEventBus.zig").OutboundConfig;
+/// Cap for `OutboundConfig.drain_batch` (#15).
+pub const max_drain_batch = @import("core/DistributedEventBus.zig").max_drain_batch;
+/// Per-peer outbox snapshot row from `DistributedEventBus.snapshotPeerOutboxes` (#15).
+pub const PeerOutboxSnapshot = @import("core/DistributedEventBus.zig").PeerOutboxSnapshot;
+pub const freePeerOutboxSnapshots = @import("core/DistributedEventBus.zig").freePeerOutboxSnapshots;
 /// Overflow policy when a peer outbox is full.
 pub const OutboundOverflowPolicy = @import("core/eventbus/OutboundQueue.zig").OverflowPolicy;
 

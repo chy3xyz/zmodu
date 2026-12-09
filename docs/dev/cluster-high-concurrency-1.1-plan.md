@@ -1,7 +1,11 @@
 # 集群高并发 1.1 轨道：#11 B–D / #12 / #13
 
-> 状态：规划 v2（2026-12-09）；**1.1-A..D 已在树内**（#11 B/C/D 文档 + #13a rediscover；`[Unreleased]`）  
-> 前提：#7 Phase A（`Node.refs` + `fanOut` 锁外写）已在 `[Unreleased]`；#12 选型 = **零依赖不变**（`StreamFactory` 抽象 + 生产继续 sidecar；std 有 server TLS 后再填）。  
+> 状态：规划 v2（2026-12-09）；**1.1-A..G 已随 v0.43.13 发布**（#7/#11/#13 已关）  
+> **#15（drain_batch + per-peer 指标）已在树内**（`[Unreleased]`；zim 复测后可关）  
+> **#17 清单已齐**（E2E + latency + probe-gates + rotate-and-verify；需 docker 主机实跑）  
+> **#15** 复测矩阵：`scripts/bench-bus-fanout.sh`  
+> **仍开**：#14（Linux 10k/50k 实测）· #12（内置 TLS blocked）· #16（1.2 at-least-once）· zim 对 #15 的 10k 复测数字  
+> 前提：#7 Phase A 已在 v0.43.13；#12 选型 = **零依赖不变**（`StreamFactory` + 生产 sidecar；std server TLS 后再填）。  
 > 轨道：**1.1**（扩 API / 新模块面；不塞进 0.43.x 周修。紧急安全缺陷除外。）  
 > 下游：zim 跨副本推送（10k+ msg/s）+ K8s/Compose 滚动。
 

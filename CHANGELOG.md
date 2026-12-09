@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+
+### 完善：#15 — outbox `drain_batch` + per-peer 指标（**破坏性：否**，默认不变）
+
+- `OutboundConfig.drain_batch`（默认 `1`，上限 `1024`）：共享 drain 每 peer
+  每 pass 可送多帧，缓解 zim 复测里 ~6k/s/peer 的单帧/pass 上限。
+- `snapshotPeerOutboxes` / `freePeerOutboxSnapshots`：完整 per-peer
+  depth / oldest / dropped。
+- `ClusterMetrics`：`bus_drained_total`；Prometheus 增加 capped（≤32 peer）
+  `zigmodu_cluster_bus_peer_{queue_depth,oldest_queued_ms,dropped_queue_full_total}{peer=…}`。
+- 文档：`DISTRIBUTED.md` §2；zim 推荐样例加 `drain_batch = 64`。
+- 专测：`drain_batch pops multiple…`、`snapshotPeerOutboxes reports…`、
+  Prometheus peer 行。
+
+### 完善：#17 — sidecar 总线 E2E / 闸门 / 轮换清单（**破坏性：否**）
+
+- `cluster-node`：mesh 满时周期性 `cn.e2e`（约 15s）；远程 `CN BUS_RECV` 带
+  `latency_ms`（payload 嵌 publish 单调时钟）。
+- `cluster-sidecar/run.sh`：MESH 后再等 `BUS_PUBLISH`×3、`BUS_RECV`≥4，并打印
+  latency min/max（demo 数字）。
+- `probe-gates.sh`：无 docker 跑 `allow_plaintext_cluster=false` 单测；README
+  说明 sidecar 用 loopback peer **故意不踩闸**。
+- `rotate-node-certs.sh` / `rotate-and-verify.sh`：重签叶子、nginx reload，并等
+  MESH + 新的 `BUS_RECV`（需 docker + 在跑的 compose）。
+- #14：`ws-capacity-notes.sh` 增 `PRINT_LINUX_SOAK=1` 配方（仍无 10k 宣称）。
+- #15：`scripts/bench-bus-fanout.sh` 复测矩阵草稿（`RUN_UNIT=1` 跑专测）。
+
 ## [0.43.13] - 2026-12-09
 
 ### 依赖：zent v0.97.6 → v0.98.0（**破坏性：否**）

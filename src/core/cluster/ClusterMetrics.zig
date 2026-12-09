@@ -8,6 +8,18 @@ const std = @import("std");
 pub const ClusterMetrics = struct {
     const Self = @This();
 
+    /// Cap on peer-labeled bus gauges in Prometheus (#15). Extra peers still
+    /// count toward aggregate depth; use `snapshotPeerOutboxes` for the full set.
+    pub const max_peer_bus_stats: usize = 32;
+    pub const max_peer_id_bytes: usize = 64;
+
+    pub const PeerBusStatView = struct {
+        peer_id: []const u8,
+        depth: u64,
+        oldest_queued_ms: u64,
+        dropped_queue_full: u64,
+    };
+
     allocator: std.mem.Allocator,
     node_count: std.atomic.Value(u64),
     leader_epoch: std.atomic.Value(u64),
@@ -28,12 +40,13 @@ pub const ClusterMetrics = struct {
     snapshots_sent: std.atomic.Value(u64),
     snapshots_received: std.atomic.Value(u64),
 
-    /// Bus outbox (#11 / 1.1-B). Separate counters (not Prometheus labels) so
-    /// scrapes stay cardinality-safe.
+    /// Bus outbox (#11 / 1.1-B). Aggregate counters stay label-free; per-peer
+    /// gauges (#15) are capped at `max_peer_bus_stats` so scrapes stay bounded.
     bus_enqueue_total: std.atomic.Value(u64),
     bus_dropped_queue_full: std.atomic.Value(u64),
     bus_dropped_send_failed: std.atomic.Value(u64),
     bus_dropped_quarantined: std.atomic.Value(u64),
+    bus_drained_total: std.atomic.Value(u64),
     bus_queue_depth: std.atomic.Value(u64),
     bus_queue_depth_max: std.atomic.Value(u64),
     bus_oldest_queued_ms: std.atomic.Value(u64),
@@ -45,8 +58,15 @@ pub const ClusterMetrics = struct {
     mesh_disconnects: std.atomic.Value(u64),
     mesh_reconnects: std.atomic.Value(u64),
 
+    peer_bus_len: std.atomic.Value(usize),
+    peer_bus_ids: [max_peer_bus_stats][max_peer_id_bytes]u8,
+    peer_bus_id_lens: [max_peer_bus_stats]u8,
+    peer_bus_depth: [max_peer_bus_stats]std.atomic.Value(u64),
+    peer_bus_oldest_ms: [max_peer_bus_stats]std.atomic.Value(u64),
+    peer_bus_dropped: [max_peer_bus_stats]std.atomic.Value(u64),
+
     pub fn init(_: std.mem.Allocator) Self {
-        return .{
+        var self: Self = .{
             .allocator = undefined,
             .node_count = std.atomic.Value(u64).init(0),
             .leader_epoch = std.atomic.Value(u64).init(0),
@@ -64,6 +84,7 @@ pub const ClusterMetrics = struct {
             .bus_dropped_queue_full = std.atomic.Value(u64).init(0),
             .bus_dropped_send_failed = std.atomic.Value(u64).init(0),
             .bus_dropped_quarantined = std.atomic.Value(u64).init(0),
+            .bus_drained_total = std.atomic.Value(u64).init(0),
             .bus_queue_depth = std.atomic.Value(u64).init(0),
             .bus_queue_depth_max = std.atomic.Value(u64).init(0),
             .bus_oldest_queued_ms = std.atomic.Value(u64).init(0),
@@ -72,7 +93,18 @@ pub const ClusterMetrics = struct {
             .mesh_connects = std.atomic.Value(u64).init(0),
             .mesh_disconnects = std.atomic.Value(u64).init(0),
             .mesh_reconnects = std.atomic.Value(u64).init(0),
+            .peer_bus_len = std.atomic.Value(usize).init(0),
+            .peer_bus_ids = undefined,
+            .peer_bus_id_lens = undefined,
+            .peer_bus_depth = undefined,
+            .peer_bus_oldest_ms = undefined,
+            .peer_bus_dropped = undefined,
         };
+        @memset(&self.peer_bus_id_lens, 0);
+        for (&self.peer_bus_depth) |*v| v.* = std.atomic.Value(u64).init(0);
+        for (&self.peer_bus_oldest_ms) |*v| v.* = std.atomic.Value(u64).init(0);
+        for (&self.peer_bus_dropped) |*v| v.* = std.atomic.Value(u64).init(0);
+        return self;
     }
 
     pub fn setNodeCount(self: *Self, n: u64) void {
@@ -125,6 +157,25 @@ pub const ClusterMetrics = struct {
         self.bus_queue_depth_max.store(max_depth, .monotonic);
         self.bus_oldest_queued_ms.store(oldest_ms, .monotonic);
     }
+    pub fn incBusDrained(self: *Self) void {
+        _ = self.bus_drained_total.fetchAdd(1, .monotonic);
+    }
+    /// Replace the capped per-peer bus gauge table (#15). Extra peers beyond
+    /// `max_peer_bus_stats` are omitted here (still in aggregates / snapshots).
+    pub fn setPeerBusStats(self: *Self, stats: []const PeerBusStatView) void {
+        const n = @min(stats.len, max_peer_bus_stats);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const src = stats[i].peer_id;
+            const copy_len = @min(src.len, max_peer_id_bytes);
+            @memcpy(self.peer_bus_ids[i][0..copy_len], src[0..copy_len]);
+            self.peer_bus_id_lens[i] = @intCast(copy_len);
+            self.peer_bus_depth[i].store(stats[i].depth, .monotonic);
+            self.peer_bus_oldest_ms[i].store(stats[i].oldest_queued_ms, .monotonic);
+            self.peer_bus_dropped[i].store(stats[i].dropped_queue_full, .monotonic);
+        }
+        self.peer_bus_len.store(n, .release);
+    }
     pub fn addResolveFailures(self: *Self, n: u64) void {
         if (n == 0) return;
         _ = self.resolve_failures.fetchAdd(n, .monotonic);
@@ -145,7 +196,7 @@ pub const ClusterMetrics = struct {
 
     /// Export in Prometheus text format.
     pub fn toPrometheus(self: *Self, allocator: std.mem.Allocator) ![]const u8 {
-        return allocator.print(
+        const head = try allocator.print(
             \\# HELP zigmodu_cluster_nodes_active Number of active cluster nodes
             \\# TYPE zigmodu_cluster_nodes_active gauge
             \\zigmodu_cluster_nodes_active {d}
@@ -194,6 +245,9 @@ pub const ClusterMetrics = struct {
             \\# HELP zigmodu_cluster_bus_dropped_quarantined_total Bus peers quarantined after repeated send failures
             \\# TYPE zigmodu_cluster_bus_dropped_quarantined_total counter
             \\zigmodu_cluster_bus_dropped_quarantined_total {d}
+            \\# HELP zigmodu_cluster_bus_drained_total Bus outbox frames successfully sent by the drain loop
+            \\# TYPE zigmodu_cluster_bus_drained_total counter
+            \\zigmodu_cluster_bus_drained_total {d}
             \\# HELP zigmodu_cluster_bus_queue_depth Sum of per-peer outbox depths
             \\# TYPE zigmodu_cluster_bus_queue_depth gauge
             \\zigmodu_cluster_bus_queue_depth {d}
@@ -236,6 +290,7 @@ pub const ClusterMetrics = struct {
             self.bus_dropped_queue_full.load(.monotonic),
             self.bus_dropped_send_failed.load(.monotonic),
             self.bus_dropped_quarantined.load(.monotonic),
+            self.bus_drained_total.load(.monotonic),
             self.bus_queue_depth.load(.monotonic),
             self.bus_queue_depth_max.load(.monotonic),
             self.bus_oldest_queued_ms.load(.monotonic),
@@ -245,6 +300,36 @@ pub const ClusterMetrics = struct {
             self.mesh_disconnects.load(.monotonic),
             self.mesh_reconnects.load(.monotonic),
         });
+        errdefer allocator.free(head);
+
+        const peer_n = self.peer_bus_len.load(.acquire);
+        if (peer_n == 0) return head;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, head);
+        allocator.free(head);
+
+        try out.appendSlice(allocator,
+            \\# HELP zigmodu_cluster_bus_peer_queue_depth Per-peer outbox depth (capped table)
+            \\# TYPE zigmodu_cluster_bus_peer_queue_depth gauge
+            \\# HELP zigmodu_cluster_bus_peer_oldest_queued_ms Per-peer oldest queued frame age
+            \\# TYPE zigmodu_cluster_bus_peer_oldest_queued_ms gauge
+            \\# HELP zigmodu_cluster_bus_peer_dropped_queue_full_total Per-peer outbox overflow drops
+            \\# TYPE zigmodu_cluster_bus_peer_dropped_queue_full_total counter
+            \\
+        );
+        var i: usize = 0;
+        while (i < peer_n and i < max_peer_bus_stats) : (i += 1) {
+            const id_len = self.peer_bus_id_lens[i];
+            if (id_len == 0) continue;
+            const id = self.peer_bus_ids[i][0..id_len];
+            // Peer ids are node ids from config; escape only the label-breaker chars.
+            try out.print(allocator, "zigmodu_cluster_bus_peer_queue_depth{{peer=\"{s}\"}} {d}\n", .{ id, self.peer_bus_depth[i].load(.monotonic) });
+            try out.print(allocator, "zigmodu_cluster_bus_peer_oldest_queued_ms{{peer=\"{s}\"}} {d}\n", .{ id, self.peer_bus_oldest_ms[i].load(.monotonic) });
+            try out.print(allocator, "zigmodu_cluster_bus_peer_dropped_queue_full_total{{peer=\"{s}\"}} {d}\n", .{ id, self.peer_bus_dropped[i].load(.monotonic) });
+        }
+        return try out.toOwnedSlice(allocator);
     }
 };
 
@@ -309,16 +394,24 @@ test "ClusterMetrics bus outbox counters in Prometheus" {
     m.incBusDroppedQueueFull();
     m.incBusDroppedSendFailed();
     m.incBusDroppedQuarantined();
+    m.incBusDrained();
     m.setBusQueueDepth(7, 4, 12);
+    m.setPeerBusStats(&.{
+        .{ .peer_id = "n2", .depth = 3, .oldest_queued_ms = 9, .dropped_queue_full = 1 },
+    });
 
     try std.testing.expectEqual(@as(u64, 2), m.bus_enqueue_total.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), m.bus_dropped_queue_full.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 7), m.bus_queue_depth.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), m.bus_drained_total.load(.monotonic));
 
     const out = try m.toPrometheus(allocator);
     defer allocator.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_enqueue_total 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_dropped_queue_full_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_drained_total 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_queue_depth_max 4") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_oldest_queued_ms 12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_queue_depth{peer=\"n2\"} 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_dropped_queue_full_total{peer=\"n2\"} 1") != null);
 }

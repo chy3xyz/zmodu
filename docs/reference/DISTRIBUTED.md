@@ -59,9 +59,9 @@ Each node pays one extra RTT per connection setup. Connections are one per peer 
 
 Outbound fan-out (`fanOut` / `sendHeartbeat`) takes a snapshot of peer pointers under `nodes_lock`, retains each entry (`Node.refs`), unlocks, then performs the blocking writes. A slow peer no longer holds the registry lock against other peers' fan-out or against `disconnectNode` / teardown — removal unlinks immediately and frees only when the last retain drops. Per-peer `write_lock` still serialises frames and `seq` on one socket.
 
-**Opt-in outbox (#11 B/C)** — `OutboundConfig.queue_capacity > 0` (via `bus.setOutboundConfig` or `ClusterBootstrap.Config.outbound`): `publish` only enqueues; a shared `outboundDrainLoop` sends under `write_lock`. Overflow: `drop_oldest` / `drop_newest` / `disconnect`. Heartbeats **bypass** the outbox so a full queue cannot starve idle-timeout keepalives. Default `queue_capacity = 0` keeps the sync path. Delivery remains **at-most-once**.
+**Opt-in outbox (#11 B/C, #15)** — `OutboundConfig.queue_capacity > 0` (via `bus.setOutboundConfig` or `ClusterBootstrap.Config.outbound`): `publish` only enqueues; a shared `outboundDrainLoop` sends under `write_lock`. `drain_batch` (default `1`, max `1024`) is how many frames each peer may send per round-robin pass — raise this (e.g. `64`) for ~10k msg/s so the shared drain is not capped at ~1 frame × peer × pass. Overflow: `drop_oldest` / `drop_newest` / `disconnect`. Heartbeats **bypass** the outbox so a full queue cannot starve idle-timeout keepalives. Default `queue_capacity = 0` keeps the sync path. Delivery remains **at-most-once**.
 
-Metrics (when `setMetrics` / Bootstrap): `zigmodu_cluster_bus_enqueue_total`, `bus_dropped_queue_full_total`, `bus_dropped_send_failed_total`, `bus_dropped_quarantined_total`, `bus_queue_depth`, `bus_queue_depth_max`, `bus_oldest_queued_ms`. Local helper: `droppedQueueFull()`. Note: one shared drain fiber means a slow peer's `SO_SNDTIMEO` can delay *delivery* to other peers by at most one timeout per frame; **publish** latency stays decoupled. Roadmap: [`docs/dev/cluster-high-concurrency-1.1-plan.md`](../dev/cluster-high-concurrency-1.1-plan.md).
+Metrics (when `setMetrics` / Bootstrap): `zigmodu_cluster_bus_enqueue_total`, `bus_dropped_queue_full_total`, `bus_dropped_send_failed_total`, `bus_dropped_quarantined_total`, `bus_drained_total`, `bus_queue_depth`, `bus_queue_depth_max`, `bus_oldest_queued_ms`, plus capped per-peer gauges `bus_peer_queue_depth{peer=…}` / `bus_peer_oldest_queued_ms` / `bus_peer_dropped_queue_full_total` (first 32 peers). Full set: `bus.snapshotPeerOutboxes(allocator)` → `freePeerOutboxSnapshots`. Local helper: `droppedQueueFull()`. A slow peer's `SO_SNDTIMEO` can still delay *delivery* to other peers by up to `drain_batch` × timeout on that peer; **publish** latency stays decoupled. Roadmap: [`docs/dev/cluster-high-concurrency-1.1-plan.md`](../dev/cluster-high-concurrency-1.1-plan.md).
 
 ### 2.1 Delivery semantics and loss windows (at-most-once)
 
@@ -81,7 +81,7 @@ The bus does **not** offer at-least-once or end-to-end ack. Treat every cross-no
 - `drop_newest` — reject producers when full; head unchanged.
 - `disconnect` — reject + `closeNodeSocket` so a stuck peer stops consuming drain time.
 
-**zim / IM shape**: enable `.outbound = .{ .queue_capacity = 1024, .overflow = .drop_oldest }`, scrape `bus_*` metrics, and reconcile gaps with the existing client pull / `GetMaxSeq` (or equivalent) path. Do not assume `publish` return ⇒ peer delivered.
+**zim / IM shape**: enable `.outbound = .{ .queue_capacity = 1024, .overflow = .drop_oldest, .drain_batch = 64 }`, scrape `bus_*` (+ per-peer gauges or `snapshotPeerOutboxes`), and reconcile gaps with the existing client pull / `GetMaxSeq` (or equivalent) path. Do not assume `publish` return ⇒ peer delivered.
 
 ## 3. Raft port: per-node identity
 
