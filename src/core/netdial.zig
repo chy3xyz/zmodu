@@ -140,15 +140,25 @@ pub fn classifyConnectErrno(e: std.posix.E) ConnectVerdict {
 pub const ResolveHostError = std.Io.net.HostName.LookupError || std.Io.net.HostName.ValidateError || error{NoAddressReturned};
 
 pub fn resolveHost(io: std.Io, host: []const u8, port: u16) ResolveHostError!std.Io.net.IpAddress {
-    if (std.Io.net.IpAddress.parse(host, port)) |addr| return addr else |_| {}
+    if (std.Io.net.IpAddress.parse(host, port)) |addr| {
+        return addr;
+    } else |_| {
+        // Not a literal — fall through to localhost / DNS.
+    }
     if (std.ascii.eqlIgnoreCase(host, "localhost")) {
-        return std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
+        // Fixed loopback string: parseIp4 only fails on malformed input.
+        return std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch |err| {
+            std.log.err("[netdial] localhost parseIp4 failed: {s}", .{@errorName(err)});
+            return error.NoAddressReturned;
+        };
     }
     const name = try std.Io.net.HostName.init(host);
     var lookup_buffer: [32]std.Io.net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
     var lookup_future = io.async(std.Io.net.HostName.lookup, .{ name, io, &lookup_queue, .{ .port = port } });
-    defer lookup_future.cancel(io) catch {};
+    defer lookup_future.cancel(io) catch |err| {
+        std.log.debug("[netdial] lookup cancel: {s}", .{@errorName(err)});
+    };
 
     var first: ?std.Io.net.IpAddress = null;
     while (lookup_queue.getOne(io)) |dns_result| switch (dns_result) {
