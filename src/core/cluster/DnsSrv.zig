@@ -50,7 +50,7 @@ pub fn encodeQuery(allocator: std.mem.Allocator, id: u16, qname: []const u8) ![]
     errdefer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, &[_]u8{
-        @intCast(id >> 8),     @intCast(id & 0xff),
+        @intCast(id >> 8), @intCast(id & 0xff),
         0x01, 0x00, // RD
         0x00, 0x01, // QDCOUNT=1
         0x00, 0x00, // ANCOUNT
@@ -59,8 +59,8 @@ pub fn encodeQuery(allocator: std.mem.Allocator, id: u16, qname: []const u8) ![]
     });
     try appendName(allocator, &buf, qname);
     try buf.appendSlice(allocator, &[_]u8{
-        @intCast(qtype_srv >> 8),  @intCast(qtype_srv & 0xff),
-        @intCast(qclass_in >> 8),  @intCast(qclass_in & 0xff),
+        @intCast(qtype_srv >> 8), @intCast(qtype_srv & 0xff),
+        @intCast(qclass_in >> 8), @intCast(qclass_in & 0xff),
     });
     return try buf.toOwnedSlice(allocator);
 }

@@ -112,9 +112,9 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.12 之后（未发布批次）
+## v0.43.13
 
-对应 CHANGELOG `[Unreleased]`。行为收紧/可观测，无破坏性 API 删除。
+对应 CHANGELOG `[0.43.13]`。行为收紧/可观测，无破坏性 API 删除。
 
 1. **zent** example / adapter pins **v0.97.6 → v0.98.0** — additive: pool
    `productionRecommended` + `sql_pool_metrics.Bridge`, `StringShardRouter`/
