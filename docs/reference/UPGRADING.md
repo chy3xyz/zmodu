@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.11 之后（未发布批次）
+## v0.43.12
 
 1. **`DistributedEventBus.setClusterSecret`**（**Behaviour change**）：secret-only
    配置会派生 `HMAC-SHA256(secret, node_id)` 作为 own/peer key，总线可真正建连
