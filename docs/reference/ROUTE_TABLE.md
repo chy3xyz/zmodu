@@ -233,3 +233,35 @@ Mount `http.productionProfile` **before** registering any routes:
 | HTTP/2 limits | Inherited via `Server.http2ServeOptions` | Applies `max_body_size`, 16 KiB / 100 header limits (`SETTINGS_MAX_HEADER_LIST_SIZE`), and idle read timeout to h2c/HTTP/2 |
 | Handler timeout | `request_timeout_ms` | Bounds handler execution duration |
 | WebSocket outbound | `ws_write_timeout_ms` + `WsFramer.isWritable()` | Prevents slow WebSocket readers from blocking writer threads |
+
+### 5.1 HTTP / WebSocket capacity contract (planning)
+
+These are **planning defaults**, not a published 10k/50k bench result (GitHub #14).
+Measure on your host with `examples/http-stress-test` (HTTP) and
+`bash scripts/ws-capacity-notes.sh` (knobs + formula). Full 10k/50k WS soak remains
+out of tree until a Linux CI job lands numbers.
+
+| Knob | Default / note | Capacity meaning |
+|------|----------------|------------------|
+| `max_connections` | `0` = unlimited (set explicitly in production) | Hard accept cap; over → `over_limit_response` (`.close` or status body) |
+| `ws_buffer_pool_max` | via `productionProfile` | Shared 4 KiB WS read buffers; omit → per-connection alloc |
+| `ws_write_timeout_ms` | `0` inherits `response_write_timeout_ms` (30 s) | Slow reader: write fails / socket shut down — does **not** hold `nodes_lock` (HTTP path); still can stall that connection's writer fiber |
+| `socket_buffer_bytes` | `2048` | OS send buffer hint; `0` = OS default |
+| `header_timeout_ms` / `body_timeout_ms` / `idle_timeout_ms` | see `Server.Config` | slowloris / Slow-POST / keep-alive idle |
+
+**Rough fd / RSS budget** (order-of-magnitude for capacity planning; validate locally):
+
+- Each accepted TCP/WS connection ≈ **1 fd** on the server (+ client side elsewhere).
+- With `ws_buffer_pool_max = N`, steady WS read buffers ≈ `min(live_ws, N) × 4 KiB` plus
+  per-connection control structs (typically low hundreds of bytes to a few KiB — profile
+  with your handler state).
+- Rule of thumb for planning: **~1k idle WS ≈ 1k fd + (pool hit × 4 KiB) + app state**.
+  For 10k–50k targets, raise `ulimit -n`, kernel `somaxconn` / backlog, and set
+  `max_connections` below the fd ceiling with headroom for dial-out and DB pools.
+- TLS: terminate at LB/sidecar for capacity runs unless you explicitly need process-local
+  TLS; framework HTTP TLS is not the default production path (see `examples/production-deploy/`).
+
+Overload: when `max_connections` is hit, new accepts follow `over_limit_response` — prefer
+`.close` under flood (cheap) or a short 503 body if clients must distinguish. Metrics:
+wire `productionProfile` `/metrics` and watch connection gauges / reject counters rather
+than raw path labels.

@@ -1,5 +1,89 @@
 # Changelog
 
+## [Unreleased]
+
+### 依赖：zent v0.97.6 → v0.98.0（**破坏性：否**）
+
+- 示例与 `adapters/zent` pin → **v0.98.0**
+  （`zig fetch` hash `zent-0.98.0-oiur-952NAARJGZSlA7948q9MIS2AFVQyiLm516fzRwJ`）。
+- 上游新增：`ConnPool.Options.productionRecommended` + `sql_pool_metrics.Bridge`、
+  `StringShardRouter`/`PoolSet`、`ReadWritePool`；PG 丢失连接在 `ping`/`exec` 上标
+  `dead`。适配层 API 无改。
+- 文档：`ZENT.md` §14 / 版本口径、`UPGRADING`、`AGENTS`。
+
+### 完善：总线 fanOut 解锁 + 拨号重解析 + 集群/WS 容量文档（**破坏性：否**）
+
+- **#7 Phase A**：`DistributedEventBus` 的 `fanOut` / `sendHeartbeat` 在
+  `nodes_lock` 下快照并 `retain` peer（`Node.refs`），**锁外**再写 socket；
+  `disconnectNode` / teardown 经 `releaseNode` 延迟销毁。慢 peer 不再拖住注册表
+  与其他 peer 的扇出；`publish` 仍同步写、at-most-once（有界队列 / 指标见 #11）。
+  专测：`node refcount defers destroy across disconnect while retained`。
+- **#13（部分）**：`netdial.connectBlockingResolved` /
+  `connectTimeoutResolved`（失败后若 DNS 地址变化则重试一次）；
+  `NetworkTransport` / `RaftTransport` 拨号改走 Resolved。Gossip 非 IP 字面量
+  **进程内告警一次**并仍回落 loopback。gossip DNS / 成员自动联动仍未做（SRV 见
+  1.1-E）。
+- **#12（文档）**：`DISTRIBUTED.md` §5 钉 sidecar 为 0.x 机密性官方路径 + 运维清单；
+  内置 TLS 仍 deferred。参考实现：`examples/production-deploy/cluster-sidecar/`。
+- **#14（文档）**：`ROUTE_TABLE.md` / `BEST_PRACTICES` 补 WS/HTTP 容量契约与过载语义；
+  `scripts/ws-capacity-notes.sh` 给出规划公式与本机小烟雾入口（10k/50k 全量压测仍待）。
+
+### 完善：#11 B — per-peer 出站有界队列（**破坏性：否**，默认关）
+
+- `OutboundConfig`（`queue_capacity=0` 默认同步路径）+ `OverflowPolicy`
+ （`drop_oldest` / `drop_newest` / `disconnect`）。
+- `src/core/eventbus/OutboundQueue.zig`；总线 `setOutboundConfig` /
+  共享 `outboundDrainLoop`；心跳仍直写（绕过队列）。
+- `ClusterBootstrap.Config.outbound` 转发。规划：
+  `docs/dev/cluster-high-concurrency-1.1-plan.md`。
+
+### 完善：#11 C / 1.1-B — 总线出站指标（**破坏性：否**）
+
+- `ClusterMetrics`：`bus_enqueue_total`、`bus_dropped_queue_full` /
+  `_send_failed` / `_quarantined`、`bus_queue_depth` / `_max` /
+  `bus_oldest_queued_ms` + Prometheus 文本。
+- 入队 / 发送失败 / 隔离路径接线；`refreshBusQueueGauges`。
+- 专测：指标更新；`queued publish stays fast when peer would block on write`。
+
+### 完善：#11 D / 1.1-C — 投递语义文档（**破坏性：否**）
+
+- `DISTRIBUTED.md` §2.1：at-most-once 丢失窗口表、溢出策略、zim/`GetMaxSeq` 对账口径。
+
+### 完善：#13a / 1.1-D — AddressBook 周期重解析（**破坏性：否**，默认关）
+
+- `Endpoint.last_resolved` + `AddressBook.rediscover`；
+  `BootstrapConfig.rediscover_every_ms`（0=关）在 `tick()` 触发。
+- 指标：`resolve_failures` / `resolve_changed`。
+- 专测：`address book rediscover caches last_resolved for literals`。
+
+### 完善：#13b / 1.1-E — DNS SRV 发现（**破坏性：否**，默认关）
+
+- `src/core/cluster/DnsSrv.zig`：UDP SRV 查询 + fixture 解析（无真 DNS 依赖）。
+- `PeerDiscovery.resolveWithIo`：`srv_domain` 非 null 时查
+  `_zigmodu._tcp.<domain>`（`srv_service` / `srv_nameserver` 可配），合并进 peer
+  列表；id = target 首标签，host = 完整 target。空/超时只涨
+  `srv_resolve_failures`（经 Bootstrap 进 `resolve_failures`），不致命。
+- `BootstrapConfig.srv_domain` 等字段转发；`resolve()` 仍只走静态（无 `io`）。
+- 专测：fixture parse/sort；`appendSrvRecords` 合并与去重。
+
+### 完善：#13c / 1.1-F — membership → 总线 auto_mesh（**破坏性：否**，默认关）
+
+- `BootstrapConfig.auto_mesh_bus`（默认 false）：`tick()` 末尾按 view 对账
+  event bus（缺则 `connectToNode`，离则 `disconnectNode`，地址变则重连）。
+- `syncEventBusMesh` 可单测；指标 `mesh_connects` / `mesh_disconnects` /
+  `mesh_reconnects`。
+- 专测：`syncEventBusMesh connects missing peer then drops departed`。
+
+### 完善：#12 / 1.1-G — StreamFactory + 明文闸门（**破坏性：否**，默认关）
+
+- `src/core/cluster/StreamFactory.zig`：identity 默认；`tlsUnavailableFactory`
+  占位（等 std server TLS）。总线 accept/dial、`ClusterServer` accept、
+  `RaftTransport.dialToWithFactory` / `TransportImpl.setStreamFactory` 接线。
+- `BootstrapConfig.stream_factory` + `allow_plaintext_cluster`（默认 true）；
+  多节点非 loopback peer 且 `allow_plaintext_cluster=false` →
+  `error.PlaintextClusterForbidden`。机密性仍走 sidecar。
+- 专测：recording factory；plaintext gate。
+
 ## [0.43.12] - 2026-12-09
 
 ### 修复：GitHub #5 / #6 / #9 + 发现地址（#8 部分）（**破坏性：否**）

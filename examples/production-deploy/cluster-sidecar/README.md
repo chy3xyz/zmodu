@@ -1,10 +1,11 @@
 # Cluster mTLS sidecar — 可跑的 A-2 参考拓扑
 
-`docs/DISTRIBUTED.md`「传输加密边界（A-2 定界）」把集群面（Raft 端口 +
+`docs/reference/DISTRIBUTED.md` §5「传输加密边界」把集群面（Raft 端口 +
 分布式事件总线）定为：**框架内明文 TCP + 逐帧 HMAC-SHA256（认证+完整性，
 不是机密性）；跨主机的机密性由边车/服务网格终结 mTLS 负责**。这份示例把
-那张拓扑图变成可执行物：3 个 `cluster-node`（`zig build cluster-node` 产物）
-各自配一个 nginx stream 边车，跑出一个完整集群。
+那张拓扑图变成可执行物，也是 **0.x 对 GitHub #12（内置 TLS）的官方答案**：
+3 个 `cluster-node`（`zig build cluster-node` 产物）各自配一个 nginx stream
+边车，跑出一个完整集群。
 
 ```
             ┌──────────────────────── docker network 172.28.0.0/24 ───────────────────────┐

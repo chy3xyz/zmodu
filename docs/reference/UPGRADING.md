@@ -112,6 +112,45 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.12 之后（未发布批次）
+
+对应 CHANGELOG `[Unreleased]`。行为收紧/可观测，无破坏性 API 删除。
+
+1. **zent** example / adapter pins **v0.97.6 → v0.98.0** — additive: pool
+   `productionRecommended` + `sql_pool_metrics.Bridge`, `StringShardRouter`/
+   `PoolSet`, `ReadWritePool`; PG marks dead connections on NULL/`ping` failure.
+   No fluent API break. Delete `.zig-cache` after repin.
+2. **`DistributedEventBus.fanOut` / `sendHeartbeat`**：不再在 `nodes_lock` 内做
+   阻塞写；peer 条目带 `Node.refs`，断开后延迟销毁。慢 peer 仍会卡住**该 peer**
+   上的 `publish`（同步写 + `outbound_send_timeout_ms`），但不再拖住注册表与其它
+   peer。
+3. **Opt-in outbox (#11 B/C)**：`setOutboundConfig(.{ .queue_capacity = N, .overflow = … })`
+   或 `BootstrapConfig.outbound`（默认 `queue_capacity = 0` = 旧同步路径）。`N>0`
+   时 `publish` 只入队；满队列按 `drop_oldest` / `drop_newest` / `disconnect`。
+   心跳绕过队列。`start()` 之后再改配置 → `error.AlreadyStarted`。出站指标在
+   `ClusterMetrics.toPrometheus`（`zigmodu_cluster_bus_*`）；需已 `setMetrics`。
+4. **集群拨号**：`NetworkTransport` / `RaftTransport` 使用
+   `netdial.connect*Resolved`（connect 失败且重解析地址变化时再试一次）。Gossip
+   非字面量仍回落 loopback，并打一次 warn。
+5. **机密性**：跨主机仍走 `examples/production-deploy/cluster-sidecar/`（见
+   `DISTRIBUTED.md` §5）；不要把「cluster auth enabled」读成「已加密」。
+6. **WS/HTTP 容量**：见 `ROUTE_TABLE.md` §5.1 与 `bash scripts/ws-capacity-notes.sh`。
+7. **投递语义**：跨节点总线仍是 at-most-once；见 `DISTRIBUTED.md` §2.1。
+8. **周期 DNS 重解析 (#13a)**：`BootstrapConfig.rediscover_every_ms`（默认 0）。
+   建议生产 `5000`；指标 `zigmodu_cluster_resolve_*`。
+9. **DNS SRV (#13b)**：`BootstrapConfig.srv_domain`（默认 null）。启用后
+   `start()` 合并 `_zigmodu._tcp.<domain>`；id = target 首标签。空/超时只涨
+   `resolve_failures`。裸 `PeerDiscovery.resolve()` 仍跳过 SRV，需
+   `resolveWithIo(io)`。
+10. **auto_mesh_bus (#13c)**：`BootstrapConfig.auto_mesh_bus`（默认 false）。打开后
+   `tick()` 按 membership view 对账 event bus；看 `zigmodu_cluster_mesh_*`。
+11. **StreamFactory (#12)**：`BootstrapConfig.stream_factory`（默认 identity）+
+    `allow_plaintext_cluster`（默认 true）。生产禁明文时设
+    `allow_plaintext_cluster=false`（非 loopback peer →
+    `PlaintextClusterForbidden`）；机密性仍靠 sidecar，不是 StreamFactory 本身。
+12. **1.1 规划**：`docs/dev/cluster-high-concurrency-1.1-plan.md`（A–G 已齐；
+    真 TLS 等 std）。
+
 ## v0.43.12
 
 1. **`DistributedEventBus.setClusterSecret`**（**Behaviour change**）：secret-only

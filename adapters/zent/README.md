@@ -4,7 +4,7 @@ Best-practice glue for apps that combine **zmodu** (HTTP / JWT / modules) with
 **zent** (schema-as-code ORM). The framework core stays free of a zent
 dependency; this package is opt-in.
 
-Pin the same **zent** tag the adapter uses (currently **v0.97.6**). See
+Pin the same **zent** tag the adapter uses (currently **v0.98.0**). See
 [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) § Adapter.
 
 ## Depend
@@ -13,8 +13,8 @@ Pin the same **zent** tag the adapter uses (currently **v0.97.6**). See
 .dependencies = .{
     .zmodu = .{ .path = "…" }, // or git tag
     .zent = .{
-        .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.6#a80b44cc29bd63027184dd612c1cbe4376709a3e",
-        .hash = "zent-0.97.6-oiur-_r8MwBE01274g2uZ8cpLT0sjrvKXgpFA8w4Fxz7",
+        .url = "git+https://github.com/chy3xyz/zent?ref=v0.98.0#846ff2c4a35106ef719aa1e8f39717dc0b2d06c6",
+        .hash = "zent-0.98.0-oiur-952NAARJGZSlA7948q9MIS2AFVQyiLm516fzRwJ",
     },
     .zmodu_zent = .{ .path = "…/adapters/zent" },
 },

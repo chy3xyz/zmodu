@@ -217,6 +217,10 @@ pub const PartitionerConfig = @import("core/eventbus/Partitioner.zig").Partition
 pub const WAL = @import("core/eventbus/WAL.zig").WAL;
 /// WAL file location, fsync policy and size limits.
 pub const WALConfig = @import("core/eventbus/WAL.zig").WALConfig;
+/// Opt-in per-peer outbound queue for `DistributedEventBus` (1.1 / #11).
+pub const OutboundConfig = @import("core/DistributedEventBus.zig").OutboundConfig;
+/// Overflow policy when a peer outbox is full.
+pub const OutboundOverflowPolicy = @import("core/eventbus/OutboundQueue.zig").OverflowPolicy;
 
 // ============================================================
 // 5. DISTRIBUTED
@@ -254,8 +258,14 @@ pub const RaftTransport = @import("core/cluster/RaftTransport.zig");
 /// the retry's EISCONN as `errnoBug`; POSIX says it is the success report).
 /// Every framework blocking dial goes through this.
 pub const netdial = @import("core/netdial.zig");
-/// Peer discovery for multi-node deployments (seeds / registry).
+/// Peer discovery for multi-node deployments (seeds / registry / optional DNS SRV).
 pub const PeerDiscovery = @import("core/cluster/PeerDiscovery.zig").PeerDiscovery;
+/// Minimal DNS SRV client used by `PeerDiscovery` when `srv_domain` is set (#13b).
+pub const DnsSrv = @import("core/cluster/DnsSrv.zig");
+/// Optional cluster stream wrap (#12). Default `StreamFactory.plain` is identity;
+/// production confidentiality remains the sidecar until std server TLS exists.
+pub const StreamFactory = @import("core/cluster/StreamFactory.zig").StreamFactory;
+pub const stream_factory_plain = @import("core/cluster/StreamFactory.zig").plain;
 /// Client-side load balancing across peers.
 pub const LoadBalancer = @import("core/cluster/LoadBalancer.zig").LoadBalancer;
 /// Cluster health is a **pair of functions**, not a type:

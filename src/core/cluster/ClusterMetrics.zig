@@ -28,6 +28,23 @@ pub const ClusterMetrics = struct {
     snapshots_sent: std.atomic.Value(u64),
     snapshots_received: std.atomic.Value(u64),
 
+    /// Bus outbox (#11 / 1.1-B). Separate counters (not Prometheus labels) so
+    /// scrapes stay cardinality-safe.
+    bus_enqueue_total: std.atomic.Value(u64),
+    bus_dropped_queue_full: std.atomic.Value(u64),
+    bus_dropped_send_failed: std.atomic.Value(u64),
+    bus_dropped_quarantined: std.atomic.Value(u64),
+    bus_queue_depth: std.atomic.Value(u64),
+    bus_queue_depth_max: std.atomic.Value(u64),
+    bus_oldest_queued_ms: std.atomic.Value(u64),
+    /// #13a periodic `AddressBook.rediscover`
+    resolve_failures: std.atomic.Value(u64),
+    resolve_changed: std.atomic.Value(u64),
+    /// #13c `auto_mesh_bus` reconciles
+    mesh_connects: std.atomic.Value(u64),
+    mesh_disconnects: std.atomic.Value(u64),
+    mesh_reconnects: std.atomic.Value(u64),
+
     pub fn init(_: std.mem.Allocator) Self {
         return .{
             .allocator = undefined,
@@ -43,6 +60,18 @@ pub const ClusterMetrics = struct {
             .snapshots_compacted = std.atomic.Value(u64).init(0),
             .snapshots_sent = std.atomic.Value(u64).init(0),
             .snapshots_received = std.atomic.Value(u64).init(0),
+            .bus_enqueue_total = std.atomic.Value(u64).init(0),
+            .bus_dropped_queue_full = std.atomic.Value(u64).init(0),
+            .bus_dropped_send_failed = std.atomic.Value(u64).init(0),
+            .bus_dropped_quarantined = std.atomic.Value(u64).init(0),
+            .bus_queue_depth = std.atomic.Value(u64).init(0),
+            .bus_queue_depth_max = std.atomic.Value(u64).init(0),
+            .bus_oldest_queued_ms = std.atomic.Value(u64).init(0),
+            .resolve_failures = std.atomic.Value(u64).init(0),
+            .resolve_changed = std.atomic.Value(u64).init(0),
+            .mesh_connects = std.atomic.Value(u64).init(0),
+            .mesh_disconnects = std.atomic.Value(u64).init(0),
+            .mesh_reconnects = std.atomic.Value(u64).init(0),
         };
     }
 
@@ -77,6 +106,41 @@ pub const ClusterMetrics = struct {
     }
     pub fn incSnapshotsReceived(self: *Self) void {
         _ = self.snapshots_received.fetchAdd(1, .monotonic);
+    }
+
+    pub fn incBusEnqueue(self: *Self) void {
+        _ = self.bus_enqueue_total.fetchAdd(1, .monotonic);
+    }
+    pub fn incBusDroppedQueueFull(self: *Self) void {
+        _ = self.bus_dropped_queue_full.fetchAdd(1, .monotonic);
+    }
+    pub fn incBusDroppedSendFailed(self: *Self) void {
+        _ = self.bus_dropped_send_failed.fetchAdd(1, .monotonic);
+    }
+    pub fn incBusDroppedQuarantined(self: *Self) void {
+        _ = self.bus_dropped_quarantined.fetchAdd(1, .monotonic);
+    }
+    pub fn setBusQueueDepth(self: *Self, sum: u64, max_depth: u64, oldest_ms: u64) void {
+        self.bus_queue_depth.store(sum, .monotonic);
+        self.bus_queue_depth_max.store(max_depth, .monotonic);
+        self.bus_oldest_queued_ms.store(oldest_ms, .monotonic);
+    }
+    pub fn addResolveFailures(self: *Self, n: u64) void {
+        if (n == 0) return;
+        _ = self.resolve_failures.fetchAdd(n, .monotonic);
+    }
+    pub fn addResolveChanged(self: *Self, n: u64) void {
+        if (n == 0) return;
+        _ = self.resolve_changed.fetchAdd(n, .monotonic);
+    }
+    pub fn incMeshConnects(self: *Self) void {
+        _ = self.mesh_connects.fetchAdd(1, .monotonic);
+    }
+    pub fn incMeshDisconnects(self: *Self) void {
+        _ = self.mesh_disconnects.fetchAdd(1, .monotonic);
+    }
+    pub fn incMeshReconnects(self: *Self) void {
+        _ = self.mesh_reconnects.fetchAdd(1, .monotonic);
     }
 
     /// Export in Prometheus text format.
@@ -118,6 +182,42 @@ pub const ClusterMetrics = struct {
             \\# HELP zigmodu_cluster_snapshots_received_total Raft InstallSnapshot chunks this node received from a leader
             \\# TYPE zigmodu_cluster_snapshots_received_total counter
             \\zigmodu_cluster_snapshots_received_total {d}
+            \\# HELP zigmodu_cluster_bus_enqueue_total Bus outbox enqueue successes
+            \\# TYPE zigmodu_cluster_bus_enqueue_total counter
+            \\zigmodu_cluster_bus_enqueue_total {d}
+            \\# HELP zigmodu_cluster_bus_dropped_queue_full_total Bus frames dropped or evicted on full outbox
+            \\# TYPE zigmodu_cluster_bus_dropped_queue_full_total counter
+            \\zigmodu_cluster_bus_dropped_queue_full_total {d}
+            \\# HELP zigmodu_cluster_bus_dropped_send_failed_total Bus frames that failed on socket send
+            \\# TYPE zigmodu_cluster_bus_dropped_send_failed_total counter
+            \\zigmodu_cluster_bus_dropped_send_failed_total {d}
+            \\# HELP zigmodu_cluster_bus_dropped_quarantined_total Bus peers quarantined after repeated send failures
+            \\# TYPE zigmodu_cluster_bus_dropped_quarantined_total counter
+            \\zigmodu_cluster_bus_dropped_quarantined_total {d}
+            \\# HELP zigmodu_cluster_bus_queue_depth Sum of per-peer outbox depths
+            \\# TYPE zigmodu_cluster_bus_queue_depth gauge
+            \\zigmodu_cluster_bus_queue_depth {d}
+            \\# HELP zigmodu_cluster_bus_queue_depth_max Max single-peer outbox depth
+            \\# TYPE zigmodu_cluster_bus_queue_depth_max gauge
+            \\zigmodu_cluster_bus_queue_depth_max {d}
+            \\# HELP zigmodu_cluster_bus_oldest_queued_ms Age of the oldest queued bus frame
+            \\# TYPE zigmodu_cluster_bus_oldest_queued_ms gauge
+            \\zigmodu_cluster_bus_oldest_queued_ms {d}
+            \\# HELP zigmodu_cluster_resolve_failures_total DNS resolve failures during AddressBook.rediscover
+            \\# TYPE zigmodu_cluster_resolve_failures_total counter
+            \\zigmodu_cluster_resolve_failures_total {d}
+            \\# HELP zigmodu_cluster_resolve_changed_total Peer address changes detected by rediscover
+            \\# TYPE zigmodu_cluster_resolve_changed_total counter
+            \\zigmodu_cluster_resolve_changed_total {d}
+            \\# HELP zigmodu_cluster_mesh_connects_total auto_mesh_bus new peer connects
+            \\# TYPE zigmodu_cluster_mesh_connects_total counter
+            \\zigmodu_cluster_mesh_connects_total {d}
+            \\# HELP zigmodu_cluster_mesh_disconnects_total auto_mesh_bus peer removals
+            \\# TYPE zigmodu_cluster_mesh_disconnects_total counter
+            \\zigmodu_cluster_mesh_disconnects_total {d}
+            \\# HELP zigmodu_cluster_mesh_reconnects_total auto_mesh_bus address-change reconnects
+            \\# TYPE zigmodu_cluster_mesh_reconnects_total counter
+            \\zigmodu_cluster_mesh_reconnects_total {d}
             \\
         , .{
             self.node_count.load(.monotonic),
@@ -132,6 +232,18 @@ pub const ClusterMetrics = struct {
             self.snapshots_compacted.load(.monotonic),
             self.snapshots_sent.load(.monotonic),
             self.snapshots_received.load(.monotonic),
+            self.bus_enqueue_total.load(.monotonic),
+            self.bus_dropped_queue_full.load(.monotonic),
+            self.bus_dropped_send_failed.load(.monotonic),
+            self.bus_dropped_quarantined.load(.monotonic),
+            self.bus_queue_depth.load(.monotonic),
+            self.bus_queue_depth_max.load(.monotonic),
+            self.bus_oldest_queued_ms.load(.monotonic),
+            self.resolve_failures.load(.monotonic),
+            self.resolve_changed.load(.monotonic),
+            self.mesh_connects.load(.monotonic),
+            self.mesh_disconnects.load(.monotonic),
+            self.mesh_reconnects.load(.monotonic),
         });
     }
 };
@@ -187,4 +299,26 @@ test "ClusterMetrics toPrometheus" {
 
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_nodes_active 5") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "# HELP") != null);
+}
+
+test "ClusterMetrics bus outbox counters in Prometheus" {
+    const allocator = std.testing.allocator;
+    var m = ClusterMetrics.init(allocator);
+    m.incBusEnqueue();
+    m.incBusEnqueue();
+    m.incBusDroppedQueueFull();
+    m.incBusDroppedSendFailed();
+    m.incBusDroppedQuarantined();
+    m.setBusQueueDepth(7, 4, 12);
+
+    try std.testing.expectEqual(@as(u64, 2), m.bus_enqueue_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), m.bus_dropped_queue_full.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 7), m.bus_queue_depth.load(.monotonic));
+
+    const out = try m.toPrometheus(allocator);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_enqueue_total 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_dropped_queue_full_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_queue_depth_max 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_oldest_queued_ms 12") != null);
 }

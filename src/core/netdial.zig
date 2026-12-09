@@ -173,6 +173,34 @@ pub fn resolveHost(io: std.Io, host: []const u8, port: u16) ResolveHostError!std
     return first orelse error.NoAddressReturned;
 }
 
+fn addressEql(a: std.Io.net.IpAddress, b: std.Io.net.IpAddress) bool {
+    return a.eql(&b);
+}
+
+/// Resolve `host` then dial. On connect failure, resolve again once and retry
+/// if the address changed (issue #13 — container/Pod IP churn after a cached
+/// lookup). Literal hosts are unchanged (second resolve matches the first).
+pub fn connectBlockingResolved(io: std.Io, host: []const u8, port: u16) (ResolveHostError || ConnectError)!std.Io.net.Stream {
+    const addr = try resolveHost(io, host, port);
+    return connectBlocking(io, addr) catch |first_err| {
+        const again = resolveHost(io, host, port) catch return first_err;
+        if (addressEql(addr, again)) return first_err;
+        std.log.info("[netdial] re-resolved {s}:{d} after connect failure; retrying", .{ host, port });
+        return connectBlocking(io, again) catch return first_err;
+    };
+}
+
+/// Bounded dial with the same one-shot re-resolve as `connectBlockingResolved`.
+pub fn connectTimeoutResolved(io: std.Io, host: []const u8, port: u16, timeout_ms: u32) (ResolveHostError || ConnectTimeoutError)!std.Io.net.Stream {
+    const addr = try resolveHost(io, host, port);
+    return connectTimeout(io, addr, timeout_ms) catch |first_err| {
+        const again = resolveHost(io, host, port) catch return first_err;
+        if (addressEql(addr, again)) return first_err;
+        std.log.info("[netdial] re-resolved {s}:{d} after timed connect failure; retrying", .{ host, port });
+        return connectTimeout(io, again, timeout_ms) catch return first_err;
+    };
+}
+
 /// Connect to `addr` with a blocking socket, exactly like
 /// `addr.connect(io, .{ .mode = .stream })` — minus the EINTR→EISCONN panic.
 ///
@@ -900,6 +928,15 @@ test "resolveHost accepts literals and localhost without DNS" {
         .ip4 => |ip| try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &ip.bytes),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "connectBlockingResolved to a closed port keeps ConnectionRefused for literals" {
+    // Issue #13: re-resolve only retries when the address *changes*. A literal
+    // second lookup matches the first, so the original connect error surfaces.
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+    const io = testing.io;
+    const err = connectBlockingResolved(io, "127.0.0.1", 1);
+    try testing.expectError(error.ConnectionRefused, err);
 }
 
 test "WSA connect classification: in-progress vs connected vs failed" {

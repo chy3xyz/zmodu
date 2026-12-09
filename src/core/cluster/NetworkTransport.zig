@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const netdial = @import("../netdial.zig");
+const StreamFactory = @import("StreamFactory.zig").StreamFactory;
+const stream_factory_plain = @import("StreamFactory.zig").plain;
 const sockread = @import("../sockread.zig");
 
 /// Maximum message size (1MB) to prevent memory exhaustion.
@@ -80,6 +82,8 @@ pub const ClusterServer = struct {
     /// documented as unsafe to race with `Group.concurrent` (and would assert),
     /// and a task added after the await began would not be covered by it.
     dispatching: std.atomic.Value(bool),
+    /// Optional stream wrap (#12). Default identity.
+    stream_factory: StreamFactory = stream_factory_plain,
 
     /// `context` is whatever the handler needs to find its way back to its
     /// owner; the server only passes it through.
@@ -95,6 +99,10 @@ pub const ClusterServer = struct {
             .group = .init,
             .dispatching = std.atomic.Value(bool).init(false),
         };
+    }
+
+    pub fn setStreamFactory(self: *ClusterServer, factory: StreamFactory) void {
+        self.stream_factory = factory;
     }
 
     pub fn deinit(self: *ClusterServer) void {
@@ -122,9 +130,14 @@ pub const ClusterServer = struct {
         self.running.store(true, .release);
 
         while (self.running.load(.monotonic)) {
-            const stream = (self.listener orelse break).accept(self.io) catch |err| {
+            const plain = (self.listener orelse break).accept(self.io) catch |err| {
                 if (!self.running.load(.monotonic)) break;
                 std.log.err("[ClusterServer] Accept error: {}", .{err});
+                continue;
+            };
+            const stream = self.stream_factory.wrapInbound(self.stream_factory.ctx, plain) catch |err| {
+                std.log.warn("[ClusterServer] inbound stream wrap failed: {}", .{err});
+                plain.close(self.io);
                 continue;
             };
             // **Claim the dispatch slot, then re-check `running` under it.** The
@@ -220,9 +233,22 @@ pub const ClusterServer = struct {
 /// (`errnoBug`), which is a process kill from a shutdown signal — see
 /// `core/netdial.zig`.
 pub fn connect(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16) !ClusterConnection {
-    // Literals via parse; DNS names via HostName.lookup (issue #8).
-    const addr = try netdial.resolveHost(io, host, port);
-    const stream = try netdial.connectBlocking(io, addr);
+    return connectWithFactory(allocator, io, host, port, stream_factory_plain);
+}
+
+pub fn connectWithFactory(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    factory: StreamFactory,
+) !ClusterConnection {
+    // Literals / DNS (#8); one re-resolve retry on connect failure (#13).
+    const plain = try netdial.connectBlockingResolved(io, host, port);
+    const stream = factory.wrapOutbound(factory.ctx, plain, host) catch |err| {
+        plain.close(io);
+        return err;
+    };
     return ClusterConnection.init(allocator, stream, io);
 }
 

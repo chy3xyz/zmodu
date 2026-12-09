@@ -346,15 +346,31 @@ pub const ClusterMembership = struct {
     }
 
     /// Gossip `"h"` → dial address. Usable IP literals win; `0.0.0.0` / `::` /
-    /// hostnames fall back to loopback (bootstrap often binds `0.0.0.0`, and
-    /// resolving DNS on every gossip tick is out of scope here).
+    /// hostnames fall back to loopback (bootstrap often binds `0.0.0.0`; DNS on
+    /// every gossip tick is still deferred — issue #13). Non-literals log once
+    /// per process so misconfigured ads are visible.
     fn resolveGossipAddress(host: []const u8, port: u16) std.Io.net.IpAddress {
         const loopback = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
-        const parsed = std.Io.net.IpAddress.parse(host, port) catch return loopback;
+        const parsed = std.Io.net.IpAddress.parse(host, port) catch {
+            warnGossipNonLiteral(host);
+            return loopback;
+        };
         return switch (parsed) {
             .ip4 => |a| if (std.mem.eql(u8, &a.bytes, &[_]u8{ 0, 0, 0, 0 })) loopback else parsed,
             .ip6 => |a| if (std.mem.eql(u8, &a.bytes, &@as([16]u8, @splat(0)))) loopback else parsed,
         };
+    }
+
+    fn warnGossipNonLiteral(host: []const u8) void {
+        const Flag = struct {
+            var warned: std.atomic.Value(bool) = .init(false);
+        };
+        if (Flag.warned.swap(true, .monotonic)) return;
+        std.log.warn(
+            "[ClusterMembership] gossip host '{s}' is not an IP literal — using loopback; " ++
+                "advertise a reachable IP or use static peers / netdial re-resolve on dial (#13)",
+            .{host},
+        );
     }
 
     fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {

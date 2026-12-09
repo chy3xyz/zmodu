@@ -57,6 +57,32 @@ Fail-closed covers the whole path, with no downgrade:
 
 Each node pays one extra RTT per connection setup. Connections are one per peer and long-lived (`self.nodes` holds one socket per id; `connectToNode` returns early for registered ids), so the cost lands on join and reconnect only. Each node also has one write lock, so `publish` and `heartbeatLoop` cannot interleave frames on the same socket.
 
+Outbound fan-out (`fanOut` / `sendHeartbeat`) takes a snapshot of peer pointers under `nodes_lock`, retains each entry (`Node.refs`), unlocks, then performs the blocking writes. A slow peer no longer holds the registry lock against other peers' fan-out or against `disconnectNode` / teardown — removal unlinks immediately and frees only when the last retain drops. Per-peer `write_lock` still serialises frames and `seq` on one socket.
+
+**Opt-in outbox (#11 B/C)** — `OutboundConfig.queue_capacity > 0` (via `bus.setOutboundConfig` or `ClusterBootstrap.Config.outbound`): `publish` only enqueues; a shared `outboundDrainLoop` sends under `write_lock`. Overflow: `drop_oldest` / `drop_newest` / `disconnect`. Heartbeats **bypass** the outbox so a full queue cannot starve idle-timeout keepalives. Default `queue_capacity = 0` keeps the sync path. Delivery remains **at-most-once**.
+
+Metrics (when `setMetrics` / Bootstrap): `zigmodu_cluster_bus_enqueue_total`, `bus_dropped_queue_full_total`, `bus_dropped_send_failed_total`, `bus_dropped_quarantined_total`, `bus_queue_depth`, `bus_queue_depth_max`, `bus_oldest_queued_ms`. Local helper: `droppedQueueFull()`. Note: one shared drain fiber means a slow peer's `SO_SNDTIMEO` can delay *delivery* to other peers by at most one timeout per frame; **publish** latency stays decoupled. Roadmap: [`docs/dev/cluster-high-concurrency-1.1-plan.md`](../dev/cluster-high-concurrency-1.1-plan.md).
+
+### 2.1 Delivery semantics and loss windows (at-most-once)
+
+The bus does **not** offer at-least-once or end-to-end ack. Treat every cross-node `publish` as a best-effort push.
+
+| Loss window | What happens | How to observe | App response |
+|-------------|--------------|----------------|--------------|
+| Outbox full | Frame never queued (`drop_newest` / `disconnect`) or head evicted (`drop_oldest`) | `bus_dropped_queue_full_total`, `droppedQueueFull()` | Size `queue_capacity`; clients pull / gap-fill |
+| Send failure | `sendFramed` errors (timeout, reset, …) | `bus_dropped_send_failed_total`, `messages_failed` | Same; peer may quarantine |
+| Quarantine | After `max_send_failures`, socket closed | `bus_dropped_quarantined_total` | Wait for reconnect / membership |
+| Process crash | In-memory outbox + process-local DLQ/WAL gone | — | Durable backlog is the app's store |
+| Drain HOL | Shared drain blocked up to `outbound_send_timeout_ms` on a slow peer | `bus_oldest_queued_ms`, depth gauges | Raise timeout carefully; prefer isolating with `overflow = .disconnect` |
+
+**Overflow policies**
+
+- `drop_oldest` — IM push default: keep newest signals; depth capped.
+- `drop_newest` — reject producers when full; head unchanged.
+- `disconnect` — reject + `closeNodeSocket` so a stuck peer stops consuming drain time.
+
+**zim / IM shape**: enable `.outbound = .{ .queue_capacity = 1024, .overflow = .drop_oldest }`, scrape `bus_*` metrics, and reconcile gaps with the existing client pull / `GetMaxSeq` (or equivalent) path. Do not assume `publish` return ⇒ peer delivered.
+
 ## 3. Raft port: per-node identity
 
 The bus pins identity with a challenge-response handshake. The Raft port is short-lived request/response, where the same shape would add an RTT to every RPC. Instead identity is pinned per frame: request and response frames already carry a self-declared id (`candidate_id`, `leader_id`, `responder_id`) inside the MAC coverage, so verification uses `peer_keys[declared id]` and a forged id fails the MAC. The wire format is unchanged: `[len][tag][payload][mac]`.
@@ -147,7 +173,14 @@ Production topology: cluster ports belong on a trusted Layer 2 (VPC, private lin
 
 The last hop (sidecar → node) is still plaintext+HMAC, so the sidecar must share the host or Pod with the node. The same rule applies to the HTTP entry face; see `examples/production-deploy/` for TLS termination in a sidecar with a plaintext backend.
 
-A runnable cluster-face reference lives in `examples/production-deploy/cluster-sidecar/`: a 3-node cluster plus an nginx stream sidecar with mutual mTLS and an iptables plaintext block. `./run.sh` starts everything and asserts that plaintext bypass is refused, a certificate-less peer is refused, and election plus mesh work.
+`StreamFactory` (#12 / 1.1-G) is the in-process wrap seam (`BootstrapConfig.stream_factory`, default identity). It does **not** encrypt by itself; `tlsUnavailableFactory()` fails closed until std grows server TLS. Pair with `allow_plaintext_cluster=false` to refuse multi-node non-loopback startups that would otherwise run cleartext.
+
+A runnable cluster-face reference lives in `examples/production-deploy/cluster-sidecar/`: a 3-node cluster plus an nginx stream sidecar with mutual mTLS and an iptables plaintext block. `./run.sh` starts everything and asserts that plaintext bypass is refused, a certificate-less peer is refused, and election plus mesh work. **This is the supported production answer for confidentiality in 0.x** (built-in bus/Raft TLS stays out of scope until std has a server TLS story — GitHub #12). Ops checklist when adopting the sidecar:
+
+1. Run `cd examples/production-deploy/cluster-sidecar && ./run.sh` (or `--require` in CI that has Docker) after any change to cluster dial / auth / framing.
+2. Treat the two credential layers separately: sidecar certs encrypt the hop; `CLUSTER_SECRET` / `own_key`/`peer_keys` authenticate frames. Do not drop HMAC because mTLS is on.
+3. Lock plaintext ports to loopback (iptables in the example; NetworkPolicy / security groups in production). The framework still binds `0.0.0.0` today.
+4. Peer strings stay `id@host:port` with **literal IPs** (or dial hosts that `netdial` can resolve); compose static IPAM in the example exists because peer ads are IP-literal oriented.
 
 `ClusterBootstrap.start()`'s `ClusterAuthRequired` gate guarantees authentication, not confidentiality. `.allow_unauthenticated_cluster = true` explicitly accepts a bare cluster for development. Monitoring, audit and compliance must not read "cluster auth enabled" as "cluster traffic encrypted".
 
@@ -226,7 +259,13 @@ defer allocator.free(json);               // mount at /cluster/health or a scrap
 - Nodes in `suspect` state are excluded from `pick` but stay in the snapshot for operators.
 - Do not route request traffic through `LoadBalancer`. Its source is `PeerDiscovery`'s service-name → peers mapping (with canary and least-connections state), which is a different fact from member id → address + health. Mirroring the view into discovery every tick adds state and allocation and loses the zero-allocation steady state of `sync()`. Use `PeerDiscovery` + `LoadBalancer` for service-name outbound balancing and `ClusterBootstrap` for membership and the read side.
 
-Discovery addressing: gossip uses an advertised **IP literal** when present (`ClusterMembership.handleGossipEvent`); `0.0.0.0` / `::` / non-literals still fall back to loopback + port (bootstrap often binds `0.0.0.0`). Static peers / seeds may use DNS names — dial paths resolve via `netdial.resolveHost` (`HostName.lookup`). Re-resolve-on-failure / SRV remain deferred.
+Discovery addressing: gossip uses an advertised **IP literal** when present (`ClusterMembership.handleGossipEvent`); `0.0.0.0` / `::` / non-literals still fall back to loopback + port (bootstrap often binds `0.0.0.0`) and log a **once-per-process** warning so misconfigured ads are visible. Static peers / seeds may use DNS names — dial paths go through `netdial.connectBlockingResolved` / `connectTimeoutResolved` (resolve → dial; on connect failure, resolve again once and retry only if the address changed).
+
+**Periodic rediscover (#13a)** — set `BootstrapConfig.rediscover_every_ms` (e.g. `5000`) so `tick()` re-resolves every `AddressBook` host, updates `Endpoint.last_resolved`, and bumps `zigmodu_cluster_resolve_failures_total` / `resolve_changed_total`. This detects silent IP churn before the next failed dial. Pair with `auto_mesh_bus` when the event bus should follow membership address changes. Gossip-path DNS remains deferred.
+
+**DNS SRV (#13b)** — set `BootstrapConfig.srv_domain` (e.g. `cluster.example.com`) so `start()` queries `_zigmodu._tcp.<domain>` via `DnsSrv` / `PeerDiscovery.resolveWithIo` and merges answers with static `peers`. Override `srv_service` / `srv_nameserver` / `srv_timeout_ms` as needed. Peer **id** = first label of the SRV target (`node-b.example.com` → `node-b`); **host** = full target (dial uses `resolveHost`). Empty answers or timeout bump `resolve_failures` and leave the static list alone — never fatal. Fixture-tested; no live DNS in CI.
+
+**Auto mesh bus (#13c)** — set `BootstrapConfig.auto_mesh_bus = true` so each `tick()` reconciles the event-bus peer set with the membership view: connect missing members, disconnect departed ones, disconnect+reconnect when the resolved address changes. Default **false** (avoids double-dial surprises in tests). Metrics: `zigmodu_cluster_mesh_connects_total` / `_disconnects_total` / `_reconnects_total`. Production with DNS churn: `auto_mesh_bus=true` + `rediscover_every_ms=5000`.
 
 ### 7.2 Transport contract
 
