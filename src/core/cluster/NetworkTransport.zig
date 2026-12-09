@@ -220,7 +220,8 @@ pub const ClusterServer = struct {
 /// (`errnoBug`), which is a process kill from a shutdown signal — see
 /// `core/netdial.zig`.
 pub fn connect(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16) !ClusterConnection {
-    const addr = try std.Io.net.IpAddress.parse(host, port);
+    // Literals via parse; DNS names via HostName.lookup (issue #8).
+    const addr = try netdial.resolveHost(io, host, port);
     const stream = try netdial.connectBlocking(io, addr);
     return ClusterConnection.init(allocator, stream, io);
 }

@@ -133,6 +133,36 @@ pub fn classifyConnectErrno(e: std.posix.E) ConnectVerdict {
     };
 }
 
+/// Resolve `host` to an `IpAddress`: IP literals via `IpAddress.parse`, else
+/// DNS via `HostName.lookup` (first A/AAAA). `localhost` short-circuits to
+/// `127.0.0.1` so tests and single-host configs do not depend on a resolver.
+/// Used by cluster dial paths that used to reject DNS names (issue #8).
+pub const ResolveHostError = std.Io.net.HostName.LookupError || std.Io.net.HostName.ValidateError || error{NoAddressReturned};
+
+pub fn resolveHost(io: std.Io, host: []const u8, port: u16) ResolveHostError!std.Io.net.IpAddress {
+    if (std.Io.net.IpAddress.parse(host, port)) |addr| return addr else |_| {}
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+        return std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
+    }
+    const name = try std.Io.net.HostName.init(host);
+    var lookup_buffer: [32]std.Io.net.HostName.LookupResult = undefined;
+    var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
+    var lookup_future = io.async(std.Io.net.HostName.lookup, .{ name, io, &lookup_queue, .{ .port = port } });
+    defer lookup_future.cancel(io) catch {};
+
+    var first: ?std.Io.net.IpAddress = null;
+    while (lookup_queue.getOne(io)) |dns_result| switch (dns_result) {
+        .address => |address| {
+            if (first == null) first = address;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => try lookup_future.await(io),
+    }
+    return first orelse error.NoAddressReturned;
+}
+
 /// Connect to `addr` with a blocking socket, exactly like
 /// `addr.connect(io, .{ .mode = .stream })` — minus the EINTR→EISCONN panic.
 ///
@@ -849,6 +879,18 @@ test "connectTimeout hands back a blocking stream the sockread helpers can use" 
 // every host — the dial itself can only run on Windows, where the CI
 // cross-compile (`zig build -Ddb=none -Dtarget=x86_64-windows`) plus the
 // comptime reference next to `connectTimeoutWindows` are the gate.
+
+test "resolveHost accepts literals and localhost without DNS" {
+    const io = testing.io;
+    const a = try resolveHost(io, "127.0.0.1", 9001);
+    try testing.expectEqual(@as(u16, 9001), a.getPort());
+    const b = try resolveHost(io, "localhost", 9002);
+    try testing.expectEqual(@as(u16, 9002), b.getPort());
+    switch (b) {
+        .ip4 => |ip| try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &ip.bytes),
+        else => return error.TestUnexpectedResult,
+    }
+}
 
 test "WSA connect classification: in-progress vs connected vs failed" {
     try testing.expectEqual(WsaConnectVerdict.in_progress, classifyWsaConnect(wsa.EWOULDBLOCK));

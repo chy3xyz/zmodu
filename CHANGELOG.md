@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### 修复：GitHub #5 / #6 / #9 + 发现地址（#8 部分）（**破坏性：否**）
+
+- **#5**：`setClusterSecret` 派生 per-node key；`ClusterBootstrap` 始终转发
+  `own_key`/`peer_keys`。显式 A-1 关闭派生回退，保留 `removePeerKey`。
+- **#6**：`DistributedEventBus.start` 设 `reuse_address = true`。
+- **#9**：`RequestUtil.getRealIp` 回退读 `X-Real-IP` / `X-Forwarded-For` 头。
+- **#8（部分）**：gossip 使用 IP 字面量广告；拨号 `netdial.resolveHost`（DNS /
+  `localhost`）。每 peer 异步发送队列（#7）与 gossip DNS/SRV 重解析仍未做。
+
 ## [0.43.11] - 2026-12-02
 
 ### 依赖：zent v0.97.5 → v0.97.6（**破坏性：否**）

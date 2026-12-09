@@ -574,7 +574,8 @@ fn readFrameAuth(keys: ?NodeKeys, conn: *NetworkTransport.ClusterConnection, buf
 /// write and the reply wait were already bounded (`sockread.setSendTimeout` /
 /// `setRecvTimeout`); this is the third side of the same RPC.
 fn dialTo(allocator: std.mem.Allocator, io: std.Io, ep: Endpoint, timeout_ms: u32) !NetworkTransport.ClusterConnection {
-    const addr = try std.Io.net.IpAddress.parse(ep.host, ep.port);
+    // Literals via parse; DNS names via HostName.lookup (issue #8 / Compose service names).
+    const addr = try netdial.resolveHost(io, ep.host, ep.port);
     const stream = try connectTimeout(io, addr, timeout_ms);
     return NetworkTransport.ClusterConnection.init(allocator, stream, io);
 }

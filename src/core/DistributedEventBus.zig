@@ -216,13 +216,21 @@ pub const DistributedEventBus = struct {
     /// how an entry says "no reservation is in flight for me".
     next_reservation: u64 = 1,
 
-    /// 32-byte pre-shared key the cluster was configured with. It is **not** a
-    /// frame key any more (there is no `HMAC(secret, claim)` derivation — see
-    /// the handshake comment at the top): it selects the authenticated path, and
-    /// it is the single knob `ClusterBootstrap` turns for `config.cluster_secret`.
-    /// `null` plus no `own_key`/`peer_keys` is the bare-frame path `start()`
-    /// warns about.
+    /// 32-byte cluster PSK. `setClusterSecret` derives per-node keys via
+    /// `HMAC-SHA256(secret, node_id)` when `own_key` / `peer_keys` entries are
+    /// missing, restoring the shared-secret path that `ClusterBootstrap` and
+    /// `DISTRIBUTED.md` document. Explicit `setOwnKey` / `setPeerKey` still win
+    /// (no derivation overwrite). Holder of the secret can still impersonate
+    /// any id — same tradeoff as the Raft shared path. `null` plus no
+    /// `own_key`/`peer_keys` is the bare-frame path `start()` warns about.
     cluster_secret: ?[32]u8 = null,
+
+    /// True once the app called `setOwnKey` / `setPeerKey` / `rotate*`. When
+    /// set, missing peer keys are **not** derived from `cluster_secret` (A-1
+    /// wins over shared — same rule as RaftTransport; otherwise `removePeerKey`
+    /// would be a no-op under a live secret). Shared-only configs leave this
+    /// false so `HMAC(secret, id)` fills the gaps.
+    per_node_auth: bool = false,
 
     /// This node's own credential: what it proves at handshake time and the key
     /// it signs everything it sends with (its handshake claim, `mac2`, and every
@@ -535,7 +543,10 @@ pub const DistributedEventBus = struct {
         if (self.is_running) return;
 
         const address = try std.Io.net.IpAddress.parseIp4("0.0.0.0", port);
-        self.listener = try address.listen(self.io, .{});
+        // Same as NetworkTransport / Server: SO_REUSEADDR so stop()+start() on a
+        // fixed port is not blocked by TIME_WAIT from the previous accept cycle
+        // (issue #6). Zig's ListenOptions also sets SO_REUSEPORT on POSIX.
+        self.listener = try address.listen(self.io, .{ .reuse_address = true });
         self.is_running = true;
 
         std.log.info("[DistributedEventBus] Node '{s}' listening on port {d}", .{ self.node_id, port });
@@ -2246,12 +2257,31 @@ pub const DistributedEventBus = struct {
     }
 
     /// Select the authenticated path (`ClusterBootstrap` does this behind its
-    /// multi-node gate, from `config.cluster_secret`). It is **not** a frame key:
-    /// node credentials come from `setOwnKey` / `setPeerKey`. See the handshake
-    /// comment at the top of this file.
+    /// multi-node gate, from `config.cluster_secret`). Derives `own_key` from
+    /// the secret when one is not already set; `peerKey` falls back to the same
+    /// derivation for unknown peers. Prefer explicit A-1 keys in production
+    /// (`.allow_shared_cluster_secret = false`).
     pub fn setClusterSecret(self: *Self, key: [32]u8) void {
+        self.peer_keys_lock.lock(self.io) catch {
+            std.log.err("[DistributedEventBus] cluster secret NOT set: key table lock unavailable", .{});
+            return;
+        };
+        defer self.peer_keys_lock.unlock(self.io);
         self.cluster_secret = key;
+        if (self.own_key == null) {
+            self.own_key = derivedNodeKey(key, self.node_id);
+        }
         self.credentials_configured.store(true, .release);
+    }
+
+    /// Shared-secret → per-node key. Same shape as the historical bus
+    /// `identityKey` / Raft shared-path tradeoff: anyone with `secret` can
+    /// mint any id. Domain is just the node id bytes (no extra prefix) so two
+    /// nodes that share a secret agree without a bootstrap round-trip.
+    fn derivedNodeKey(secret: [32]u8, node_id: []const u8) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&out, node_id, &secret);
+        return out;
     }
 
     /// Attach the shared cluster metrics sink (frame counters, auth failures,
@@ -2277,6 +2307,7 @@ pub const DistributedEventBus = struct {
             };
             defer self.peer_keys_lock.unlock(self.io);
             self.own_key = key;
+            self.per_node_auth = true;
             self.credentials_configured.store(true, .release);
         }
         // Outside the leaf lock: logging is I/O and must not hold it.
@@ -2316,6 +2347,7 @@ pub const DistributedEventBus = struct {
                 self.allocator.free(id_copy);
             }
             gop.value_ptr.* = .{ .current = key, .previous = null };
+            self.per_node_auth = true;
             self.credentials_configured.store(true, .release);
         }
         // Outside the leaf lock: logging is I/O and must not hold it.
@@ -2337,12 +2369,14 @@ pub const DistributedEventBus = struct {
             if (self.peer_keys.getPtr(peer_id)) |entry| {
                 entry.previous = entry.current;
                 entry.current = new_key;
+                self.per_node_auth = true;
                 self.credentials_configured.store(true, .release);
                 opened_window = true;
             } else {
                 const id_copy = try self.allocator.dupe(u8, peer_id);
                 errdefer self.allocator.free(id_copy);
                 try self.peer_keys.put(id_copy, .{ .current = new_key, .previous = null });
+                self.per_node_auth = true;
                 self.credentials_configured.store(true, .release);
             }
         }
@@ -2394,20 +2428,29 @@ pub const DistributedEventBus = struct {
 
     /// The window recorded for `peer_id`, or null — a **value copy**, locked:
     /// the table is read from accept/handle fibers while an app may still be
-    /// filling it in, and the A-3 calls above mutate it at runtime.
+    /// filling it in, and the A-3 calls above mutate it at runtime. When the
+    /// table misses but `cluster_secret` is set, returns a derived current key
+    /// (shared-secret path; issue #5).
     fn peerKey(self: *Self, peer_id: []const u8) ?PeerKeyWindow {
         self.peer_keys_lock.lock(self.io) catch return null;
         defer self.peer_keys_lock.unlock(self.io);
-        return self.peer_keys.get(peer_id);
+        if (self.peer_keys.get(peer_id)) |window| return window;
+        if (self.per_node_auth) return null;
+        const secret = self.cluster_secret orelse return null;
+        return .{ .current = derivedNodeKey(secret, peer_id), .previous = null };
     }
 
     /// This node's own key, copied out under `peer_keys_lock` — the runtime
     /// readers (`sendEventFrame`, both handshake halves) must not race
-    /// `rotateOwnKey` on a 32-byte read.
+    /// `rotateOwnKey` on a 32-byte read. Falls back to deriving from
+    /// `cluster_secret` if `own_key` was never set (shared-secret path).
     fn ownKey(self: *Self) ?[32]u8 {
         self.peer_keys_lock.lock(self.io) catch return null;
         defer self.peer_keys_lock.unlock(self.io);
-        return self.own_key;
+        if (self.own_key) |k| return k;
+        if (self.per_node_auth) return null;
+        const secret = self.cluster_secret orelse return null;
+        return derivedNodeKey(secret, self.node_id);
     }
 
     /// True once **any** credential is configured: a `cluster_secret`
@@ -6138,4 +6181,45 @@ test "peer key revocation closes the live connection and refuses the re-handshak
     try bus_b.connectToNode("node-a", try std.Io.net.IpAddress.parseIp4("127.0.0.1", port_a));
     try std.testing.expectEqual(@as(usize, 1), bus_b.getNodeCount());
     try std.testing.expect(bus_b.nodes.items[0].socket == null);
+}
+
+test "cluster_secret alone derives keys so connectToNode is not PeerKeyMissing" {
+    // Issue #5: setClusterSecret used to flip authEnabled without own/peer keys.
+    const allocator = std.testing.allocator;
+    const secret: [32]u8 = @splat(0x42);
+
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "node-a");
+    defer bus.deinit();
+    bus.setClusterSecret(secret);
+
+    try std.testing.expect(bus.ownKey() != null);
+    try std.testing.expect(bus.peerKey("node-b") != null);
+
+    // Still fail-closed for the bare path: credentials are configured.
+    try std.testing.expect(bus.authEnabled());
+}
+
+test "DistributedEventBus start then stop then start on a fixed port" {
+    // Issue #6: without reuse_address, TIME_WAIT from an accepted connection
+    // made the second start AddressInUse on macOS.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const port: u16 = 21981;
+    var bus = try DistributedEventBus.init(allocator, io, "reuse-a");
+    defer bus.deinit();
+
+    try bus.start(port);
+    // Open and close one client so an accepted fd enters TIME_WAIT on some hosts.
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    const client = netdial.connectBlocking(io, addr) catch {
+        bus.stop();
+        return;
+    };
+    client.close(io);
+    bus.stop();
+
+    try bus.start(port);
+    bus.stop();
 }

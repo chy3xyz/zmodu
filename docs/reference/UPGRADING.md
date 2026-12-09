@@ -112,6 +112,20 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.11 之后（未发布批次）
+
+1. **`DistributedEventBus.setClusterSecret`**（**Behaviour change**）：secret-only
+   配置会派生 `HMAC-SHA256(secret, node_id)` 作为 own/peer key，总线可真正建连
+   （此前 `authEnabled` 为真但无 key → 永远 `PeerKeyMissing`）。显式
+   `setOwnKey`/`setPeerKey` 仍优先，且关闭派生回退（与 Raft A-1 同形）。
+   `ClusterBootstrap` 在配了 `cluster_secret` 时也会转发 `own_key`/`peer_keys`。
+2. **`DistributedEventBus.start`**：`reuse_address = true`（与 Raft 端口一致）；
+   固定端口 `stop` 后立即 `start` 不再被 TIME_WAIT 挡成 `AddressInUse`。
+3. **`RequestUtil.getRealIp`**：生产路径改读 request headers（attrs 仍优先）；
+   此前只看 attrs → 恒 `"unknown"`。
+4. **集群拨号**：`netdial.resolveHost` 支持 DNS / `localhost`；gossip 使用
+   可解析的 IP 字面量广告地址（`0.0.0.0` 仍回落回环）。
+
 ## v0.43.11
 
 1. **zent** example / adapter pins **v0.97.5 → v0.97.6** — fix only: wide `Scan`

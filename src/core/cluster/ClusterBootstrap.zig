@@ -240,18 +240,13 @@ pub const ClusterBootstrap = struct {
         // **one** secret source here (`config.cluster_secret`, the one the gate
         // above judged), never a second one.
         if (self.config.cluster_secret) |key| bus.setClusterSecret(key);
-        // The same argument covers the A-1 per-node scheme: when the gate was
-        // satisfied by `own_key`/`peer_keys` alone (no `cluster_secret`),
-        // forwarding nothing here would leave the bus on the bare-frame path
-        // while the raft port authenticates — the stronger scheme downgrading
-        // the other surface. Forward the same material to the bus in exactly
-        // that case. When `cluster_secret` IS set the bus keeps it untouched
-        // (existing deployments change zero behaviour); per-face overrides stay
-        // possible with `getEventBus().?.setOwnKey` / `setPeerKey` after init.
-        if (self.config.cluster_secret == null) {
-            if (self.config.own_key) |key| bus.setOwnKey(key);
-            for (self.config.peer_keys) |pk| try bus.setPeerKey(pk.id, pk.key);
-        }
+        // Always forward A-1 material when present. Skipping it whenever
+        // `cluster_secret` was set left the bus with authEnabled but no
+        // `own_key`/`peer_keys` — inbound refused, outbound `PeerKeyMissing`
+        // (issue #5). `setClusterSecret` also derives per-node keys from the
+        // secret so the shared-only path works; explicit keys below override.
+        if (self.config.own_key) |key| bus.setOwnKey(key);
+        for (self.config.peer_keys) |pk| try bus.setPeerKey(pk.id, pk.key);
 
         // 3. Create cluster membership (gossip + health)
         const addr = try std.Io.net.IpAddress.parseIp4("0.0.0.0", self.config.port);

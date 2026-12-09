@@ -78,7 +78,7 @@ var cluster = try ClusterBootstrap.init(allocator, io, .{
 - Sign with your own key, verify with the sender's key. Inbound looks up `peer_keys` by the declared id and rejects missing keys before the L2 membership check; relay responses check the candidate's key too. Synchronous RPC responses carry no id and are verified with the dial target's key.
 - Fail-closed without a downgrade: in per-node mode a node without `own_key` rejects inbound connections and drops outbound messages (never bare frames). A peer without a key is dropped before dialing (`TransportImpl.outboundKeys`); Raft retries as a lost message.
 - Replay: Raft does not need the bus's `seq`. Monotonic term/index plus idempotent AppendEntries and InstallSnapshot already reject stale traffic. The bus needs `seq` because it has no equivalent of term.
-- Scope: these keys govern the Raft port. The bus is a separate listener with its own handshake. Without `cluster_secret`, `ClusterBootstrap` forwards `own_key`/`peer_keys` to the bus as well, so a per-node-key application never ends up with an authenticated Raft port and a bare-frame event port. With `cluster_secret` the bus keeps using it; override afterwards with `getEventBus().?.setOwnKey` / `setPeerKey`.
+- Scope: these keys govern the Raft port. The bus is a separate listener with its own handshake. `ClusterBootstrap` always forwards `own_key`/`peer_keys` to the bus when present (even alongside `cluster_secret`). With only `cluster_secret`, the bus derives `HMAC-SHA256(secret, node_id)` for own/peer keys so the shared path can actually connect (holder of the secret can still impersonate any id — same tradeoff as Raft shared). Explicit A-1 keys disable derivation for missing peers so `removePeerKey` stays meaningful.
 
 ## 4. Key rotation and revocation
 
@@ -226,7 +226,7 @@ defer allocator.free(json);               // mount at /cluster/health or a scrap
 - Nodes in `suspect` state are excluded from `pick` but stay in the snapshot for operators.
 - Do not route request traffic through `LoadBalancer`. Its source is `PeerDiscovery`'s service-name → peers mapping (with canary and least-connections state), which is a different fact from member id → address + health. Mirroring the view into discovery every tick adds state and allocation and loses the zero-allocation steady state of `sync()`. Use `PeerDiscovery` + `LoadBalancer` for service-name outbound balancing and `ClusterBootstrap` for membership and the read side.
 
-Known limit (cross-host discovery): gossip carries peer hosts but the receiver has no resolver, so discovered nodes are recorded as `127.0.0.1` plus their advertised port (`ClusterMembership.handleGossipEvent`). Discovery works on the same host or a shared container network; cross-host requires an explicit seed (`connectToSeed` with a real address).
+Discovery addressing: gossip uses an advertised **IP literal** when present (`ClusterMembership.handleGossipEvent`); `0.0.0.0` / `::` / non-literals still fall back to loopback + port (bootstrap often binds `0.0.0.0`). Static peers / seeds may use DNS names — dial paths resolve via `netdial.resolveHost` (`HostName.lookup`). Re-resolve-on-failure / SRV remain deferred.
 
 ### 7.2 Transport contract
 
