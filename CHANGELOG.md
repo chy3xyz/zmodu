@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.14] - 2026-12-09
 
 ### 依赖：zent v0.98.0 → v0.99.0（**破坏性：窄** — 仅 `ReadWritePool.read*`）
 
