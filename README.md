@@ -1,4 +1,4 @@
-# zmodu v0.43.15
+# zmodu v0.43.16
 
 A compile-time modular application framework and worker execution runtime for Zig 0.17.
 

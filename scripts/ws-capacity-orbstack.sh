@@ -44,16 +44,22 @@ esac
 echo "=== ws-capacity OrbStack soak ==="
 echo "docker_arch=$arch zig_target=$ZIG_TARGET conns=$CONNS hold=$HOLD rate=$RATE"
 
+# Install into a dedicated prefix so the Linux cross build does not overwrite
+# host `zig-out/bin/zmodu` (that broke `check-deadcode` with Exec format error).
+PREFIX_DIR="${PREFIX_DIR:-$ROOT/.zig-cache/ws-capacity-prefix}"
+BIN="$PREFIX_DIR/bin/ws-capacity"
+
 if [[ "$SKIP_BUILD" != "1" ]]; then
   echo "--- cross-compile ws-capacity ($ZIG_TARGET ReleaseFast -Ddb=none) ---"
+  mkdir -p "$PREFIX_DIR"
   ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-.zig-global-cache}" \
     zig build ws-capacity \
       -Doptimize=ReleaseFast \
       -Dtarget="$ZIG_TARGET" \
-      -Ddb=none
+      -Ddb=none \
+      --prefix "$PREFIX_DIR"
 fi
 
-BIN="$ROOT/zig-out/bin/ws-capacity"
 if [[ ! -x "$BIN" ]]; then
   echo "missing $BIN — build failed or SKIP_BUILD without prior install" >&2
   exit 1

@@ -5,7 +5,6 @@
 //! enable via `OutboundConfig.durable_inflight_path`.
 
 const std = @import("std");
-const Time = @import("../Time.zig");
 const Reliable = @import("ReliableDelivery.zig");
 
 const InflightWindow = Reliable.InflightWindow;
@@ -237,7 +236,9 @@ pub const DurableInflight = struct {
         const tmp = try std.Io.Dir.cwd().createFile(self.io, tmp_path, .{ .truncate = true, .read = true });
         errdefer {
             tmp.close(self.io);
-            std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+            std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| {
+                std.log.debug("[durable-inflight] delete tmp on compact err: {}", .{err});
+            };
         }
 
         var hdr: [6]u8 = undefined;
@@ -268,7 +269,9 @@ pub const DurableInflight = struct {
         tmp.close(self.io);
 
         self.file.close(self.io);
-        std.Io.Dir.cwd().deleteFile(self.io, self.path) catch {};
+        std.Io.Dir.cwd().deleteFile(self.io, self.path) catch |err| {
+            std.log.debug("[durable-inflight] delete old journal before rename: {}", .{err});
+        };
         const cwd = std.Io.Dir.cwd();
         try std.Io.Dir.rename(cwd, tmp_path, cwd, self.path, self.io);
         self.file = try std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = false, .read = true });
