@@ -1110,7 +1110,10 @@ pub const DistributedEventBus = struct {
         };
         const json = serializeEventAlloc(self.allocator, event) catch return;
         defer self.allocator.free(json);
-        self.sendEventFrame(conn, json) catch {};
+        // Best-effort ack: a failed write just means the publisher will retry.
+        self.sendEventFrame(conn, json) catch |err| {
+            std.log.debug("[DEB] __bus_ack write failed seq={d}: {}", .{ seq, err });
+        };
     }
 
     fn applyInboundAck(self: *Self, payload: []const u8) void {

@@ -115,7 +115,9 @@ fn runOnce(allocator: std.mem.Allocator, io: std.Io, cfg: Cfg, label: []const u8
     const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", cfg.port_a);
     try bus_b.connectToNode("bench-a", addr);
     // Settle handshake + outbound reader before flooding the outbox.
-    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch |err| {
+        std.log.debug("bench settle sleep: {}", .{err});
+    };
 
     const t0 = Time.monotonicNowMilliseconds();
     var i: u64 = 0;
@@ -127,7 +129,9 @@ fn runOnce(allocator: std.mem.Allocator, io: std.Io, cfg: Cfg, label: []const u8
     const deadline = t_pub + @as(i64, @intCast(cfg.wait_ms));
     while (g_received.load(.monotonic) < cfg.count) {
         if (Time.monotonicNowMilliseconds() > deadline) break;
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch |err| {
+            std.log.debug("bench wait sleep: {}", .{err});
+        };
     }
     const t1 = Time.monotonicNowMilliseconds();
 

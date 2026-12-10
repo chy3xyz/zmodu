@@ -148,7 +148,10 @@ pub const InflightWindow = struct {
             const f = e.value_ptr;
             if (f.next_attempt_ms > now_ms) continue;
             if (f.attempts >= self.max_retries) {
-                expired_seqs.append(self.allocator, f.seq) catch {};
+                expired_seqs.append(self.allocator, f.seq) catch |err| {
+                    std.log.debug("[reliable] expired seq list append failed: {}", .{err});
+                    continue;
+                };
                 continue;
             }
             if (n >= out.len) break;
