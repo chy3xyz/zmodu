@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.15] - 2026-12-10
 
 ### 新增：#16 Phase 1 opt-in at-least-once（**破坏性：否**）
 

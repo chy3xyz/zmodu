@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.14 之后（未发布批次）
+## v0.43.15
 
 **有窄破坏** — 热更 API 收紧；zent pin 无破坏。**新增根 pub** `zmodu.AppSettings`。
 
