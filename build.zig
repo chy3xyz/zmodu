@@ -498,6 +498,25 @@ pub fn build(b: *std.Build) void {
     const bench_bus_step = b.step("bench-bus-fanout", "Outbox drain delivered/s (#15): zig build bench-bus-fanout -Doptimize=ReleaseFast -- --batch 64");
     bench_bus_step.dependOn(&run_bench_bus.step);
 
+    // WS capacity server (#14): productionProfile + public /ws for OrbStack/Linux soak.
+    const ws_cap_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_ws_capacity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ws_cap_mod.addImport("zmodu", zmodu_mod);
+    db_link.link(ws_cap_mod, b, target, features);
+    const ws_cap_exe = b.addExecutable(.{
+        .name = "ws-capacity",
+        .root_module = ws_cap_mod,
+    });
+    b.installArtifact(ws_cap_exe);
+    // Install-only (like cluster-node): the process serves until killed; OrbStack
+    // soak drives `zig-out/bin/ws-capacity` inside Docker — do not attach a run step.
+    const ws_cap_step = b.step("ws-capacity", "Build WS capacity server (#14): zig build ws-capacity -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu.2.34 -Ddb=none");
+    ws_cap_step.dependOn(b.getInstallStep());
+
     // Cluster node harness (`zig build cluster-node`) — ONE cluster node as a
     // standalone process: ClusterBootstrap + RaftElection over a real TCP
     // transport + DistributedEventBus, argv-driven, logging single greppable

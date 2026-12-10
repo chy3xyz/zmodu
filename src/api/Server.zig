@@ -1828,6 +1828,9 @@ pub const Server = struct {
     /// Accepted connections currently being served (reserved before the fiber
     /// starts, released when it returns).
     active_connections: std.atomic.Value(u64) = .init(0),
+    /// Accepts shed by `max_connections` or `conn_group.concurrent` backpressure
+    /// (#14). Monotonic; scraped as `http_connections_rejected_total`.
+    connections_rejected_total: std.atomic.Value(u64) = .init(0),
     in_flight: ?*std.atomic.Value(u64) = null,
     /// Upgraded WebSocket connections a `connFiber` is still serving — the ones
     /// `stop()` shuts down so a silent peer cannot decide how long shutdown
@@ -2549,6 +2552,7 @@ pub const Server = struct {
             const active = self.active_connections.fetchAdd(1, .monotonic) + 1;
             if (self.max_connections != 0 and active > self.max_connections) {
                 _ = self.active_connections.fetchSub(1, .monotonic);
+                _ = self.connections_rejected_total.fetchAdd(1, .monotonic);
                 if (self.over_limit_response == .unavailable) {
                     // Raw socket write, deliberately: this runs on the accept
                     // thread, and the io write path can block it (which would
@@ -2575,6 +2579,7 @@ pub const Server = struct {
             self.conn_group.concurrent(self.io, connFiber, .{ self, stream, self.allocator }) catch |err| {
                 std.log.warn("[Server] connection rejected (concurrent limit): {}", .{err});
                 _ = self.active_connections.fetchSub(1, .monotonic);
+                _ = self.connections_rejected_total.fetchAdd(1, .monotonic);
                 stream.close(self.io);
                 continue;
             };
@@ -6502,6 +6507,7 @@ test "header deadline answers 408 and max_connections sheds the flood" {
     try std.testing.expect(ready > 0);
     const rn = try std.posix.read(rejected.socket.handle, &rbuf);
     try std.testing.expectEqual(@as(usize, 0), rn); // immediate EOF, no 503 body
+    try std.testing.expect(server.connections_rejected_total.load(.monotonic) >= 1);
 
     // 3) The silent holder trips the header deadline: 408 then close.
     var hbuf: [256]u8 = undefined;
@@ -6582,6 +6588,7 @@ test "over-limit connections get 503 when configured" {
     const n = try std.posix.read(rejected.socket.handle, &buf);
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "503") != null);
+    try std.testing.expect(server.connections_rejected_total.load(.monotonic) >= 1);
 
     server.stop();
 }

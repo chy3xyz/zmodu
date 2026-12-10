@@ -221,6 +221,8 @@ pub const WALConfig = @import("core/eventbus/WAL.zig").WALConfig;
 pub const OutboundConfig = @import("core/DistributedEventBus.zig").OutboundConfig;
 /// Opt-in bus delivery mode (#16): default `.at_most_once`.
 pub const DeliveryMode = @import("core/DistributedEventBus.zig").DeliveryMode;
+pub const SourceSeqGate = @import("core/eventbus/ReliableDelivery.zig").SourceSeqGate;
+pub const DurableInflight = @import("core/eventbus/DurableInflight.zig").DurableInflight;
 /// Cap for `OutboundConfig.drain_batch` (#15).
 pub const max_drain_batch = @import("core/DistributedEventBus.zig").max_drain_batch;
 /// Per-peer outbox snapshot row from `DistributedEventBus.snapshotPeerOutboxes` (#15).
@@ -275,6 +277,8 @@ pub const DnsSrv = @import("core/cluster/DnsSrv.zig");
 /// production confidentiality remains the sidecar until std server TLS exists.
 pub const StreamFactory = @import("core/cluster/StreamFactory.zig").StreamFactory;
 pub const stream_factory_plain = @import("core/cluster/StreamFactory.zig").plain;
+/// Fail-closed placeholder until std server TLS exists (#12). Not encryption.
+pub const tlsUnavailableFactory = @import("core/cluster/StreamFactory.zig").tlsUnavailableFactory;
 /// Client-side load balancing across peers.
 pub const LoadBalancer = @import("core/cluster/LoadBalancer.zig").LoadBalancer;
 /// Cluster health is a **pair of functions**, not a type:

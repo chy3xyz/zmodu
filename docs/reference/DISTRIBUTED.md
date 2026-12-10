@@ -66,21 +66,38 @@ Outbound fan-out (`fanOut` / `sendHeartbeat`) takes a snapshot of peer pointers 
 
 **Opt-in at-least-once (#16 / 1.0 Phase 1 ✅)** — `OutboundConfig.delivery = .at_least_once` (default `.at_most_once`). After a successful wire send the publisher tracks `seq` in an in-memory `InflightWindow` (`max_inflight` / `ack_timeout_ms` / `max_retries`). The peer, also on `.at_least_once`, replies on control topic `__bus_ack` (decimal seq payload) after admit; duplicate seqs re-ack so a lost ack does not spin retries. Publisher `reliableRetryLoop` resends the **same seq** until ack or retries exhausted (then drop + count expire). **Contract**: process restart drops the window (no durable outbox yet); window full → that frame stays at-most-once (fail-open); `__heartbeat` / `__bus_ack` themselves are never tracked. **Requires the authenticated path** (`binding != null`) — bare-frame meshes do not emit acks. Acks are written on the **inbound accept socket**; the publisher runs `outboundReadLoop` on the dialled fd to receive them (spawned from `settleConnect` / `start` when `delivery = .at_least_once`). Helper: `reliableInflightDepth()`. AppSettings: `CLUSTER_OUTBOUND_DELIVERY` / `ACK_TIMEOUT_MS` / `MAX_INFLIGHT` / `MAX_RETRIES`.
 
-**#16 Phase 2 (durable + receive idempotency — design, not default)** —
+**#16 / #21 capability gate** — After handshake, at-least-once nodes exchange control topic `__bus_caps` with payload `ack_v1`. Inflight tracking starts **only** after the peer advertises; otherwise that peer stays at-most-once (no retry storm on v0.43.14- meshes) and `bus_reliable_degraded_peer_unsupported_total` increments once per peer. Window full → frame stays at-most-once + `bus_reliable_degraded_inflight_full_total`.
 
-| Gap | Phase 1 today | Phase 2 direction |
-|-----|---------------|-------------------|
-| Cross-restart | Inflight / unacked frames die with the process | Opt-in disk/WAL-shaped inflight (+ optional durable outbox); never default on the hot path |
-| Wire replay | `admitSeq` drops/re-acks duplicate `(source, seq)` before subscriber dispatch | Keep that gate; it is the bus-level idempotency contract |
-| Business callbacks | Handlers may still side-effect twice if they ignore seq | App convention: idempotent handlers or a small dedupe store keyed by `(source, seq)` |
+**#16 Phase 2 (durable inflight + receive idempotency — opt-in)** —
 
-Phase 2 stays **opt-in**. Until it ships, IM “strong reminder” across crash still reconciles with client pull / `GetMaxSeq` (or an app-owned durable queue).
+| Piece | How |
+|-------|-----|
+| Durable inflight | `OutboundConfig.durable_inflight_path = "data/bus_inflight.jrnl"` (or `CLUSTER_OUTBOUND_DURABLE_PATH`). Append-only track/ack/expire journal; recovered into the memory window on `setOutboundConfig`. Compacts when growth exceeds ~256 KiB. **Never default.** |
+| Wire idempotency | Authenticated path: `admitSeq` still drops/re-acks duplicate `(source, seq)` before subscriber dispatch. |
+| App-side side effects | `zmodu.SourceSeqGate.admit(source, seq)` for handlers that buffer or map domain ids onto seq. |
+| Restart contract | With durable path: unacked frames reload and retry after `__bus_caps` again. Without: process crash drops the window (Phase 1). Local publish WAL (`setWal`) is a separate crash-replay path — not a substitute for peer ack. |
 
-Metrics (when `setMetrics` / Bootstrap): `zigmodu_cluster_bus_enqueue_total`, `bus_dropped_queue_full_total`, `bus_dropped_send_failed_total`, `bus_dropped_quarantined_total`, `bus_drained_total`, `bus_queue_depth`, `bus_queue_depth_max`, `bus_oldest_queued_ms`, #16 `bus_reliable_{acked,retry,expired}_total` / `bus_reliable_inflight`, plus capped per-peer gauges `bus_peer_queue_depth{peer=…}` / `bus_peer_oldest_queued_ms` / `bus_peer_dropped_queue_full_total` (first 32 peers). Full set: `bus.snapshotPeerOutboxes(allocator)` → `freePeerOutboxSnapshots`. Local helper: `droppedQueueFull()`. A live-socket send failure ends that peer's batch for the pass (so a slow peer should not stack `drain_batch × SO_SNDTIMEO`); **publish** latency stays decoupled. Roadmap (target **1.0** capability completeness): [`docs/dev/cluster-high-concurrency-1.1-plan.md`](../dev/cluster-high-concurrency-1.1-plan.md).
+**Reliable-mode throughput (#16 acceptance note)** — at-least-once is bounded by the inflight window, not by drain coalesce:
+
+```
+approx_reliable_msg_per_s ≤ max_inflight / ack_rtt_seconds
+```
+
+Examples (one peer, steady RTT):
+
+| `max_inflight` | RTT | Rough ceiling |
+|----------------|-----|---------------|
+| 64 | 10 ms | ~6.4k msg/s |
+| 64 | 1 ms | ~64k msg/s |
+| 512 | 10 ms | ~51k msg/s |
+
+So 10k msg/s reliable needs either low RTT or a larger window (memory ≈ inflight × payload). Measure with two-node mesh + caps; expect **below** at-most-once drain figures from `bench-bus-fanout`. Prefer at-most-once + `GetMaxSeq` for bulk IM push; reserve at-least-once for strong-reminder / critical signals.
+
+Metrics (when `setMetrics` / Bootstrap): `zigmodu_cluster_bus_enqueue_total`, `bus_dropped_queue_full_total`, `bus_dropped_send_failed_total`, `bus_dropped_quarantined_total`, `bus_drained_total`, `bus_queue_depth`, `bus_queue_depth_max`, `bus_oldest_queued_ms`, #16 `bus_reliable_{acked,retry,expired}_total` / `bus_reliable_inflight`, #21 `bus_reliable_degraded_{peer_unsupported,inflight_full}_total`, plus **top-N** per-peer gauges `bus_peer_queue_depth{peer=…}` / `bus_peer_oldest_queued_ms` / `bus_peer_dropped_queue_full_total` (worst 32 by depth→oldest→drops) and `bus_peer_metrics_omitted` (#22). Full set: `bus.snapshotPeerOutboxes(allocator)` → `freePeerOutboxSnapshots`. Local helper: `droppedQueueFull()`. A live-socket send failure ends that peer's batch for the pass (so a slow peer should not stack `drain_batch × SO_SNDTIMEO`); **publish** latency stays decoupled. Roadmap: [`docs/dev/cluster-high-concurrency-1.1-plan.md`](../dev/cluster-high-concurrency-1.1-plan.md).
 
 ### 2.1 Delivery semantics and loss windows (at-most-once)
 
-Default is **at-most-once** (no end-to-end ack). Opt into **1.0 Phase 1 ✅** reliable mode with `OutboundConfig.delivery = .at_least_once` (GitHub #16; in-memory only — see above). **Phase 2** (durable inflight + documented receive idempotency) is design-tracked on the same issue; until it ships, apps that need durable cross-restart delivery still reconcile with client pull / `GetMaxSeq` (or an app-owned durable queue).
+Default is **at-most-once** (no end-to-end ack). Opt into **1.0 Phase 1 ✅** reliable mode with `OutboundConfig.delivery = .at_least_once` (GitHub #16; in-memory window). **Phase 2 ✅（Unreleased）**：`durable_inflight_path` / `CLUSTER_OUTBOUND_DURABLE_PATH` + `SourceSeqGate`（见上表）。无持久化路径时跨重启仍靠客户端拉取 / `GetMaxSeq`（或应用自有队列）。
 
 | Loss window | What happens | How to observe | App response |
 |-------------|--------------|----------------|--------------|
@@ -96,7 +113,33 @@ Default is **at-most-once** (no end-to-end ack). Opt into **1.0 Phase 1 ✅** re
 - `drop_newest` — reject producers when full; head unchanged.
 - `disconnect` — reject + `closeNodeSocket` so a stuck peer stops consuming drain time.
 
-**zim / IM shape**：enable `.outbound = .{ .queue_capacity = 1024, .overflow = .drop_oldest, .drain_batch = 64 }`（热路径仍默认 at-most-once）。需要端到端确认时加 `.delivery = .at_least_once`（两侧都开；仅认证 mesh）。scrape `bus_*` (+ per-peer gauges or `snapshotPeerOutboxes`)；跨重启缺口仍用 client pull / `GetMaxSeq`。Do not assume `publish` return ⇒ peer delivered.
+**zim / IM shape**：enable `.outbound = .{ .queue_capacity = 1024, .overflow = .drop_oldest, .drain_batch = 64 }`（热路径仍默认 at-most-once）。需要端到端确认时加 `.delivery = .at_least_once`（两侧都开；仅认证 mesh；#21 要求对端广告 `__bus_caps`/`ack_v1`，否则该 peer 立即退回 at-most-once 并计 `bus_reliable_degraded_peer_unsupported_total`）。scrape `bus_*` (+ top-N per-peer gauges / `bus_peer_metrics_omitted` 或 `snapshotPeerOutboxes`)；跨重启缺口仍用 client pull / `GetMaxSeq`。Do not assume `publish` return ⇒ peer delivered.
+
+### 2.2 Outbox capacity sizing (#23)
+
+`queue_capacity` is **per peer**, in frames. It is a backlog budget, not “max throughput”:
+
+```
+queue_capacity ≥ target_msg_per_s × acceptable_backlog_seconds × peer_factor
+```
+
+`peer_factor` is usually `1` for a uniform mesh; raise it for known slow links. Memory ≈ `capacity × (payload + ~64 B framing/topic)` per peer with an outbox.
+
+| Target rate | Backlog budget | Suggested `queue_capacity` | Notes |
+|-------------|----------------|----------------------------|--------|
+| 1k msg/s | 1.0 s | **1024** | IM default in docs; ~1 s cushion |
+| 10k msg/s | 0.1 s | **1024** | Only ~100 ms — fine if peers keep up; a 1 s stall drops ~9k with `drop_oldest` |
+| 10k msg/s | 0.5–1.0 s | **8192–16384** | Burst-tolerant push; ~2.5–5 MiB/peer at 300 B |
+| 50k msg/s | 0.2 s | **16384** | Size from measured drain + p99 peer RTT |
+
+Harness: `zig build bench-bus-fanout -Doptimize=ReleaseFast -- --batch 64 --count 20000 --queue 1024` (omit `--queue` / use `0` to auto-size ≥ count when measuring raw drain). Script matrix: `bash scripts/bench-bus-fanout.sh` with `QUEUE_MATRIX=1`.
+
+**Alert suggestions** (Prometheus):
+
+- `bus_dropped_queue_full_total` rate > 0 for >30 s → raise capacity or isolate slow peer (`overflow=.disconnect`).
+- `bus_oldest_queued_ms` > backlog budget × 1000 → drain/peer stuck.
+- `bus_peer_metrics_omitted > 0` → scrape is top-N only; use `snapshotPeerOutboxes` for the hidden peers (#22).
+- `bus_reliable_degraded_*` rising on a rolling upgrade → finish upgrading receivers before enabling `.at_least_once` on senders (#21).
 
 ## 3. Raft port: per-node identity
 

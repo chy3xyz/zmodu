@@ -41,6 +41,7 @@ test "compile all source files" {
     _ = @import("core/eventbus/Partitioner.zig");
     _ = @import("core/eventbus/OutboundQueue.zig");
     _ = @import("core/eventbus/ReliableDelivery.zig");
+    _ = @import("core/eventbus/DurableInflight.zig");
 
     _ = @import("core/Documentation.zig");
     _ = @import("core/DistributedTransaction.zig");

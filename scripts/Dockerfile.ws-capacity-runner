@@ -1,0 +1,17 @@
+# Thin runner for OrbStack / Linux WS soak (#14).
+# Preinstalls python3 so soak runs do not hit apt every time.
+#
+#   docker build -f scripts/Dockerfile.ws-capacity-runner \
+#     --build-arg DEBIAN_IMAGE=debian:bookworm-slim \
+#     -t zmodu-ws-capacity-runner:local .
+#
+# Hub 502: DEBIAN_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim
+
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+FROM ${DEBIAN_IMAGE}
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /soak

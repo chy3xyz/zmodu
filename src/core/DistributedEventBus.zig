@@ -165,6 +165,7 @@ pub const PeerKeyWindow = struct {
 pub const DeliveryMode = @import("eventbus/ReliableDelivery.zig").DeliveryMode;
 const ReliableDelivery = @import("eventbus/ReliableDelivery.zig");
 const InflightWindow = ReliableDelivery.InflightWindow;
+const DurableInflight = @import("eventbus/DurableInflight.zig").DurableInflight;
 
 pub const OutboundConfig = struct {
     /// 0 = synchronous send after unlock (default). >0 allocates a bounded
@@ -183,6 +184,10 @@ pub const OutboundConfig = struct {
     max_inflight: u32 = 64,
     /// Drop from inflight after this many send attempts (including the first).
     max_retries: u32 = 8,
+    /// #16 Phase 2: path to an append-only inflight journal (null = memory only).
+    /// Borrowed; must outlive the bus (or be a string literal / app-owned buffer).
+    /// Only used when `delivery = .at_least_once`.
+    durable_inflight_path: ?[]const u8 = null,
 };
 
 /// Hard cap for `OutboundConfig.drain_batch` (avoids a misconfig stalling the
@@ -390,6 +395,8 @@ pub const DistributedEventBus = struct {
     /// #16: present only when `outbound.delivery == .at_least_once`.
     reliable: ?InflightWindow = null,
     reliable_mu: std.Io.Mutex = .init,
+    /// #16 Phase 2: optional durable journal (null = memory-only Phase 1).
+    durable_inflight: ?DurableInflight = null,
 
     pub const NetworkEvent = struct {
         topic: []const u8,
@@ -472,6 +479,12 @@ pub const DistributedEventBus = struct {
         refs: std.atomic.Value(u32) = .init(1),
         /// #16: at most one `outboundReadLoop` per entry (acks on the dialled fd).
         has_outbound_reader: std.atomic.Value(bool) = .init(false),
+        /// #21: peer advertised `ack_v1` via `__bus_caps` (or we set after seeing
+        /// that). Until true, at-least-once does **not** enter inflight for this
+        /// peer (immediate at-most-once — no retry storm on old peers).
+        supports_ack: std.atomic.Value(bool) = .init(false),
+        /// #21: emit `degraded_peer_unsupported` at most once until reconnect.
+        ack_unsupported_noted: std.atomic.Value(bool) = .init(false),
         /// Bounded send queue when `OutboundConfig.queue_capacity > 0`. Null on
         /// the sync path. Owned by this `Node`; freed in `destroyNode`.
         outbox: ?*OutboundQueue = null,
@@ -536,6 +549,8 @@ pub const DistributedEventBus = struct {
         self.tearDownRegistry();
         if (self.reliable) |*w| w.deinit();
         self.reliable = null;
+        if (self.durable_inflight) |*d| d.deinit();
+        self.durable_inflight = null;
         self.* = undefined;
     }
 
@@ -718,6 +733,10 @@ pub const DistributedEventBus = struct {
             w.deinit();
             self.reliable = null;
         }
+        if (self.durable_inflight) |*d| {
+            d.deinit();
+            self.durable_inflight = null;
+        }
         if (normalized.delivery == .at_least_once) {
             self.reliable = InflightWindow.init(
                 self.allocator,
@@ -725,6 +744,18 @@ pub const DistributedEventBus = struct {
                 normalized.max_retries,
                 normalized.ack_timeout_ms,
             );
+            if (normalized.durable_inflight_path) |path| {
+                var durable = try DurableInflight.open(self.allocator, self.io, path);
+                errdefer durable.deinit();
+                try durable.recoverInto(&self.reliable.?);
+                self.durable_inflight = durable;
+                if (self.reliable.?.depth() > 0) {
+                    std.log.info(
+                        "[DEB] recovered {d} durable inflight frame(s) from {s}",
+                        .{ self.reliable.?.depth(), path },
+                    );
+                }
+            }
         }
 
         if (normalized.queue_capacity == 0) return;
@@ -1072,7 +1103,78 @@ pub const DistributedEventBus = struct {
     fn shouldTrackTopic(topic: []const u8) bool {
         if (std.mem.eql(u8, topic, "__heartbeat")) return false;
         if (std.mem.eql(u8, topic, ReliableDelivery.ack_topic)) return false;
+        if (std.mem.eql(u8, topic, ReliableDelivery.caps_topic)) return false;
         return true;
+    }
+
+    fn peerSupportsAck(self: *Self, peer_id: []const u8) bool {
+        self.lockNodes() catch return false;
+        defer self.nodes_lock.unlock(self.io);
+        for (self.nodes.items) |node| {
+            if (std.mem.eql(u8, node.id, peer_id)) {
+                return node.supports_ack.load(.acquire);
+            }
+        }
+        return false;
+    }
+
+    fn markPeerSupportsAck(self: *Self, peer_id: []const u8) void {
+        self.lockNodes() catch return;
+        defer self.nodes_lock.unlock(self.io);
+        for (self.nodes.items) |node| {
+            if (std.mem.eql(u8, node.id, peer_id)) {
+                node.supports_ack.store(true, .release);
+                node.ack_unsupported_noted.store(false, .monotonic);
+                return;
+            }
+        }
+    }
+
+    fn notePeerUnsupportedOnce(self: *Self, peer_id: []const u8) void {
+        self.lockNodes() catch return;
+        defer self.nodes_lock.unlock(self.io);
+        for (self.nodes.items) |node| {
+            if (!std.mem.eql(u8, node.id, peer_id)) continue;
+            if (node.supports_ack.load(.acquire)) return;
+            const first = node.ack_unsupported_noted.swap(true, .monotonic) == false;
+            if (first) {
+                if (self.metrics) |m| m.incBusReliableDegradedPeerUnsupported();
+                std.log.info(
+                    "[DEB] at-least-once degraded for peer '{s}': no ack_v1 (mixed mesh / old peer)",
+                    .{peer_id},
+                );
+            }
+            return;
+        }
+    }
+
+    fn writeCapsOnConn(self: *Self, conn: std.Io.net.Stream) void {
+        if (self.reliable == null) return;
+        const event = NetworkEvent{
+            .topic = ReliableDelivery.caps_topic,
+            .payload = ReliableDelivery.caps_payload_ack_v1,
+            .source_node = self.node_id,
+            .timestamp = Time.monotonicNowMilliseconds(),
+            .seq = self.nextSeq(),
+        };
+        const json = serializeEventAlloc(self.allocator, event) catch return;
+        defer self.allocator.free(json);
+        self.sendEventFrame(conn, json) catch |err| {
+            std.log.debug("[DEB] __bus_caps write failed: {}", .{err});
+        };
+    }
+
+    fn sendCapsToPeer(self: *Self, peer_id: []const u8) void {
+        if (self.reliable == null) return;
+        const sock = self.socketForPeer(peer_id) orelse return;
+        self.writeCapsOnConn(sock);
+    }
+
+    fn handleCapsFrame(self: *Self, event: NetworkEvent, conn: ?std.Io.net.Stream) void {
+        if (!std.mem.eql(u8, event.payload, ReliableDelivery.caps_payload_ack_v1)) return;
+        self.markPeerSupportsAck(event.source_node);
+        // Reply so the advertiser learns we also speak ack_v1.
+        if (conn) |c| self.writeCapsOnConn(c);
     }
 
     fn maybeTrackAfterSend(
@@ -1085,12 +1187,27 @@ pub const DistributedEventBus = struct {
     ) void {
         if (self.reliable == null) return;
         if (!shouldTrackTopic(topic)) return;
+        // #21: no inflight / retry until the peer advertised ack_v1.
+        if (!self.peerSupportsAck(peer_id)) {
+            self.notePeerUnsupportedOnce(peer_id);
+            return;
+        }
         self.reliable_mu.lock(self.io) catch return;
         defer self.reliable_mu.unlock(self.io);
         const w = &(self.reliable orelse return);
-        _ = w.track(seq, peer_id, topic, payload, timestamp) catch |err| {
+        const tracked = w.track(seq, peer_id, topic, payload, timestamp) catch |err| {
             std.log.warn("[DEB] inflight track failed seq={d}: {}", .{ seq, err });
+            return;
         };
+        if (!tracked) {
+            if (self.metrics) |m| m.incBusReliableDegradedInflightFull();
+        } else if (self.durable_inflight) |*d| {
+            if (w.by_seq.get(seq)) |frame| {
+                d.appendTrack(seq, peer_id, topic, payload, timestamp, frame.attempts, frame.next_attempt_ms) catch |err| {
+                    std.log.warn("[DEB] durable inflight append failed seq={d}: {}", .{ seq, err });
+                };
+            }
+        }
         if (self.metrics) |m| m.setBusReliableInflight(w.depth());
     }
 
@@ -1122,6 +1239,12 @@ pub const DistributedEventBus = struct {
         defer self.reliable_mu.unlock(self.io);
         const w = &(self.reliable orelse return);
         if (w.ack(seq)) {
+            if (self.durable_inflight) |*d| {
+                d.appendAck(seq) catch |err| {
+                    std.log.warn("[DEB] durable inflight ack append failed seq={d}: {}", .{ seq, err });
+                };
+                d.maybeCompact(w);
+            }
             if (self.metrics) |m| {
                 m.incBusReliableAcked();
                 m.setBusReliableInflight(w.depth());
@@ -1168,6 +1291,11 @@ pub const DistributedEventBus = struct {
             if (maybe_event) |event| {
                 if (std.mem.eql(u8, event.topic, ReliableDelivery.ack_topic)) {
                     self.applyInboundAck(event.payload);
+                } else if (std.mem.eql(u8, event.topic, ReliableDelivery.caps_topic)) {
+                    // Caps on the dialled fd: mark peer; no reply loop (we already hello'd).
+                    if (std.mem.eql(u8, event.payload, ReliableDelivery.caps_payload_ack_v1)) {
+                        self.markPeerSupportsAck(event.source_node);
+                    }
                 } else if (!std.mem.eql(u8, event.topic, "__heartbeat")) {
                     // App frames on the dialled socket (unusual one-way mesh).
                     switch (self.admitInbound(event, self.authEnabled())) {
@@ -1442,7 +1570,11 @@ pub const DistributedEventBus = struct {
         defer {
             self.nodes_lock.unlock(self.io);
             // Outside nodes_lock: ensureOutboundReader takes it again.
-            if (spawn_reader_for) |id| self.ensureOutboundReader(id);
+            if (spawn_reader_for) |id| {
+                self.ensureOutboundReader(id);
+                // #21: advertise ack_v1 so peer can mark supports_ack (and reply).
+                self.sendCapsToPeer(id);
+            }
         }
 
         for (self.nodes.items) |node| {
@@ -1463,6 +1595,9 @@ pub const DistributedEventBus = struct {
             node.socket = stream;
             node.reservation = 0;
             node.last_seen = Time.monotonicNowSeconds();
+            // Fresh connection: wait for caps before inflight (#21).
+            node.supports_ack.store(false, .release);
+            node.ack_unsupported_noted.store(false, .monotonic);
             node.write_lock.unlock(self.io);
             // #16: dialled sockets must be read for `__bus_ack` (and peer frames).
             if (stream != null) spawn_reader_for = node.id;
@@ -1901,6 +2036,10 @@ pub const DistributedEventBus = struct {
         }
         if (self.authEnabled()) {
             binding = self.bindInbound(conn) orelse return;
+            // #21: advertise ack_v1; dialer marks supports_ack when it reads this
+            // on outboundReadLoop (and may reply). Do not mark the peer here —
+            // only their caps frame proves they speak ack_v1.
+            self.writeCapsOnConn(conn);
         }
 
         // Use an Arena for parsing-related allocations that can be cleared per message
@@ -2013,6 +2152,8 @@ pub const DistributedEventBus = struct {
                         if (std.mem.eql(u8, event.topic, ReliableDelivery.ack_topic)) {
                             self.applyInboundAck(event.payload);
                             // Control-plane only — never app-dispatch.
+                        } else if (std.mem.eql(u8, event.topic, ReliableDelivery.caps_topic)) {
+                            self.handleCapsFrame(event, conn);
                         } else {
                             self.publishToTopic(event);
                             self.local_bus.publish(event);
@@ -2091,6 +2232,8 @@ pub const DistributedEventBus = struct {
         // mark above, so a heartbeat counts as being alive; it is just not
         // dispatched.
         if (std.mem.eql(u8, event.topic, "__heartbeat")) return .drop;
+        // Caps advance seq like heartbeats but still need the dispatch arm for
+        // handleCapsFrame (mark + reply); do not treat as app traffic.
         return .dispatch;
     }
 
@@ -2655,12 +2798,22 @@ pub const DistributedEventBus = struct {
 
         self.reliable_mu.lock(self.io) catch return 0;
         var due_buf: [32]InflightWindow.Due = undefined;
+        var expired_buf: [32]u64 = undefined;
         const collected = blk: {
             const w = &(self.reliable orelse {
                 self.reliable_mu.unlock(self.io);
                 return 0;
             });
-            const r = w.collectDue(Time.monotonicNowMilliseconds(), &due_buf);
+            const r = w.collectDue(Time.monotonicNowMilliseconds(), &due_buf, &expired_buf);
+            if (self.durable_inflight) |*d| {
+                const n_exp = @min(r.expired, expired_buf.len);
+                for (expired_buf[0..n_exp]) |seq| {
+                    d.appendExpire(seq) catch |err| {
+                        std.log.warn("[DEB] durable inflight expire append failed seq={d}: {}", .{ seq, err });
+                    };
+                }
+                if (r.expired > 0) d.maybeCompact(w);
+            }
             if (self.metrics) |m| {
                 m.addBusReliableRetry(@intCast(r.due));
                 m.addBusReliableExpired(@intCast(r.expired));
@@ -2717,7 +2870,7 @@ pub const DistributedEventBus = struct {
     }
 
     /// Snapshot outbox depths into `ClusterMetrics` gauges (sum / max / oldest)
-    /// plus a capped per-peer table for Prometheus / operators (#15).
+    /// plus a top-N per-peer table for Prometheus (#15/#22).
     fn refreshBusQueueGauges(self: *Self) void {
         const m = self.metrics orelse return;
         self.lockNodes() catch return;
@@ -2727,8 +2880,9 @@ pub const DistributedEventBus = struct {
         var sum: u64 = 0;
         var max_d: u64 = 0;
         var oldest_ms: u64 = 0;
-        var peer_buf: [ClusterMetrics.max_peer_bus_stats]ClusterMetrics.PeerBusStatView = undefined;
-        var peer_n: usize = 0;
+        // Collect every peer with an outbox; setPeerBusStats picks top-N.
+        var peer_list: std.ArrayList(ClusterMetrics.PeerBusStatView) = .empty;
+        defer peer_list.deinit(self.allocator);
         for (self.nodes.items) |node| {
             const box = node.outbox orelse continue;
             const d = box.depth();
@@ -2736,18 +2890,15 @@ pub const DistributedEventBus = struct {
             if (d > max_d) max_d = d;
             const age: u64 = box.oldestQueuedMs(now) orelse 0;
             if (age > oldest_ms) oldest_ms = age;
-            if (peer_n < peer_buf.len) {
-                peer_buf[peer_n] = .{
-                    .peer_id = node.id,
-                    .depth = d,
-                    .oldest_queued_ms = age,
-                    .dropped_queue_full = box.dropped_full.load(.monotonic),
-                };
-                peer_n += 1;
-            }
+            peer_list.append(self.allocator, .{
+                .peer_id = node.id,
+                .depth = d,
+                .oldest_queued_ms = age,
+                .dropped_queue_full = box.dropped_full.load(.monotonic),
+            }) catch continue;
         }
         m.setBusQueueDepth(sum, max_d, oldest_ms);
-        m.setPeerBusStats(peer_buf[0..peer_n]);
+        m.setPeerBusStats(peer_list.items);
     }
 
     /// Send one event to a single node as a framed message. Returns true
@@ -7302,6 +7453,87 @@ test "at_least_once authenticated mesh clears inflight after peer ack" {
     }
     try std.testing.expectEqual(@as(usize, 1), received);
     try std.testing.expectEqual(@as(u32, 0), bus_b.reliableInflightDepth());
+}
+
+test "at_least_once skips inflight until peer advertises ack_v1 (#21)" {
+    const allocator = std.testing.allocator;
+    var metrics = ClusterMetrics.init(allocator);
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "caps");
+    defer bus.deinit();
+    bus.setMetrics(&metrics);
+    try bus.setOutboundConfig(.{ .delivery = .at_least_once, .max_inflight = 8 });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 9);
+    const node = try bus.registerNode("old-peer", addr, null);
+    try std.testing.expect(!node.supports_ack.load(.acquire));
+
+    bus.maybeTrackAfterSend("old-peer", 1, "t", "p", 0);
+    try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+    try std.testing.expectEqual(@as(u64, 1), metrics.bus_reliable_degraded_peer_unsupported_total.load(.monotonic));
+
+    // Second skip does not double-count.
+    bus.maybeTrackAfterSend("old-peer", 2, "t", "p", 0);
+    try std.testing.expectEqual(@as(u64, 1), metrics.bus_reliable_degraded_peer_unsupported_total.load(.monotonic));
+
+    bus.markPeerSupportsAck("old-peer");
+    bus.maybeTrackAfterSend("old-peer", 3, "t", "p", 0);
+    try std.testing.expectEqual(@as(u32, 1), bus.reliableInflightDepth());
+
+    // Fill window → inflight_full degrade.
+    var i: u64 = 4;
+    while (i < 4 + 8) : (i += 1) {
+        bus.maybeTrackAfterSend("old-peer", i, "t", "p", 0);
+    }
+    bus.maybeTrackAfterSend("old-peer", 99, "t", "p", 0);
+    try std.testing.expect(metrics.bus_reliable_degraded_inflight_full_total.load(.monotonic) >= 1);
+}
+
+test "durable_inflight_path recovers unacked frames across setOutboundConfig (#16 Phase 2)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "zmodu_test_bus_durable_inflight.jrnl";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    {
+        var bus = try DistributedEventBus.init(allocator, io, "dur-a");
+        defer bus.deinit();
+        try bus.setOutboundConfig(.{
+            .delivery = .at_least_once,
+            .max_inflight = 8,
+            .durable_inflight_path = path,
+        });
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 9);
+        _ = try bus.registerNode("peer-x", addr, null);
+        bus.markPeerSupportsAck("peer-x");
+        bus.maybeTrackAfterSend("peer-x", 77, "orders", "body", 100);
+        try std.testing.expectEqual(@as(u32, 1), bus.reliableInflightDepth());
+        // Leave unacked; deinit closes the journal with the track record intact.
+    }
+
+    {
+        var bus = try DistributedEventBus.init(allocator, io, "dur-b");
+        defer bus.deinit();
+        try bus.setOutboundConfig(.{
+            .delivery = .at_least_once,
+            .max_inflight = 8,
+            .durable_inflight_path = path,
+        });
+        try std.testing.expectEqual(@as(u32, 1), bus.reliableInflightDepth());
+        bus.applyInboundAck("77");
+        try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+    }
+
+    // Fresh open after ack must not resurrect the frame.
+    {
+        var bus = try DistributedEventBus.init(allocator, io, "dur-c");
+        defer bus.deinit();
+        try bus.setOutboundConfig(.{
+            .delivery = .at_least_once,
+            .max_inflight = 8,
+            .durable_inflight_path = path,
+        });
+        try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+    }
 }
 
 test "DistributedEventBus start then stop then start on a fixed port" {

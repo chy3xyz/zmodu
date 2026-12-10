@@ -42,6 +42,8 @@ Override default paths via `metrics_path`, `liveness_path`, and `readiness_path`
 | `http_responses_4xx_total` | Counter | 4xx client error responses |
 | `http_responses_5xx_total` | Counter | 5xx server error responses |
 | `http_request_duration_milliseconds` | Histogram | Request latency (buckets: 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 ms) |
+| `http_active_connections` | Gauge | Accepted connections currently served (#14) |
+| `http_connections_rejected_total` | Gauge | Shed by `max_connections` or concurrent backpressure (monotonic; #14) |
 
 ### Bounded Route Labels
 

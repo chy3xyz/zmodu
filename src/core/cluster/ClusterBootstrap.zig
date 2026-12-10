@@ -235,6 +235,10 @@ pub fn bootstrapConfigFromApp(
         .peer_keys = peer_keys,
         .allow_shared_cluster_secret = view.allow_shared_cluster_secret,
         .allow_unauthenticated_cluster = view.allow_unauthenticated_cluster,
+        .allow_plaintext_cluster = if (@hasField(@TypeOf(view), "allow_plaintext_cluster"))
+            view.allow_plaintext_cluster
+        else
+            true,
         .snapshot_threshold_entries = view.snapshot_threshold_entries,
         .outbound = .{
             .queue_capacity = view.outbound_queue_capacity,
@@ -253,6 +257,13 @@ pub fn bootstrapConfigFromApp(
                 view.outbound_max_retries
             else
                 8,
+            .durable_inflight_path = blk: {
+                if (@hasField(@TypeOf(view), "outbound_durable_inflight_path")) {
+                    const p = view.outbound_durable_inflight_path;
+                    if (p.len > 0) break :blk p;
+                }
+                break :blk null;
+            },
         },
         .rediscover_every_ms = view.rediscover_every_ms,
         .srv_domain = if (view.srv_domain.len == 0) null else view.srv_domain,

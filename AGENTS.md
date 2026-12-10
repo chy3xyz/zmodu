@@ -25,7 +25,7 @@
 | 架构检查 / 依赖图 / `zmodu doctor` | `docs/reference/ARCHITECTURE.md`「Architecture engine」+ `src/core/ModuleGraph.zig` |
 | 集群成员读侧（请求路径选节点/健康度） | `docs/reference/DISTRIBUTED.md`「集群读侧」+ `zmodu.ClusterView`（`acquire`/`release`，别读写入侧的哈希表） |
 | 集群传输 / Raft / 密钥轮换 / 混合版本对跑 | `docs/reference/DISTRIBUTED.md`（「传输加密边界」：HMAC=认证不加密，生产走边车 mTLS）· `scripts/ci-mixed-version.sh`（`MIXED_EXPECT=refuse\|interop`） |
-| 集群高并发（**1.0 能力完整性**；原称 1.1 轨道） | `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（#15/#17 ✅；#16 P1 ✅ / P2 设计；#14 Linux 数字缺口；#12 blocked→sidecar；与 APP_CONFIG 同优先级） |
+| 集群高并发（**1.0 能力完整性**；原称 1.1 轨道） | `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（高并发项齐；#12 blocked→sidecar + `CLUSTER_ALLOW_PLAINTEXT`；与 APP_CONFIG 同优先级） |
 | v1.0 差距与证据状态（勿重复报告已关项） | `docs/dev/v1.0-readiness-v0.35.md`（A/B/C 组逐条带证据 + 各批跟进注） |
 | 长流程 / 崩溃续跑（Saga、补偿、检查点） | `docs/guide/WORKFLOW.md` + `SagaOrchestrator.resumeInstance`（有副作用的一步必须幂等） |
 | 改 `src/ai/**` 前（它只能依赖领域缝） | `docs/reference/AI_BOUNDARY.md` + `src/test/AiBoundary.zig`（驱动层 import 数只减不增） |

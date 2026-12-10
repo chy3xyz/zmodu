@@ -112,6 +112,17 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.15 之后（未发布批次）
+
+对应 CHANGELOG `[Unreleased]`。
+
+1. **#22 per-peer gauges（行为变化）**：Prometheus 导出压力最高的 32 个 peer（depth→oldest→drops），不是注册顺序前 32；看 `bus_peer_metrics_omitted` 与 `snapshotPeerOutboxes`。
+2. **#21 at-least-once**：两侧升级并广告 `__bus_caps`/`ack_v1` 后才进 inflight；滚动时先升接收端。新增 `bus_reliable_degraded_*`。
+3. **#23**：按 `DISTRIBUTED.md` §2.2 选型 `queue_capacity`；`bench-bus-fanout --queue` / `QUEUE_MATRIX=1`。
+4. **#16 Phase 2**：跨重启 inflight 用 `CLUSTER_OUTBOUND_DURABLE_PATH`（仅 `at_least_once`）；业务去重用 `SourceSeqGate`。默认仍内存窗口。
+5. **#12 明文闸门**：生产 + sidecar 时设 `CLUSTER_ALLOW_PLAINTEXT=false`（或
+   `BootstrapConfig.allow_plaintext_cluster = false`）；默认仍 `true` 不打碎 VPC。
+
 ## v0.43.15
 
 **有窄破坏** — 热更 API 收紧；zent pin 无破坏。**新增根 pub** `zmodu.AppSettings`。
@@ -166,8 +177,9 @@ The full removed list for framework contributors, including POSIX signals and `c
    `CN BUS_RECV … latency_ms=`（topic `cn.e2e`）；`run.sh` 在 MESH 后断言并打印
    latency 样例。另：`probe-gates.sh`（明文闸门单测）、`rotate-node-certs.sh`
    （叶子轮换）。无应用 API 变更。
-5. **WS 容量 (#14)**：`PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh`
-   打印 10k 配方；仍无框架侧实测宣称。
+5. **WS 容量 (#14)**：`bash scripts/ws-capacity-orbstack.sh`（OrbStack 10k 证据已入
+   `ROUTE_TABLE` §5.1）；`ws_buffer_pool_max` ≥ 并发连接；看
+   `http_active_connections` / `http_connections_rejected_total`。
 
 ## v0.43.13
 

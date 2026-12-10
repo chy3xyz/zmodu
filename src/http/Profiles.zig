@@ -260,6 +260,9 @@ pub const ProductionProfileState = struct {
     /// Wired via `Server.setWsBufferPool`; must outlive the Server (caller
     /// `defer state.deinit` after `server.deinit`).
     ws_buffer_pool: ?BufferPool = null,
+    /// Scrapes `Server.active_connections` / `connections_rejected_total` into
+    /// Prometheus when `prometheus = true` (#14). Must outlive scrapes.
+    conn_metrics: ?ConnMetricsBridge = null,
 
     pub fn init(allocator: std.mem.Allocator) ProductionProfileState {
         _ = allocator;
@@ -271,8 +274,22 @@ pub const ProductionProfileState = struct {
         if (self.prometheus) |*p| p.deinit();
         if (self.health) |*h| h.deinit();
         if (self.ws_buffer_pool) |*pool| pool.deinit();
+        self.conn_metrics = null;
         self.http_state.deinit(allocator);
         self.* = undefined;
+    }
+};
+
+/// Samples accept-path connection gauges on each `/metrics` scrape (#14).
+pub const ConnMetricsBridge = struct {
+    server: *Server,
+    active: *PrometheusMetrics.Gauge,
+    rejected: *PrometheusMetrics.Gauge,
+
+    pub fn sample(userdata: ?*anyopaque) void {
+        const self: *ConnMetricsBridge = @ptrCast(@alignCast(userdata orelse return));
+        self.active.set(@floatFromInt(self.server.active_connections.load(.monotonic)));
+        self.rejected.set(@floatFromInt(self.server.connections_rejected_total.load(.monotonic)));
     }
 };
 
@@ -378,6 +395,22 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
             }.handler,
             .user_data = @ptrCast(signals),
         });
+        // Accept-path capacity (#14): live connections + shed count. Gauges
+        // (not counters) so a scrape can overwrite absolute atomics — same
+        // shape as Runtime.MetricsBridge. Replaces any prior scrape hook on
+        // this PrometheusMetrics instance; compose elsewhere if you need both.
+        const active_g = try m.createGauge("http_active_connections", "Accepted connections currently being served");
+        const rejected_g = try m.createGauge(
+            "http_connections_rejected_total",
+            "Connections shed by max_connections or concurrent dispatch backpressure (monotonic)",
+        );
+        state.conn_metrics = .{
+            .server = server,
+            .active = active_g,
+            .rejected = rejected_g,
+        };
+        m.setScrapeHook(ConnMetricsBridge.sample, &state.conn_metrics.?);
+
         try m.registerMetricsRoutePath(server, cfg.metrics_path);
     }
 
@@ -532,12 +565,15 @@ test "productionProfile applies backpressure, metrics and probes" {
         var resp = try Testkit.dispatch(&server, .GET, "/metrics", null);
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try std.testing.expect(state.conn_metrics != null);
         inline for (.{
             "http_requests_total",
             "http_responses_2xx_total",
             "http_responses_4xx_total",
             "http_responses_5xx_total",
             "http_request_duration_milliseconds_bucket",
+            "http_active_connections",
+            "http_connections_rejected_total",
         }) |metric| {
             try std.testing.expect(std.mem.indexOf(u8, resp.body, metric) != null);
         }

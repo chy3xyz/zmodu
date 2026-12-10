@@ -93,6 +93,7 @@ zent ≥**0.99.1**：`Options.productionRecommended().with(.{ .max_connections =
 | `CLUSTER_PEER_KEYS_FILE` | A-1 peer 表路径 | `""` | 每行 `id=<64 hex>`；`loadPeerKeysFile` / `parsePeerKeysContent` |
 | `CLUSTER_ALLOW_SHARED_SECRET` | `allow_shared_cluster_secret` | `true` | 生产建议 `false` |
 | `CLUSTER_ALLOW_UNAUTH` | `allow_unauthenticated_cluster` | `false` | 仅开发 |
+| `CLUSTER_ALLOW_PLAINTEXT` | `allow_plaintext_cluster` | `true` | #12：`false` 时多节点非 loopback → `PlaintextClusterForbidden`（须 sidecar mTLS） |
 | `CLUSTER_SNAPSHOT_THRESHOLD` | `snapshot_threshold_entries` | `0`（关） | 生产建议 `1024`（`withRecommendedLogCompaction`） |
 | `CLUSTER_OUTBOUND_QUEUE` | `outbound.queue_capacity` | `0`（同步 fan-out） | zim 建议 `1024` |
 | `CLUSTER_OUTBOUND_DRAIN_BATCH` | `outbound.drain_batch` | `1` | 高扇出建议 `64`（≤1024） |
@@ -101,6 +102,7 @@ zent ≥**0.99.1**：`Options.productionRecommended().with(.{ .max_connections =
 | `CLUSTER_OUTBOUND_ACK_TIMEOUT_MS` | `outbound.ack_timeout_ms` | `1000` | 仅 `at_least_once` |
 | `CLUSTER_OUTBOUND_MAX_INFLIGHT` | `outbound.max_inflight` | `64` | 满窗该帧仍 at-most-once |
 | `CLUSTER_OUTBOUND_MAX_RETRIES` | `outbound.max_retries` | `8` | 含首次发送 |
+| `CLUSTER_OUTBOUND_DURABLE_PATH` | `outbound.durable_inflight_path` | （空） | #16 Phase 2：非空则持久化 inflight 日志（仅 `at_least_once`） |
 | `CLUSTER_REDISCOVER_MS` | `rediscover_every_ms` | `0` | 生产建议 `5000` |
 | `CLUSTER_SRV_DOMAIN` | `srv_domain` | `""` | DNS SRV 发现 |
 | `CLUSTER_AUTO_MESH_BUS` | `auto_mesh_bus` | `false` | 与 rediscover 同开 |

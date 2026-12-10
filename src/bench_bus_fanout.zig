@@ -61,11 +61,11 @@ fn parseArgs(init: std.process.Init) !Cfg {
             cfg.queue = try std.fmt.parseInt(u32, list.items[i], 10);
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             std.debug.print(
-                \\bench-bus-fanout — #15 outbox delivered/s
+                \\bench-bus-fanout — #15/#23 outbox delivered/s
                 \\  --batch N     drain_batch (default 64)
                 \\  --count N     frames to publish (default 20000)
                 \\  --payload N   payload bytes (default 300)
-                \\  --queue N     outbox capacity (default 1024)
+                \\  --queue N     outbox capacity (default 0 = ≥ count; try 1024/4096/16384 for deploy sizing)
                 \\
             , .{});
             return error.Help;

@@ -8,8 +8,9 @@ const std = @import("std");
 pub const ClusterMetrics = struct {
     const Self = @This();
 
-    /// Cap on peer-labeled bus gauges in Prometheus (#15). Extra peers still
-    /// count toward aggregate depth; use `snapshotPeerOutboxes` for the full set.
+    /// Cap on peer-labeled bus gauges in Prometheus (#15/#22). Exports the
+    /// **worst** peers by depth → oldest → drops; omitted count is a separate
+    /// gauge. Full set: `snapshotPeerOutboxes`.
     pub const max_peer_bus_stats: usize = 32;
     pub const max_peer_id_bytes: usize = 64;
 
@@ -19,6 +20,13 @@ pub const ClusterMetrics = struct {
         oldest_queued_ms: u64,
         dropped_queue_full: u64,
     };
+
+    fn peerWorse(a: PeerBusStatView, b: PeerBusStatView) bool {
+        if (a.depth != b.depth) return a.depth > b.depth;
+        if (a.oldest_queued_ms != b.oldest_queued_ms) return a.oldest_queued_ms > b.oldest_queued_ms;
+        if (a.dropped_queue_full != b.dropped_queue_full) return a.dropped_queue_full > b.dropped_queue_full;
+        return false;
+    }
 
     allocator: std.mem.Allocator,
     node_count: std.atomic.Value(u64),
@@ -55,6 +63,9 @@ pub const ClusterMetrics = struct {
     bus_reliable_retry_total: std.atomic.Value(u64),
     bus_reliable_expired_total: std.atomic.Value(u64),
     bus_reliable_inflight: std.atomic.Value(u64),
+    /// #21: at-least-once fail-open / capability degrade (label-free totals).
+    bus_reliable_degraded_peer_unsupported_total: std.atomic.Value(u64),
+    bus_reliable_degraded_inflight_full_total: std.atomic.Value(u64),
     /// #13a periodic `AddressBook.rediscover`
     resolve_failures: std.atomic.Value(u64),
     resolve_changed: std.atomic.Value(u64),
@@ -64,6 +75,8 @@ pub const ClusterMetrics = struct {
     mesh_reconnects: std.atomic.Value(u64),
 
     peer_bus_len: std.atomic.Value(usize),
+    /// #22: peers with outboxes not present in the capped gauge table.
+    peer_bus_omitted: std.atomic.Value(u64),
     peer_bus_ids: [max_peer_bus_stats][max_peer_id_bytes]u8,
     peer_bus_id_lens: [max_peer_bus_stats]u8,
     peer_bus_depth: [max_peer_bus_stats]std.atomic.Value(u64),
@@ -97,12 +110,15 @@ pub const ClusterMetrics = struct {
             .bus_reliable_retry_total = std.atomic.Value(u64).init(0),
             .bus_reliable_expired_total = std.atomic.Value(u64).init(0),
             .bus_reliable_inflight = std.atomic.Value(u64).init(0),
+            .bus_reliable_degraded_peer_unsupported_total = std.atomic.Value(u64).init(0),
+            .bus_reliable_degraded_inflight_full_total = std.atomic.Value(u64).init(0),
             .resolve_failures = std.atomic.Value(u64).init(0),
             .resolve_changed = std.atomic.Value(u64).init(0),
             .mesh_connects = std.atomic.Value(u64).init(0),
             .mesh_disconnects = std.atomic.Value(u64).init(0),
             .mesh_reconnects = std.atomic.Value(u64).init(0),
             .peer_bus_len = std.atomic.Value(usize).init(0),
+            .peer_bus_omitted = std.atomic.Value(u64).init(0),
             .peer_bus_ids = undefined,
             .peer_bus_id_lens = undefined,
             .peer_bus_depth = undefined,
@@ -183,21 +199,51 @@ pub const ClusterMetrics = struct {
     pub fn setBusReliableInflight(self: *Self, n: u64) void {
         self.bus_reliable_inflight.store(n, .monotonic);
     }
-    /// Replace the capped per-peer bus gauge table (#15). Extra peers beyond
-    /// `max_peer_bus_stats` are omitted here (still in aggregates / snapshots).
+    pub fn incBusReliableDegradedPeerUnsupported(self: *Self) void {
+        _ = self.bus_reliable_degraded_peer_unsupported_total.fetchAdd(1, .monotonic);
+    }
+    pub fn incBusReliableDegradedInflightFull(self: *Self) void {
+        _ = self.bus_reliable_degraded_inflight_full_total.fetchAdd(1, .monotonic);
+    }
+    /// Replace the capped per-peer bus gauge table (#15/#22). Selects the worst
+    /// `max_peer_bus_stats` peers (depth → oldest → drops); stores omitted count.
+    /// Aggregates / `snapshotPeerOutboxes` still see every peer.
     pub fn setPeerBusStats(self: *Self, stats: []const PeerBusStatView) void {
-        const n = @min(stats.len, max_peer_bus_stats);
+        var idx_buf: [512]usize = undefined;
+        const consider = @min(stats.len, idx_buf.len);
         var i: usize = 0;
+        while (i < consider) : (i += 1) idx_buf[i] = i;
+        if (consider > 1) {
+            std.mem.sort(usize, idx_buf[0..consider], stats, struct {
+                fn lessThan(ctx: []const PeerBusStatView, a: usize, b: usize) bool {
+                    return peerWorse(ctx[a], ctx[b]);
+                }
+            }.lessThan);
+        }
+        const n = @min(consider, max_peer_bus_stats);
+        i = 0;
         while (i < n) : (i += 1) {
-            const src = stats[i].peer_id;
+            const s = stats[idx_buf[i]];
+            const src = s.peer_id;
             const copy_len = @min(src.len, max_peer_id_bytes);
             @memcpy(self.peer_bus_ids[i][0..copy_len], src[0..copy_len]);
+            if (copy_len < max_peer_id_bytes) {
+                @memset(self.peer_bus_ids[i][copy_len..], 0);
+            }
             self.peer_bus_id_lens[i] = @intCast(copy_len);
-            self.peer_bus_depth[i].store(stats[i].depth, .monotonic);
-            self.peer_bus_oldest_ms[i].store(stats[i].oldest_queued_ms, .monotonic);
-            self.peer_bus_dropped[i].store(stats[i].dropped_queue_full, .monotonic);
+            self.peer_bus_depth[i].store(s.depth, .monotonic);
+            self.peer_bus_oldest_ms[i].store(s.oldest_queued_ms, .monotonic);
+            self.peer_bus_dropped[i].store(s.dropped_queue_full, .monotonic);
+        }
+        while (i < max_peer_bus_stats) : (i += 1) {
+            self.peer_bus_id_lens[i] = 0;
+            self.peer_bus_depth[i].store(0, .monotonic);
+            self.peer_bus_oldest_ms[i].store(0, .monotonic);
+            self.peer_bus_dropped[i].store(0, .monotonic);
         }
         self.peer_bus_len.store(n, .release);
+        const omitted: u64 = if (stats.len > n) @intCast(stats.len - n) else 0;
+        self.peer_bus_omitted.store(omitted, .monotonic);
     }
     pub fn addResolveFailures(self: *Self, n: u64) void {
         if (n == 0) return;
@@ -292,6 +338,12 @@ pub const ClusterMetrics = struct {
             \\# HELP zigmodu_cluster_bus_reliable_inflight Unacked at-least-once frames in memory (#16)
             \\# TYPE zigmodu_cluster_bus_reliable_inflight gauge
             \\zigmodu_cluster_bus_reliable_inflight {d}
+            \\# HELP zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total At-least-once skipped: peer has no ack_v1 (#21)
+            \\# TYPE zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total counter
+            \\zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total {d}
+            \\# HELP zigmodu_cluster_bus_reliable_degraded_inflight_full_total At-least-once skipped: inflight window full (#21)
+            \\# TYPE zigmodu_cluster_bus_reliable_degraded_inflight_full_total counter
+            \\zigmodu_cluster_bus_reliable_degraded_inflight_full_total {d}
             \\# HELP zigmodu_cluster_resolve_failures_total DNS resolve failures during AddressBook.rediscover
             \\# TYPE zigmodu_cluster_resolve_failures_total counter
             \\zigmodu_cluster_resolve_failures_total {d}
@@ -307,6 +359,9 @@ pub const ClusterMetrics = struct {
             \\# HELP zigmodu_cluster_mesh_reconnects_total auto_mesh_bus address-change reconnects
             \\# TYPE zigmodu_cluster_mesh_reconnects_total counter
             \\zigmodu_cluster_mesh_reconnects_total {d}
+            \\# HELP zigmodu_cluster_bus_peer_metrics_omitted Peers with outboxes not in the top-N gauge table (#22)
+            \\# TYPE zigmodu_cluster_bus_peer_metrics_omitted gauge
+            \\zigmodu_cluster_bus_peer_metrics_omitted {d}
             \\
         , .{
             self.node_count.load(.monotonic),
@@ -333,11 +388,14 @@ pub const ClusterMetrics = struct {
             self.bus_reliable_retry_total.load(.monotonic),
             self.bus_reliable_expired_total.load(.monotonic),
             self.bus_reliable_inflight.load(.monotonic),
+            self.bus_reliable_degraded_peer_unsupported_total.load(.monotonic),
+            self.bus_reliable_degraded_inflight_full_total.load(.monotonic),
             self.resolve_failures.load(.monotonic),
             self.resolve_changed.load(.monotonic),
             self.mesh_connects.load(.monotonic),
             self.mesh_disconnects.load(.monotonic),
             self.mesh_reconnects.load(.monotonic),
+            self.peer_bus_omitted.load(.monotonic),
         });
         errdefer allocator.free(head);
 
@@ -350,7 +408,7 @@ pub const ClusterMetrics = struct {
         allocator.free(head);
 
         try out.appendSlice(allocator,
-            \\# HELP zigmodu_cluster_bus_peer_queue_depth Per-peer outbox depth (capped table)
+            \\# HELP zigmodu_cluster_bus_peer_queue_depth Per-peer outbox depth (top-N by pressure)
             \\# TYPE zigmodu_cluster_bus_peer_queue_depth gauge
             \\# HELP zigmodu_cluster_bus_peer_oldest_queued_ms Per-peer oldest queued frame age
             \\# TYPE zigmodu_cluster_bus_peer_oldest_queued_ms gauge
@@ -464,4 +522,38 @@ test "ClusterMetrics bus outbox counters in Prometheus" {
     try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_retry_total 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_expired_total 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_inflight 3") != null);
+
+    m.incBusReliableDegradedPeerUnsupported();
+    m.incBusReliableDegradedInflightFull();
+    m.incBusReliableDegradedInflightFull();
+    const out3 = try m.toPrometheus(allocator);
+    defer allocator.free(out3);
+    try std.testing.expect(std.mem.indexOf(u8, out3, "zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out3, "zigmodu_cluster_bus_reliable_degraded_inflight_full_total 2") != null);
+}
+
+test "ClusterMetrics peer gauges select top-N by depth and report omitted" {
+    const allocator = std.testing.allocator;
+    var m = ClusterMetrics.init(allocator);
+
+    var views: [36]ClusterMetrics.PeerBusStatView = undefined;
+    var ids: [36][8]u8 = undefined;
+    for (&views, 0..) |*v, i| {
+        const written = std.fmt.bufPrint(&ids[i], "p{d}", .{i}) catch unreachable;
+        v.* = .{
+            .peer_id = written,
+            .depth = i, // p35 deepest
+            .oldest_queued_ms = 0,
+            .dropped_queue_full = 0,
+        };
+    }
+    m.setPeerBusStats(&views);
+    try std.testing.expectEqual(@as(u64, 4), m.peer_bus_omitted.load(.monotonic)); // 36-32
+    try std.testing.expectEqual(@as(usize, 32), m.peer_bus_len.load(.acquire));
+
+    const out = try m.toPrometheus(allocator);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_metrics_omitted 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_queue_depth{peer=\"p35\"} 35") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_queue_depth{peer=\"p0\"} 0") == null);
 }

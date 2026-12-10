@@ -483,6 +483,9 @@ pub const Cluster = struct {
     peer_keys_file: []const u8,
     allow_shared_cluster_secret: bool,
     allow_unauthenticated_cluster: bool,
+    /// When false, multi-node non-loopback start → `PlaintextClusterForbidden`
+    /// (#12). Default true (VPC plaintext OK). Pair with sidecar mTLS in prod.
+    allow_plaintext_cluster: bool,
     snapshot_threshold_entries: usize,
     outbound_queue_capacity: u32,
     outbound_drain_batch: u32,
@@ -491,6 +494,8 @@ pub const Cluster = struct {
     outbound_ack_timeout_ms: u32,
     outbound_max_inflight: u32,
     outbound_max_retries: u32,
+    /// Empty = memory-only (#16 Phase 1). Non-empty = durable inflight journal path.
+    outbound_durable_inflight_path: []const u8,
     rediscover_every_ms: u32,
     srv_domain: []const u8,
     auto_mesh_bus: bool,
@@ -510,6 +515,7 @@ pub const Cluster = struct {
             .own_key = try parseHex32Optional(self.own_key_hex),
             .allow_shared_cluster_secret = self.allow_shared_cluster_secret,
             .allow_unauthenticated_cluster = self.allow_unauthenticated_cluster,
+            .allow_plaintext_cluster = self.allow_plaintext_cluster,
             .snapshot_threshold_entries = self.snapshot_threshold_entries,
             .outbound_queue_capacity = self.outbound_queue_capacity,
             .outbound_drain_batch = self.outbound_drain_batch,
@@ -518,6 +524,7 @@ pub const Cluster = struct {
             .outbound_ack_timeout_ms = self.outbound_ack_timeout_ms,
             .outbound_max_inflight = self.outbound_max_inflight,
             .outbound_max_retries = self.outbound_max_retries,
+            .outbound_durable_inflight_path = self.outbound_durable_inflight_path,
             .rediscover_every_ms = self.rediscover_every_ms,
             .srv_domain = self.srv_domain,
             .auto_mesh_bus = self.auto_mesh_bus,
@@ -536,6 +543,7 @@ pub const ClusterBootstrapView = struct {
     own_key: ?[32]u8,
     allow_shared_cluster_secret: bool,
     allow_unauthenticated_cluster: bool,
+    allow_plaintext_cluster: bool,
     snapshot_threshold_entries: usize,
     outbound_queue_capacity: u32,
     outbound_drain_batch: u32,
@@ -544,6 +552,7 @@ pub const ClusterBootstrapView = struct {
     outbound_ack_timeout_ms: u32,
     outbound_max_inflight: u32,
     outbound_max_retries: u32,
+    outbound_durable_inflight_path: []const u8,
     rediscover_every_ms: u32,
     srv_domain: []const u8,
     auto_mesh_bus: bool,
@@ -614,6 +623,7 @@ pub fn loadCluster(env: *const EnvMap) Cluster {
         .peer_keys_file = get(env, "CLUSTER_PEER_KEYS_FILE", ""),
         .allow_shared_cluster_secret = parseBool(env, "CLUSTER_ALLOW_SHARED_SECRET", true),
         .allow_unauthenticated_cluster = parseBool(env, "CLUSTER_ALLOW_UNAUTH", false),
+        .allow_plaintext_cluster = parseBool(env, "CLUSTER_ALLOW_PLAINTEXT", true),
         .snapshot_threshold_entries = parseUsize(env, "CLUSTER_SNAPSHOT_THRESHOLD", 0),
         .outbound_queue_capacity = parseU32(env, "CLUSTER_OUTBOUND_QUEUE", 0),
         .outbound_drain_batch = parseU32(env, "CLUSTER_OUTBOUND_DRAIN_BATCH", 1),
@@ -622,6 +632,7 @@ pub fn loadCluster(env: *const EnvMap) Cluster {
         .outbound_ack_timeout_ms = parseU32(env, "CLUSTER_OUTBOUND_ACK_TIMEOUT_MS", 1000),
         .outbound_max_inflight = parseU32(env, "CLUSTER_OUTBOUND_MAX_INFLIGHT", 64),
         .outbound_max_retries = parseU32(env, "CLUSTER_OUTBOUND_MAX_RETRIES", 8),
+        .outbound_durable_inflight_path = get(env, "CLUSTER_OUTBOUND_DURABLE_PATH", ""),
         .rediscover_every_ms = parseU32(env, "CLUSTER_REDISCOVER_MS", 0),
         .srv_domain = get(env, "CLUSTER_SRV_DOMAIN", ""),
         .auto_mesh_bus = parseBool(env, "CLUSTER_AUTO_MESH_BUS", false),
@@ -870,6 +881,8 @@ test "cluster load and hex" {
     try env.put("CLUSTER_OUTBOUND_DRAIN_BATCH", "64");
     try env.put("CLUSTER_OUTBOUND_DELIVERY", "at_least_once");
     try env.put("CLUSTER_OUTBOUND_ACK_TIMEOUT_MS", "500");
+    try env.put("CLUSTER_OUTBOUND_DURABLE_PATH", "data/bus_inflight.jrnl");
+    try env.put("CLUSTER_ALLOW_PLAINTEXT", "false");
     try env.put("CLUSTER_AUTO_MESH_BUS", "true");
     const c = loadCluster(&env);
     try std.testing.expect(c.enabled());
@@ -878,7 +891,11 @@ test "cluster load and hex" {
     try std.testing.expect(c.outbound_drain_batch == 64);
     try std.testing.expect(c.outbound_delivery == .at_least_once);
     try std.testing.expect(c.outbound_ack_timeout_ms == 500);
+    try std.testing.expectEqualStrings("data/bus_inflight.jrnl", c.outbound_durable_inflight_path);
+    try std.testing.expect(!c.allow_plaintext_cluster);
     try std.testing.expect(c.auto_mesh_bus);
+    const view = try c.toBootstrapView();
+    try std.testing.expect(!view.allow_plaintext_cluster);
     var peers: [4][]const u8 = undefined;
     const n = splitPeersCsv(c.peers_csv, &peers);
     try std.testing.expect(n == 2);

@@ -19,11 +19,24 @@ cat <<'EOF'
 
 Knobs (productionProfile / Server.Config):
   max_connections      hard accept cap; 0 = unlimited (do not ship unlimited)
-  over_limit_response  .close (cheap under flood) | status body (e.g. 503)
+  over_limit_response  .close (default, cheap under flood) | .unavailable (raw 503, no Retry-After)
   ws_buffer_pool_max   shared 4 KiB WS read buffers (omit = per-conn alloc)
   ws_write_timeout_ms  0 inherits response_write_timeout_ms (default 30s)
   socket_buffer_bytes  default 2048; 0 = OS default
   header/body/idle_*   slowloris / Slow-POST / keep-alive idle
+
+Overload semantics (code-backed):
+  hit max_connections → increment connections_rejected_total, then:
+    .close       → TCP close, zero HTTP bytes (preferred under flood)
+    .unavailable → best-effort raw "HTTP/1.1 503 …" then close (accept thread; never blocks io path)
+  concurrent dispatch fail → same reject counter + close (never runs on accept thread)
+  Metrics (productionProfile prometheus): http_active_connections,
+    http_connections_rejected_total (scraped gauges from Server atomics)
+
+Slow clients:
+  set ws_write_timeout_ms; fan-out should probe WsFramer.isWritable() and drop
+  frames — a stuck peer stalls that connection's writer fiber only, not the
+  accept loop / other peers' registry shard forever.
 
 Rough budget (validate on YOUR host — not a published bench):
   ~1 accepted TCP/WS ≈ 1 server fd
@@ -34,9 +47,10 @@ Rough budget (validate on YOUR host — not a published bench):
 Known external baseline (zim, macOS Intel, ReleaseFast, #14 comment):
   1,100/1,100 WS soak 10m, 0 errors, p99 handshake 33 ms — NOT a 10k claim.
 
-Evidence gap (2026-12-10): Linux 10k/50k numbers still absent in-tree.
-  Use PRINT_LINUX_SOAK=1, run on a real Linux host, paste into GitHub #14.
-  Do not publish 10k/50k claims from Darwin-only evidence.
+OrbStack Linux 10k (2026-12-10, in-tree): see ROUTE_TABLE §5.1 evidence table.
+  Driver: bash scripts/ws-capacity-orbstack.sh
+  Client: python3 scripts/ws-capacity-client.py (stdlib only)
+  Caveat: label as OrbStack VM — not bare-metal; ws_buffer_pool_max ≥ concurrent WS.
 
 TLS: terminate at LB/sidecar for capacity runs (examples/production-deploy/).
 Docs: docs/reference/ROUTE_TABLE.md §5.1 · docs/guide/BEST_PRACTICES.md §4 item 9
@@ -55,11 +69,14 @@ if [[ "${PRINT_LINUX_SOAK:-0}" == "1" ]]; then
   # 2) server: max_connections=12000, ws_buffer_pool_max=4096,
   #    productionProfile, TLS at LB — see examples/http-stress-test / zim WS
 
-  # 3) client (zim can drive the same shape):
-  #    python scripts/load_test.py --conns 10000 --ws-rate 1 --hold 600
-  #    record: RSS, fd (ls /proc/$pid/fd | wc), p99 handshake, p99 push, errors
+  # 3) preferred one-shot (server+client same Linux net):
+  #    CONNS=10000 HOLD=60 RATE=0 bash scripts/ws-capacity-orbstack.sh
+  #    CONNS=10000 HOLD=30 RATE=1 bash scripts/ws-capacity-orbstack.sh
+  #    (WS_POOL defaults to max(CONNS, MAX_CONNECTIONS); do not leave at 4096)
 
-  # 4) paste numbers back into GitHub #14 (machine specs + zig version + flags)
+  # 4) or split: zig build ws-capacity … && python3 scripts/ws-capacity-client.py …
+
+  # 5) paste numbers into GitHub #14 (machine specs + zig version + flags)
   #    Nightly: add a CI job only when the runner class matches the baseline host.
 
 EOF

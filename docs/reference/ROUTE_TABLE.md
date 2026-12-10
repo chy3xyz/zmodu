@@ -246,14 +246,19 @@ Measure on your host with `examples/http-stress-test` (HTTP) and
 | Host | Result | Claim |
 |------|--------|-------|
 | zim macOS Intel ReleaseFast | 1,100/1,100 WS soak 10m, 0 errors, p99 handshake 33 ms | Baseline only — **not** a 10k claim |
-| Linux 10k / 50k idle+light-push soak | *not run in-tree* (no Linux capacity host this cycle) | Keep recipe; paste RSS/fd/p99/errors into #14 when available |
+| OrbStack Docker Linux aarch64 (`7.0.14-orbstack`, ~10 CPU / 12 GiB), `ReleaseFast`, `-Ddb=none` | **10 000/10 000** idle hold 60 s + **10 000×1 msg/s** hold 30 s: handshake_err=0, dropped=0, p99 handshake ≈ 7 ms; peak ≈ 10 004 fd, ≈ 2.9 GiB RSS, `http_connections_rejected_total=0` | **OrbStack VM 10k evidence** — not bare-metal; see `bash scripts/ws-capacity-orbstack.sh` |
+| Linux bare-metal 10k / 50k | *not run* | Optional; 50k ≈ 线性外推需 ≳14 GiB RSS on this build |
 | Nightly CI 10k WS | deferred until a runner class matches the baseline host | — |
+
+**OrbStack formula (this build, pool ≥ concurrent WS):** ≈ **290 KiB RSS / idle WS** + small baseline; **≈ 1 fd / connection**.  
+`ws_buffer_pool_max` **must be ≥ concurrent WS** — otherwise `acquire` fails and the read loop ends (first 10k attempt capped at ~4096 alive).
 
 | Knob | Default / note | Capacity meaning |
 |------|----------------|------------------|
-| `max_connections` | `0` = unlimited (set explicitly in production) | Hard accept cap; over → `over_limit_response` (`.close` or status body) |
+| `max_connections` | `0` = unlimited (set explicitly in production) | Hard accept cap; over → `over_limit_response` |
+| `over_limit_response` | `.close` | `.close` = TCP close, **no** HTTP bytes; `.unavailable` = raw `503` then close (**no** `Retry-After`) |
 | `ws_buffer_pool_max` | via `productionProfile` | Shared 4 KiB WS read buffers; omit → per-connection alloc |
-| `ws_write_timeout_ms` | `0` inherits `response_write_timeout_ms` (30 s) | Slow reader: write fails / socket shut down — does **not** hold `nodes_lock` (HTTP path); still can stall that connection's writer fiber |
+| `ws_write_timeout_ms` | `0` inherits `response_write_timeout_ms` (30 s) | Slow reader: write fails / socket shut down — stalls **that** connection's writer fiber only; fan-out should `WsFramer.isWritable()` then drop |
 | `socket_buffer_bytes` | `2048` | OS send buffer hint; `0` = OS default |
 | `header_timeout_ms` / `body_timeout_ms` / `idle_timeout_ms` | see `Server.Config` | slowloris / Slow-POST / keep-alive idle |
 
@@ -269,7 +274,24 @@ Measure on your host with `examples/http-stress-test` (HTTP) and
 - TLS: terminate at LB/sidecar for capacity runs unless you explicitly need process-local
   TLS; framework HTTP TLS is not the default production path (see `examples/production-deploy/`).
 
-Overload: when `max_connections` is hit, new accepts follow `over_limit_response` — prefer
-`.close` under flood (cheap) or a short 503 body if clients must distinguish. Metrics:
-wire `productionProfile` `/metrics` and watch connection gauges / reject counters rather
-than raw path labels.
+**Overload + metrics** (`productionProfile` with `prometheus = true`):
+
+| Series | Meaning |
+|--------|---------|
+| `http_active_connections` | Current accepts being served (`Server.active_connections`) |
+| `http_connections_rejected_total` | Shed by `max_connections` **or** `conn_group.concurrent` backpressure |
+
+Prefer `.close` under flood (cheap). Prefer `.unavailable` when clients must see 503.
+There is **no** `Retry-After` on the over-limit path (accept-thread raw write).
+
+**Linux / OrbStack soak (in-tree):**
+
+```bash
+bash scripts/ws-capacity-orbstack.sh                 # default 1k idle
+CONNS=10000 HOLD=60 RATE=0 bash scripts/ws-capacity-orbstack.sh
+CONNS=10000 HOLD=30 RATE=1 bash scripts/ws-capacity-orbstack.sh
+```
+
+Builds `zig build ws-capacity -Dtarget=aarch64-linux-gnu.2.34 -Doptimize=ReleaseFast -Ddb=none`,
+runs server+client in one Linux container (`zmodu-ws-capacity-runner:local`).  
+Client-only: `python3 scripts/ws-capacity-client.py …`. Notes: `PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh`.

@@ -4,10 +4,9 @@
 //! Process restart drops unacked frames. Default bus path stays at-most-once;
 //! enable via `OutboundConfig.delivery = .at_least_once`.
 //!
-//! **Phase 2 (design only — see `docs/reference/DISTRIBUTED.md`):** durable
-//! WAL-shaped inflight / outbox (still opt-in); receive path keeps `admitSeq`
-//! as bus-level `(source, seq)` idempotency — apps with side effects should
-//! dedupe on the same key.
+//! **Phase 2:** `DurableInflight` journal via `OutboundConfig.durable_inflight_path`
+//! (still opt-in); bus `admitSeq` + app `SourceSeqGate` for `(source, seq)`
+//! idempotency — see `docs/reference/DISTRIBUTED.md`.
 
 const std = @import("std");
 const Time = @import("../Time.zig");
@@ -137,8 +136,9 @@ pub const InflightWindow = struct {
     /// Collect frames whose `next_attempt_ms` has passed. Bumps attempts; removes
     /// entries that exceed `max_retries` (counts as expired). Caller must not
     /// free the returned slices — they still live in the map (or were freed on expire).
-    /// `out` capacity should be >= depth.
-    pub fn collectDue(self: *Self, now_ms: i64, out: []Due) CollectResult {
+    /// `out` capacity should be >= depth. `expired_out` receives removed seqs
+    /// (for durable journal tombstones); may be empty.
+    pub fn collectDue(self: *Self, now_ms: i64, out: []Due, expired_out: []u64) CollectResult {
         var n: usize = 0;
         var expired_seqs: std.ArrayList(u64) = .empty;
         defer expired_seqs.deinit(self.allocator);
@@ -173,6 +173,9 @@ pub const InflightWindow = struct {
                 var frame = kv.value;
                 frame.deinit(self.allocator);
                 self.expired_total += 1;
+                if (expired_n < expired_out.len) {
+                    expired_out[expired_n] = seq;
+                }
                 expired_n += 1;
             }
         }
@@ -180,8 +183,50 @@ pub const InflightWindow = struct {
     }
 };
 
+/// App-side receive dedupe helper (#16 Phase 2). The bus already drops
+/// duplicate wire seqs via `acceptSeq` before subscriber dispatch; use this
+/// when a handler has side effects keyed by `(source, seq)` outside that path
+/// (e.g. after buffering, or for domain ids mirrored into seq).
+pub const SourceSeqGate = struct {
+    const Self = @This();
+    allocator: std.mem.Allocator,
+    high: std.StringHashMap(u64),
+
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{ .allocator = allocator, .high = std.StringHashMap(u64).init(allocator) };
+    }
+
+    pub fn deinit(self: *Self) void {
+        var it = self.high.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.high.deinit();
+        self.* = undefined;
+    }
+
+    /// Returns true if `seq` is strictly ahead of the last accepted for `source`
+    /// (and records it). False = duplicate / replay — skip side effects.
+    pub fn admit(self: *Self, source: []const u8, seq: u64) !bool {
+        if (self.high.getPtr(source)) |prev| {
+            if (seq <= prev.*) return false;
+            prev.* = seq;
+            return true;
+        }
+        const key = try self.allocator.dupe(u8, source);
+        errdefer self.allocator.free(key);
+        try self.high.put(key, seq);
+        return true;
+    }
+};
+
 /// Wire topic for end-to-end ack (#16). Payload is decimal `seq`.
 pub const ack_topic = "__bus_ack";
+
+/// Control topic: peer advertises wire capabilities after handshake (#21).
+/// Payload `ack_v1` means the peer will emit `__bus_ack` when delivery is
+/// at-least-once. Older peers ignore unknown topics; we never enter inflight
+/// until we see this advertisement (avoids retry storms on mixed meshes).
+pub const caps_topic = "__bus_caps";
+pub const caps_payload_ack_v1 = "ack_v1";
 
 pub fn parseAckPayload(payload: []const u8) ?u64 {
     if (payload.len == 0) return null;
@@ -209,10 +254,11 @@ test "InflightWindow track ack expire" {
     // Manually age by collecting with large now.
     var due_buf: [4]InflightWindow.Due = undefined;
     // attempts starts at 1; max_retries=2 → one retry then expire
-    const r1 = w.collectDue(Time.monotonicNowMilliseconds() + 100_000, &due_buf);
+    var expired_buf: [4]u64 = undefined;
+    const r1 = w.collectDue(Time.monotonicNowMilliseconds() + 100_000, &due_buf, &expired_buf);
     try std.testing.expect(r1.due == 1);
     // attempts was 1; after due → 2; next collect sees attempts>=max_retries → expire
-    const r2 = w.collectDue(Time.monotonicNowMilliseconds() + 200_000, &due_buf);
+    const r2 = w.collectDue(Time.monotonicNowMilliseconds() + 200_000, &due_buf, &expired_buf);
     try std.testing.expectEqual(@as(u32, 0), w.depth());
     try std.testing.expect(w.expired_total >= 1);
     try std.testing.expect(r2.expired >= 1);
@@ -221,4 +267,14 @@ test "InflightWindow track ack expire" {
 test "parseAckPayload" {
     try std.testing.expectEqual(@as(?u64, 42), parseAckPayload("42"));
     try std.testing.expect(parseAckPayload("x") == null);
+}
+
+test "SourceSeqGate admit" {
+    const allocator = std.testing.allocator;
+    var g = SourceSeqGate.init(allocator);
+    defer g.deinit();
+    try std.testing.expect(try g.admit("a", 1));
+    try std.testing.expect(!(try g.admit("a", 1)));
+    try std.testing.expect(try g.admit("a", 2));
+    try std.testing.expect(try g.admit("b", 1));
 }

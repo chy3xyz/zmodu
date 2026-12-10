@@ -7,8 +7,9 @@
 > 状态：规划 v5；**A..G 已随 v0.43.13 发布**（#7/#11/#13 已关）  
 > **#15 ✅**：`drain_batch` + 合并写 + **本仓 `bench-bus-fanout` ReleaseFast**（2026-12-10 macOS arm64：batch=1 ≈256k delivered/s，batch=64 ≈247k，20k×300B，drop=0）≫ 9.5k 门槛 → **不做 per-peer drain**  
 > **#17 ✅**：sidecar E2E `./run.sh --require` ALL CHECKS PASSED（Hub 绕开：`pull-base-images.sh` / `zig-offline` / `--pull=false`）  
-> **#16 Phase 1 ✅ / Phase 2 开**：内存 ack 已齐；Phase 2 = 持久化 inflight + 接收幂等约定（见 `DISTRIBUTED.md`）  
-> **1.0 仍开**：#14 Linux 10k WS 数字（无 Linux 机则配方 + 不宣称）· #12 blocked（std TLS；生产 sidecar）  
+> **#16 Phase 1 ✅ / Phase 2 ✅（Unreleased）**：内存 ack + caps；持久化 inflight（`durable_inflight_path`）+ `SourceSeqGate` + 可靠吞吐公式  
+> **#21/#22/#23 ✅（Unreleased）**：caps/`ack_v1` 降级计数；peer 指标 top-N+omitted；outbox 容量公式+harness `--queue`  
+> **1.0 能力面**：#14 OrbStack 10k ✅ · #12 **blocked**（std TLS；生产 sidecar + `CLUSTER_ALLOW_PLAINTEXT=false`）——其余高并发项已齐  
 > 前提：#7 Phase A 已在 v0.43.13；#12 选型 = **零依赖不变**（`StreamFactory` + 生产 sidecar）。  
 > 下游：zim 跨副本推送（10k+ msg/s）+ K8s/Compose 滚动。
 
@@ -36,8 +37,8 @@ flowchart LR
 
 **本轨道仍不做（或另缝）**：OpenSSL / 第三方 TLS 依赖（除非显式决策改零依赖铁律）；默认行为破坏性变更。
 
-**#16 at-least-once Phase 1（已接线）**：`delivery = .at_least_once` → 内存 inflight + `__bus_ack` + 同 seq 重试；需认证路径；窗口满 fail-open。  
-**#16 后续**：持久化 outbox / 指标族 / bare-path ack（若需要）——仍属 1.0 能力完整性，不进停车场。
+**#16 at-least-once Phase 1 ✅**：`delivery = .at_least_once` → 内存 inflight + `__bus_ack` + 同 seq 重试；需认证路径；窗口满 fail-open。  
+**#16 Phase 2 ✅（Unreleased）**：`durable_inflight_path` / `CLUSTER_OUTBOUND_DURABLE_PATH` + `SourceSeqGate` + 可靠吞吐公式。后续若要：指标族细化 / bare-path ack —— 仍属 1.0 能力完整性，不进停车场。
 
 **兼容铁律**：所有新旋钮 **opt-in**，默认保持 v0.43 同步扇出 / 明文 TCP / 无 SRV。
 

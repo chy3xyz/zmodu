@@ -1,5 +1,46 @@
 # Changelog
 
+## [Unreleased]
+
+### 完善：#12 明文闸门进 APP_CONFIG（**破坏性：否**）
+
+- `CLUSTER_ALLOW_PLAINTEXT` → `AppSettings.Cluster.allow_plaintext_cluster` →
+  `bootstrapConfigFromApp`（默认 `true`；`false` = 多节点非 loopback 拒启）。
+- 根导出 `zmodu.tlsUnavailableFactory`（fail-closed 占位，非加密）。
+- 生产机密性仍走 `examples/production-deploy/cluster-sidecar/`；内置 TLS 仍等 std。
+
+### 完善：#14 连接拒绝指标 + OrbStack Linux 10k 证据（**破坏性：否**）
+
+- `Server.connections_rejected_total`；`productionProfile` scrape
+  `http_active_connections` / `http_connections_rejected_total`。
+- `zig build ws-capacity` + `scripts/ws-capacity-orbstack.sh` + `ws-capacity-client.py`。
+- **OrbStack aarch64**：10k idle + 10k×1 msg/s，0 错误，p99 握手 ≈ 7 ms，≈ 2.9 GiB /
+  10k fd（VM 证据，非裸机）；`ws_buffer_pool_max` 须 ≥ 并发 WS。
+
+### 新增：#16 Phase 2 持久化 inflight + 接收幂等辅助（**破坏性：否**）
+
+- `OutboundConfig.durable_inflight_path` / `CLUSTER_OUTBOUND_DURABLE_PATH`：
+  opt-in `DurableInflight` 日志（track/ack/expire）；启动 `recoverInto`；压缩重写。
+- 根导出 `zmodu.DurableInflight`、`zmodu.SourceSeqGate`（handler 侧 `(source,seq)` 去重）。
+- 文档：可靠模式吞吐公式 `max_inflight / RTT`（10k 验收说明）。
+
+### 完善：#21 at-least-once 能力协商 + 降级计数（**破坏性：否**）
+
+- 握手后交换 `__bus_caps` / `ack_v1`；未广告的 peer **不进 inflight**（立即
+  at-most-once，避免混合版本重试风暴）。
+- 指标：`bus_reliable_degraded_peer_unsupported_total`、
+  `bus_reliable_degraded_inflight_full_total`。
+
+### 完善：#22 per-peer 指标 top-N + omitted（**破坏性：窄**）
+
+- Prometheus 表按 depth→oldest→drops 取最差 32 个 peer（不再按注册顺序截断）。
+- 新增 `zigmodu_cluster_bus_peer_metrics_omitted`；全量仍用 `snapshotPeerOutboxes`。
+
+### 完善：#23 outbox 容量公式 / harness `--queue` / 告警建议（**破坏性：否**）
+
+- `DISTRIBUTED.md` §2.2：`queue_capacity ≥ msg/s × backlog_s` + 1k/10k/50k 表。
+- `bench-bus-fanout --queue`；`QUEUE_MATRIX=1 bash scripts/bench-bus-fanout.sh`。
+
 ## [0.43.15] - 2026-12-10
 
 ### 修复：#16 接线回归 — `nextSeq` 必须在 `write_lock` 内（**破坏性：否**）
