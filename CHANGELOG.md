@@ -2,6 +2,12 @@
 
 ## [0.43.15] - 2026-12-10
 
+### 修复：#16 接线回归 — `nextSeq` 必须在 `write_lock` 内（**破坏性：否**）
+
+- `sendFramedWithSeq` 曾把 `nextSeq()` 挪到锁外，并发 `publish` 可颠倒 wire
+  序 → 对端 `acceptSeq` 静默丢帧（`two publishers on one connection` 红）。
+- 新鲜 seq 在锁内分配；重试仍传显式 seq。
+
 ### 新增：#16 Phase 1 opt-in at-least-once（**破坏性：否**）
 
 - `OutboundConfig.delivery`（默认 `.at_most_once`）+ `ack_timeout_ms` /

@@ -1029,10 +1029,14 @@ pub const DistributedEventBus = struct {
     /// from under it (`takeNodeSocket`), and writing a stale handle would be an
     /// fd-reuse hazard, not just an error.
     fn sendFramed(self: *Self, node: *Node, topic: []const u8, payload: []const u8, timestamp: i64) !void {
-        try self.sendFramedWithSeq(node, topic, payload, timestamp, self.nextSeq(), true);
+        // Fresh seq must be drawn *under* write_lock (FIX2); never pass a
+        // pre-drawn seq here — concurrent publishers would invert wire order.
+        try self.sendFramedWithSeq(node, topic, payload, timestamp, null, true);
     }
 
-    /// Wire one frame with an explicit seq. `track_inflight` is false for retries
+    /// Wire one frame. `seq_override = null` draws `nextSeq()` under the write
+    /// lock (normal send). Non-null is for #16 retries / explicit seq (same
+    /// seq must leave the socket again). `track_inflight` is false for retries
     /// (already in the window) and for `__bus_ack` itself.
     fn sendFramedWithSeq(
         self: *Self,
@@ -1040,27 +1044,29 @@ pub const DistributedEventBus = struct {
         topic: []const u8,
         payload: []const u8,
         timestamp: i64,
-        seq: u64,
+        seq_override: ?u64,
         track_inflight: bool,
     ) !void {
+        var stamped: u64 = undefined;
         {
             node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
             defer node.write_lock.unlock(self.io);
 
             const sock = node.socket orelse return error.NotConnected;
+            stamped = seq_override orelse self.nextSeq();
             const event = NetworkEvent{
                 .topic = topic,
                 .payload = payload,
                 .source_node = self.node_id,
                 .timestamp = timestamp,
-                .seq = seq,
+                .seq = stamped,
             };
             const json = try serializeEventAlloc(self.allocator, event);
             defer self.allocator.free(json);
             try self.sendEventFrame(sock, json);
         }
         // Track outside write_lock (reliable_mu must not nest under write_lock).
-        if (track_inflight) self.maybeTrackAfterSend(node.id, seq, topic, payload, timestamp);
+        if (track_inflight) self.maybeTrackAfterSend(node.id, stamped, topic, payload, timestamp);
     }
 
     fn shouldTrackTopic(topic: []const u8) bool {
