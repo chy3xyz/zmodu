@@ -1089,17 +1089,18 @@ const FREEZE_CATEGORIES = [_]FreezeCategory{
     .{
         .name = "韧性 / 调度 / 分布式",
         .anchors = &.{
-            "CircuitBreaker", "RateLimiter",     "Bulkhead",  "retry",
-            "cron",           "DistributedLock", "Preflight", "SagaOrchestrator",
+            "CircuitBreaker", "RateLimiter",     "Bulkhead",               "retry",
+            "cron",           "DistributedLock", "Preflight",              "SagaOrchestrator",
             "ClusterView",    "MembershipView",  "bootstrapConfigFromApp",
         },
     },
     .{
         .name = "DI / 事件 / 配置 / 工具",
         .anchors = &.{
-            "Container", "ScopedContainer", "EventBus",      "ThreadSafeEventBus",
-            "FrozenMap", "Params", "AppSettings", "app_settings", "env_bind", "ConfigManager", "TomlLoader",
-            "Validator", "panicHook",
+            "Container", "ScopedContainer", "EventBus",    "ThreadSafeEventBus",
+            "FrozenMap", "Params",          "AppSettings", "app_settings",
+            "env_bind",  "ConfigManager",   "TomlLoader",  "Validator",
+            "panicHook",
         },
     },
     .{
