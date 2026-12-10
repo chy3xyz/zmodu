@@ -1,0 +1,3 @@
+# Drop zig-<arch>-linux-0.17.1.tar.xz here for offline Docker builds (GitHub #17).
+# Download: https://ziglang.org/download/0.17.1/
+zig-*.tar.xz

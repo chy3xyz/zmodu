@@ -1,10 +1,11 @@
 # Cluster mTLS sidecar — 可跑的 A-2 参考拓扑
 
-`docs/DISTRIBUTED.md`「传输加密边界（A-2 定界）」把集群面（Raft 端口 +
+`docs/reference/DISTRIBUTED.md` §5「传输加密边界」把集群面（Raft 端口 +
 分布式事件总线）定为：**框架内明文 TCP + 逐帧 HMAC-SHA256（认证+完整性，
 不是机密性）；跨主机的机密性由边车/服务网格终结 mTLS 负责**。这份示例把
-那张拓扑图变成可执行物：3 个 `cluster-node`（`zig build cluster-node` 产物）
-各自配一个 nginx stream 边车，跑出一个完整集群。
+那张拓扑图变成可执行物，也是 **0.x 对 GitHub #12（内置 TLS）的官方答案**：
+3 个 `cluster-node`（`zig build cluster-node` 产物）各自配一个 nginx stream
+边车，跑出一个完整集群。
 
 ```
             ┌──────────────────────── docker network 172.28.0.0/24 ───────────────────────┐
@@ -48,6 +49,8 @@ cd examples/production-deploy/cluster-sidecar
    里帧认证失败只可能是接线错误，不是背景噪声）。每节点 `VIEW members=3`
    （Raft 流量真过了边车）；
 2. 每节点总线 `MESH peer=<id> state=connected` × 2（总线流量也过了边车）；
+2b. 每节点 `CN BUS_PUBLISH topic=cn.e2e … ok`，且对端有 `CN BUS_RECV`
+   （真 payload 过 mTLS；只 MESH 不够 —— GitHub #17）；
 3. 同网络的探针容器**连不上**任何节点的明文 9501（绕过被 iptables 关掉）；
 4. 无客户端证书的对端被 9601 拒绝——注意 nginx stream 的执行点是
    **握手后**（`ngx_stream_ssl_handler` 在 SSL phase 查不到对端证书就终结
@@ -68,6 +71,45 @@ docker compose logs -f node1  # 等 LEADER_ELECTED / VIEW members=3 / MESH conne
 docker compose stop && docker compose down -v
 ```
 
+### Docker Hub 502 / 国内拉不动基础镜像
+
+`debian:bookworm-slim` / `nginx:1.27-alpine` 默认走 Docker Hub。Hub 502、超时、
+或 `daemon.json` 里旧镜像（`registry.docker-cn.com` / 失效的 USTC）都会让
+`compose build` 卡在 `FROM`。
+
+**推荐（不改 Dockerfile 语义）**：
+
+```bash
+./pull-base-images.sh                 # 默认 DaoCloud → 本地打成 debian:/nginx: 官方名
+docker compose build --pull=false     # 禁止 BuildKit 再去 Hub 校验
+# 或直接 ./run.sh（已带 --pull=false）
+```
+
+**或 compose build-arg / `.env`**（见 `.env.example`）：
+
+```bash
+export DEBIAN_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim
+export NGINX_IMAGE=docker.m.daocloud.io/library/nginx:1.27-alpine
+docker compose build --pull=false
+```
+
+长期可把 `~/.docker/daemon.json` 的 `registry-mirrors` 换成仍可用的源（如
+`https://docker.m.daocloud.io`），并重启 Docker/OrbStack；BuildKit 仍可能绕过
+mirror，所以「镜像前缀 pull + tag」或 build-arg 更稳。
+
+### 离线 Zig tarball（#17：curl 截断时）
+
+`Dockerfile.node` 默认拉 **0.17.1**（与 CI 一致），并带 `--retry`。若公网拉
+`~55 MB` 仍被截断，把官方 Linux 包放进构建上下文：
+
+```bash
+# 在仓库根或本目录执行（arch 按目标镜像：x86_64 / aarch64）
+mkdir -p examples/production-deploy/cluster-sidecar/zig-offline
+curl -fL -o examples/production-deploy/cluster-sidecar/zig-offline/zig-aarch64-linux-0.17.1.tar.xz \
+  https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz
+# 然后照常 docker compose build（Dockerfile 优先用该文件，跳过下载）
+```
+
 ## 两层凭证，各管各的
 
 | 层 | 凭证 | 回答的问题 |
@@ -78,6 +120,41 @@ docker compose stop && docker compose down -v
 边车被绕过或证书被误发时，帧层 HMAC 仍然挡注入/冒充；两者**不互相替代**。
 节点身份自始至终由帧层钉住——所以节点 dial 的是 loopback 边车地址，对端按
 key 验身份，与源 IP 无关，这个拓扑才成立。
+
+## 明文闸门与 sidecar 拓扑（#17 / #12）
+
+`BootstrapConfig.allow_plaintext_cluster=false` 只在 **多节点 + peer host 非
+loopback** 时拒绝启动（`error.PlaintextClusterForbidden`）。本 compose 的 peer
+是 `127.0.0.1:1980x`（经边车出站），**故意不会踩闸**——机密性在边车之间的
+mTLS 段，最后一跳明文是 A-2 定界。
+
+可证伪检查（无需 docker）：
+
+```bash
+./probe-gates.sh   # 跑框架单测：非 loopback peer + gate=false → PlaintextClusterForbidden
+```
+
+跨主机、**没有**边车时：必须 `allow_plaintext_cluster=false`，或先上 sidecar /
+网格；不要把「cluster auth enabled」读成「已加密」。
+
+## 证书轮换（叶子）
+
+```bash
+./rotate-node-certs.sh           # 保留 CA + cluster.env，重签 node{1,2,3}
+./rotate-node-certs.sh --reload  # 再对各 sidecar `nginx -s reload`（需 compose 在跑）
+
+# 栈已在跑时：reload 后等 MESH + 新的 cn.e2e BUS_RECV（节点约每 15s 再发一次）
+./rotate-and-verify.sh --require
+```
+
+帧层 HMAC 密钥不变；传输身份换叶。`cluster-node` 在 mesh 满时周期性
+`cn.e2e`，所以 reload 后不必重启节点也能看到新的 `BUS_RECV`。
+
+## 总线延迟样例
+
+`cluster-node` 在 `cn.e2e` payload 里嵌入 publish 单调时钟；对端打
+`CN BUS_RECV … latency_ms=N`。`./run.sh` 收敛后打印 min/max（**demo 数字**，
+不是对外基准）。真网规划请另测。
 
 ## 边界与诚实声明
 
@@ -96,4 +173,4 @@ key 验身份，与源 IP 无关，这个拓扑才成立。
 - **对等地址只认字面 IP**（框架 peer 语法无 DNS），所以 compose 用静态
   IPAM；换编排系统时把 IP 分配换成你们的服务发现即可，边车配置不变。
 - 本示例是**参考拓扑**，不进 CI 门禁（与 `../smuggling-e2e` 一样按需跑）；
-  改动集群传输后建议 `./run.sh --require` 一遍。
+  改动集群传输后建议 `./run.sh --require` 一遍，并顺带 `./probe-gates.sh`。

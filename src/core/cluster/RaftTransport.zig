@@ -27,6 +27,8 @@
 const std = @import("std");
 const NetworkTransport = @import("NetworkTransport.zig");
 const netdial = @import("../netdial.zig");
+const StreamFactory = @import("StreamFactory.zig").StreamFactory;
+const stream_factory_plain = @import("StreamFactory.zig").plain;
 const sockread = @import("../sockread.zig");
 const ClusterAuth = @import("ClusterAuth.zig").ClusterAuth;
 const ClusterMetrics = @import("ClusterMetrics.zig").ClusterMetrics;
@@ -574,8 +576,22 @@ fn readFrameAuth(keys: ?NodeKeys, conn: *NetworkTransport.ClusterConnection, buf
 /// write and the reply wait were already bounded (`sockread.setSendTimeout` /
 /// `setRecvTimeout`); this is the third side of the same RPC.
 fn dialTo(allocator: std.mem.Allocator, io: std.Io, ep: Endpoint, timeout_ms: u32) !NetworkTransport.ClusterConnection {
-    const addr = try std.Io.net.IpAddress.parse(ep.host, ep.port);
-    const stream = try connectTimeout(io, addr, timeout_ms);
+    return dialToWithFactory(allocator, io, ep, timeout_ms, stream_factory_plain);
+}
+
+fn dialToWithFactory(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    ep: Endpoint,
+    timeout_ms: u32,
+    factory: StreamFactory,
+) !NetworkTransport.ClusterConnection {
+    // Literals / DNS (#8); one re-resolve retry on connect failure (#13).
+    const plain = try netdial.connectTimeoutResolved(io, ep.host, ep.port, timeout_ms);
+    const stream = factory.wrapOutbound(factory.ctx, plain, ep.host) catch |err| {
+        plain.close(io);
+        return err;
+    };
     return NetworkTransport.ClusterConnection.init(allocator, stream, io);
 }
 
@@ -594,6 +610,10 @@ pub const connectTimeout = netdial.connectTimeout;
 pub const Endpoint = struct {
     host: []const u8,
     port: u16,
+    /// Last successful `resolveHost` from `AddressBook.rediscover` (#13a).
+    /// Cleared when the entry is replaced via `add`. Dial still uses `host`
+    /// through `connect*Resolved`; this cache is for change detection / metrics.
+    last_resolved: ?std.Io.net.IpAddress = null,
 };
 
 /// `"host:port"` (the form peers are configured with), or null when malformed.
@@ -604,6 +624,13 @@ pub fn parseEndpoint(address: []const u8) ?Endpoint {
     if (port == 0) return null;
     return .{ .host = address[0..colon], .port = port };
 }
+
+pub const RediscoverStats = struct {
+    checked: u32 = 0,
+    /// Entries whose resolved address differed from `last_resolved`.
+    changed: u32 = 0,
+    failures: u32 = 0,
+};
 
 /// peer id → `host:port`. Populate from `BootstrapConfig.peers` (whose strings
 /// are `"host:port"`) or one entry at a time with `add`.
@@ -631,7 +658,7 @@ pub const AddressBook = struct {
         errdefer self.allocator.free(host_copy);
         if (self.entries.getPtr(id)) |existing| {
             self.allocator.free(existing.host);
-            existing.* = .{ .host = host_copy, .port = port };
+            existing.* = .{ .host = host_copy, .port = port, .last_resolved = null };
             return;
         }
         const id_copy = try self.allocator.dupe(u8, id);
@@ -647,6 +674,31 @@ pub const AddressBook = struct {
 
     pub fn lookup(self: *const AddressBook, id: []const u8) ?Endpoint {
         return self.entries.get(id);
+    }
+
+    /// Resolve every peer host once (#13a). Updates `last_resolved`; counts
+    /// address changes (after the first successful resolve) and DNS failures.
+    /// Does not dial or mutate connections — next dial uses `connect*Resolved`.
+    pub fn rediscover(self: *AddressBook, io: std.Io) RediscoverStats {
+        var stats: RediscoverStats = .{};
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            stats.checked += 1;
+            const ep = entry.value_ptr;
+            const addr = netdial.resolveHost(io, ep.host, ep.port) catch {
+                stats.failures += 1;
+                continue;
+            };
+            if (ep.last_resolved) |prev| {
+                if (!addr.eql(&prev)) {
+                    stats.changed += 1;
+                    ep.last_resolved = addr;
+                }
+            } else {
+                ep.last_resolved = addr;
+            }
+        }
+        return stats;
     }
 };
 
@@ -676,6 +728,8 @@ pub fn TransportImpl(comptime slot: usize) type {
         /// The local node: responses arriving inbound are fed into it.
         raft: *RaftElection,
         addresses: AddressBook,
+        /// #12 stream wrap (default identity).
+        stream_factory: StreamFactory = stream_factory_plain,
         vtable: VTable = .{ .sendVoteRequest = thunkVoteRequest, .sendAppendEntries = thunkAppendEntries, .sendInstallSnapshot = thunkInstallSnapshot },
 
         /// `ElectionConfig.rpc_timeout_ms`, read from the raft at send time.
@@ -770,8 +824,12 @@ pub fn TransportImpl(comptime slot: usize) type {
 
         /// Dial + write once. A failure here is a lost message (Raft re-sends),
         /// so it is worth a debug line and nothing more.
+        pub fn setStreamFactory(self: *Self, factory: StreamFactory) void {
+            self.stream_factory = factory;
+        }
+
         pub fn sendFrame(self: *Self, ep: Endpoint, frame: []const u8, auth: SignAuth) void {
-            var conn = dialTo(self.allocator, self.io, ep, self.rpcTimeoutMs()) catch |err| {
+            var conn = dialToWithFactory(self.allocator, self.io, ep, self.rpcTimeoutMs(), self.stream_factory) catch |err| {
                 log.debug("[raft] connect {s}:{d} failed, message dropped ({})", .{ ep.host, ep.port, err });
                 if (self.raft.metrics) |m| m.incMessagesFailed();
                 return;
@@ -837,7 +895,7 @@ pub fn TransportImpl(comptime slot: usize) type {
                 return lost;
             };
 
-            var conn = dialTo(self.allocator, self.io, ep, self.rpcTimeoutMs()) catch {
+            var conn = dialToWithFactory(self.allocator, self.io, ep, self.rpcTimeoutMs(), self.stream_factory) catch {
                 if (self.raft.metrics) |m| m.incMessagesFailed();
                 return lost;
             };
@@ -909,7 +967,7 @@ pub fn TransportImpl(comptime slot: usize) type {
                 return lost;
             };
 
-            var conn = dialTo(self.allocator, self.io, ep, self.rpcTimeoutMs()) catch {
+            var conn = dialToWithFactory(self.allocator, self.io, ep, self.rpcTimeoutMs(), self.stream_factory) catch {
                 if (self.raft.metrics) |m| m.incMessagesFailed();
                 return lost;
             };
@@ -1816,6 +1874,24 @@ test "address book parses host:port and resolves by peer id" {
     try testing.expectEqual(@as(?Endpoint, null), parseEndpoint("10.0.0.1"));
     try testing.expectEqual(@as(?Endpoint, null), parseEndpoint("10.0.0.1:0"));
     try testing.expectEqual(@as(?Endpoint, null), parseEndpoint(":9001"));
+}
+
+test "address book rediscover caches last_resolved for literals" {
+    var book = AddressBook.init(testing.allocator);
+    defer book.deinit();
+    try book.addEndpoint("n1", "127.0.0.1:9001");
+    try book.addEndpoint("n2", "localhost:9002");
+
+    const s1 = book.rediscover(testing.io);
+    try testing.expectEqual(@as(u32, 2), s1.checked);
+    try testing.expectEqual(@as(u32, 0), s1.failures);
+    try testing.expectEqual(@as(u32, 0), s1.changed); // first fill is not a change
+    try testing.expect(book.lookup("n1").?.last_resolved != null);
+    try testing.expect(book.lookup("n2").?.last_resolved != null);
+
+    const s2 = book.rediscover(testing.io);
+    try testing.expectEqual(@as(u32, 0), s2.changed);
+    try testing.expectEqual(@as(u32, 0), s2.failures);
 }
 
 /// Start an `InboundServer` for `raft` on the first free port at or after

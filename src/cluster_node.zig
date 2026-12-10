@@ -39,6 +39,12 @@
 //!   CN RAFT_LOG len=…                                                        (on change)
 //!   CN VIEW members=…                                                        (on change)
 //!   CN MESH peer=… state=connected|down|dialed                               (on change)
+//!   CN BUS_PUBLISH topic=cn.e2e payload=… ok|err=…   — while mesh is full (#17);
+//!                                    re-armed every ~15s so cert reload can be
+//!                                    verified without restarting the node
+//!   CN BUS_RECV topic=cn.e2e from=… payload=… latency_ms=…  — remote only;
+//!                                    payload is `{id}:{publish_mono_ms}` so the
+//!                                    receiver can report one-way latency
 //!   CN PEER_REPLY_REFUSED peer=…   — a peer's reply failed MAC verification
 //!                                    (harness-side observation of the wire rule)
 //!   CN SHUTDOWN begin / CN SHUTDOWN clean
@@ -652,9 +658,60 @@ const MeshCtx = struct {
     mesh_ms: u64,
     allocator: std.mem.Allocator,
     io: std.Io,
+    node_id: []const u8,
 };
 
 var mesh_ctx: MeshCtx = undefined;
+
+/// Fixed topic for the sidecar / multi-process bus smoke (#17). Payload is the
+/// publisher's node id so receivers can prove the frame crossed the wire.
+const e2e_topic = "cn.e2e";
+/// Re-publish interval while the mesh stays full — long enough that `run.sh`
+/// sees the first wave quickly, short enough that `rotate-and-verify.sh` can
+/// wait for a post-reload `BUS_RECV` without restarting nodes.
+const e2e_interval_ms: i64 = 15_000;
+var e2e_self_id: []const u8 = "";
+var e2e_last_pub_ms = std.atomic.Value(i64).init(0);
+
+fn onE2eBus(event: DistributedEventBus.NetworkEvent) void {
+    // Local publish also invokes subscribers; those are not proof of sidecar
+    // transit. Only log remote deliveries.
+    if (e2e_self_id.len != 0 and std.mem.eql(u8, event.source_node, e2e_self_id)) return;
+    const now = Time.monotonicNowMilliseconds();
+    var latency: i64 = -1;
+    if (std.mem.lastIndexOfScalar(u8, event.payload, ':')) |colon| {
+        const ts_s = event.payload[colon + 1 ..];
+        if (std.fmt.parseInt(i64, ts_s, 10)) |sent| {
+            latency = now - sent;
+            if (latency < 0) latency = 0;
+        } else |_| {}
+    }
+    note("BUS_RECV topic={s} from={s} payload={s} latency_ms={d}", .{ event.topic, event.source_node, event.payload, latency });
+}
+
+fn maybePublishE2e(ctx: *MeshCtx, connected: *const [max_peers]bool) void {
+    if (ctx.peers.len == 0) return;
+    for (ctx.peers, 0..) |_, i| {
+        if (!connected[i]) return;
+    }
+    const now = Time.monotonicNowMilliseconds();
+    const last = e2e_last_pub_ms.load(.acquire);
+    if (last != 0 and now - last < e2e_interval_ms) return;
+
+    // Payload embeds publish-time mono ms so receivers can log one-way latency
+    // across the sidecar hop (#17).
+    var payload_buf: [96]u8 = undefined;
+    const payload = std.fmt.bufPrint(&payload_buf, "{s}:{d}", .{ ctx.node_id, now }) catch {
+        note("BUS_PUBLISH topic={s} err=PayloadTooLong", .{e2e_topic});
+        return;
+    };
+    ctx.bus.publish(e2e_topic, payload) catch |err| {
+        note("BUS_PUBLISH topic={s} err={s}", .{ e2e_topic, @errorName(err) });
+        return;
+    };
+    e2e_last_pub_ms.store(now, .release);
+    note("BUS_PUBLISH topic={s} payload={s} ok", .{ e2e_topic, payload });
+}
 
 fn meshMain(ctx: *MeshCtx) void {
     var connected: [max_peers]bool = @splat(false);
@@ -702,6 +759,7 @@ fn meshPass(ctx: *MeshCtx, connected: *[max_peers]bool, ever_dialed: *[max_peers
             ctx.bus.disconnectNode(p.id);
             dialBusPeer(ctx, p);
         }
+        maybePublishE2e(ctx, connected);
     } else {
         // v0.32.0 path: no snapshot API and no handshake, so "connected" is not
         // observable — the bus registers a peer at TCP-connect time and the far
@@ -978,7 +1036,22 @@ pub fn main(init: std.process.Init) !void {
     };
     note("LISTEN raft={d} bus={d}", .{ cfg.raft_port, cfg.bus_port });
 
-    mesh_ctx = .{ .bus = bus, .peers = cfg.busSpecs(), .mesh_ms = cfg.mesh_ms, .allocator = allocator, .io = io };
+    // Sidecar / multi-process bus proof (#17): subscribe before the mesh dials
+    // so early frames are not missed. Topic is fixed; see `e2e_topic`.
+    e2e_self_id = cfg.node_id;
+    bus.subscribe(e2e_topic, onE2eBus) catch |err| {
+        std.debug.print("CN BOOT_FAIL phase=bus_subscribe err={s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+
+    mesh_ctx = .{
+        .bus = bus,
+        .peers = cfg.busSpecs(),
+        .mesh_ms = cfg.mesh_ms,
+        .allocator = allocator,
+        .io = io,
+        .node_id = cfg.node_id,
+    };
     const mesh_thread = std.Thread.spawn(.{ .stack_size = 1 * 1024 * 1024 }, meshMain, .{&mesh_ctx}) catch |err| {
         std.debug.print("CN BOOT_FAIL phase=mesh err={s}\n", .{@errorName(err)});
         std.process.exit(1);

@@ -11,6 +11,11 @@ const DLQ = @import("eventbus/DLQ.zig").DLQ;
 const DLQConfig = @import("eventbus/DLQ.zig").DLQConfig;
 const RequeuedMessage = @import("eventbus/DLQ.zig").RequeuedMessage;
 const Partitioner = @import("eventbus/Partitioner.zig").ConsistentHashPartitioner;
+const OutboundQueue = @import("eventbus/OutboundQueue.zig").OutboundQueue;
+const StreamFactory = @import("cluster/StreamFactory.zig").StreamFactory;
+const stream_factory_plain = @import("cluster/StreamFactory.zig").plain;
+const OutboundFrame = @import("eventbus/OutboundQueue.zig").Frame;
+const roundOutboundCapacity = @import("eventbus/OutboundQueue.zig").roundCapacity;
 const NetworkTransport = @import("cluster/NetworkTransport.zig");
 const ClusterAuth = @import("cluster/ClusterAuth.zig").ClusterAuth;
 const AuthFailLogLimiter = @import("cluster/ClusterAuth.zig").AuthFailLogLimiter;
@@ -155,6 +160,49 @@ pub const PeerKeyWindow = struct {
     previous: ?[32]u8 = null,
 };
 
+/// Opt-in per-peer outbound queue (GitHub #11 / 1.1-A). Default keeps the
+/// v0.43 sync fan-out path (`queue_capacity = 0`).
+pub const DeliveryMode = @import("eventbus/ReliableDelivery.zig").DeliveryMode;
+const ReliableDelivery = @import("eventbus/ReliableDelivery.zig");
+const InflightWindow = ReliableDelivery.InflightWindow;
+
+pub const OutboundConfig = struct {
+    /// 0 = synchronous send after unlock (default). >0 allocates a bounded
+    /// outbox per peer and a shared drain fiber.
+    queue_capacity: u32 = 0,
+    overflow: @import("eventbus/OutboundQueue.zig").OverflowPolicy = .drop_oldest,
+    /// Frames drained per peer per round-robin pass (#15). `0`/`1` = one frame
+    /// (pre-#15 shape). Raise (e.g. 32–128) so a shared drain can clear ~10k/s
+    /// without per-peer fibers. Clamped to `max_drain_batch` in `setOutboundConfig`.
+    drain_batch: u32 = 1,
+    /// GitHub #16 / 1.0: default stays at-most-once (zero inflight cost).
+    delivery: DeliveryMode = .at_most_once,
+    /// Wait before resending an unacked frame (`delivery = .at_least_once`).
+    ack_timeout_ms: u32 = 1_000,
+    /// Cap on concurrent unacked frames (fail-open: excess stays at-most-once).
+    max_inflight: u32 = 64,
+    /// Drop from inflight after this many send attempts (including the first).
+    max_retries: u32 = 8,
+};
+
+/// Hard cap for `OutboundConfig.drain_batch` (avoids a misconfig stalling the
+/// drain fiber on one peer for too long under `outbound_send_timeout_ms`).
+pub const max_drain_batch: u32 = 1024;
+
+/// One peer's outbox view for operators / zim (#15). `peer_id` is allocator-owned
+/// when returned from `snapshotPeerOutboxes`; free via `freePeerOutboxSnapshots`.
+pub const PeerOutboxSnapshot = struct {
+    peer_id: []u8,
+    depth: u64,
+    oldest_queued_ms: u64,
+    dropped_queue_full: u64,
+};
+
+pub fn freePeerOutboxSnapshots(allocator: std.mem.Allocator, snaps: []PeerOutboxSnapshot) void {
+    for (snaps) |s| allocator.free(s.peer_id);
+    allocator.free(snaps);
+}
+
 /// Distributed Event Bus for cross-node communication
 /// Allows events to be published and subscribed across multiple processes/machines
 pub const DistributedEventBus = struct {
@@ -189,14 +237,13 @@ pub const DistributedEventBus = struct {
     /// `connectToNode`'s duplicate scan are all walks).
     ///
     /// Lock order: **`nodes_lock` before `Node.write_lock`**, never the other way
-    /// round. A writer (`sendFramed` → `write_lock`) is reached from a walk, so a
-    /// walk holds this lock while it writes; nothing that holds a `write_lock`
-    /// takes this one. Two consequences, both deliberate:
-    ///   * the fan-out of a `publish` holds the lock across its blocking writes
-    ///     (each bounded by `outbound_send_timeout_ms` — see that field);
-    ///   * a teardown does **not** close a socket under it: `takeNode` only
-    ///     unlinks the entry, and the `close` that waits for an in-flight writer
-    ///     happens after the lock is released (`destroyNode`).
+    /// round. Nothing that holds a `write_lock` takes `nodes_lock`.
+    ///
+    /// Walks that send (`fanOut`, `sendHeartbeat`) **retain** each `*Node`
+    /// under this lock, then release the lock before `sendFramed` (issue #7
+    /// Phase A). `takeNode` unlinks without freeing; the last `releaseNode`
+    /// destroys. That is what keeps a disconnect from freeing an entry a
+    /// sender still holds, without parking the registry behind a blocking write.
     ///
     /// Every mutation of the registry happens inside a critical section, and
     /// each one is written as a *take* or a *reservation* so that exactly one
@@ -216,13 +263,21 @@ pub const DistributedEventBus = struct {
     /// how an entry says "no reservation is in flight for me".
     next_reservation: u64 = 1,
 
-    /// 32-byte pre-shared key the cluster was configured with. It is **not** a
-    /// frame key any more (there is no `HMAC(secret, claim)` derivation — see
-    /// the handshake comment at the top): it selects the authenticated path, and
-    /// it is the single knob `ClusterBootstrap` turns for `config.cluster_secret`.
-    /// `null` plus no `own_key`/`peer_keys` is the bare-frame path `start()`
-    /// warns about.
+    /// 32-byte cluster PSK. `setClusterSecret` derives per-node keys via
+    /// `HMAC-SHA256(secret, node_id)` when `own_key` / `peer_keys` entries are
+    /// missing, restoring the shared-secret path that `ClusterBootstrap` and
+    /// `DISTRIBUTED.md` document. Explicit `setOwnKey` / `setPeerKey` still win
+    /// (no derivation overwrite). Holder of the secret can still impersonate
+    /// any id — same tradeoff as the Raft shared path. `null` plus no
+    /// `own_key`/`peer_keys` is the bare-frame path `start()` warns about.
     cluster_secret: ?[32]u8 = null,
+
+    /// True once the app called `setOwnKey` / `setPeerKey` / `rotate*`. When
+    /// set, missing peer keys are **not** derived from `cluster_secret` (A-1
+    /// wins over shared — same rule as RaftTransport; otherwise `removePeerKey`
+    /// would be a no-op under a live secret). Shared-only configs leave this
+    /// false so `HMAC(secret, id)` fills the gaps.
+    per_node_auth: bool = false,
 
     /// This node's own credential: what it proves at handshake time and the key
     /// it signs everything it sends with (its handshake claim, `mac2`, and every
@@ -305,6 +360,11 @@ pub const DistributedEventBus = struct {
     /// sink": a standalone bus simply does not report.
     metrics: ?*ClusterMetrics = null,
 
+    /// Optional stream wrap (#12 / StreamFactory). Default identity — no TLS.
+    /// Set before `start()` / `connectToNode` (Bootstrap forwards
+    /// `Config.stream_factory`).
+    stream_factory: StreamFactory = stream_factory_plain,
+
     /// Rate limiter for the inbound MAC-failure warn line — see
     /// `ClusterAuth.AuthFailLogLimiter`. Per bus instance: the bound peer's id
     /// is in the line itself.
@@ -320,6 +380,16 @@ pub const DistributedEventBus = struct {
 
     /// True while the DLQ retry fiber is running.
     dlq_retry_running: bool = false,
+
+    /// Per-peer outbox + drain (#11). Default capacity 0 = sync fan-out.
+    outbound: OutboundConfig = .{},
+    /// Set by enqueue; cleared by drain when idle. Avoids sleeping while work waits.
+    outbound_pending: std.atomic.Value(bool) = .init(false),
+    /// Frames rejected or evicted because an outbox was full (before ClusterMetrics Phase C).
+    dropped_queue_full: std.atomic.Value(u64) = .init(0),
+    /// #16: present only when `outbound.delivery == .at_least_once`.
+    reliable: ?InflightWindow = null,
+    reliable_mu: std.Io.Mutex = .init,
 
     pub const NetworkEvent = struct {
         topic: []const u8,
@@ -396,6 +466,15 @@ pub const DistributedEventBus = struct {
         /// An `Io.Mutex` rather than a spin lock: the guarded section is a
         /// blocking `writeAll`.
         write_lock: std.Io.Mutex = .init,
+        /// Registry ownership starts at 1. `fanOut` / `sendHeartbeat` retain
+        /// before releasing `nodes_lock`; `takeNode` transfers the registry's
+        /// ref to the caller; `releaseNode` destroys at zero (issue #7 Phase A).
+        refs: std.atomic.Value(u32) = .init(1),
+        /// #16: at most one `outboundReadLoop` per entry (acks on the dialled fd).
+        has_outbound_reader: std.atomic.Value(bool) = .init(false),
+        /// Bounded send queue when `OutboundConfig.queue_capacity > 0`. Null on
+        /// the sync path. Owned by this `Node`; freed in `destroyNode`.
+        outbox: ?*OutboundQueue = null,
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, node_id: []const u8) !Self {
@@ -455,30 +534,20 @@ pub const DistributedEventBus = struct {
         self.peer_keys.deinit();
 
         self.tearDownRegistry();
+        if (self.reliable) |*w| w.deinit();
+        self.reliable = null;
         self.* = undefined;
     }
 
-    /// Take the whole registry out under `nodes_lock` and destroy what it held.
+    /// Take the whole registry out under `nodes_lock` and release what it held.
     ///
     /// The detach is the guarded half — one critical section, after which no
-    /// entry is reachable from this bus — and the per-entry destruction happens
-    /// after it, exactly like `disconnectNode`: `closeNodeSocket` waits for an
-    /// in-flight writer's `write_lock`, and no teardown has any business parking
-    /// the registry behind that wait. Nobody can still be holding one of these
-    /// entries at that point: every walk holds `nodes_lock` for as long as it
-    /// dereferences an entry (`fanOut`, `sendHeartbeat`), and the one caller that
-    /// owns an entry without the lock (`disconnectNode` → `destroyNode`) owns an
-    /// entry this list no longer contains. A dialing `connectToNode` holds no
-    /// entry at all — it looks its reservation up by `(id, token)` after taking
-    /// the lock, finds nothing, and closes the connection it dialled
-    /// (`settleConnect`).
-    ///
-    /// This is the "no external single-thread assumption" half of `deinit`: a
-    /// concurrent `disconnectNode` either finds the entry and is the one that
-    /// frees it, or finds nothing — where the sequential walk used to hand the
-    /// same entry to both of them (two `free`s of one `id`, two `destroy`s of
-    /// one `Node`, and a walk stepping over a list a `swapRemove` had already
-    /// compacted underneath it).
+    /// entry is reachable from this bus via the list. Per-entry destruction is
+    /// `releaseNode` (refcount): a concurrent `fanOut` that retained an entry
+    /// still finishes its send, then the last release frees. A dialing
+    /// `connectToNode` holds no entry — it looks its reservation up by
+    /// `(id, token)` after taking the lock, finds nothing, and closes the
+    /// connection it dialled (`settleConnect`).
     fn tearDownRegistry(self: *Self) void {
         self.lockNodes() catch |err| {
             // Without the lock there is no safe way to free the entries — that
@@ -493,8 +562,23 @@ pub const DistributedEventBus = struct {
         self.nodes = ArrayList(*Node).init(self.allocator);
         self.nodes_lock.unlock(self.io);
 
-        for (doomed.items) |node| self.destroyNode(node);
+        for (doomed.items) |node| self.releaseNode(node);
         doomed.deinit();
+    }
+
+    /// Bump `node.refs` — caller must pair with `releaseNode`. Only call while
+    /// the entry is still reachable (under `nodes_lock`, or after a retain that
+    /// already owns a ref).
+    fn retainNode(node: *Node) void {
+        _ = node.refs.fetchAdd(1, .monotonic);
+    }
+
+    /// Drop one ref; destroy when the count hits zero. Must not hold
+    /// `nodes_lock` (may wait on `write_lock` inside `destroyNode`).
+    fn releaseNode(self: *Self, node: *Node) void {
+        if (node.refs.fetchSub(1, .release) != 1) return;
+        _ = node.refs.load(.acquire);
+        self.destroyNode(node);
     }
 
     /// Start listening for incoming connections
@@ -535,7 +619,10 @@ pub const DistributedEventBus = struct {
         if (self.is_running) return;
 
         const address = try std.Io.net.IpAddress.parseIp4("0.0.0.0", port);
-        self.listener = try address.listen(self.io, .{});
+        // Same as NetworkTransport / Server: SO_REUSEADDR so stop()+start() on a
+        // fixed port is not blocked by TIME_WAIT from the previous accept cycle
+        // (issue #6). Zig's ListenOptions also sets SO_REUSEPORT on POSIX.
+        self.listener = try address.listen(self.io, .{ .reuse_address = true });
         self.is_running = true;
 
         std.log.info("[DistributedEventBus] Node '{s}' listening on port {d}", .{ self.node_id, port });
@@ -583,6 +670,114 @@ pub const DistributedEventBus = struct {
                 return self.abortStart(err);
             };
         }
+
+        // Shared outbox drain (#11). Heartbeats stay on heartbeatLoop (bypass queue).
+        if (self.outbound.queue_capacity > 0) {
+            self.fiber_group.concurrent(self.io, outboundDrainLoop, .{self}) catch |err| {
+                return self.abortStart(err);
+            };
+        }
+
+        // #16: retry unacked frames even when there is no outbox drain fiber.
+        if (self.reliable != null) {
+            self.fiber_group.concurrent(self.io, reliableRetryLoop, .{self}) catch |err| {
+                return self.abortStart(err);
+            };
+            // Peers connected before start() still need an outbound reader for acks.
+            if (self.lockNodes()) |_| {
+                var ids: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (ids.items) |id| self.allocator.free(id);
+                    ids.deinit(self.allocator);
+                }
+                for (self.nodes.items) |node| {
+                    if (node.socket == null) continue;
+                    const id = self.allocator.dupe(u8, node.id) catch continue;
+                    ids.append(self.allocator, id) catch {
+                        self.allocator.free(id);
+                        continue;
+                    };
+                }
+                self.nodes_lock.unlock(self.io);
+                for (ids.items) |id| self.ensureOutboundReader(id);
+            } else |_| {}
+        }
+    }
+
+    /// Configure per-peer outboxes / delivery mode. Must be called before `start()`.
+    /// When `queue_capacity > 0`, existing registry entries that lack an outbox get one.
+    /// `delivery = .at_least_once` allocates an in-memory inflight window (#16).
+    pub fn setOutboundConfig(self: *Self, cfg: OutboundConfig) !void {
+        if (self.is_running) return error.AlreadyStarted;
+        var normalized = cfg;
+        if (normalized.drain_batch == 0) normalized.drain_batch = 1;
+        if (normalized.drain_batch > max_drain_batch) normalized.drain_batch = max_drain_batch;
+        self.outbound = normalized;
+
+        if (self.reliable) |*w| {
+            w.deinit();
+            self.reliable = null;
+        }
+        if (normalized.delivery == .at_least_once) {
+            self.reliable = InflightWindow.init(
+                self.allocator,
+                normalized.max_inflight,
+                normalized.max_retries,
+                normalized.ack_timeout_ms,
+            );
+        }
+
+        if (normalized.queue_capacity == 0) return;
+
+        try self.lockNodes();
+        defer self.nodes_lock.unlock(self.io);
+        for (self.nodes.items) |node| {
+            if (node.outbox != null) continue;
+            node.outbox = try self.allocOutbox();
+        }
+    }
+
+    /// Inflight depth when `delivery = .at_least_once`; else 0.
+    pub fn reliableInflightDepth(self: *Self) u32 {
+        self.reliable_mu.lock(self.io) catch return 0;
+        defer self.reliable_mu.unlock(self.io);
+        const w = self.reliable orelse return 0;
+        return w.depth();
+    }
+
+    pub fn outboundConfig(self: *const Self) OutboundConfig {
+        return self.outbound;
+    }
+
+    pub fn droppedQueueFull(self: *const Self) u64 {
+        return self.dropped_queue_full.load(.monotonic);
+    }
+
+    /// Copy per-peer outbox depth / age / drop counters (#15). Empty when
+    /// outbox mode is off. Caller owns the slice — `freePeerOutboxSnapshots`.
+    pub fn snapshotPeerOutboxes(self: *Self, allocator: std.mem.Allocator) ![]PeerOutboxSnapshot {
+        try self.lockNodes();
+        defer self.nodes_lock.unlock(self.io);
+
+        var list: std.ArrayList(PeerOutboxSnapshot) = .empty;
+        errdefer {
+            for (list.items) |s| allocator.free(s.peer_id);
+            list.deinit(allocator);
+        }
+
+        const now = Time.monotonicNowMilliseconds();
+        for (self.nodes.items) |node| {
+            const box = node.outbox orelse continue;
+            const id_copy = try allocator.dupe(u8, node.id);
+            errdefer allocator.free(id_copy);
+            try list.append(allocator, .{
+                .peer_id = id_copy,
+                .depth = box.depth(),
+                .oldest_queued_ms = box.oldestQueuedMs(now) orelse 0,
+                .dropped_queue_full = box.dropped_full.load(.monotonic),
+            });
+        }
+        return try list.toOwnedSlice(allocator);
     }
 
     /// Unwind a `start()` that could not dispatch one of its loops, so a failed
@@ -720,7 +915,7 @@ pub const DistributedEventBus = struct {
         var accept_errors: u64 = 0;
         while (self.is_running) {
             if (self.listener) |*l| {
-                const conn = l.accept(self.io) catch |err| {
+                const plain_conn = l.accept(self.io) catch |err| {
                     accept_errors += 1;
                     // The `continue` below is a busy loop whenever `accept` keeps
                     // failing, and a spinning accept thread starves every other
@@ -735,6 +930,11 @@ pub const DistributedEventBus = struct {
                     if (self.is_running) {
                         std.log.err("[DistributedEventBus] Accept error: {}", .{err});
                     }
+                    continue;
+                };
+                const conn = self.stream_factory.wrapInbound(self.stream_factory.ctx, plain_conn) catch |err| {
+                    std.log.warn("[DistributedEventBus] inbound stream wrap failed: {}", .{err});
+                    plain_conn.close(self.io);
                     continue;
                 };
 
@@ -763,16 +963,32 @@ pub const DistributedEventBus = struct {
 
     fn sendHeartbeat(self: *Self) void {
         const now = Time.monotonicNowSeconds();
-        // A walk of the registry, so it is a critical section: a concurrent
-        // `disconnectNode` frees the entry it takes, and a walk that is not under
-        // `nodes_lock` can dereference it after that.
+        // Same retain/unlock/send/release shape as `fanOut` (#7 Phase A).
+        var stack_buf: [64]*Node = undefined;
+        var heap_buf: ?[]*Node = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+
         self.lockNodes() catch return;
-        defer self.nodes_lock.unlock(self.io);
-        for (self.nodes.items) |node| {
+        const n = self.nodes.items.len;
+        const targets: []*Node = if (n <= stack_buf.len) blk: {
+            break :blk stack_buf[0..n];
+        } else blk: {
+            heap_buf = self.allocator.alloc(*Node, n) catch {
+                self.nodes_lock.unlock(self.io);
+                std.log.err("[DistributedEventBus] heartbeat snapshot alloc failed", .{});
+                return;
+            };
+            break :blk heap_buf.?;
+        };
+        for (self.nodes.items, 0..) |node, i| {
+            retainNode(node);
+            targets[i] = node;
+        }
+        self.nodes_lock.unlock(self.io);
+
+        defer for (targets) |node| self.releaseNode(node);
+        for (targets) |node| {
             if (node.socket != null) {
-                // Framed, MAC'd and seq-stamped per peer inside that peer's
-                // write lock — see `sendFramed` for why the seq is drawn there
-                // and not here.
                 self.sendFramed(node, "__heartbeat", self.node_id, now) catch |err| {
                     std.log.warn("[DistributedEventBus] Heartbeat failed to node {s}: {}", .{ node.id, err });
                 };
@@ -813,20 +1029,191 @@ pub const DistributedEventBus = struct {
     /// from under it (`takeNodeSocket`), and writing a stale handle would be an
     /// fd-reuse hazard, not just an error.
     fn sendFramed(self: *Self, node: *Node, topic: []const u8, payload: []const u8, timestamp: i64) !void {
-        node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
-        defer node.write_lock.unlock(self.io);
+        // Fresh seq must be drawn *under* write_lock (FIX2); never pass a
+        // pre-drawn seq here — concurrent publishers would invert wire order.
+        try self.sendFramedWithSeq(node, topic, payload, timestamp, null, true);
+    }
 
-        const sock = node.socket orelse return error.NotConnected;
+    /// Wire one frame. `seq_override = null` draws `nextSeq()` under the write
+    /// lock (normal send). Non-null is for #16 retries / explicit seq (same
+    /// seq must leave the socket again). `track_inflight` is false for retries
+    /// (already in the window) and for `__bus_ack` itself.
+    fn sendFramedWithSeq(
+        self: *Self,
+        node: *Node,
+        topic: []const u8,
+        payload: []const u8,
+        timestamp: i64,
+        seq_override: ?u64,
+        track_inflight: bool,
+    ) !void {
+        var stamped: u64 = undefined;
+        {
+            node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
+            defer node.write_lock.unlock(self.io);
+
+            const sock = node.socket orelse return error.NotConnected;
+            stamped = seq_override orelse self.nextSeq();
+            const event = NetworkEvent{
+                .topic = topic,
+                .payload = payload,
+                .source_node = self.node_id,
+                .timestamp = timestamp,
+                .seq = stamped,
+            };
+            const json = try serializeEventAlloc(self.allocator, event);
+            defer self.allocator.free(json);
+            try self.sendEventFrame(sock, json);
+        }
+        // Track outside write_lock (reliable_mu must not nest under write_lock).
+        if (track_inflight) self.maybeTrackAfterSend(node.id, stamped, topic, payload, timestamp);
+    }
+
+    fn shouldTrackTopic(topic: []const u8) bool {
+        if (std.mem.eql(u8, topic, "__heartbeat")) return false;
+        if (std.mem.eql(u8, topic, ReliableDelivery.ack_topic)) return false;
+        return true;
+    }
+
+    fn maybeTrackAfterSend(
+        self: *Self,
+        peer_id: []const u8,
+        seq: u64,
+        topic: []const u8,
+        payload: []const u8,
+        timestamp: i64,
+    ) void {
+        if (self.reliable == null) return;
+        if (!shouldTrackTopic(topic)) return;
+        self.reliable_mu.lock(self.io) catch return;
+        defer self.reliable_mu.unlock(self.io);
+        const w = &(self.reliable orelse return);
+        _ = w.track(seq, peer_id, topic, payload, timestamp) catch |err| {
+            std.log.warn("[DEB] inflight track failed seq={d}: {}", .{ seq, err });
+        };
+        if (self.metrics) |m| m.setBusReliableInflight(w.depth());
+    }
+
+    /// Write `__bus_ack` on the connection that just delivered a frame. Prefer
+    /// this over the registry path: inbound accepts are not installed as
+    /// `Node.socket`, so `sendFramed` to the peer id often has nowhere to go.
+    fn writeAckOnConn(self: *Self, conn: std.Io.net.Stream, seq: u64) void {
+        if (self.reliable == null) return;
+        var buf: [32]u8 = undefined;
+        const payload = ReliableDelivery.formatAckPayload(&buf, seq);
         const event = NetworkEvent{
-            .topic = topic,
+            .topic = ReliableDelivery.ack_topic,
             .payload = payload,
             .source_node = self.node_id,
-            .timestamp = timestamp,
+            .timestamp = Time.monotonicNowMilliseconds(),
             .seq = self.nextSeq(),
         };
-        const json = try serializeEventAlloc(self.allocator, event);
+        const json = serializeEventAlloc(self.allocator, event) catch return;
         defer self.allocator.free(json);
-        try self.sendEventFrame(sock, json);
+        // Best-effort ack: a failed write just means the publisher will retry.
+        self.sendEventFrame(conn, json) catch |err| {
+            std.log.debug("[DEB] __bus_ack write failed seq={d}: {}", .{ seq, err });
+        };
+    }
+
+    fn applyInboundAck(self: *Self, payload: []const u8) void {
+        const seq = ReliableDelivery.parseAckPayload(payload) orelse return;
+        self.reliable_mu.lock(self.io) catch return;
+        defer self.reliable_mu.unlock(self.io);
+        const w = &(self.reliable orelse return);
+        if (w.ack(seq)) {
+            if (self.metrics) |m| {
+                m.incBusReliableAcked();
+                m.setBusReliableInflight(w.depth());
+            }
+        }
+    }
+
+    /// Read the dialled socket for `__bus_ack` (and other peer frames). Needed
+    /// because acks travel back on the same TCP connection the publisher wrote.
+    fn outboundReadLoop(self: *Self, peer_id: []u8) void {
+        defer self.allocator.free(peer_id);
+        var msg_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer msg_arena.deinit();
+        var body = ArrayList(u8).init(self.allocator);
+        defer body.deinit();
+
+        while (self.is_running) {
+            const sock = self.socketForPeer(peer_id) orelse {
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(20), .real) catch break;
+                continue;
+            };
+            var len_buf: [4]u8 = undefined;
+            sockread.readFull(sock, &len_buf) catch {
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(20), .real) catch break;
+                continue;
+            };
+            const body_len = std.mem.readInt(u32, &len_buf, .big);
+            if (body_len == 0 or body_len > max_frame_size) break;
+            body.resize(body_len) catch break;
+            sockread.readFull(sock, body.items) catch break;
+
+            const data = blk: {
+                if (self.authEnabled()) {
+                    const keys = self.peerKey(peer_id) orelse break;
+                    break :blk openEventFrameWindowed(keys, body.items) orelse continue;
+                }
+                break :blk openEventFrame(null, body.items) orelse continue;
+            };
+            const ma = msg_arena.allocator();
+            const maybe_event = parseEvent(ma, data) catch {
+                _ = msg_arena.reset(.retain_capacity);
+                continue;
+            };
+            if (maybe_event) |event| {
+                if (std.mem.eql(u8, event.topic, ReliableDelivery.ack_topic)) {
+                    self.applyInboundAck(event.payload);
+                } else if (!std.mem.eql(u8, event.topic, "__heartbeat")) {
+                    // App frames on the dialled socket (unusual one-way mesh).
+                    switch (self.admitInbound(event, self.authEnabled())) {
+                        .dispatch => {
+                            self.publishToTopic(event);
+                            self.local_bus.publish(event);
+                        },
+                        else => {},
+                    }
+                }
+            }
+            _ = msg_arena.reset(.retain_capacity);
+        }
+    }
+
+    fn socketForPeer(self: *Self, peer_id: []const u8) ?std.Io.net.Stream {
+        self.lockNodes() catch return null;
+        defer self.nodes_lock.unlock(self.io);
+        for (self.nodes.items) |node| {
+            if (std.mem.eql(u8, node.id, peer_id)) return node.socket;
+        }
+        return null;
+    }
+
+    fn ensureOutboundReader(self: *Self, peer_id: []const u8) void {
+        if (self.reliable == null) return;
+        if (!self.is_running) return;
+        self.lockNodes() catch return;
+        var node_ptr: ?*Node = null;
+        for (self.nodes.items) |node| {
+            if (!std.mem.eql(u8, node.id, peer_id)) continue;
+            if (node.socket == null) break;
+            if (node.has_outbound_reader.swap(true, .acq_rel)) break;
+            node_ptr = node;
+            break;
+        }
+        self.nodes_lock.unlock(self.io);
+        const node = node_ptr orelse return;
+        const id = self.allocator.dupe(u8, node.id) catch {
+            node.has_outbound_reader.store(false, .release);
+            return;
+        };
+        self.fiber_group.concurrent(self.io, outboundReadLoop, .{ self, id }) catch {
+            self.allocator.free(id);
+            node.has_outbound_reader.store(false, .release);
+        };
     }
 
     /// The teardown half of `sendFramed`'s lock contract: take ownership of
@@ -861,6 +1248,7 @@ pub const DistributedEventBus = struct {
             return null;
         };
         node.socket = null;
+        node.has_outbound_reader.store(false, .release);
         node.write_lock.unlock(self.io);
         return sock;
     }
@@ -892,14 +1280,9 @@ pub const DistributedEventBus = struct {
     }
 
     /// Take `node_id` out of the topology — the registry entry **and** the hash
-    /// ring — handing the entry to exactly one caller.
-    ///
-    /// This is the claim that makes concurrent teardown safe: the caller that
-    /// gets the entry back is the only one that will close its socket and free
-    /// its `id`, and a second caller (or a second thread) finds nothing to take
-    /// and returns. The ring is mutated here for the same reason the walk in
-    /// `fanOut` reads it under this lock: `p.route` must not race a
-    /// `p.removeNode`.
+    /// ring — transferring the registry's refcount to the caller (`releaseNode`
+    /// to finish). A second caller finds nothing. Ring mutation stays under
+    /// `nodes_lock` so it cannot race `fanOut`'s route read.
     fn takeNode(self: *Self, node_id: []const u8) ?*Node {
         self.lockNodes() catch return null;
         defer self.nodes_lock.unlock(self.io);
@@ -971,7 +1354,17 @@ pub const DistributedEventBus = struct {
             .socket = socket,
             .last_seen = Time.monotonicNowSeconds(),
             .reservation = reservation,
+            .refs = .init(1),
+            .outbox = null,
         };
+        errdefer if (node.outbox) |q| {
+            q.deinit();
+            self.allocator.destroy(q);
+        };
+
+        if (self.outbound.queue_capacity > 0) {
+            node.outbox = try self.allocOutbox();
+        }
 
         try self.nodes.append(node);
         // The entry is reachable from the registry from here on, so the ring has
@@ -1044,7 +1437,13 @@ pub const DistributedEventBus = struct {
             if (stream) |s| s.close(self.io);
             return;
         };
-        defer self.nodes_lock.unlock(self.io);
+
+        var spawn_reader_for: ?[]const u8 = null;
+        defer {
+            self.nodes_lock.unlock(self.io);
+            // Outside nodes_lock: ensureOutboundReader takes it again.
+            if (spawn_reader_for) |id| self.ensureOutboundReader(id);
+        }
 
         for (self.nodes.items) |node| {
             if (node.reservation != token or !std.mem.eql(u8, node.id, node_id)) continue;
@@ -1065,6 +1464,8 @@ pub const DistributedEventBus = struct {
             node.reservation = 0;
             node.last_seen = Time.monotonicNowSeconds();
             node.write_lock.unlock(self.io);
+            // #16: dialled sockets must be read for `__bus_ack` (and peer frames).
+            if (stream != null) spawn_reader_for = node.id;
             return;
         }
 
@@ -1073,16 +1474,26 @@ pub const DistributedEventBus = struct {
         if (stream) |s| s.close(self.io);
     }
 
-    /// Close and free an entry that `takeNode` handed out. Called **without**
-    /// `nodes_lock`: `closeNodeSocket` waits for an in-flight writer on this
-    /// node's `write_lock`, and no teardown has any business parking the whole
-    /// registry behind that wait. Safe to do outside because the entry is no
-    /// longer reachable from the registry (the take removed it), so this is the
-    /// only reference left.
+    /// Close and free an entry whose refcount has already hit zero. Called
+    /// only from `releaseNode`, **without** `nodes_lock` (`closeNodeSocket`
+    /// waits on `write_lock`).
     fn destroyNode(self: *Self, node: *Node) void {
         self.closeNodeSocket(node);
+        if (node.outbox) |q| {
+            q.deinit();
+            self.allocator.destroy(q);
+            node.outbox = null;
+        }
         self.allocator.free(node.id);
         self.allocator.destroy(node);
+    }
+
+    fn allocOutbox(self: *Self) !*OutboundQueue {
+        const cap = roundOutboundCapacity(self.outbound.queue_capacity);
+        const q = try self.allocator.create(OutboundQueue);
+        errdefer self.allocator.destroy(q);
+        q.* = try OutboundQueue.init(self.allocator, self.io, cap);
+        return q;
     }
 
     /// Frame `json` for the wire (see the wire-format comment at the top of this
@@ -1599,19 +2010,25 @@ pub const DistributedEventBus = struct {
 
                 switch (self.admitInbound(event, binding != null)) {
                     .dispatch => {
-                        // Topic callback lookup is fast with StringHashMap
-                        self.publishToTopic(event);
-
-                        // Local bus dispatch
-                        self.local_bus.publish(event);
+                        if (std.mem.eql(u8, event.topic, ReliableDelivery.ack_topic)) {
+                            self.applyInboundAck(event.payload);
+                            // Control-plane only — never app-dispatch.
+                        } else {
+                            self.publishToTopic(event);
+                            self.local_bus.publish(event);
+                            // #16: ack on this conn (inbound accepts have no Node.socket).
+                            if (binding != null and shouldTrackTopic(event.topic)) {
+                                self.writeAckOnConn(conn, event.seq);
+                            }
+                        }
                     },
-                    // A heartbeat (liveness only) or a sequence that is not
-                    // ahead of the last accepted one: a verdict about the
-                    // frame, logged by the gate that decided it.
-                    .drop => {},
-                    // Not a verdict at all — a gate could not be evaluated, so
-                    // nothing about the frame is recorded in either direction,
-                    // and the gate has already logged the real cause.
+                    // Heartbeat or stale seq. #16: re-ack duplicates so a lost
+                    // `__bus_ack` does not leave the publisher retrying forever.
+                    .drop => {
+                        if (binding != null and shouldTrackTopic(event.topic)) {
+                            self.writeAckOnConn(conn, event.seq);
+                        }
+                    },
                     .unreadable => {},
                 }
             } else if (self.dlq) |_| {
@@ -1868,55 +2285,469 @@ pub const DistributedEventBus = struct {
     /// Write one event to the peers this node should send it to: the partition
     /// owner when a partitioner routes it elsewhere, or every connected node.
     ///
-    /// Holds `nodes_lock` for the whole fan-out. That is what makes the walk
-    /// safe — a concurrent `disconnectNode` removes and frees entries, and a walk
-    /// outside the lock could write through a pointer to a freed node, or (with
-    /// inline entries) through a slot `swapRemove` had just refilled with another
-    /// peer's data. It is also what makes `p.route` below safe: the ring's
-    /// mutations (`takeNode`, `registerNode`, `setPartitioner`) all happen under
-    /// this same lock.
-    ///
-    /// The cost is that the lock is held across blocking socket writes, bounded
-    /// by `outbound_send_timeout_ms` per peer. Correctness first: without the lock
-    /// there is no point at which a removal can be said to be safe from a walker,
-    /// and a partial write to the wrong peer is worse than a serialised one.
+    /// Under `nodes_lock`: decide the target set and `retainNode` each entry.
+    /// Outside the lock: `sendToNode` (blocking writes). `releaseNode` after.
+    /// A concurrent `disconnectNode` unlinks without freeing while we hold a
+    /// ref (issue #7 Phase A). Per-peer `write_lock` still serialises frames
+    /// and seq on one socket; a slow peer still stalls *its* send, but no longer
+    /// holds the registry lock against other peers' fan-out or teardown.
     fn fanOut(self: *Self, topic: []const u8, payload: []const u8, timestamp: i64) !void {
-        try self.lockNodes();
-        defer self.nodes_lock.unlock(self.io);
+        var stack_buf: [64]*Node = undefined;
+        var heap_buf: ?[]*Node = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
 
-        // Route via partitioner if configured; otherwise broadcast. Each
-        // `sendToNode` call re-serializes under the peer's write lock: the seq
-        // stamped there is per-peer, so one shared rendering cannot be reused.
-        var routed = false;
+        try self.lockNodes();
+
+        var mode: enum { local_owner, single, broadcast } = .broadcast;
+        var single_name: ?[]const u8 = null;
+        var target_count: usize = 0;
+
         if (self.partitioner) |p| {
             if (p.route(topic)) |target_node| {
                 if (std.mem.eql(u8, target_node, self.node_id)) {
-                    // This node owns the partition — skip network fan-out.
-                    routed = true;
+                    mode = .local_owner;
                 } else {
+                    single_name = target_node;
+                    var found = false;
                     for (self.nodes.items) |node| {
                         if (std.mem.eql(u8, node.id, target_node)) {
-                            routed = self.sendToNode(node, topic, payload, timestamp);
+                            retainNode(node);
+                            stack_buf[0] = node;
+                            target_count = 1;
+                            mode = .single;
+                            found = true;
                             break;
                         }
                     }
-                }
-                if (routed) {
-                    std.log.info("[DistributedEventBus] Partitioned event '{s}' -> node {s}", .{ topic, target_node });
-                } else {
-                    std.log.warn("[DistributedEventBus] Partition target '{s}' -> {s} unreachable, falling back to broadcast", .{ topic, target_node });
+                    if (!found) {
+                        std.log.warn("[DistributedEventBus] Partition target '{s}' -> {s} unreachable, falling back to broadcast", .{ topic, target_node });
+                        mode = .broadcast;
+                    }
                 }
             } else {
                 std.log.warn("[DistributedEventBus] No partition target for '{s}'", .{topic});
             }
         }
 
-        if (!routed) {
-            // Broadcast to all connected nodes with soft backpressure on failing sockets
+        if (mode == .broadcast) {
+            const n = self.nodes.items.len;
+            const buf: []*Node = if (n <= stack_buf.len) stack_buf[0..n] else blk: {
+                heap_buf = try self.allocator.alloc(*Node, n);
+                break :blk heap_buf.?;
+            };
+            for (self.nodes.items, 0..) |node, i| {
+                retainNode(node);
+                buf[i] = node;
+            }
+            target_count = n;
+        }
+
+        self.nodes_lock.unlock(self.io);
+
+        const targets: []*Node = if (heap_buf) |h| h[0..target_count] else stack_buf[0..target_count];
+        defer for (targets) |node| self.releaseNode(node);
+
+        if (mode == .local_owner) return;
+
+        const use_queue = self.outbound.queue_capacity > 0;
+        switch (mode) {
+            .local_owner => {},
+            .single => {
+                if (use_queue) {
+                    self.enqueueOutbound(targets[0], topic, payload, timestamp);
+                } else {
+                    const ok = self.sendToNode(targets[0], topic, payload, timestamp);
+                    if (ok) {
+                        std.log.info("[DistributedEventBus] Partitioned event '{s}' -> node {s}", .{ topic, single_name.? });
+                    } else if (single_name) |name| {
+                        std.log.warn("[DistributedEventBus] Partition target '{s}' -> {s} unreachable (send failed)", .{ topic, name });
+                    }
+                }
+            },
+            .broadcast => {
+                for (targets) |node| {
+                    if (use_queue) {
+                        self.enqueueOutbound(node, topic, payload, timestamp);
+                    } else {
+                        _ = self.sendToNode(node, topic, payload, timestamp);
+                    }
+                }
+            },
+        }
+    }
+
+    fn wakeOutboundDrain(self: *Self) void {
+        self.outbound_pending.store(true, .release);
+    }
+
+    /// Enqueue one frame for `node`. Caller must have retained `node`. On
+    /// `overflow == .disconnect` and a full queue, closes that peer's socket.
+    fn enqueueOutbound(self: *Self, node: *Node, topic: []const u8, payload: []const u8, timestamp: i64) void {
+        const box = node.outbox orelse {
+            // Miswired (config set after register without outbox): fall back sync.
+            _ = self.sendToNode(node, topic, payload, timestamp);
+            return;
+        };
+
+        const topic_copy = self.allocator.dupe(u8, topic) catch {
+            if (self.metrics) |m| m.incMessagesFailed();
+            return;
+        };
+        const payload_copy = self.allocator.dupe(u8, payload) catch {
+            self.allocator.free(topic_copy);
+            if (self.metrics) |m| m.incMessagesFailed();
+            return;
+        };
+
+        const frame: OutboundFrame = .{
+            .topic = topic_copy,
+            .payload = payload_copy,
+            .timestamp = timestamp,
+            .enqueued_ms = Time.monotonicNowMilliseconds(),
+        };
+
+        const result = box.enqueue(frame, self.outbound.overflow);
+        switch (result) {
+            .queued => {
+                if (self.metrics) |m| m.incBusEnqueue();
+                self.wakeOutboundDrain();
+            },
+            .evicted_oldest => {
+                _ = self.dropped_queue_full.fetchAdd(1, .monotonic);
+                if (self.metrics) |m| {
+                    m.incBusEnqueue();
+                    m.incBusDroppedQueueFull();
+                }
+                self.wakeOutboundDrain();
+            },
+            .rejected_newest => {
+                frame.deinit(self.allocator);
+                _ = self.dropped_queue_full.fetchAdd(1, .monotonic);
+                if (self.metrics) |m| m.incBusDroppedQueueFull();
+                if (self.outbound.overflow == .disconnect) {
+                    self.closeNodeSocket(node);
+                }
+            },
+        }
+        self.refreshBusQueueGauges();
+    }
+
+    fn outboundDrainLoop(self: *Self) void {
+        while (self.is_running) {
+            const did = self.drainOutboundPass();
+            if (did) continue;
+            self.outbound_pending.store(false, .release);
+            if (self.outbound_pending.load(.acquire)) continue;
+            std.Io.sleep(self.io, .{ .nanoseconds = 1_000_000 }, .real) catch break;
+        }
+        // Drop anything still queued so destroyNode does not free under drain.
+        _ = self.drainOutboundPass();
+    }
+
+    /// One round-robin pass: up to `outbound.drain_batch` frames per peer.
+    /// Returns true if any frame was sent (or attempted).
+    ///
+    /// #15: when the peer still has a socket, a send failure stops **this** peer's
+    /// batch (so a slow `SO_SNDTIMEO` cannot stack `drain_batch` times before RR
+    /// moves on). No-socket peers still consume up to `batch` (at-most-once drop).
+    /// Connected peers with `batch > 1` use one coalesced write (`sendFramedBatch`).
+    fn drainOutboundPass(self: *Self) bool {
+        var stack_buf: [64]*Node = undefined;
+        var heap_buf: ?[]*Node = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+
+        self.lockNodes() catch return false;
+        const n = self.nodes.items.len;
+        const targets: []*Node = if (n <= stack_buf.len) blk: {
+            break :blk stack_buf[0..n];
+        } else blk: {
+            heap_buf = self.allocator.alloc(*Node, n) catch {
+                self.nodes_lock.unlock(self.io);
+                return false;
+            };
+            break :blk heap_buf.?;
+        };
+        for (self.nodes.items, 0..) |node, i| {
+            retainNode(node);
+            targets[i] = node;
+        }
+        self.nodes_lock.unlock(self.io);
+        defer for (targets) |node| self.releaseNode(node);
+
+        var batch = self.outbound.drain_batch;
+        if (batch == 0) batch = 1;
+        if (batch > max_drain_batch) batch = max_drain_batch;
+
+        var any = false;
+        for (targets) |node| {
+            const box = node.outbox orelse continue;
+            if (@atomicLoad(u32, &node.send_failures, .monotonic) >= self.max_send_failures) {
+                // Quarantined: drop up to batch without touching the wire.
+                var dropped: u32 = 0;
+                while (dropped < batch) : (dropped += 1) {
+                    const frame = box.tryPop() orelse break;
+                    frame.deinit(self.allocator);
+                    any = true;
+                }
+                continue;
+            }
+
+            var stack_frames: [64]OutboundFrame = undefined;
+            var heap_frames: ?[]OutboundFrame = null;
+            defer if (heap_frames) |hf| self.allocator.free(hf);
+            const frame_slots: []OutboundFrame = if (batch <= stack_frames.len)
+                stack_frames[0..batch]
+            else blk: {
+                heap_frames = self.allocator.alloc(OutboundFrame, batch) catch {
+                    // Fall back to single-frame path if alloc fails.
+                    const frame = box.tryPop() orelse continue;
+                    defer frame.deinit(self.allocator);
+                    any = true;
+                    if (self.sendToNode(node, frame.topic, frame.payload, frame.timestamp)) {
+                        if (self.metrics) |m| m.incBusDrained();
+                    }
+                    continue;
+                };
+                break :blk heap_frames.?;
+            };
+
+            var n_pop: u32 = 0;
+            while (n_pop < batch) : (n_pop += 1) {
+                frame_slots[n_pop] = box.tryPop() orelse break;
+            }
+            if (n_pop == 0) continue;
+            any = true;
+            const popped = frame_slots[0..n_pop];
+            defer for (popped) |f| f.deinit(self.allocator);
+
+            if (node.socket == null) {
+                // Cheap NotConnected — consume the batch (at-most-once).
+                continue;
+            }
+
+            if (n_pop == 1) {
+                if (self.sendToNode(node, popped[0].topic, popped[0].payload, popped[0].timestamp)) {
+                    if (self.metrics) |m| m.incBusDrained();
+                }
+                // Failure with live socket: do not pull more this pass (#15 isolation).
+                continue;
+            }
+
+            const sent_n = self.sendFramedBatch(node, popped) catch 0;
+            if (self.metrics) |m| {
+                var i: u32 = 0;
+                while (i < sent_n) : (i += 1) m.incBusDrained();
+            }
+            // Partial/zero send: remaining frames in `popped` are dropped (at-most-once);
+            // do not continue this peer's batch after a wire failure.
+        }
+        if (any) self.refreshBusQueueGauges();
+        return any;
+    }
+
+    /// Under one `write_lock`, stamp seqs and write `frames.len` bus frames as a
+    /// single `writeFull` (concatenated). Returns how many frames left the wire
+    /// (all-or-nothing: 0 or `frames.len`). On failure, counts one send failure.
+    fn sendFramedBatch(self: *Self, node: *Node, frames: []const OutboundFrame) !u32 {
+        if (frames.len == 0) return 0;
+        if (@atomicLoad(u32, &node.send_failures, .monotonic) >= self.max_send_failures) return error.NotConnected;
+
+        var seq_stack: [64]u64 = undefined;
+        var seq_heap: ?[]u64 = null;
+        defer if (seq_heap) |h| self.allocator.free(h);
+        const seqs: []u64 = if (frames.len <= seq_stack.len)
+            seq_stack[0..frames.len]
+        else blk: {
+            seq_heap = try self.allocator.alloc(u64, frames.len);
+            break :blk seq_heap.?;
+        };
+
+        {
+            node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
+            defer node.write_lock.unlock(self.io);
+
+            const sock = node.socket orelse return error.NotConnected;
+            const mac_len: usize = if (self.authEnabled()) auth_mac_bytes else 0;
+            const key = if (mac_len != 0) (self.ownKey() orelse return error.PeerKeyMissing) else null;
+
+            var total: usize = 0;
+            var jsons: std.ArrayList([]u8) = .empty;
+            defer {
+                for (jsons.items) |j| self.allocator.free(j);
+                jsons.deinit(self.allocator);
+            }
+            try jsons.ensureTotalCapacity(self.allocator, frames.len);
+
+            for (frames, 0..) |fr, i| {
+                const seq = self.nextSeq();
+                seqs[i] = seq;
+                const event = NetworkEvent{
+                    .topic = fr.topic,
+                    .payload = fr.payload,
+                    .source_node = self.node_id,
+                    .timestamp = fr.timestamp,
+                    .seq = seq,
+                };
+                const json = try serializeEventAlloc(self.allocator, event);
+                errdefer self.allocator.free(json);
+                const body_len = mac_len + json.len;
+                if (body_len > max_frame_size) {
+                    self.allocator.free(json);
+                    return error.MessageTooLarge;
+                }
+                total += 4 + body_len;
+                try jsons.append(self.allocator, json);
+            }
+
+            const wire = try self.allocator.alloc(u8, total);
+            defer self.allocator.free(wire);
+            var off: usize = 0;
+            for (jsons.items) |json| {
+                const body_len = mac_len + json.len;
+                std.mem.writeInt(u32, wire[off..][0..4], @intCast(body_len), .big);
+                off += 4;
+                if (mac_len != 0) {
+                    std.crypto.auth.hmac.sha2.HmacSha256.create(wire[off..][0..auth_mac_bytes], json, &key.?);
+                    off += auth_mac_bytes;
+                }
+                @memcpy(wire[off..][0..json.len], json);
+                off += json.len;
+            }
+
+            sockread.writeFull(sock, wire) catch |err| {
+                if (self.metrics) |m| m.incMessagesFailed();
+                if (node.socket != null) self.recordSendFailure(node, frames[0].topic, frames[0].payload, err);
+                return err;
+            };
+            if (self.metrics) |m| m.incMessagesSent(@intCast(wire.len));
+            @atomicStore(u32, &node.send_failures, 0, .monotonic);
+        }
+        for (frames, 0..) |fr, i| {
+            self.maybeTrackAfterSend(node.id, seqs[i], fr.topic, fr.payload, fr.timestamp);
+        }
+        return @intCast(frames.len);
+    }
+
+    fn reliableRetryLoop(self: *Self) void {
+        while (self.is_running) {
+            _ = self.retryReliableDue();
+            const ms = self.outbound.ack_timeout_ms;
+            const half: u32 = if (ms < 2) 1 else ms / 2;
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(half), .real) catch break;
+        }
+    }
+
+    /// Resend frames whose ack timed out (#16). Returns how many retries were attempted.
+    fn retryReliableDue(self: *Self) u32 {
+        const OwnedDue = struct {
+            seq: u64,
+            peer_id: []u8,
+            topic: []u8,
+            payload: []u8,
+            timestamp: i64,
+
+            fn deinit(d: @This(), allocator: std.mem.Allocator) void {
+                allocator.free(d.peer_id);
+                allocator.free(d.topic);
+                allocator.free(d.payload);
+            }
+        };
+
+        self.reliable_mu.lock(self.io) catch return 0;
+        var due_buf: [32]InflightWindow.Due = undefined;
+        const collected = blk: {
+            const w = &(self.reliable orelse {
+                self.reliable_mu.unlock(self.io);
+                return 0;
+            });
+            const r = w.collectDue(Time.monotonicNowMilliseconds(), &due_buf);
+            if (self.metrics) |m| {
+                m.addBusReliableRetry(@intCast(r.due));
+                m.addBusReliableExpired(@intCast(r.expired));
+                m.setBusReliableInflight(w.depth());
+            }
+            break :blk r;
+        };
+        const n = collected.due;
+        // Own copies: Due slices live in the map and may be freed by ack after unlock.
+        var owned: [32]?OwnedDue = @splat(null);
+        defer for (&owned) |*slot| {
+            if (slot.*) |d| d.deinit(self.allocator);
+        };
+        for (0..n) |i| {
+            const peer = self.allocator.dupe(u8, due_buf[i].peer_id) catch continue;
+            const topic = self.allocator.dupe(u8, due_buf[i].topic) catch {
+                self.allocator.free(peer);
+                continue;
+            };
+            const payload = self.allocator.dupe(u8, due_buf[i].payload) catch {
+                self.allocator.free(topic);
+                self.allocator.free(peer);
+                continue;
+            };
+            owned[i] = .{
+                .seq = due_buf[i].seq,
+                .peer_id = peer,
+                .topic = topic,
+                .payload = payload,
+                .timestamp = due_buf[i].timestamp,
+            };
+        }
+        self.reliable_mu.unlock(self.io);
+
+        var sent: u32 = 0;
+        for (0..n) |i| {
+            const d = owned[i] orelse continue;
+            self.lockNodes() catch continue;
+            var target: ?*Node = null;
             for (self.nodes.items) |node| {
-                _ = self.sendToNode(node, topic, payload, timestamp);
+                if (std.mem.eql(u8, node.id, d.peer_id)) {
+                    retainNode(node);
+                    target = node;
+                    break;
+                }
+            }
+            self.nodes_lock.unlock(self.io);
+            const node = target orelse continue;
+            defer self.releaseNode(node);
+            self.sendFramedWithSeq(node, d.topic, d.payload, d.timestamp, d.seq, false) catch continue;
+            sent += 1;
+        }
+        return sent;
+    }
+
+    /// Snapshot outbox depths into `ClusterMetrics` gauges (sum / max / oldest)
+    /// plus a capped per-peer table for Prometheus / operators (#15).
+    fn refreshBusQueueGauges(self: *Self) void {
+        const m = self.metrics orelse return;
+        self.lockNodes() catch return;
+        defer self.nodes_lock.unlock(self.io);
+
+        const now = Time.monotonicNowMilliseconds();
+        var sum: u64 = 0;
+        var max_d: u64 = 0;
+        var oldest_ms: u64 = 0;
+        var peer_buf: [ClusterMetrics.max_peer_bus_stats]ClusterMetrics.PeerBusStatView = undefined;
+        var peer_n: usize = 0;
+        for (self.nodes.items) |node| {
+            const box = node.outbox orelse continue;
+            const d = box.depth();
+            sum += d;
+            if (d > max_d) max_d = d;
+            const age: u64 = box.oldestQueuedMs(now) orelse 0;
+            if (age > oldest_ms) oldest_ms = age;
+            if (peer_n < peer_buf.len) {
+                peer_buf[peer_n] = .{
+                    .peer_id = node.id,
+                    .depth = d,
+                    .oldest_queued_ms = age,
+                    .dropped_queue_full = box.dropped_full.load(.monotonic),
+                };
+                peer_n += 1;
             }
         }
+        m.setBusQueueDepth(sum, max_d, oldest_ms);
+        m.setPeerBusStats(peer_buf[0..peer_n]);
     }
 
     /// Send one event to a single node as a framed message. Returns true
@@ -1972,8 +2803,11 @@ pub const DistributedEventBus = struct {
             "[DistributedEventBus] Failed to send to node {s} (failures={d}): {}",
             .{ node.id, @atomicLoad(u32, &node.send_failures, .monotonic), err },
         );
+        // `messages_failed` is already bumped in `sendEventFrame` on write error.
+        if (self.metrics) |m| m.incBusDroppedSendFailed();
         if (!crossed) return;
 
+        if (self.metrics) |m| m.incBusDroppedQuarantined();
         var err_buf: [256]u8 = undefined;
         const err_msg = std.fmt.bufPrint(&err_buf, "Send failed: {}", .{err}) catch "Send failed";
         self.pushToDlq(topic, payload, "SendError", err_msg);
@@ -2246,17 +3080,41 @@ pub const DistributedEventBus = struct {
     }
 
     /// Select the authenticated path (`ClusterBootstrap` does this behind its
-    /// multi-node gate, from `config.cluster_secret`). It is **not** a frame key:
-    /// node credentials come from `setOwnKey` / `setPeerKey`. See the handshake
-    /// comment at the top of this file.
+    /// multi-node gate, from `config.cluster_secret`). Derives `own_key` from
+    /// the secret when one is not already set; `peerKey` falls back to the same
+    /// derivation for unknown peers. Prefer explicit A-1 keys in production
+    /// (`.allow_shared_cluster_secret = false`).
     pub fn setClusterSecret(self: *Self, key: [32]u8) void {
+        self.peer_keys_lock.lock(self.io) catch {
+            std.log.err("[DistributedEventBus] cluster secret NOT set: key table lock unavailable", .{});
+            return;
+        };
+        defer self.peer_keys_lock.unlock(self.io);
         self.cluster_secret = key;
+        if (self.own_key == null) {
+            self.own_key = derivedNodeKey(key, self.node_id);
+        }
         self.credentials_configured.store(true, .release);
+    }
+
+    /// Shared-secret → per-node key. Same shape as the historical bus
+    /// `identityKey` / Raft shared-path tradeoff: anyone with `secret` can
+    /// mint any id. Domain is just the node id bytes (no extra prefix) so two
+    /// nodes that share a secret agree without a bootstrap round-trip.
+    fn derivedNodeKey(secret: [32]u8, node_id: []const u8) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&out, node_id, &secret);
+        return out;
     }
 
     /// Attach the shared cluster metrics sink (frame counters, auth failures,
     /// partition count). Startup-time wiring only — `ClusterBootstrap` does it
     /// before `start` — so the send/receive paths read the pointer lock-free.
+    /// Install a stream factory (#12). Call before `start` / dials.
+    pub fn setStreamFactory(self: *Self, factory: StreamFactory) void {
+        self.stream_factory = factory;
+    }
+
     pub fn setMetrics(self: *Self, metrics: *ClusterMetrics) void {
         self.metrics = metrics;
     }
@@ -2277,6 +3135,7 @@ pub const DistributedEventBus = struct {
             };
             defer self.peer_keys_lock.unlock(self.io);
             self.own_key = key;
+            self.per_node_auth = true;
             self.credentials_configured.store(true, .release);
         }
         // Outside the leaf lock: logging is I/O and must not hold it.
@@ -2316,6 +3175,7 @@ pub const DistributedEventBus = struct {
                 self.allocator.free(id_copy);
             }
             gop.value_ptr.* = .{ .current = key, .previous = null };
+            self.per_node_auth = true;
             self.credentials_configured.store(true, .release);
         }
         // Outside the leaf lock: logging is I/O and must not hold it.
@@ -2337,12 +3197,14 @@ pub const DistributedEventBus = struct {
             if (self.peer_keys.getPtr(peer_id)) |entry| {
                 entry.previous = entry.current;
                 entry.current = new_key;
+                self.per_node_auth = true;
                 self.credentials_configured.store(true, .release);
                 opened_window = true;
             } else {
                 const id_copy = try self.allocator.dupe(u8, peer_id);
                 errdefer self.allocator.free(id_copy);
                 try self.peer_keys.put(id_copy, .{ .current = new_key, .previous = null });
+                self.per_node_auth = true;
                 self.credentials_configured.store(true, .release);
             }
         }
@@ -2394,20 +3256,29 @@ pub const DistributedEventBus = struct {
 
     /// The window recorded for `peer_id`, or null — a **value copy**, locked:
     /// the table is read from accept/handle fibers while an app may still be
-    /// filling it in, and the A-3 calls above mutate it at runtime.
+    /// filling it in, and the A-3 calls above mutate it at runtime. When the
+    /// table misses but `cluster_secret` is set, returns a derived current key
+    /// (shared-secret path; issue #5).
     fn peerKey(self: *Self, peer_id: []const u8) ?PeerKeyWindow {
         self.peer_keys_lock.lock(self.io) catch return null;
         defer self.peer_keys_lock.unlock(self.io);
-        return self.peer_keys.get(peer_id);
+        if (self.peer_keys.get(peer_id)) |window| return window;
+        if (self.per_node_auth) return null;
+        const secret = self.cluster_secret orelse return null;
+        return .{ .current = derivedNodeKey(secret, peer_id), .previous = null };
     }
 
     /// This node's own key, copied out under `peer_keys_lock` — the runtime
     /// readers (`sendEventFrame`, both handshake halves) must not race
-    /// `rotateOwnKey` on a 32-byte read.
+    /// `rotateOwnKey` on a 32-byte read. Falls back to deriving from
+    /// `cluster_secret` if `own_key` was never set (shared-secret path).
     fn ownKey(self: *Self) ?[32]u8 {
         self.peer_keys_lock.lock(self.io) catch return null;
         defer self.peer_keys_lock.unlock(self.io);
-        return self.own_key;
+        if (self.own_key) |k| return k;
+        if (self.per_node_auth) return null;
+        const secret = self.cluster_secret orelse return null;
+        return derivedNodeKey(secret, self.node_id);
     }
 
     /// True once **any** credential is configured: a `cluster_secret`
@@ -2625,6 +3496,15 @@ pub const DistributedEventBus = struct {
             std.log.warn("[DistributedEventBus] Connection to {s} at {any} failed: {}", .{ node_id, address, err });
             break :blk null;
         };
+        if (stream) |plain| {
+            var host_buf: [128]u8 = undefined;
+            const peer_host = std.fmt.bufPrint(&host_buf, "{f}", .{address}) catch node_id;
+            stream = self.stream_factory.wrapOutbound(self.stream_factory.ctx, plain, peer_host) catch |err| blk: {
+                std.log.warn("[DistributedEventBus] outbound stream wrap for {s} failed: {}", .{ node_id, err });
+                plain.close(self.io);
+                break :blk null;
+            };
+        }
 
         // The identity is settled before the socket is registered anywhere: a
         // peer that cannot prove itself is not a peer, and `socket = null` is how
@@ -2690,10 +3570,12 @@ pub const DistributedEventBus = struct {
         // line. Everything the argument is needed for (`takeNode`'s comparison,
         // the ring's `removeNode`) has already happened above.
         std.log.info("[DistributedEventBus] Disconnected from node {s}", .{node.id});
-        // Outside the registry lock: this waits for an in-flight `sendFramed` on
-        // this node (`takeNodeSocket`) rather than closing the fd under it, and
-        // that wait does not belong behind the lock every walk needs.
-        self.destroyNode(node);
+        // Refuse further enqueues; drain/destroyNode free remaining frames.
+        if (node.outbox) |q| q.close();
+        // Outside the registry lock: drop the transferred registry ref. A
+        // concurrent fanOut that retained this entry still finishes its send;
+        // the last release closes the socket and frees (`releaseNode`).
+        self.releaseNode(node);
     }
 
     /// Return this node's identifier.
@@ -6138,4 +7020,311 @@ test "peer key revocation closes the live connection and refuses the re-handshak
     try bus_b.connectToNode("node-a", try std.Io.net.IpAddress.parseIp4("127.0.0.1", port_a));
     try std.testing.expectEqual(@as(usize, 1), bus_b.getNodeCount());
     try std.testing.expect(bus_b.nodes.items[0].socket == null);
+}
+
+test "cluster_secret alone derives keys so connectToNode is not PeerKeyMissing" {
+    // Issue #5: setClusterSecret used to flip authEnabled without own/peer keys.
+    const allocator = std.testing.allocator;
+    const secret: [32]u8 = @splat(0x42);
+
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "node-a");
+    defer bus.deinit();
+    bus.setClusterSecret(secret);
+
+    try std.testing.expect(bus.ownKey() != null);
+    try std.testing.expect(bus.peerKey("node-b") != null);
+
+    // Still fail-closed for the bare path: credentials are configured.
+    try std.testing.expect(bus.authEnabled());
+}
+
+test "node refcount defers destroy across disconnect while retained" {
+    // Issue #7 Phase A: fanOut retains; disconnect unlinks but does not free
+    // until the last releaseNode.
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "holder");
+    defer bus.deinit();
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 1);
+    const node = try bus.registerNode("peer", addr, null);
+    DistributedEventBus.retainNode(node);
+    try std.testing.expectEqual(@as(usize, 1), bus.getNodeCount());
+
+    bus.disconnectNode("peer");
+    try std.testing.expectEqual(@as(usize, 0), bus.getNodeCount());
+    // Registry ref transferred + released; our retain keeps the entry alive.
+    try std.testing.expectEqualStrings("peer", node.id);
+    try std.testing.expectEqual(@as(u32, 1), node.refs.load(.monotonic));
+
+    bus.releaseNode(node);
+    // Freed — do not touch `node`.
+}
+
+test "setOutboundConfig after start returns AlreadyStarted" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "cfg");
+    defer bus.deinit();
+    bus.is_running = true;
+    defer bus.is_running = false;
+    try std.testing.expectError(error.AlreadyStarted, bus.setOutboundConfig(.{ .queue_capacity = 8 }));
+}
+
+test "outbound drop_oldest caps depth via enqueueOutbound" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "q");
+    defer bus.deinit();
+    try bus.setOutboundConfig(.{ .queue_capacity = 4, .overflow = .drop_oldest });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 1);
+    const node = try bus.registerNode("peer", addr, null);
+    try std.testing.expect(node.outbox != null);
+
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        bus.enqueueOutbound(node, "t", "x", 0);
+    }
+    try std.testing.expectEqual(@as(usize, 4), node.outbox.?.depth());
+    try std.testing.expect(bus.droppedQueueFull() >= 6);
+
+    // Drain without a live socket: send fails, frames freed.
+    while (node.outbox.?.tryPop()) |frame| {
+        frame.deinit(allocator);
+    }
+}
+
+test "outbound drop_newest rejects without growing" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "qn");
+    defer bus.deinit();
+    try bus.setOutboundConfig(.{ .queue_capacity = 2, .overflow = .drop_newest });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 2);
+    const node = try bus.registerNode("peer", addr, null);
+    bus.enqueueOutbound(node, "t", "a", 0);
+    bus.enqueueOutbound(node, "t", "b", 0);
+    bus.enqueueOutbound(node, "t", "c", 0);
+    try std.testing.expectEqual(@as(usize, 2), node.outbox.?.depth());
+    try std.testing.expect(bus.droppedQueueFull() >= 1);
+
+    const head = node.outbox.?.tryPop().?;
+    defer head.deinit(allocator);
+    try std.testing.expectEqualStrings("a", head.payload);
+    while (node.outbox.?.tryPop()) |frame| frame.deinit(allocator);
+}
+
+test "outbound enqueue updates ClusterMetrics gauges" {
+    const allocator = std.testing.allocator;
+    var metrics = ClusterMetrics.init(allocator);
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "qm");
+    defer bus.deinit();
+    bus.setMetrics(&metrics);
+    try bus.setOutboundConfig(.{ .queue_capacity = 8, .overflow = .drop_oldest });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 3);
+    const node = try bus.registerNode("peer", addr, null);
+    bus.enqueueOutbound(node, "t", "p", 0);
+    bus.enqueueOutbound(node, "t", "q", 0);
+
+    try std.testing.expectEqual(@as(u64, 2), metrics.bus_enqueue_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), metrics.bus_queue_depth.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), metrics.bus_queue_depth_max.load(.monotonic));
+
+    while (node.outbox.?.tryPop()) |frame| frame.deinit(allocator);
+}
+
+test "drain_batch pops multiple frames per peer in one pass" {
+    // #15: shared drain used to send 1 frame/peer/pass (~6k/s ceiling).
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "batch");
+    defer bus.deinit();
+    try bus.setOutboundConfig(.{ .queue_capacity = 16, .overflow = .drop_oldest, .drain_batch = 8 });
+    try std.testing.expectEqual(@as(u32, 8), bus.outboundConfig().drain_batch);
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 6);
+    const node = try bus.registerNode("peer", addr, null);
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        bus.enqueueOutbound(node, "t", "x", 0);
+    }
+    try std.testing.expectEqual(@as(usize, 10), node.outbox.?.depth());
+
+    // No live socket: sendToNode fails, but frames are still consumed (at-most-once).
+    const did = bus.drainOutboundPass();
+    try std.testing.expect(did);
+    try std.testing.expectEqual(@as(usize, 2), node.outbox.?.depth());
+
+    _ = bus.drainOutboundPass();
+    try std.testing.expectEqual(@as(usize, 0), node.outbox.?.depth());
+}
+
+test "snapshotPeerOutboxes reports per-peer depth and drops" {
+    const allocator = std.testing.allocator;
+    var metrics = ClusterMetrics.init(allocator);
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "snap");
+    defer bus.deinit();
+    bus.setMetrics(&metrics);
+    try bus.setOutboundConfig(.{ .queue_capacity = 4, .overflow = .drop_oldest, .drain_batch = 1 });
+
+    const a1 = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 7);
+    const a2 = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 8);
+    const slow = try bus.registerNode("slow", a1, null);
+    const ok = try bus.registerNode("ok", a2, null);
+
+    var i: usize = 0;
+    while (i < 6) : (i += 1) bus.enqueueOutbound(slow, "t", "s", 0);
+    bus.enqueueOutbound(ok, "t", "o", 0);
+
+    const snaps = try bus.snapshotPeerOutboxes(allocator);
+    defer freePeerOutboxSnapshots(allocator, snaps);
+    try std.testing.expectEqual(@as(usize, 2), snaps.len);
+
+    var saw_slow = false;
+    var saw_ok = false;
+    for (snaps) |s| {
+        if (std.mem.eql(u8, s.peer_id, "slow")) {
+            saw_slow = true;
+            try std.testing.expectEqual(@as(u64, 4), s.depth);
+            try std.testing.expect(s.dropped_queue_full >= 2);
+        } else if (std.mem.eql(u8, s.peer_id, "ok")) {
+            saw_ok = true;
+            try std.testing.expectEqual(@as(u64, 1), s.depth);
+        }
+    }
+    try std.testing.expect(saw_slow and saw_ok);
+
+    bus.refreshBusQueueGauges();
+    const prom = try metrics.toPrometheus(allocator);
+    defer allocator.free(prom);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "peer=\"slow\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "peer=\"ok\"") != null);
+
+    while (slow.outbox.?.tryPop()) |frame| frame.deinit(allocator);
+    while (ok.outbox.?.tryPop()) |frame| frame.deinit(allocator);
+}
+
+test "queued publish stays fast when peer would block on write" {
+    // #11 B: with an outbox, publish only enqueues — it must not wait on
+    // outbound_send_timeout_ms even if a peer socket would block. Drain is not
+    // started so frames sit in the queue (at-most-once still holds).
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var pair = openSocketPair() catch return error.SkipZigTest;
+    defer pair.peer.close(io);
+    // `pair.conn` is owned by the bus after registerNode.
+
+    var bus = try DistributedEventBus.init(allocator, io, "fast-pub");
+    defer bus.deinit();
+    try bus.setOutboundConfig(.{ .queue_capacity = 64, .overflow = .drop_oldest });
+    bus.outbound_send_timeout_ms = 3_000;
+    bus.applySendTimeout(pair.conn);
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 4);
+    _ = try bus.registerNode("slow", addr, pair.conn);
+    const addr2 = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 5);
+    _ = try bus.registerNode("other", addr2, null);
+
+    const t0 = Time.monotonicNowMilliseconds();
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        try bus.publish("bench", "x");
+    }
+    const elapsed = Time.monotonicNowMilliseconds() - t0;
+    // Sync fan-out against a full/unreadable peer would approach N × 3s.
+    try std.testing.expect(elapsed < 500);
+
+    var metrics = ClusterMetrics.init(allocator);
+    bus.setMetrics(&metrics);
+    bus.refreshBusQueueGauges();
+    try std.testing.expect(metrics.bus_queue_depth.load(.monotonic) > 0);
+}
+
+test "at_least_once OutboundConfig allocates inflight window and clears on ack" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "rel");
+    defer bus.deinit();
+
+    try std.testing.expect(bus.reliable == null);
+    try bus.setOutboundConfig(.{
+        .delivery = .at_least_once,
+        .ack_timeout_ms = 50,
+        .max_inflight = 4,
+        .max_retries = 3,
+    });
+    try std.testing.expect(bus.reliable != null);
+    try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+    try std.testing.expectEqual(DeliveryMode.at_least_once, bus.outboundConfig().delivery);
+
+    try std.testing.expect(try bus.reliable.?.track(42, "peer", "orders", "hi", 1));
+    try std.testing.expectEqual(@as(u32, 1), bus.reliableInflightDepth());
+    bus.applyInboundAck("42");
+    try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+
+    // Default mode tears the window down.
+    try bus.setOutboundConfig(.{});
+    try std.testing.expect(bus.reliable == null);
+}
+
+test "at_least_once authenticated mesh clears inflight after peer ack" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const port_a: u16 = 19042;
+    const port_b: u16 = 19043;
+    const topic = "reliable.e2e";
+    const secret: [32]u8 = @splat(0x16);
+
+    var received: usize = 0;
+    var bus_a = try framedBus(allocator, "rel-a", topic, &received);
+    defer bus_a.deinit();
+    bus_a.setClusterSecret(secret);
+    try bus_a.setOutboundConfig(.{ .delivery = .at_least_once, .ack_timeout_ms = 100 });
+    try bus_a.start(port_a);
+    defer bus_a.stop();
+
+    var bus_b = try DistributedEventBus.init(allocator, io, "rel-b");
+    defer bus_b.deinit();
+    bus_b.setClusterSecret(secret);
+    try bus_b.setOutboundConfig(.{ .delivery = .at_least_once, .ack_timeout_ms = 100 });
+    // start() so settleConnect can spawn outboundReadLoop for `__bus_ack`.
+    try bus_b.start(port_b);
+    defer bus_b.stop();
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port_a);
+    try bus_b.connectToNode("rel-a", addr);
+    try std.testing.expect(bus_b.nodes.items[0].socket != null);
+
+    try bus_b.publish(topic, "payload-16");
+    var waited: usize = 0;
+    while ((received == 0 or bus_b.reliableInflightDepth() > 0) and waited < 300) : (waited += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), received);
+    try std.testing.expectEqual(@as(u32, 0), bus_b.reliableInflightDepth());
+}
+
+test "DistributedEventBus start then stop then start on a fixed port" {
+    // Issue #6: without reuse_address, TIME_WAIT from an accepted connection
+    // made the second start AddressInUse on macOS.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const port: u16 = 21981;
+    var bus = try DistributedEventBus.init(allocator, io, "reuse-a");
+    defer bus.deinit();
+
+    try bus.start(port);
+    // Open and close one client so an accepted fd enters TIME_WAIT on some hosts.
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    const client = netdial.connectBlocking(io, addr) catch {
+        bus.stop();
+        return;
+    };
+    client.close(io);
+    bus.stop();
+
+    try bus.start(port);
+    bus.stop();
 }

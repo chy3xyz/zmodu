@@ -55,17 +55,56 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("zent-modulith: zmodu + zent demo starting (ComptimeRouter)", .{});
 
     // --- zent: open SQLite + migrate schema-as-code ---
-    const sqlite_path = init.environ_map.get("ZENT_SQLITE") orelse ":memory:";
-    var env = try zmodu_zent.StoreEnv(zent.sql_sqlite.SQLiteDriver, catalog.persistence.infos).open(allocator, sqlite_path);
-    defer env.deinit();
-    zmodu_zent.installStdLog(catalog.persistence.infos, &env.client);
+    // Same DB_* / JWT / HTTP keys as sqlx apps (docs/guide/APP_CONFIG.md).
+    // DB_SQLITE wins over legacy ZENT_SQLITE; only sqlite_path is used for zent SQLite.
+    const settings = zmodu.AppSettings.load(init.environ_map, .{
+        .default_http_port = 18100,
+        .legacy_sqlite_keys = &.{"ZENT_SQLITE"},
+        .default_jwt_secret = "dev-secret-change-me",
+    });
+    // :memory: → StoreEnv (single conn). File DB → PooledEnv + ZENT_POOL_* (APP_CONFIG §1.2 / ZENT §6.2).
+    const StoreEnvT = zmodu_zent.StoreEnv(zent.sql_sqlite.SQLiteDriver, catalog.persistence.infos);
+    const PooledEnvT = zmodu_zent.PooledEnv(zent.sql_sqlite.SQLiteDriver, catalog.persistence.infos);
+    const ClientT = catalog.persistence.Client;
+    const use_pool = !zmodu.app_settings.isMemorySqlite(settings.database.sqlite_path);
+
+    var store_holder: ?StoreEnvT = null;
+    var pool_holder: ?PooledEnvT = null;
+    defer {
+        if (pool_holder) |*e| e.deinit();
+        if (store_holder) |*e| e.deinit();
+    }
+
+    const client: *ClientT = if (use_pool) blk: {
+        const zent_pool = settings.zent_pool;
+        pool_holder = try zmodu_zent.openPooledSqliteFromSettings(
+            catalog.persistence.infos,
+            allocator,
+            settings,
+        );
+        std.log.info("[zent] ConnPool open min={d} max={d} wait_ms={d} preset_prod={} at {s}", .{
+            zent_pool.min_connections,
+            zent_pool.max_connections,
+            zent_pool.max_wait_ms,
+            zent_pool.production_preset,
+            settings.database.sqlite_path,
+        });
+        break :blk &pool_holder.?.client;
+    } else blk: {
+        store_holder = try StoreEnvT.open(allocator, settings.database.sqlite_path);
+        break :blk &store_holder.?.client;
+    };
+
+    const env_driver = if (use_pool) pool_holder.?.pool.asDriver() else store_holder.?.driver();
+
+    zmodu_zent.installStdLog(catalog.persistence.infos, client);
     zmodu_zent.installZentErrorMapExtra(&[_]zmodu.http.ErrorMapping{
         .{ .err = error.InvalidQuantity, .status = 400 },
         .{ .err = error.InvalidScope, .status = 400 },
     });
-    std.log.info("[zent] migrated schema at {s}", .{sqlite_path});
+    std.log.info("[zent] migrated schema at {s}", .{settings.database.sqlite_path});
 
-    var store = catalog.persistence.CatalogStore.init(allocator, env.client);
+    var store = catalog.persistence.CatalogStore.init(allocator, client.*);
     var catalog_svc = catalog.service.CatalogService.init(&store);
     const CatalogApiT = catalog.api.CatalogApi(@TypeOf(catalog_svc));
     var catalog_api = CatalogApiT.init(&catalog_svc);
@@ -86,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
     // context (seed with an .all scope; real requests get one from the
     // scope middleware).
     var seed_scope = zent.data_scope.DataScopeFilter.init("dept_id", "owner_id", .all, .{});
-    const seed_doc = env.client.doc.withContext(seed_scope.context(.{ .tenant_id = 1 }));
+    const seed_doc = client.doc.withContext(seed_scope.context(.{ .tenant_id = 1 }));
     inline for (.{ .{ 1, 1, 3, "alice-notes" }, .{ 1, 1, 3, "alice-roi" }, .{ 1, 2, 9, "bob-report" } }) |seed| {
         var b = try seed_doc.Create();
         defer b.deinit();
@@ -95,80 +134,80 @@ pub fn main(init: std.process.Init) !void {
         _ = try b.setFieldValue("dept_id", @as(i64, seed[2]));
         _ = try b.setFieldValue("title", seed[3]);
         var row = try b.Save();
-        env.client.doc.deinitRow(&row); // zent v0.40+: one-call release
+        client.doc.deinitRow(&row); // zent v0.40+: one-call release
     }
 
     // Commerce + social demos: Inventory (atomic stock decrement) and a
     // two-level feed (Author -> posts -> comments).
     const alice_id = id: {
-        var b = try env.client.author.Create();
+        var b = try client.author.Create();
         defer b.deinit();
         _ = try b.setFieldValue("name", "alice");
         var row = try b.Save();
-        defer env.client.author.deinitRow(&row);
+        defer client.author.deinitRow(&row);
         break :id row.id;
     };
     const post_a = id: {
-        var b = try env.client.post.Create();
+        var b = try client.post.Create();
         defer b.deinit();
         _ = try b.setFieldValue("author_id", alice_id);
         _ = try b.setFieldValue("title", "hello-zent");
         var row = try b.Save();
-        defer env.client.post.deinitRow(&row);
+        defer client.post.deinitRow(&row);
         break :id row.id;
     };
     const post_b = id: {
-        var b = try env.client.post.Create();
+        var b = try client.post.Create();
         defer b.deinit();
         _ = try b.setFieldValue("author_id", alice_id);
         _ = try b.setFieldValue("title", "nested-edges");
         var row = try b.Save();
-        defer env.client.post.deinitRow(&row);
+        defer client.post.deinitRow(&row);
         break :id row.id;
     };
     // Comments carry explicit created_at values so the keyset-cursor demo has
     // same-second ties, and one hidden "spam" comment so the eager edge
     // filter (WhereRaw hidden=false) is observable.
     inline for (.{ .{ post_a, "nice post", 100, false }, .{ post_a, "thanks", 100, false }, .{ post_b, "cool", 200, false } }) |seed| {
-        var b = try env.client.comment.Create();
+        var b = try client.comment.Create();
         defer b.deinit();
         _ = try b.setFieldValue("post_id", seed[0]);
         _ = try b.setFieldValue("body", seed[1]);
         _ = try b.setFieldValue("created_at", @as(i64, seed[2]));
         _ = try b.setFieldValue("hidden", @as(bool, seed[3]));
         var row = try b.Save();
-        env.client.comment.deinitRow(&row);
+        client.comment.deinitRow(&row);
     }
     // Third visible comment on post_a so the edge Limit(2) is observable
     // (newest two visible only)…
     {
-        var b = try env.client.comment.Create();
+        var b = try client.comment.Create();
         defer b.deinit();
         _ = try b.setFieldValue("post_id", post_a);
         _ = try b.setFieldValue("body", "third");
         _ = try b.setFieldValue("created_at", @as(i64, 300));
         _ = try b.setFieldValue("hidden", @as(bool, false));
         var row = try b.Save();
-        env.client.comment.deinitRow(&row);
+        client.comment.deinitRow(&row);
     }
     // …and a hidden "spam" comment that must never be eager-loaded.
     {
-        var b = try env.client.comment.Create();
+        var b = try client.comment.Create();
         defer b.deinit();
         _ = try b.setFieldValue("post_id", post_a);
         _ = try b.setFieldValue("body", "spam");
         _ = try b.setFieldValue("created_at", @as(i64, 400));
         _ = try b.setFieldValue("hidden", @as(bool, true));
         var row = try b.Save();
-        env.client.comment.deinitRow(&row);
+        client.comment.deinitRow(&row);
     }
     {
-        var b = try env.client.inventory.Create();
+        var b = try client.inventory.Create();
         defer b.deinit();
         _ = try b.setFieldValue("product_id", @as(i64, 1));
         _ = try b.setFieldValue("stock", @as(i64, 100));
         var row = try b.Save();
-        env.client.inventory.deinitRow(&row);
+        client.inventory.deinitRow(&row);
     }
     // Distributed-id demo: account with a time-ordered uuidv7 primary key and
     // a Sensitive api_key (never serialized raw).
@@ -177,40 +216,40 @@ pub fn main(init: std.process.Init) !void {
         const ts = std.Io.Timestamp.now(init.io, .real);
         const now_ms: i64 = @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
         const id_str = zent.core.id.format(zent.core.id.uuidv7(now_ms), &uuid_buf);
-        var b = try env.client.account.Create();
+        var b = try client.account.Create();
         defer b.deinit();
         _ = try b.setFieldValue("id", id_str);
         _ = try b.setFieldValue("name", "alice-api");
         _ = try b.setFieldValue("api_key", "sk-live-secret-123");
         var row = try b.Save();
-        env.client.account.deinitRow(&row);
+        client.account.deinitRow(&row);
         std.log.info("[seed] account id={s} (api_key masked on read)", .{id_str});
     }
 
-    const InventoryApiT = features_demo.InventoryApi(@TypeOf(env.client));
-    var inventory_api = InventoryApiT.init(&env.client);
-    const FeedApiT = features_demo.FeedApi(@TypeOf(env.client));
-    var feed_api = FeedApiT.init(&env.client);
-    const SummaryApiT = features_demo.SummaryApi(@TypeOf(env.client));
-    var summary_api = SummaryApiT.init(&env.client);
+    const InventoryApiT = features_demo.InventoryApi(ClientT);
+    var inventory_api = InventoryApiT.init(client);
+    const FeedApiT = features_demo.FeedApi(ClientT);
+    var feed_api = FeedApiT.init(client);
+    const SummaryApiT = features_demo.SummaryApi(ClientT);
+    var summary_api = SummaryApiT.init(client);
     const BatchApiT = features_demo.BatchApi(@TypeOf(product_crud));
     var batch_api = BatchApiT.init(&product_crud);
-    const UpsertApiT = features_demo.UpsertApi(@TypeOf(env.client));
-    var upsert_api = UpsertApiT.init(&env.client);
-    const FeedModernApiT = features_demo.FeedModernApi(@TypeOf(env.client));
-    var feed_modern_api = FeedModernApiT.init(&env.client);
-    const FeedJoinApiT = features_demo.FeedJoinApi(@TypeOf(env.client));
-    var feed_join_api = FeedJoinApiT.init(&env.client);
-    const OrderApiT = tx_demo.OrderApi(@TypeOf(env.client));
-    var order_api = OrderApiT.init(&env.client);
-    const AccountApiT = tx_demo.AccountApi(@TypeOf(env.client));
-    var account_api = AccountApiT.init(&env.client, io);
+    const UpsertApiT = features_demo.UpsertApi(ClientT);
+    var upsert_api = UpsertApiT.init(client);
+    const FeedModernApiT = features_demo.FeedModernApi(ClientT);
+    var feed_modern_api = FeedModernApiT.init(client);
+    const FeedJoinApiT = features_demo.FeedJoinApi(ClientT);
+    var feed_join_api = FeedJoinApiT.init(client);
+    const OrderApiT = tx_demo.OrderApi(ClientT);
+    var order_api = OrderApiT.init(client);
+    const AccountApiT = tx_demo.AccountApi(ClientT);
+    var account_api = AccountApiT.init(client, io);
 
     // Interceptor demo (zent v0.33): a DEDICATED client over the same driver
     // whose interceptor carries a fixed sentinel tenant — omitted tenant_id
     // is filled on create, queries are transparently scoped. The shared
     // client above keeps explicit-tenant semantics for the other routes.
-    var injection_client = zent.codegen.client.makeClient(catalog.persistence.infos, allocator, env.driver());
+    var injection_client = zent.codegen.client.makeClient(catalog.persistence.infos, allocator, env_driver);
     const injection_tenant: i64 = features_demo.InterceptorApi(@TypeOf(injection_client)).sentinel_tenant;
     try zent.codegen.client.UseInterceptor(
         catalog.persistence.infos,
@@ -227,7 +266,7 @@ pub fn main(init: std.process.Init) !void {
     // Outbox demo: transactional enqueue + on-demand/cron dispatch.
     var outbox_dispatcher = outbox_demo.Dispatcher{
         .allocator = allocator,
-        .client = &env.client,
+        .client = client,
         .io = io,
     };
     const OutboxApiT = outbox_demo.OutboxDemoApi();
@@ -235,18 +274,18 @@ pub fn main(init: std.process.Init) !void {
 
     // Data-scope demo API (scope middleware fills attrs; handler queries
     // through the scoped zent client).
-    const DocApiT = data_scope_demo.DocApi(@TypeOf(env.client));
-    var doc_api = DocApiT.init(&env.client);
+    const DocApiT = data_scope_demo.DocApi(ClientT);
+    var doc_api = DocApiT.init(client);
 
     // Outbox cron: dispatch pending events every minute. The background
     // thread uses its OWN connection (file-backed SQLite only), so it never
     // shares a driver with request fibers.
     var cron_driver: ?zent.sql_sqlite.SQLiteDriver = null;
     var cron_client: ?catalog.persistence.Client = null;
-    if (std.mem.eql(u8, sqlite_path, ":memory:")) {
-        std.log.warn("[cron] in-memory DB: outbox cron disabled (set ZENT_SQLITE=/path/db.sqlite to enable)", .{});
+    if (std.mem.eql(u8, settings.database.sqlite_path, ":memory:")) {
+        std.log.warn("[cron] in-memory DB: outbox cron disabled (set DB_SQLITE=/path/db.sqlite to enable)", .{});
     } else {
-        cron_driver = try zmodu_zent.sqlite.open(allocator, sqlite_path);
+        cron_driver = try zmodu_zent.sqlite.open(allocator, settings.database.sqlite_path);
         cron_client = zent.codegen.client.makeClient(catalog.persistence.infos, allocator, cron_driver.?.asDriver());
     }
     const CronCtx = struct {
@@ -279,15 +318,11 @@ pub fn main(init: std.process.Init) !void {
     try zmodu.startAll(&modules);
     defer zmodu.stopAll(&modules);
 
-    const port: u16 = blk: {
-        if (init.environ_map.get("HTTP_PORT")) |p| {
-            break :blk std.fmt.parseInt(u16, p, 10) catch 18100;
-        }
-        break :blk 18100;
-    };
+    const port = settings.http.port;
 
     var server = zmodu.http.Server.init(io, allocator, port);
     defer server.deinit();
+    settings.applyHttp(&server, .{});
 
     var profile_state = zmodu.http.HttpProfileState.init(allocator);
     defer profile_state.deinit(allocator);
@@ -303,8 +338,7 @@ pub fn main(init: std.process.Init) !void {
     // JWT stack: verifies Bearer tokens on non-public routes and writes the
     // `tenant_id` attr from the token `aud` claim — the only tenant source the
     // products CRUD trusts.
-    const jwt_secret = init.environ_map.get("JWT_SECRET") orelse "dev-secret-change-me";
-    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = jwt_secret });
+    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = settings.jwt.secret });
     try server.addMiddleware(try zmodu.http.jwtAuthFromCatalog(&app_sec.module, &catalog_slot, .{}));
 
     try server.addMiddleware(try zmodu.http.moduleGate(&catalog_slot, .{ .unknown = .allow }));

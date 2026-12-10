@@ -1,6 +1,6 @@
 # Engineering Best Practices
 
-Version: zmodu **v0.43.11** · Zig 0.17.1
+Version: zmodu **v0.43.15** · Zig 0.17.1
 
 This guide consolidates the architectural, security, concurrency, resilience, and testing practices for building production services with zmodu.
 
@@ -134,11 +134,15 @@ try http.productionProfile(&server, .{
 
 Call `http.useRfc7807Errors()` at startup (or pass `.reject = http.problemReject` to individual gates) so middleware rejections, 404s, and `http.respondErr` all emit RFC 7807 `application/problem+json` responses. Validation failures return HTTP `422` with a non-zero error code.
 
-### 4.3 Startup Preflight (`zmodu.Preflight`)
+### 4.3 Application configuration keys
+
+Use the standard env key table in [`APP_CONFIG.md`](APP_CONFIG.md) (`DB_*`, `REDIS_*`, `CACHE_PREFIX`, `JWT_SECRET`, `HTTP_PORT`) for both **sqlx** and **zent**. Prefer **`zmodu.AppSettings.load`** (or scaffold `src/env_settings.zig` re-export) over inventing per-app names; keep legacy `*_SQLITE` only as fallbacks. Optional TOML overlay: `examples/_shared/config.example.toml` via `ConfigManager` + `TomlLoader`.
+
+### 4.4 Startup Preflight (`zmodu.Preflight`)
 
 Run `zmodu.Preflight.run(...)` before `server.start()` to verify required environment variables, reject placeholder JWT secrets, ping the database, check pending migrations, and validate system clock sanity.
 
-### 4.4 Multi-Replica Background Tasks & Distributed Transactions
+### 4.5 Multi-Replica Background Tasks & Distributed Transactions
 
 - **Cron and Migrations**: Attach `zmodu.DistributedLock` via `cron.setLock(&lock)` and `migration_runner.setLock(&lock)` so only one replica executes scheduled jobs or DDL migrations at a time.
 - **2PC Recovery**: Attach `zmodu.TransactionJournal.initWithBackend(allocator, backend)` to `TwoPhaseCommit` and call `recover()` on startup to surface in-doubt (`prepared`) transactions for operator resolution.
@@ -154,6 +158,7 @@ Run `zmodu.Preflight.run(...)` before `server.start()` to verify required enviro
 6. **High-QPS process root**: use `std.heap.smp_allocator` (not `init.gpa`) when many `std.Io` connection fibers allocate concurrently — GPA lock convoy shows up under `wrk` before route logic does. Flagship / HTTP examples and `zmodu scaffold` already do. Keep the default `Server.Config.socket_buffer_bytes = 2048` unless large responses need OS-sized send buffers (`0`). Set `idle_timeout_ms` (or `ProductionConfig.idle_timeout_ms` via `productionProfile`) above `header_timeout_ms` for long keep-alive clients (`0` inherits the header budget). Wire Slow-POST / write / WS budgets through `ProductionConfig.body_timeout_ms` / `response_write_timeout_ms` / `socket_buffer_bytes` / `ws_write_timeout_ms` (`null` keeps Server defaults). Apps with WebSocket traffic should also set `ws_buffer_pool_max` so `productionProfile` owns a shared 4 KiB read-buffer pool (`Server.setWsBufferPool`); omit it for pure HTTP.
 7. **HTTP throughput expectations**: the big loopback win is writev + `smp_allocator` + `socket_buffer_bytes=2048` (v0.43.7). Connection-buffer zero-copy parse (v0.43.8+) mainly helps multi-header / pipelined loads; warm tiny `/ping` is often already ceiling-bound — use `textBorrowed`/`jsonBorrowed` for static bodies to skip the ArrayList copy. Compare with `bash scripts/bench-http-ab.sh` (default `BASE_REF=v0.43.8`; reports `/ping` `/json` `/headers` plus optional `/echo` + pipelined `/ping`).
 8. **Borrowed request headers**: after H1 zero-copy parse, mutate with `ctx.putRequestHeader` (or `ensureHeadersOwned` first). Bare `headers.put` of owned slices while `headers_borrowed` mixes lifetimes.
+9. **WS / connection capacity planning**: set an explicit `max_connections` below `ulimit -n` with headroom for outbound DB/cluster dials; use `ws_buffer_pool_max` so 4 KiB read buffers are pooled; keep `ws_write_timeout_ms` finite so slow clients fail closed instead of pinning writer fibers. Planning formula and overload semantics: [`ROUTE_TABLE.md` §5.1](../reference/ROUTE_TABLE.md) + `bash scripts/ws-capacity-notes.sh`. Do not treat undocumented 10k/50k numbers as a contract until a Linux soak publishes them (#14).
 
 ## 6. Testing & Verification
 
@@ -178,4 +183,4 @@ bash scripts/test-fast.sh --force-run
 - [ ] `http.productionProfile`, `zmodu.panicHook`, and `zmodu.Preflight` are wired in `src/main.zig`.
 
 ---
-Version: zmodu **v0.43.11**
+Version: zmodu **v0.43.15**

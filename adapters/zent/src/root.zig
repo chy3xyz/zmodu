@@ -14,6 +14,16 @@ pub const bulk = @import("bulk.zig");
 pub const errors = @import("errors.zig");
 pub const scan = @import("scan.zig");
 pub const sqlite = @import("sqlite.zig");
+pub const pool = @import("pool.zig");
+pub const preflight = @import("preflight.zig");
+
+pub const optionsFromZentPool = pool.optionsFromZentPool;
+pub const optionsFromSettings = pool.optionsFromSettings;
+pub const requireFileSqlite = pool.requireFileSqlite;
+pub const openPooledSqlite = pool.openPooledSqlite;
+pub const openPooledSqliteFromSettings = pool.openPooledSqliteFromSettings;
+pub const dbCheckPing = preflight.dbCheckPing;
+pub const dbCheckFn = preflight.dbCheckFn;
 
 // Re-export environment assemblers so apps need one glue import.
 pub const StoreEnv = zent.helpers.StoreEnv;
@@ -60,4 +70,6 @@ test {
     _ = errors;
     _ = scan;
     _ = sqlite;
+    _ = pool;
+    _ = preflight;
 }

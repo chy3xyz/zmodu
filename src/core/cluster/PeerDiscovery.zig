@@ -2,7 +2,7 @@
 //!
 //! Supports:
 //! - Static peer list (simplest, most reliable)
-//! - DNS SRV records for dynamic discovery
+//! - DNS SRV records for dynamic discovery (`resolveWithIo` + `srv_domain`)
 //! - Seed nodes for gossip-based membership
 //! - Runtime register/deregister with service-name→peer mapping
 //!
@@ -10,8 +10,10 @@
 //!   var disco = PeerDiscovery.init(allocator, .{ .static_peers = &.{"node-b@10.0.0.1:9000"} });
 //!   defer disco.deinit();
 //!   const peers = try disco.resolve();
+//!   // With SRV: `try disco.resolveWithIo(io)` and set `srv_domain`.
 
 const std = @import("std");
+const DnsSrv = @import("DnsSrv.zig");
 
 pub const Peer = struct {
     /// Cluster identity: what a Raft ballot from this peer is credited to
@@ -24,8 +26,8 @@ pub const Peer = struct {
 };
 
 pub const DiscoveryConfig = struct {
-    /// Static peer list, each entry `"<id>@<host>:<port>"` with the `@<id>`
-    /// part **optional**:
+    /// Static peer list, each entry `"<id>@<host>:<port>"` with the `@<id>` part
+    /// **optional**:
     ///   `"node-b@10.0.0.1:9001"` → id `node-b`, host `10.0.0.1`, port 9001
     ///   `"10.0.0.1:9001"`        → id = host = `10.0.0.1` (the pre-id grammar)
     /// The fallback keeps old configs parsing, but it is only *workable* when the
@@ -34,8 +36,17 @@ pub const DiscoveryConfig = struct {
     /// `ClusterBootstrap` therefore refuses a multi-node cluster that never
     /// declared ids.
     static_peers: []const []const u8 = &.{},
-    /// DNS SRV domain for dynamic discovery
+    /// DNS SRV zone (e.g. `cluster.example.com`). When set, `resolveWithIo`
+    /// queries `_zigmodu._tcp.<domain>` (override via `srv_service`) and merges
+    /// answers. `resolve()` (no `io`) skips SRV. Default null = static only.
     srv_domain: ?[]const u8 = null,
+    /// Service + proto labels prepended to `srv_domain` (no trailing dot).
+    srv_service: []const u8 = "_zigmodu._tcp",
+    /// Stub/recursive resolver for the UDP SRV query (IPv4 literal or hostname).
+    srv_nameserver: []const u8 = "127.0.0.1",
+    srv_nameserver_port: u16 = 53,
+    /// Bound for the nameserver round-trip (ms). Timeout → empty SRV increment.
+    srv_timeout_ms: u32 = 2000,
     /// Local port for self-identification
     local_port: u16 = 9000,
 };
@@ -49,6 +60,8 @@ pub const PeerDiscovery = struct {
     peers: std.StringHashMap(Peer),
     /// Service-name → list of Peers
     service_map: std.StringHashMap(std.ArrayList(Peer)),
+    /// Count of empty/failed SRV lookups in the last `resolve*` call (for metrics).
+    srv_resolve_failures: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: DiscoveryConfig) Self {
         return .{
@@ -59,9 +72,30 @@ pub const PeerDiscovery = struct {
         };
     }
 
-    /// Resolve all known peers. Skips self (matching local_port on localhost).
+    /// Resolve static peers only. Skips self (matching local_port on localhost).
+    /// When `srv_domain` is set, prefer `resolveWithIo` — this path skips SRV.
     pub fn resolve(self: *Self) ![]Peer {
+        return self.resolveInner(null);
+    }
+
+    /// Resolve static peers and, when `srv_domain` is set, merge DNS SRV answers
+    /// (#13b). SRV id = first label of the target (`node-b.example.com` → `node-b`);
+    /// host = full target (for dial). Empty/timeout → `srv_resolve_failures++`,
+    /// not a fatal error.
+    pub fn resolveWithIo(self: *Self, io: std.Io) ![]Peer {
+        return self.resolveInner(io);
+    }
+
+    fn resolveInner(self: *Self, io: ?std.Io) ![]Peer {
+        self.srv_resolve_failures = 0;
         var list = std.ArrayList(Peer).empty;
+        errdefer {
+            for (list.items) |p| {
+                self.allocator.free(p.id);
+                self.allocator.free(p.host);
+            }
+            list.deinit(self.allocator);
+        }
 
         // Static peers
         for (self.config.static_peers) |spec| {
@@ -89,10 +123,64 @@ pub const PeerDiscovery = struct {
             try list.append(self.allocator, .{ .id = id_copy, .host = host_copy, .port = port });
         }
 
-        // DNS SRV: deferred (requires async DNS in Zig 0.16)
-        _ = self.config.srv_domain;
+        if (self.config.srv_domain) |domain| {
+            if (io) |i| {
+                try self.mergeSrv(domain, i, &list);
+            }
+        }
 
-        return list.toOwnedSlice(self.allocator);
+        return try list.toOwnedSlice(self.allocator);
+    }
+
+    fn mergeSrv(self: *Self, domain: []const u8, io: std.Io, list: *std.ArrayList(Peer)) !void {
+        const qname = try DnsSrv.buildSrvQname(self.allocator, self.config.srv_service, domain);
+        defer self.allocator.free(qname);
+        const records = DnsSrv.lookupSrv(
+            self.allocator,
+            io,
+            qname,
+            self.config.srv_nameserver,
+            self.config.srv_nameserver_port,
+            self.config.srv_timeout_ms,
+        ) catch {
+            self.srv_resolve_failures += 1;
+            return;
+        };
+        defer DnsSrv.deinitRecords(self.allocator, records);
+        if (records.len == 0) {
+            self.srv_resolve_failures += 1;
+            return;
+        }
+        try self.appendSrvRecords(list, records);
+    }
+
+    /// Merge SRV records into an in-progress peer list (also used by fixture tests).
+    /// Skips self, empty targets, and duplicates of an already-listed id.
+    /// Id = first DNS label of target; host = full target hostname.
+    pub fn appendSrvRecords(self: *Self, list: *std.ArrayList(Peer), records: []const DnsSrv.SrvRecord) !void {
+        for (records) |r| {
+            const host = std.mem.trim(u8, r.target, ".");
+            if (host.len == 0) continue;
+            if (r.port == self.config.local_port and
+                (std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "localhost"))) continue;
+
+            const id = DnsSrv.shortId(host);
+            if (id.len == 0) continue;
+            if (peerIdPresent(list.items, id)) continue;
+
+            const id_copy = try self.allocator.dupe(u8, id);
+            errdefer self.allocator.free(id_copy);
+            const host_copy = try self.allocator.dupe(u8, host);
+            errdefer self.allocator.free(host_copy);
+            try list.append(self.allocator, .{ .id = id_copy, .host = host_copy, .port = r.port });
+        }
+    }
+
+    fn peerIdPresent(peers: []const Peer, id: []const u8) bool {
+        for (peers) |p| {
+            if (std.mem.eql(u8, p.id, id)) return true;
+        }
+        return false;
     }
 
     /// Free a resolved peer slice returned by resolve() (or listPeers()).
@@ -384,4 +472,44 @@ test "PeerDiscovery deregister removes peer" {
 
     // Service should now be empty / removed
     try std.testing.expect(disco.discoverService("cache") == null);
+}
+
+test "PeerDiscovery appendSrvRecords merges id from short label" {
+    const allocator = std.testing.allocator;
+    var disco = PeerDiscovery.init(allocator, .{
+        .static_peers = &.{"node-a@10.0.0.1:9001"},
+        .local_port = 9000,
+    });
+    defer disco.deinit();
+
+    var list = std.ArrayList(Peer).empty;
+    defer {
+        for (list.items) |p| {
+            allocator.free(p.id);
+            allocator.free(p.host);
+        }
+        list.deinit(allocator);
+    }
+
+    // Seed with static shape (same ownership as resolve).
+    try list.append(allocator, .{
+        .id = try allocator.dupe(u8, "node-a"),
+        .host = try allocator.dupe(u8, "10.0.0.1"),
+        .port = 9001,
+    });
+
+    const records = [_]DnsSrv.SrvRecord{
+        .{ .priority = 10, .weight = 1, .port = 9002, .target = "node-b.ex.com" },
+        // Duplicate id must be skipped
+        .{ .priority = 20, .weight = 1, .port = 9009, .target = "node-a.ex.com" },
+        .{ .priority = 10, .weight = 5, .port = 9003, .target = "node-c.ex.com." },
+    };
+    try disco.appendSrvRecords(&list, &records);
+
+    try std.testing.expectEqual(@as(usize, 3), list.items.len);
+    try std.testing.expectEqualStrings("node-b", list.items[1].id);
+    try std.testing.expectEqualStrings("node-b.ex.com", list.items[1].host);
+    try std.testing.expectEqual(@as(u16, 9002), list.items[1].port);
+    try std.testing.expectEqualStrings("node-c", list.items[2].id);
+    try std.testing.expectEqualStrings("node-c.ex.com", list.items[2].host);
 }

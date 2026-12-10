@@ -478,6 +478,26 @@ pub fn build(b: *std.Build) void {
     const bench_http_step = b.step("bench-http", "Run the HTTP load generator (h1/h2c): zig build bench-http -- --proto h2c --conns 16 --streams 16 --requests 100000");
     bench_http_step.dependOn(&run_bench_http.step);
 
+    // Bus outbox delivered/s (#15): two loopback peers, drain_batch compare.
+    const bench_bus_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_bus_fanout.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bench_bus_mod.addImport("zmodu", zmodu_mod);
+    db_link.link(bench_bus_mod, b, target, features);
+    const bench_bus_exe = b.addExecutable(.{
+        .name = "bench-bus-fanout",
+        .root_module = bench_bus_mod,
+    });
+    b.installArtifact(bench_bus_exe);
+    const run_bench_bus = b.addRunArtifact(bench_bus_exe);
+    run_bench_bus.addPassthruArgs();
+    run_bench_bus.has_side_effects = true;
+    const bench_bus_step = b.step("bench-bus-fanout", "Outbox drain delivered/s (#15): zig build bench-bus-fanout -Doptimize=ReleaseFast -- --batch 64");
+    bench_bus_step.dependOn(&run_bench_bus.step);
+
     // Cluster node harness (`zig build cluster-node`) — ONE cluster node as a
     // standalone process: ClusterBootstrap + RaftElection over a real TCP
     // transport + DistributedEventBus, argv-driven, logging single greppable

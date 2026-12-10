@@ -1563,12 +1563,22 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.print(allocator, "        .db = \"{s}\",\n", .{db_link});
     try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "\n");
+    try buf.appendSlice(allocator, "    const zmodu_mod = zmodu_dep.module(\"zmodu\");\n");
+    try buf.appendSlice(allocator, "    // Thin re-export of zmodu.AppSettings — nest private keys here (APP_CONFIG.md).\n");
+    try buf.appendSlice(allocator, "    const env_settings_mod = b.createModule(.{\n");
+    try buf.appendSlice(allocator, "        .root_source_file = b.path(\"src/env_settings.zig\"),\n");
+    try buf.appendSlice(allocator, "        .target = target,\n");
+    try buf.appendSlice(allocator, "        .optimize = optimize,\n");
+    try buf.appendSlice(allocator, "    });\n");
+    try buf.appendSlice(allocator, "    env_settings_mod.addImport(\"zmodu\", zmodu_mod);\n");
+    try buf.appendSlice(allocator, "\n");
     try buf.appendSlice(allocator, "    const exe_mod = b.createModule(.{ \n");
     try buf.appendSlice(allocator, "        .root_source_file = b.path(\"src/main.zig\"),\n");
     try buf.appendSlice(allocator, "        .target = target,\n");
     try buf.appendSlice(allocator, "        .optimize = optimize,\n");
     try buf.appendSlice(allocator, "    });\n");
-    try buf.appendSlice(allocator, "    exe_mod.addImport(\"zmodu\", zmodu_dep.module(\"zmodu\"));\n");
+    try buf.appendSlice(allocator, "    exe_mod.addImport(\"zmodu\", zmodu_mod);\n");
+    try buf.appendSlice(allocator, "    exe_mod.addImport(\"env_settings\", env_settings_mod);\n");
     try buf.appendSlice(allocator, "\n");
     try buf.print(allocator, "    const exe = b.addExecutable(.{{ .name = \"{s}\", .root_module = exe_mod }});\n", .{project_name});
     try buf.appendSlice(allocator, "\n");
@@ -1807,14 +1817,24 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\```
         \\
         \\## Environment Variables
+        \\Standard keys: see zmodu `docs/guide/APP_CONFIG.md` (sqlx and zent share the same names).
         \\```
-        \\HTTP_PORT=8080     # server port
-        \\DB_HOST=127.0.0.1  # database host
-        \\DB_PORT=3306       # database port
-        \\DB_USER=root       # database user
-        \\DB_PASS=           # database password
-        \\DB_NAME=heysen     # database name
-        \\JWT_SECRET=        # auth secret (with --with-auth)
+        \\DB_DRIVER=mysql          # sqlite | mysql | postgres
+        \\DB_HOST=127.0.0.1
+        \\DB_PORT=3306             # postgres default 5432 when DB_DRIVER=postgres
+        \\DB_USER=root
+        \\DB_PASS=
+        \\DB_NAME=heysen
+        \\DB_SQLITE=:memory:       # sqlite path (wins over using DB_NAME as path)
+        \\DB_MAX_OPEN=10
+        \\DB_MAX_IDLE=5
+        \\REDIS_HOST=127.0.0.1
+        \\REDIS_PORT=6379
+        \\REDIS_PASSWORD=
+        \\REDIS_DB=0
+        \\CACHE_PREFIX=
+        \\HTTP_PORT=8080
+        \\JWT_SECRET=              # required with --with-auth / Preflight
         \\```
         \\
         \\## ⛔ CRITICAL: Development Workflow (MUST follow in order)
@@ -6461,7 +6481,11 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
     defer allocator.free(zon_path);
     try safeWrite(io, allocator, zon_path, build_zon, gen_opts);
 
-    // 7. Generate src/main.zig with all module wiring
+    // 7. Generate src/env_settings.zig (APP_CONFIG.md convention helper) + main.zig
+    const env_settings_path = try allocator.print("{s}/src/env_settings.zig", .{project_dir});
+    defer allocator.free(env_settings_path);
+    try safeWrite(io, allocator, env_settings_path, orm_tpl.env_settings_zig, gen_opts);
+
     const main_zig = try generateScaffoldMainZig(allocator, sopts.project_name, module_names.items, sopts);
     defer allocator.free(main_zig);
     const main_path = try allocator.print("{s}/src/main.zig", .{project_dir});
@@ -6587,19 +6611,72 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
     // typed ThreadSafeEventBus per module. A second, unused catalog file
     // drifted from both and confused more than it helped.
 
-    // 11. Generate .env.example
+    // 11. Generate .env.example (keys aligned with docs/guide/APP_CONFIG.md)
     const env_example =
-        \\# Database
+        \\# Standard application env — docs/guide/APP_CONFIG.md
+        \\# Process does not auto-load this file; export or inject via orchestration.
+        \\
+        \\# Database (sqlx; same connection keys for zent)
+        \\DB_DRIVER=mysql
         \\DB_HOST=127.0.0.1
         \\DB_PORT=3306
         \\DB_USER=root
         \\DB_PASS=
         \\DB_NAME=heysen
+        \\DB_SQLITE=:memory:
         \\DB_MAX_OPEN=10
         \\DB_MAX_IDLE=5
+        \\DB_MAX_WAIT_MS=5000
+        \\DB_MAX_LIFETIME_SECS=3600
+        \\DB_MAX_IDLE_SECS=300
+        \\DB_QUERY_TIMEOUT_MS=30000
         \\
-        \\# HTTP
+        \\# zent ConnPool (when using zent; ZENT_POOL_PRESET=production ≈ productionRecommended)
+        \\# ZENT_POOL_PRESET=default
+        \\# ZENT_POOL_MIN=1
+        \\# ZENT_POOL_MAX=8
+        \\# ZENT_POOL_MAX_WAIT_MS=0
+        \\# ZENT_POOL_HEALTH_CHECK=true
+        \\
+        \\# Redis / cache
+        \\REDIS_HOST=127.0.0.1
+        \\REDIS_PORT=6379
+        \\REDIS_PASSWORD=
+        \\REDIS_DB=0
+        \\REDIS_POOL_SIZE=100
+        \\# REDIS_URL=
+        \\CACHE_PREFIX=
+        \\
+        \\# HTTP / auth (Server.fromEnv-compatible)
         \\HTTP_PORT=8080
+        \\HTTP_MAX_BODY=8388608
+        \\HTTP_MAX_CONNECTIONS=4096
+        \\HTTP_HEADER_TIMEOUT_MS=10000
+        \\HTTP_IDLE_TIMEOUT_MS=0
+        \\HTTP_BODY_TIMEOUT_MS=30000
+        \\HTTP_RESPONSE_WRITE_TIMEOUT_MS=30000
+        \\HTTP_REQUEST_TIMEOUT_MS=30000
+        \\WS_WRITE_TIMEOUT_MS=0
+        \\HTTP_SOCKET_BUFFER_BYTES=2048
+        \\JWT_SECRET=changeme-in-production
+        \\
+        \\# Cluster (ClusterBootstrap — leave CLUSTER_NODE_ID empty to disable)
+        \\# CLUSTER_NODE_ID=n1
+        \\# CLUSTER_PORT=9000
+        \\# CLUSTER_PEERS=n2@10.0.0.2:9001,n3@10.0.0.3:9002
+        \\# CLUSTER_RAFT_SIZE=3
+        \\# CLUSTER_SECRET=                    # 64 hex chars; prefer SecretsManager
+        \\# CLUSTER_OWN_KEY=
+        \\# CLUSTER_ALLOW_SHARED_SECRET=false
+        \\# CLUSTER_ALLOW_UNAUTH=false
+        \\# CLUSTER_SNAPSHOT_THRESHOLD=1024
+        \\# CLUSTER_OUTBOUND_QUEUE=1024
+        \\# CLUSTER_OUTBOUND_DRAIN_BATCH=64
+        \\# CLUSTER_OUTBOUND_OVERFLOW=drop_oldest
+        \\# CLUSTER_REDISCOVER_MS=5000
+        \\# CLUSTER_SRV_DOMAIN=
+        \\# CLUSTER_AUTO_MESH_BUS=true
+        \\# CLUSTER_BUS_CONNECT_TIMEOUT_MS=5000
         \\
         \\# Agent Distribution
         \\AGENT_LEVEL=2
@@ -9653,9 +9730,12 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\//! @initialized by zmodu — AI may modify
         \\//! ✅ Add business logic in service.zig
         \\//! ✅ Add custom routes in api.zig `pub const routes`
+        \\//! Config keys: docs/guide/APP_CONFIG.md (DB / zent pool / cluster / JWT)
         \\
         \\const std = @import("std");
         \\const zmodu = @import("zmodu");
+        \\// Optional app-local surface: `@import("env_settings")` re-exports zmodu.AppSettings
+        \\// and is the place to nest private keys (see docs/guide/APP_CONFIG.md).
         \\
         \\
     );
@@ -9696,29 +9776,33 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\    const allocator = std.heap.smp_allocator;
         \\    const env = init.environ_map;
         \\
-        \\    // -- Config --
-        \\    const db_driver_str = env.get("DB_DRIVER") orelse "mysql";
-        \\    const db_host = env.get("DB_HOST") orelse "127.0.0.1";
-        \\    const db_port = env.get("DB_PORT") orelse "3306";
-        \\    const db_user = env.get("DB_USER") orelse "root";
-        \\    const db_pass = env.get("DB_PASS") orelse "";
-        \\    const db_name = env.get("DB_NAME") orelse "heysen";
-        \\
-        \\    const db_driver: zmodu.data.sqlx.Driver = if (std.mem.eql(u8, db_driver_str, "postgres") or std.mem.eql(u8, db_driver_str, "postgresql")) .postgres else if (std.mem.eql(u8, db_driver_str, "sqlite")) .sqlite else .mysql;
+        \\    // -- Config (docs/guide/APP_CONFIG.md): zmodu.AppSettings bind-to-struct --
+        \\    const settings = zmodu.AppSettings.load(env, .{});
+        \\    const sqlx_f = settings.toSqlx();
+        \\    // settings.zent_pool / .cluster / .redis / .replica_dsn when wiring those stacks
+        \\    const db_driver: zmodu.data.sqlx.Driver = switch (sqlx_f.kind) {
+        \\        .sqlite => .sqlite,
+        \\        .mysql => .mysql,
+        \\        .postgres => .postgres,
+        \\    };
         \\    const db_cfg = zmodu.data.sqlx.Config{
         \\        .driver = db_driver,
-        \\        .host = db_host,
-        \\        .port = std.fmt.parseInt(u16, db_port, 10) catch 3306,
-        \\        .database = db_name,
-        \\        .username = db_user,
-        \\        .password = db_pass,
-        \\        .max_open_conns = 10,
-        \\        .max_idle_conns = 5,
-        \\        .sqlite_path = db_name,
+        \\        .host = sqlx_f.host,
+        \\        .port = sqlx_f.port,
+        \\        .database = sqlx_f.database,
+        \\        .username = sqlx_f.username,
+        \\        .password = sqlx_f.password,
+        \\        .max_open_conns = sqlx_f.max_open_conns,
+        \\        .max_idle_conns = sqlx_f.max_idle_conns,
+        \\        .max_wait_ms = sqlx_f.max_wait_ms,
+        \\        .max_lifetime_secs = sqlx_f.max_lifetime_secs,
+        \\        .max_idle_time_secs = sqlx_f.max_idle_time_secs,
+        \\        .query_timeout_ms = sqlx_f.query_timeout_ms,
+        \\        .sqlite_path = sqlx_f.sqlite_path,
         \\    };
         \\    var db_client = try zmodu.data.sqlx.Client.open(allocator, init.io, db_cfg);
         \\    defer db_client.deinit();
-        \\    std.log.info("DB connected: {s}@{s}:{s}/{s}", .{ db_user, db_host, db_port, db_name });
+        \\    std.log.info("DB connected: {s}@{s}:{d}/{s}", .{ sqlx_f.username, sqlx_f.host, sqlx_f.port, sqlx_f.database });
         \\
     );
     try buf.print(allocator, "    zmodu.setTenantColumn(\"{s}\");\n", .{sopts.tenant_column});
@@ -9862,9 +9946,18 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
     try buf.appendSlice(allocator,
         \\
         \\    // -- HTTP Server --
-        \\    const http_port: u16 = if (env.get("HTTP_PORT")) |p| std.fmt.parseInt(u16, p, 10) catch 8080 else 8080;
-        \\    var server = zmodu.http.Server.initWithConfig(init.io, allocator, .{ .port = http_port });
+        \\    var server = zmodu.http.Server.init(init.io, allocator, settings.http.port);
         \\    defer server.deinit();
+        \\    settings.applyHttp(&server, .{});
+        \\    // Hot-reload HTTP limits (not port/DSN/cluster). See APP_CONFIG.md §4.
+        \\    // Sample: cp examples/_shared/config.runtime.example.json ./config.runtime.json
+        \\    var ext = zmodu.ExternalizedConfig.init(allocator, init.io);
+        \\    defer ext.deinit();
+        \\    const runtime_path = env.get("CONFIG_RUNTIME") orelse "config.runtime.json";
+        \\    try ext.watchFile(runtime_path, zmodu.jsonFlatFileLoader);
+        \\    try ext.addListener(&server, zmodu.http.Server.externalizedConfigListener);
+        \\    try ext.watch(.{ .interval_ms = 1000 });
+        \\    defer ext.stopWatching();
         \\    server.withGracefulDrain(zmodu.getInFlightCounter());
         \\    // CORS (allow all origins in dev)
         \\    try server.addMiddleware(try zmodu.http.http_middleware.cors(.{}));
@@ -9887,7 +9980,7 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
             \\    // -- Auth (ComptimeRouter catalog + fine-grained RBAC) --
             \\    // Prefer catalog JWT+RBAC; legacy rbacJwtMiddleware also keeps user_data (auth_info only).
             \\    // Replace role_perms with security.CatalogPermDb.loaderFromClient(&db) in production.
-            \\    const jwt_secret = env.get("JWT_SECRET") orelse "changeme-in-production";
+            \\    const jwt_secret = settings.jwt.secret;
             \\    var app_sec = zmodu.security.AppSecurity.init(allocator, init.io, .{ .jwt_secret = jwt_secret, .token_expiry_seconds = 3600 });
             \\    defer app_sec.module.deinit();
             \\    const role_perms = zmodu.security.Rbac.RolePermissionTable{ .rows = &.{

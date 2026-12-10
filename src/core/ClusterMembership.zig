@@ -345,6 +345,34 @@ pub const ClusterMembership = struct {
         };
     }
 
+    /// Gossip `"h"` → dial address. Usable IP literals win; `0.0.0.0` / `::` /
+    /// hostnames fall back to loopback (bootstrap often binds `0.0.0.0`; DNS on
+    /// every gossip tick is still deferred — issue #13). Non-literals log once
+    /// per process so misconfigured ads are visible.
+    fn resolveGossipAddress(host: []const u8, port: u16) std.Io.net.IpAddress {
+        const loopback = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+        const parsed = std.Io.net.IpAddress.parse(host, port) catch {
+            warnGossipNonLiteral(host);
+            return loopback;
+        };
+        return switch (parsed) {
+            .ip4 => |a| if (std.mem.eql(u8, &a.bytes, &[_]u8{ 0, 0, 0, 0 })) loopback else parsed,
+            .ip6 => |a| if (std.mem.eql(u8, &a.bytes, &@as([16]u8, @splat(0)))) loopback else parsed,
+        };
+    }
+
+    fn warnGossipNonLiteral(host: []const u8) void {
+        const Flag = struct {
+            var warned: std.atomic.Value(bool) = .init(false);
+        };
+        if (Flag.warned.swap(true, .monotonic)) return;
+        std.log.warn(
+            "[ClusterMembership] gossip host '{s}' is not an IP literal — using loopback; " ++
+                "advertise a reachable IP or use static peers / netdial re-resolve on dial (#13)",
+            .{host},
+        );
+    }
+
     fn extractJsonString(json: []const u8, key: []const u8) ?[]const u8 {
         var key_buf: [32]u8 = undefined;
         const needle = std.fmt.bufPrint(&key_buf, "\"{s}\":\"", .{key}) catch return null;
@@ -381,12 +409,11 @@ pub const ClusterMembership = struct {
         if (std.mem.eql(u8, event.node_id, self.node_id)) return;
 
         const now = Time.monotonicNowSeconds();
-        // The gossip payload carries the peer's host, but nothing here resolves
-        // it: a discovered node is addressed as loopback + its advertised port.
-        // So *discovery* works when the peer is reachable at 127.0.0.1 (same host,
-        // or a container network that routes it); across hosts use explicit seeds
-        // (`connectToSeed`) — those carry their real address and are unaffected.
-        const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = event.port } };
+        // Prefer the advertised host when it is a usable IP literal (issue #8).
+        // Unspecified (0.0.0.0 / ::) and non-literals still fall back to loopback
+        // + port — DNS at gossip rate is deferred; seeds/static peers resolve at
+        // dial time via `netdial.resolveHost`.
+        const addr = resolveGossipAddress(event.host, event.port);
 
         // A `.leave` from an id this process has never recorded is **not** a join:
         // the peer is saying it is out. Handling it as one (what this used to do)
@@ -861,6 +888,45 @@ pub const ClusterMembership = struct {
 // ========================================
 // Tests
 // ========================================
+
+test "gossip advertised IPv4 is used instead of loopback" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "bus-node");
+    defer bus.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 19001);
+    var cluster = try ClusterMembership.init(allocator, std.testing.io, "node-local", addr, &bus);
+    defer cluster.deinit();
+
+    cluster.handleGossipEvent(.{
+        .event_type = .join,
+        .node_id = "node-remote",
+        .host = "10.0.0.42",
+        .port = 19002,
+        .timestamp = 1,
+    });
+    const remote = cluster.nodes.get("node-remote").?;
+    switch (remote.address) {
+        .ip4 => |ip| {
+            try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 42 }, &ip.bytes);
+            try std.testing.expectEqual(@as(u16, 19002), ip.port);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Unspecified bind ads still fall back to loopback.
+    cluster.handleGossipEvent(.{
+        .event_type = .join,
+        .node_id = "node-zero",
+        .host = "0.0.0.0",
+        .port = 19003,
+        .timestamp = 1,
+    });
+    const zero = cluster.nodes.get("node-zero").?;
+    switch (zero.address) {
+        .ip4 => |ip| try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &ip.bytes),
+        else => return error.TestUnexpectedResult,
+    }
+}
 
 test "ClusterMembership bus gossip converges via subscribeWithContext" {
     const allocator = std.testing.allocator;

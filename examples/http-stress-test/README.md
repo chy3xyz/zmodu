@@ -27,6 +27,10 @@ info: Stress test PASSED - Server handled 1931.08 requests/sec
 Throughput depends on the machine — treat the `Errors: 0` line as the assertion,
 not the requests/sec number.
 
+For WS/HTTP **capacity planning** (fd / pool / `max_connections` / overload
+semantics — not a 10k WS claim), see `docs/reference/ROUTE_TABLE.md` §5.1 and
+`bash scripts/ws-capacity-notes.sh`.
+
 ## Knobs
 
 | Variable | Meaning |

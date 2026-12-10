@@ -22,6 +22,8 @@ test "compile all source files" {
     _ = @import("Application.zig");
 
     // Config
+    _ = @import("config/AppSettings.zig");
+    _ = @import("config/EnvBind.zig");
     _ = @import("config/ConfigManager.zig");
     _ = @import("config/ExternalizedConfig.zig");
     _ = @import("config/Loader.zig");
@@ -37,6 +39,8 @@ test "compile all source files" {
     _ = @import("core/eventbus/WAL.zig");
     _ = @import("core/eventbus/DLQ.zig");
     _ = @import("core/eventbus/Partitioner.zig");
+    _ = @import("core/eventbus/OutboundQueue.zig");
+    _ = @import("core/eventbus/ReliableDelivery.zig");
 
     _ = @import("core/Documentation.zig");
     _ = @import("core/DistributedTransaction.zig");
@@ -76,6 +80,8 @@ test "compile all source files" {
     _ = @import("core/cluster/NetworkTransport.zig");
     _ = @import("core/cluster/RaftTransport.zig");
     _ = @import("core/cluster/PeerDiscovery.zig");
+    _ = @import("core/cluster/DnsSrv.zig");
+    _ = @import("core/cluster/StreamFactory.zig");
     _ = @import("core/cluster/ClusterMessage.zig");
     _ = @import("core/cluster/ClusterAuth.zig");
     _ = @import("core/cluster/ClusterMetrics.zig");

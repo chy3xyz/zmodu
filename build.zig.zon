@@ -1,6 +1,6 @@
 .{
     .name = .zmodu,
-    .version = "0.43.11",
+    .version = "0.43.15",
     .fingerprint = 0xde7987a02b121580,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

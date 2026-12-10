@@ -4,12 +4,12 @@
     .fingerprint = 0xe59c3d8c04d4c4f,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // Pinned to the released zent v0.97.6 (git tag). For local development
+        // Pinned to the released zent v0.99.1 (git tag). For local development
         // against a sibling checkout, replace with:
         //   .zent = .{ .path = "../../../zent" }.
         .zent = .{
-            .url = "git+https://github.com/chy3xyz/zent?ref=v0.97.6#a80b44cc29bd63027184dd612c1cbe4376709a3e",
-            .hash = "zent-0.97.6-oiur-_r8MwBE01274g2uZ8cpLT0sjrvKXgpFA8w4Fxz7",
+            .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.1#14ee9e2c9ce52227f7363db8fb717bcab34576d7",
+            .hash = "zent-0.99.1-oiur-wvENAApxcXinxFrX-IvevGPNpcaVAIibvgSCqa0",
         },
     },
     .paths = .{

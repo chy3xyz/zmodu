@@ -1,5 +1,258 @@
 # Changelog
 
+## [0.43.15] - 2026-12-10
+
+### 修复：#16 接线回归 — `nextSeq` 必须在 `write_lock` 内（**破坏性：否**）
+
+- `sendFramedWithSeq` 曾把 `nextSeq()` 挪到锁外，并发 `publish` 可颠倒 wire
+  序 → 对端 `acceptSeq` 静默丢帧（`two publishers on one connection` 红）。
+- 新鲜 seq 在锁内分配；重试仍传显式 seq。
+
+### 新增：#16 Phase 1 opt-in at-least-once（**破坏性：否**）
+
+- `OutboundConfig.delivery`（默认 `.at_most_once`）+ `ack_timeout_ms` /
+  `max_inflight` / `max_retries`；`setOutboundConfig` 分配内存 `InflightWindow`。
+- 成功出站后跟踪 seq；对端（同为 at-least-once）回 `__bus_ack`；重复 seq 再 ack；
+  `reliableRetryLoop` 同 seq 重试直至 ack 或耗尽；发布方 `outboundReadLoop` 收 ack。
+- 契约：进程重启丢窗口；满窗该帧仍 at-most-once；裸帧 mesh 不发 ack。
+- 文件：`src/core/eventbus/ReliableDelivery.zig`；`reliableInflightDepth()`；
+  根导出 `DeliveryMode`。
+- **Env / Bootstrap**：`CLUSTER_OUTBOUND_DELIVERY` /
+  `ACK_TIMEOUT_MS` / `MAX_INFLIGHT` / `MAX_RETRIES` → `AppSettings.Cluster` →
+  `bootstrapConfigFromApp`。
+- **指标**：`zigmodu_cluster_bus_reliable_{acked,retry,expired}_total` +
+  `bus_reliable_inflight`。
+- 文档：`DISTRIBUTED.md` / `APP_CONFIG.md`；计划 v5 标 Phase 1 ✅ /
+  Phase 2 = 持久化 inflight + 接收幂等约定（设计，非默认）。
+
+### 完善：#15 drain 合并写 + 慢 peer 隔离 + 吞吐证据（**破坏性：否**）
+
+- `drain_batch>1` 且 peer 已连接：`sendFramedBatch` 多帧拼成**一次** `writeFull`。
+- 活套接字发送失败即结束该 peer 本轮 batch（避免 `batch × SO_SNDTIMEO`）。
+- 本仓 harness：`zig build bench-bus-fanout` / `scripts/bench-bus-fanout.sh`。
+- 证据（2026-12-10 macOS arm64 ReleaseFast，20k×300B，queue≥count）：
+  `drain_batch=1` ≈256k delivered/s；`drain_batch=64` ≈247k；drop=0 →
+  ≥9.5k 门槛已过，**不做 per-peer drain**。
+- 文档：`DISTRIBUTED.md` §2；计划 v5。
+
+### 完善：#17 Dockerfile 离线 Zig + Hub 镜像 + E2E 绿（**破坏性：否**）
+
+- `cluster-sidecar/Dockerfile.node`：Zig **0.17.1** + curl `--retry`；可选
+  `zig-offline/zig-<arch>-linux-0.17.1.tar.xz` 跳过下载。
+- Hub 502：`DEBIAN_IMAGE` / `NGINX_IMAGE` build-arg；`pull-base-images.sh`（默认
+  DaoCloud 拉后打官方名）；`run.sh` 用 `compose build --pull=false`。
+- 证据：本机 `./run.sh --require` → ALL CHECKS PASSED（Raft/MESH/`cn.e2e`/
+  明文封锁/mTLS/干净关机）。**GH #17 closed**；#12 维持 blocked→sidecar。
+
+### 文档：#16 Phase 2 设计拆分 + #14 证据表（**破坏性：否**）
+
+- #16：GH/文档标 Phase 1 ✅；Phase 2 = 持久化 inflight + `(source,seq)` 接收幂等约定
+  （`DISTRIBUTED.md` / `ReliableDelivery.zig` 头注释；不改默认热路径）。
+- #14：`ROUTE_TABLE.md` §5.1 证据表（zim 1100 WS；Linux 10k 未跑、不宣称）；
+  `ws-capacity-notes.sh` 标明缺口。
+
+### 策略：自用优先到 1.0（**破坏性：否**，文档）
+
+- `AGENTS.md` 发布节奏：取消「新 pub 一律推 1.1」；**1.0 内允许扩面**；对外开源推到 1.0 之后。
+- **能力完整性优先**：原「1.1 高并发」轨道（#15/#17/#14/#16 等）与 APP_CONFIG 同级，
+  **默认纳入 1.0**；#16 at-least-once 改为 1.0 opt-in（不再停 1.2 停车场）。
+  计划：`docs/dev/cluster-high-concurrency-1.1-plan.md` v5（#15/#17 ✅；#16 P1 ✅）。
+
+### 新增：`zmodu.AppSettings` 根 pub（**破坏性：否**）
+
+- `src/config/AppSettings.zig` 导出为 `zmodu.AppSettings` / `zmodu.app_settings`。
+- API：`load` / `toSqlx` / `applyHttp` / `overlayFlat` / `applyHttpRuntime` /
+  `preflightEnvKeys` / `toBootstrapView`；分节含 DB/HTTP/JWT/Redis/Cache/Cluster/**Ai**/**Otlp**。
+- `overlayFlat` 只覆盖可热更子集（HTTP 限额/超时、`cache.prefix`），忽略端口/DSN/池/集群/JWT。
+- 示例与 scaffold main → `zmodu.AppSettings.load`；`env_settings.zig` 降为薄 re-export。
+
+### 完善：AppSettings 1.0 扩面（**破坏性：否**）
+
+- **Ai / Otlp**：`AI_*`（`LLM_*` 别名）、`OTLP_ENDPOINT` / `OTLP_SERVICE_NAME`。
+- **集群**：`Cluster.toBootstrapView` + 根导出 `bootstrapConfigFromApp`；
+  `CLUSTER_PEER_KEYS_FILE` + `loadPeerKeysFile` / `parsePeerKeysContent`。
+- **Redis**：`parseRedisUrl` 解析 password 与 `/db`；拆分键非空优先。
+- **`zmodu.env_bind`**：`${VAR}`、`.env` 解析/加载、`APP_PROFILE`、`bindFromMap`。
+- **Preflight**：`dbCheck` 接受 `ping`；新增 `dbCheckFn`。
+- **adapters/zent**：`optionsFromZentPool` / `optionsFromSettings`；`dbCheckPing` / `dbCheckFn`；
+  `openPooledSqlite` / `openPooledSqliteFromSettings` / `requireFileSqlite`（文件库一键池化）。
+
+### 依赖：zent v0.99.0 → v0.99.1（**破坏性：否**）
+
+- 示例与 `adapters/zent` pin → **v0.99.1**
+  （`zig fetch` hash `zent-0.99.1-oiur-wvENAApxcXinxFrX-IvevGPNpcaVAIibvgSCqa0`）。
+- 对齐上游 #8：`ZENT_POOL_HEALTH_CHECK_ON_BORROW`（短别名仍可读）、
+  `loadReplicaDsn`（`DB_REPLICA_URL` / `PG_REPLICA_DSN`）；文档推荐
+  `Options.productionRecommended().with(.{…})`。
+- 文档：`ZENT.md` / `APP_CONFIG.md` §1.2·§3.2。
+
+### 完善：应用配置热更 API（**破坏性：窄**）
+
+- **`ExternalizedConfig`**：`addListener(ctx, cb)`；`watchFile` 用
+  `PathLoaderFn(allocator, io, path)`；新增 `jsonFlatFileLoader` /
+  `loadJsonFileFlat` / `flattenJsonValue`（真解析 JSON 展平）；删除占位
+  `jsonFileLoader`。
+- **`Server`**：`RuntimeLimits` + `applyRuntimeLimits` +
+  `applyRuntimeConfigKey` + `externalizedConfigListener`（有条件热更 HTTP
+  限额/超时；忽略 `http.port`）。
+- **`env_settings.applyHttpToServer`**；旗舰/zent-modulith/scaffold 接线；
+  metaverse 优先 `DB_*`（保留 `PG*` 别名）。
+- 文档/样例：`APP_CONFIG.md` §4；`config.runtime.example.json`。
+- **#20 文档收尾**：OTLP 热更列 + 未实现 headers/采样说明；A-1
+  `peer_keys` / sidecar `BUS_KEY`·`KEY_N*`；Secrets↔environ 优先级表；
+  §4.3 键→热更档速查。
+- **#19 示例收尾**：`shopdemo` 热更 watch；`zent-modulith` 文件库
+  `PooledEnv`+`ZENT_POOL_*`（`:memory:` 仍 `StoreEnv`）；tenant-mgmt /
+  zmsaas README 标明 Redis 键已预留未接线。
+- **JSON→struct / 一次热更**：`env_bind.bindFromFlat`；`AppSettings.applyJsonFileToHttp`
+  / `applyFlatMapToHttp`；根导出 `freeFlatStringMap`；scaffold main 默认 watch
+  `config.runtime.json`。
+- **Admin 推送**：`AppSettings.applyJsonBodyToHttp`；APP_CONFIG §4.4；shopdemo
+  `CONFIG_ADMIN_TOKEN` → `POST /admin/runtime-config`；tenant-mgmt 对齐文件 watch。
+
+### 约定：应用配置键 + 热更边界（**破坏性：否**，约定层）
+
+- 文档：`docs/guide/APP_CONFIG.md` — `DB_*`（含 `DB_POSTGRES_CONNINFO`）、
+  `ZENT_POOL_*`、`CLUSTER_*`、`REDIS_*`（池/超时）、`HTTP_*`（对齐
+  `Server.fromEnv`）、JWT；§1.5–1.6 Preflight/Secrets 配方；**§4 无重启生效边界**。
+- 助手：`env_settings` 增 `loadHttp` 全字段、`parseOutboundOverflow`、Redis URL
+  host/port 覆盖；旗舰 `tenant-mgmt` 把 HTTP 限额写入 `Server`。
+- **热更**：修好 `ExternalizedConfig` watch 线程空转（现 `Io.sleep`）；可热更 =
+  文件监听 + listener / 部分 Server 超时字段；端口·DSN·集群 outbox 启动后仍须重启。
+- scaffold：`.env.example` / `main` 接 `loadHttp`+`loadJwt`；生成 `src/env_settings.zig`。
+
+## [0.43.14] - 2026-12-09
+
+### 依赖：zent v0.98.0 → v0.99.0（**破坏性：窄** — 仅 `ReadWritePool.read*`）
+
+- 示例与 `adapters/zent` pin → **v0.99.0**
+  （`zig fetch` hash `zent-0.99.0-oiur-zS8NAD88Cw22EerNdKwQyNZxdjiPox_Rdq6Z0Hr`）。
+- 上游新增：`ReadWritePool` 副本熔断（`on_replica_error` / `probeReplicas`）+
+  `PoolSet` 分片熔断；`Bridge.writePrometheusLabeled`。
+- **窄破坏**：`ReadWritePool.read()` / `readIndex()` 现可失败
+  （`error.ReplicaUnavailable`）；本仓适配层/示例未调用。Fluent CRUD 无改。
+- 文档：`ZENT.md` §14 / 版本口径、`UPGRADING`、`AGENTS`。
+
+### 完善：#15 — outbox `drain_batch` + per-peer 指标（**破坏性：否**，默认不变）
+
+- `OutboundConfig.drain_batch`（默认 `1`，上限 `1024`）：共享 drain 每 peer
+  每 pass 可送多帧，缓解 zim 复测里 ~6k/s/peer 的单帧/pass 上限。
+- `snapshotPeerOutboxes` / `freePeerOutboxSnapshots`：完整 per-peer
+  depth / oldest / dropped。
+- `ClusterMetrics`：`bus_drained_total`；Prometheus 增加 capped（≤32 peer）
+  `zigmodu_cluster_bus_peer_{queue_depth,oldest_queued_ms,dropped_queue_full_total}{peer=…}`。
+- 文档：`DISTRIBUTED.md` §2；zim 推荐样例加 `drain_batch = 64`。
+- 专测：`drain_batch pops multiple…`、`snapshotPeerOutboxes reports…`、
+  Prometheus peer 行。
+
+### 完善：#17 — sidecar 总线 E2E / 闸门 / 轮换清单（**破坏性：否**）
+
+- `cluster-node`：mesh 满时周期性 `cn.e2e`（约 15s）；远程 `CN BUS_RECV` 带
+  `latency_ms`（payload 嵌 publish 单调时钟）。
+- `cluster-sidecar/run.sh`：MESH 后再等 `BUS_PUBLISH`×3、`BUS_RECV`≥4，并打印
+  latency min/max（demo 数字）。
+- `probe-gates.sh`：无 docker 跑 `allow_plaintext_cluster=false` 单测；README
+  说明 sidecar 用 loopback peer **故意不踩闸**。
+- `rotate-node-certs.sh` / `rotate-and-verify.sh`：重签叶子、nginx reload，并等
+  MESH + 新的 `BUS_RECV`（需 docker + 在跑的 compose）。
+- #14：`ws-capacity-notes.sh` 增 `PRINT_LINUX_SOAK=1` 配方（仍无 10k 宣称）。
+- #15：`scripts/bench-bus-fanout.sh` 复测矩阵草稿（`RUN_UNIT=1` 跑专测）。
+
+## [0.43.13] - 2026-12-09
+
+### 依赖：zent v0.97.6 → v0.98.0（**破坏性：否**）
+
+- 示例与 `adapters/zent` pin → **v0.98.0**
+  （`zig fetch` hash `zent-0.98.0-oiur-952NAARJGZSlA7948q9MIS2AFVQyiLm516fzRwJ`）。
+- 上游新增：`ConnPool.Options.productionRecommended` + `sql_pool_metrics.Bridge`、
+  `StringShardRouter`/`PoolSet`、`ReadWritePool`；PG 丢失连接在 `ping`/`exec` 上标
+  `dead`。适配层 API 无改。
+- 文档：`ZENT.md` §14 / 版本口径、`UPGRADING`、`AGENTS`。
+
+### 完善：总线 fanOut 解锁 + 拨号重解析 + 集群/WS 容量文档（**破坏性：否**）
+
+- **#7 Phase A**：`DistributedEventBus` 的 `fanOut` / `sendHeartbeat` 在
+  `nodes_lock` 下快照并 `retain` peer（`Node.refs`），**锁外**再写 socket；
+  `disconnectNode` / teardown 经 `releaseNode` 延迟销毁。慢 peer 不再拖住注册表
+  与其他 peer 的扇出；`publish` 仍同步写、at-most-once（有界队列 / 指标见 #11）。
+  专测：`node refcount defers destroy across disconnect while retained`。
+- **#13（部分）**：`netdial.connectBlockingResolved` /
+  `connectTimeoutResolved`（失败后若 DNS 地址变化则重试一次）；
+  `NetworkTransport` / `RaftTransport` 拨号改走 Resolved。Gossip 非 IP 字面量
+  **进程内告警一次**并仍回落 loopback。gossip DNS / 成员自动联动仍未做（SRV 见
+  1.1-E）。
+- **#12（文档）**：`DISTRIBUTED.md` §5 钉 sidecar 为 0.x 机密性官方路径 + 运维清单；
+  内置 TLS 仍 deferred。参考实现：`examples/production-deploy/cluster-sidecar/`。
+- **#14（文档）**：`ROUTE_TABLE.md` / `BEST_PRACTICES` 补 WS/HTTP 容量契约与过载语义；
+  `scripts/ws-capacity-notes.sh` 给出规划公式与本机小烟雾入口（10k/50k 全量压测仍待）。
+
+### 完善：#11 B — per-peer 出站有界队列（**破坏性：否**，默认关）
+
+- `OutboundConfig`（`queue_capacity=0` 默认同步路径）+ `OverflowPolicy`
+ （`drop_oldest` / `drop_newest` / `disconnect`）。
+- `src/core/eventbus/OutboundQueue.zig`；总线 `setOutboundConfig` /
+  共享 `outboundDrainLoop`；心跳仍直写（绕过队列）。
+- `ClusterBootstrap.Config.outbound` 转发。规划：
+  `docs/dev/cluster-high-concurrency-1.1-plan.md`。
+
+### 完善：#11 C / 1.1-B — 总线出站指标（**破坏性：否**）
+
+- `ClusterMetrics`：`bus_enqueue_total`、`bus_dropped_queue_full` /
+  `_send_failed` / `_quarantined`、`bus_queue_depth` / `_max` /
+  `bus_oldest_queued_ms` + Prometheus 文本。
+- 入队 / 发送失败 / 隔离路径接线；`refreshBusQueueGauges`。
+- 专测：指标更新；`queued publish stays fast when peer would block on write`。
+
+### 完善：#11 D / 1.1-C — 投递语义文档（**破坏性：否**）
+
+- `DISTRIBUTED.md` §2.1：at-most-once 丢失窗口表、溢出策略、zim/`GetMaxSeq` 对账口径。
+
+### 完善：#13a / 1.1-D — AddressBook 周期重解析（**破坏性：否**，默认关）
+
+- `Endpoint.last_resolved` + `AddressBook.rediscover`；
+  `BootstrapConfig.rediscover_every_ms`（0=关）在 `tick()` 触发。
+- 指标：`resolve_failures` / `resolve_changed`。
+- 专测：`address book rediscover caches last_resolved for literals`。
+
+### 完善：#13b / 1.1-E — DNS SRV 发现（**破坏性：否**，默认关）
+
+- `src/core/cluster/DnsSrv.zig`：UDP SRV 查询 + fixture 解析（无真 DNS 依赖）。
+- `PeerDiscovery.resolveWithIo`：`srv_domain` 非 null 时查
+  `_zigmodu._tcp.<domain>`（`srv_service` / `srv_nameserver` 可配），合并进 peer
+  列表；id = target 首标签，host = 完整 target。空/超时只涨
+  `srv_resolve_failures`（经 Bootstrap 进 `resolve_failures`），不致命。
+- `BootstrapConfig.srv_domain` 等字段转发；`resolve()` 仍只走静态（无 `io`）。
+- 专测：fixture parse/sort；`appendSrvRecords` 合并与去重。
+
+### 完善：#13c / 1.1-F — membership → 总线 auto_mesh（**破坏性：否**，默认关）
+
+- `BootstrapConfig.auto_mesh_bus`（默认 false）：`tick()` 末尾按 view 对账
+  event bus（缺则 `connectToNode`，离则 `disconnectNode`，地址变则重连）。
+- `syncEventBusMesh` 可单测；指标 `mesh_connects` / `mesh_disconnects` /
+  `mesh_reconnects`。
+- 专测：`syncEventBusMesh connects missing peer then drops departed`。
+
+### 完善：#12 / 1.1-G — StreamFactory + 明文闸门（**破坏性：否**，默认关）
+
+- `src/core/cluster/StreamFactory.zig`：identity 默认；`tlsUnavailableFactory`
+  占位（等 std server TLS）。总线 accept/dial、`ClusterServer` accept、
+  `RaftTransport.dialToWithFactory` / `TransportImpl.setStreamFactory` 接线。
+- `BootstrapConfig.stream_factory` + `allow_plaintext_cluster`（默认 true）；
+  多节点非 loopback peer 且 `allow_plaintext_cluster=false` →
+  `error.PlaintextClusterForbidden`。机密性仍走 sidecar。
+- 专测：recording factory；plaintext gate。
+
+## [0.43.12] - 2026-12-09
+
+### 修复：GitHub #5 / #6 / #9 + 发现地址（#8 部分）（**破坏性：否**）
+
+- **#5**：`setClusterSecret` 派生 per-node key；`ClusterBootstrap` 始终转发
+  `own_key`/`peer_keys`。显式 A-1 关闭派生回退，保留 `removePeerKey`。
+- **#6**：`DistributedEventBus.start` 设 `reuse_address = true`。
+- **#9**：`RequestUtil.getRealIp` 回退读 `X-Real-IP` / `X-Forwarded-For` 头。
+- **#8（部分）**：gossip 使用 IP 字面量广告；拨号 `netdial.resolveHost`（DNS /
+  `localhost`）。每 peer 异步发送队列（#7）与 gossip DNS/SRV 重解析仍未做。
+
 ## [0.43.11] - 2026-12-02
 
 ### 依赖：zent v0.97.5 → v0.97.6（**破坏性：否**）

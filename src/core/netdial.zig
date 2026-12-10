@@ -133,6 +133,74 @@ pub fn classifyConnectErrno(e: std.posix.E) ConnectVerdict {
     };
 }
 
+/// Resolve `host` to an `IpAddress`: IP literals via `IpAddress.parse`, else
+/// DNS via `HostName.lookup` (first A/AAAA). `localhost` short-circuits to
+/// `127.0.0.1` so tests and single-host configs do not depend on a resolver.
+/// Used by cluster dial paths that used to reject DNS names (issue #8).
+pub const ResolveHostError = std.Io.net.HostName.LookupError || std.Io.net.HostName.ValidateError || error{NoAddressReturned};
+
+pub fn resolveHost(io: std.Io, host: []const u8, port: u16) ResolveHostError!std.Io.net.IpAddress {
+    if (std.Io.net.IpAddress.parse(host, port)) |addr| {
+        return addr;
+    } else |_| {
+        // Not a literal — fall through to localhost / DNS.
+    }
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+        // Fixed loopback string: parseIp4 only fails on malformed input.
+        return std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch |err| {
+            std.log.err("[netdial] localhost parseIp4 failed: {s}", .{@errorName(err)});
+            return error.NoAddressReturned;
+        };
+    }
+    const name = try std.Io.net.HostName.init(host);
+    var lookup_buffer: [32]std.Io.net.HostName.LookupResult = undefined;
+    var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
+    var lookup_future = io.async(std.Io.net.HostName.lookup, .{ name, io, &lookup_queue, .{ .port = port } });
+    defer lookup_future.cancel(io) catch |err| {
+        std.log.debug("[netdial] lookup cancel: {s}", .{@errorName(err)});
+    };
+
+    var first: ?std.Io.net.IpAddress = null;
+    while (lookup_queue.getOne(io)) |dns_result| switch (dns_result) {
+        .address => |address| {
+            if (first == null) first = address;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => try lookup_future.await(io),
+    }
+    return first orelse error.NoAddressReturned;
+}
+
+fn addressEql(a: std.Io.net.IpAddress, b: std.Io.net.IpAddress) bool {
+    return a.eql(&b);
+}
+
+/// Resolve `host` then dial. On connect failure, resolve again once and retry
+/// if the address changed (issue #13 — container/Pod IP churn after a cached
+/// lookup). Literal hosts are unchanged (second resolve matches the first).
+pub fn connectBlockingResolved(io: std.Io, host: []const u8, port: u16) (ResolveHostError || ConnectError)!std.Io.net.Stream {
+    const addr = try resolveHost(io, host, port);
+    return connectBlocking(io, addr) catch |first_err| {
+        const again = resolveHost(io, host, port) catch return first_err;
+        if (addressEql(addr, again)) return first_err;
+        std.log.info("[netdial] re-resolved {s}:{d} after connect failure; retrying", .{ host, port });
+        return connectBlocking(io, again) catch return first_err;
+    };
+}
+
+/// Bounded dial with the same one-shot re-resolve as `connectBlockingResolved`.
+pub fn connectTimeoutResolved(io: std.Io, host: []const u8, port: u16, timeout_ms: u32) (ResolveHostError || ConnectTimeoutError)!std.Io.net.Stream {
+    const addr = try resolveHost(io, host, port);
+    return connectTimeout(io, addr, timeout_ms) catch |first_err| {
+        const again = resolveHost(io, host, port) catch return first_err;
+        if (addressEql(addr, again)) return first_err;
+        std.log.info("[netdial] re-resolved {s}:{d} after timed connect failure; retrying", .{ host, port });
+        return connectTimeout(io, again, timeout_ms) catch return first_err;
+    };
+}
+
 /// Connect to `addr` with a blocking socket, exactly like
 /// `addr.connect(io, .{ .mode = .stream })` — minus the EINTR→EISCONN panic.
 ///
@@ -849,6 +917,27 @@ test "connectTimeout hands back a blocking stream the sockread helpers can use" 
 // every host — the dial itself can only run on Windows, where the CI
 // cross-compile (`zig build -Ddb=none -Dtarget=x86_64-windows`) plus the
 // comptime reference next to `connectTimeoutWindows` are the gate.
+
+test "resolveHost accepts literals and localhost without DNS" {
+    const io = testing.io;
+    const a = try resolveHost(io, "127.0.0.1", 9001);
+    try testing.expectEqual(@as(u16, 9001), a.getPort());
+    const b = try resolveHost(io, "localhost", 9002);
+    try testing.expectEqual(@as(u16, 9002), b.getPort());
+    switch (b) {
+        .ip4 => |ip| try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &ip.bytes),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "connectBlockingResolved to a closed port keeps ConnectionRefused for literals" {
+    // Issue #13: re-resolve only retries when the address *changes*. A literal
+    // second lookup matches the first, so the original connect error surfaces.
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+    const io = testing.io;
+    const err = connectBlockingResolved(io, "127.0.0.1", 1);
+    try testing.expectError(error.ConnectionRefused, err);
+}
 
 test "WSA connect classification: in-progress vs connected vs failed" {
     try testing.expectEqual(WsaConnectVerdict.in_progress, classifyWsaConnect(wsa.EWOULDBLOCK));

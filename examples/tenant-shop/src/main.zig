@@ -4,6 +4,7 @@ const zmodu = @import("zmodu");
 // ═══════════════════════════════════════════════════
 // Multi-Tenant Shop (Modulith scaffold)
 // See docs/MODULITH_TENANT_SHOP.md
+// Config keys: docs/guide/APP_CONFIG.md (DB_SQLITE / HTTP_PORT / JWT_SECRET)
 //
 // Week 1–2: tenant + user + product + inventory
 // Week 3:   cart + order checkout (reserve + outbox)
@@ -51,19 +52,23 @@ pub fn main(init: std.process.Init) !void {
 
     std.log.info("tenant-shop modulith scaffold starting", .{});
 
-    const sqlite_path = init.environ_map.get("TENANT_SHOP_SQLITE") orelse ":memory:";
-    const is_memory = std.mem.eql(u8, sqlite_path, ":memory:");
+    const settings = zmodu.AppSettings.load(init.environ_map, .{
+        .default_http_port = 18090,
+        .legacy_sqlite_keys = &.{"TENANT_SHOP_SQLITE"},
+        .default_jwt_secret = "dev-secret",
+    });
+    const sqlx_f = settings.toSqlx();
     var db_client = zmodu.data.Client.init(allocator, io, .{
         .driver = .sqlite,
-        .sqlite_path = sqlite_path,
-        // :memory: must be single-conn; file DB can pool for outbox fiber.
-        .max_open_conns = if (is_memory) 1 else 4,
-        .max_idle_conns = if (is_memory) 1 else 2,
+        .sqlite_path = sqlx_f.sqlite_path,
+        // :memory: → 1/1 via toSqlx; file uses DB_MAX_OPEN/IDLE.
+        .max_open_conns = sqlx_f.max_open_conns,
+        .max_idle_conns = sqlx_f.max_idle_conns,
     });
     defer db_client.deinit();
     try db_client.connect();
     try schema.apply(&db_client);
-    std.log.info("[main] SQLite ready at {s}", .{sqlite_path});
+    std.log.info("[main] SQLite ready at {s}", .{sqlx_f.sqlite_path});
 
     var modules = try zmodu.scanModules(allocator, .{
         tenant_module,
@@ -126,18 +131,13 @@ pub fn main(init: std.process.Init) !void {
         @TypeOf(outbox_poller),
     ).init(&product_svc, &inventory_svc, &order_svc, &outbox_poller);
 
-    const port: u16 = blk: {
-        if (init.environ_map.get("HTTP_PORT")) |p| {
-            break :blk std.fmt.parseInt(u16, p, 10) catch 18090;
-        }
-        break :blk 18090;
-    };
+    const port = settings.http.port;
 
     var server = zmodu.http.Server.init(io, allocator, port);
     defer server.deinit();
+    settings.applyHttp(&server, .{});
 
-    const jwt_secret = init.environ_map.get("JWT_SECRET") orelse "dev-secret";
-    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = jwt_secret });
+    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = settings.jwt.secret });
     var catalog_slot: zmodu.http.CatalogSlot = .{};
     defer catalog_slot.deinit();
 
@@ -211,7 +211,7 @@ pub fn main(init: std.process.Init) !void {
         outbox_poller.stop();
         bg_group.await(io) catch |err| std.log.warn("[main] bg_group await: {}", .{err});
     }
-    if (!is_memory) {
+    if (!zmodu.app_settings.isMemorySqlite(sqlx_f.sqlite_path)) {
         // `concurrent`, NOT `async`: `runLoop` is a `while (self.running.load(...))`
         // polling loop that only returns once another thread calls
         // `outbox_poller.stop()`. `Group.async` is a *bounded* queue — past

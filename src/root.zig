@@ -217,12 +217,25 @@ pub const PartitionerConfig = @import("core/eventbus/Partitioner.zig").Partition
 pub const WAL = @import("core/eventbus/WAL.zig").WAL;
 /// WAL file location, fsync policy and size limits.
 pub const WALConfig = @import("core/eventbus/WAL.zig").WALConfig;
+/// Opt-in per-peer outbound queue for `DistributedEventBus` (1.1 / #11).
+pub const OutboundConfig = @import("core/DistributedEventBus.zig").OutboundConfig;
+/// Opt-in bus delivery mode (#16): default `.at_most_once`.
+pub const DeliveryMode = @import("core/DistributedEventBus.zig").DeliveryMode;
+/// Cap for `OutboundConfig.drain_batch` (#15).
+pub const max_drain_batch = @import("core/DistributedEventBus.zig").max_drain_batch;
+/// Per-peer outbox snapshot row from `DistributedEventBus.snapshotPeerOutboxes` (#15).
+pub const PeerOutboxSnapshot = @import("core/DistributedEventBus.zig").PeerOutboxSnapshot;
+pub const freePeerOutboxSnapshots = @import("core/DistributedEventBus.zig").freePeerOutboxSnapshots;
+/// Overflow policy when a peer outbox is full.
+pub const OutboundOverflowPolicy = @import("core/eventbus/OutboundQueue.zig").OverflowPolicy;
 
 // ============================================================
 // 5. DISTRIBUTED
 // ============================================================
 /// One-shot cluster bring-up for multi-node deployments.
 pub const ClusterBootstrap = @import("core/cluster/ClusterBootstrap.zig").ClusterBootstrap;
+/// `BootstrapConfig` from `AppSettings.Cluster` / `ClusterBootstrapView` (+ peers / peer_keys).
+pub const bootstrapConfigFromApp = @import("core/cluster/ClusterBootstrap.zig").bootstrapConfigFromApp;
 /// Read side of a cluster: refcounted membership snapshots + rendezvous routing.
 pub const ClusterView = @import("cluster/ClusterView.zig").ClusterView;
 /// One node inside a `ClusterSnapshot`.
@@ -254,8 +267,14 @@ pub const RaftTransport = @import("core/cluster/RaftTransport.zig");
 /// the retry's EISCONN as `errnoBug`; POSIX says it is the success report).
 /// Every framework blocking dial goes through this.
 pub const netdial = @import("core/netdial.zig");
-/// Peer discovery for multi-node deployments (seeds / registry).
+/// Peer discovery for multi-node deployments (seeds / registry / optional DNS SRV).
 pub const PeerDiscovery = @import("core/cluster/PeerDiscovery.zig").PeerDiscovery;
+/// Minimal DNS SRV client used by `PeerDiscovery` when `srv_domain` is set (#13b).
+pub const DnsSrv = @import("core/cluster/DnsSrv.zig");
+/// Optional cluster stream wrap (#12). Default `StreamFactory.plain` is identity;
+/// production confidentiality remains the sidecar until std server TLS exists.
+pub const StreamFactory = @import("core/cluster/StreamFactory.zig").StreamFactory;
+pub const stream_factory_plain = @import("core/cluster/StreamFactory.zig").plain;
 /// Client-side load balancing across peers.
 pub const LoadBalancer = @import("core/cluster/LoadBalancer.zig").LoadBalancer;
 /// Cluster health is a **pair of functions**, not a type:
@@ -391,8 +410,20 @@ pub const Validator = @import("validation/ObjectValidator.zig").Validator;
 // ============================================================
 // 9. CONFIG
 // ============================================================
+/// Env bind-to-struct module (`loadDatabase`, `LoadOpts`, …) — `docs/guide/APP_CONFIG.md`.
+pub const app_settings = @import("config/AppSettings.zig");
+/// Nested app config: `AppSettings.load(env, .{})` → `toSqlx` / `applyHttp` / `overlayFlat`.
+pub const AppSettings = app_settings.AppSettings;
+/// `${VAR}` / `.env` / profile / reflect-bind helpers (`docs/guide/APP_CONFIG.md` §7).
+pub const env_bind = @import("config/EnvBind.zig");
 /// Config from env / files / custom loaders, with optional hot reload.
 pub const ExternalizedConfig = @import("config/ExternalizedConfig.zig").ExternalizedConfig;
+/// Flatten JSON file → dotted string map (`PathLoaderFn` for `watchFile`).
+pub const jsonFlatFileLoader = @import("config/ExternalizedConfig.zig").jsonFlatFileLoader;
+/// One-shot JSON flatten load (same semantics as `jsonFlatFileLoader`).
+pub const loadJsonFileFlat = @import("config/ExternalizedConfig.zig").loadJsonFileFlat;
+/// Free maps from `loadJsonFileFlat` / `jsonFlatFileLoader`.
+pub const freeFlatStringMap = @import("config/ExternalizedConfig.zig").freeFlatStringMap;
 /// Typed key/value config store: JSON loading, `ModuleConfig` key prefixes.
 ///
 /// Positioning: user-facing; the store loads JSON itself, and TOML arrives

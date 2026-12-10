@@ -112,6 +112,117 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.15
+
+**有窄破坏** — 热更 API 收紧；zent pin 无破坏。**新增根 pub** `zmodu.AppSettings`。
+
+0. **#15 drain**：`drain_batch>1` 合并为一写；活套接字失败即停该 peer 本轮 batch
+   （行为收紧：慢 peer 不再堆 `batch × SO_SNDTIMEO`）。`#17` Dockerfile 可用
+   `zig-offline/` 离线包。
+
+1. **`zmodu.AppSettings`（根 pub）**：`load` / `toSqlx` / `applyHttp` / `overlayFlat` /
+   `toBootstrapView`；段含 **Ai** / **Otlp** / Cluster / Redis…。见 APP_CONFIG。
+2. **集群接线**：`bootstrapConfigFromApp(view, peers, peer_keys)`；A-1 表用
+   `CLUSTER_PEER_KEYS_FILE`（勿把整表塞进单一 env）。
+3. **`zmodu.env_bind`**：`.env` / `${VAR}` / `APP_PROFILE` / `bindFromMap`。
+4. **Preflight**：`dbCheck` 现亦接受 `ping`；自定义探针用 `dbCheckFn`。
+5. **zent 池**：`optionsFromZentPool`；文件库一键
+   `openPooledSqliteFromSettings(infos, alloc, settings)`（`:memory:` 仍用 `StoreEnv`）。
+6. **zent v0.99.0 → v0.99.1**：示例 / `adapters/zent` 已 pin；`Options.with`；
+   `ZENT_POOL_HEALTH_CHECK_ON_BORROW`；`DB_REPLICA_URL` / `PG_REPLICA_DSN`。
+7. **`ExternalizedConfig` 窄破坏**：
+   - `addListener(fn(key,value))` → `addListener(ctx, cb)`
+   - `watchFile` → `PathLoaderFn`；用 `jsonFlatFileLoader`；删除 `jsonFileLoader`
+8. **HTTP 有条件热更**：`applyRuntimeConfigKey` / `externalizedConfigListener`；
+   端口/DSN/集群仍须重启。APP_CONFIG §4。
+9. **JSON 展平反射**：`env_bind.bindFromFlat`；一次推 HTTP：
+   `AppSettings.applyJsonFileToHttp` / `applyJsonBodyToHttp`；释放：`freeFlatStringMap`。
+10. **scaffold**：生成 main 默认挂 `ExternalizedConfig` watch（`CONFIG_RUNTIME` /
+    `config.runtime.json`）。
+11. **Admin 推送**：§4.4；演示 `CONFIG_ADMIN_TOKEN` + `POST /admin/runtime-config`。
+12. **#16 at-least-once Phase 1（opt-in，非破坏）**：`OutboundConfig.delivery = .at_least_once`
+    或 `CLUSTER_OUTBOUND_DELIVERY=at_least_once`（+ ack/inflight/retries 键，见
+    APP_CONFIG）。默认仍 at-most-once。根导出 `zmodu.DeliveryMode`。指标
+    `zigmodu_cluster_bus_reliable_*`。契约：内存窗口、需认证 mesh、两侧都开。
+    Phase 2（持久化 inflight + 接收幂等约定）见 `DISTRIBUTED.md`——仍未默认开启。
+13. **#15 吞吐证据**：`zig build bench-bus-fanout -Doptimize=ReleaseFast`；本仓
+    macOS arm64 已 ≫9.5k delivered/s → 无需 per-peer drain；zim WAN 数字另贴。
+
+## v0.43.14
+
+对应 CHANGELOG `[0.43.14]`。zmodu 自身无破坏性 API 删除；zent pin 有一处窄破坏（见下）。
+
+1. **zent v0.98.0 → v0.99.0**：示例 / `adapters/zent` 已 pin。若应用调用了
+   `ReadWritePool.read()` / `readIndex()`，改为 `try` 并处理
+   `error.ReplicaUnavailable`。可选启用副本/分片熔断与
+   `Bridge.writePrometheusLabeled`。删 `.zig-cache` 后重建。
+2. **`OutboundConfig.drain_batch` (#15)**：默认 `1`（与 v0.43.13 相同）。要冲
+   10k msg/s 时建议 `64`（或更高，≤`max_drain_batch` 1024），与
+   `queue_capacity` 一并经 `setOutboundConfig` / `BootstrapConfig.outbound`。
+3. **Per-peer 出站可观测**：`bus.snapshotPeerOutboxes(allocator)`（用完
+   `freePeerOutboxSnapshots`）；Prometheus 另有 ≤32 peer 的
+   `zigmodu_cluster_bus_peer_*{peer=…}` 与合计 `bus_drained_total`。
+4. **Sidecar 总线 E2E (#17)**：`cluster-node` 打 `CN BUS_PUBLISH` /
+   `CN BUS_RECV … latency_ms=`（topic `cn.e2e`）；`run.sh` 在 MESH 后断言并打印
+   latency 样例。另：`probe-gates.sh`（明文闸门单测）、`rotate-node-certs.sh`
+   （叶子轮换）。无应用 API 变更。
+5. **WS 容量 (#14)**：`PRINT_LINUX_SOAK=1 bash scripts/ws-capacity-notes.sh`
+   打印 10k 配方；仍无框架侧实测宣称。
+
+## v0.43.13
+
+对应 CHANGELOG `[0.43.13]`。行为收紧/可观测，无破坏性 API 删除。
+
+1. **zent** example / adapter pins **v0.97.6 → v0.98.0** — additive: pool
+   `productionRecommended` + `sql_pool_metrics.Bridge`, `StringShardRouter`/
+   `PoolSet`, `ReadWritePool`; PG marks dead connections on NULL/`ping` failure.
+   No fluent API break. Delete `.zig-cache` after repin.
+2. **`DistributedEventBus.fanOut` / `sendHeartbeat`**：不再在 `nodes_lock` 内做
+   阻塞写；peer 条目带 `Node.refs`，断开后延迟销毁。慢 peer 仍会卡住**该 peer**
+   上的 `publish`（同步写 + `outbound_send_timeout_ms`），但不再拖住注册表与其它
+   peer。
+3. **Opt-in outbox (#11 B/C)**：`setOutboundConfig(.{ .queue_capacity = N, .overflow = … })`
+   或 `BootstrapConfig.outbound`（默认 `queue_capacity = 0` = 旧同步路径）。`N>0`
+   时 `publish` 只入队；满队列按 `drop_oldest` / `drop_newest` / `disconnect`。
+   心跳绕过队列。`start()` 之后再改配置 → `error.AlreadyStarted`。出站指标在
+   `ClusterMetrics.toPrometheus`（`zigmodu_cluster_bus_*`）；需已 `setMetrics`。
+4. **集群拨号**：`NetworkTransport` / `RaftTransport` 使用
+   `netdial.connect*Resolved`（connect 失败且重解析地址变化时再试一次）。Gossip
+   非字面量仍回落 loopback，并打一次 warn。
+5. **机密性**：跨主机仍走 `examples/production-deploy/cluster-sidecar/`（见
+   `DISTRIBUTED.md` §5）；不要把「cluster auth enabled」读成「已加密」。
+6. **WS/HTTP 容量**：见 `ROUTE_TABLE.md` §5.1 与 `bash scripts/ws-capacity-notes.sh`。
+7. **投递语义**：跨节点总线仍是 at-most-once；见 `DISTRIBUTED.md` §2.1。
+8. **周期 DNS 重解析 (#13a)**：`BootstrapConfig.rediscover_every_ms`（默认 0）。
+   建议生产 `5000`；指标 `zigmodu_cluster_resolve_*`。
+9. **DNS SRV (#13b)**：`BootstrapConfig.srv_domain`（默认 null）。启用后
+   `start()` 合并 `_zigmodu._tcp.<domain>`；id = target 首标签。空/超时只涨
+   `resolve_failures`。裸 `PeerDiscovery.resolve()` 仍跳过 SRV，需
+   `resolveWithIo(io)`。
+10. **auto_mesh_bus (#13c)**：`BootstrapConfig.auto_mesh_bus`（默认 false）。打开后
+   `tick()` 按 membership view 对账 event bus；看 `zigmodu_cluster_mesh_*`。
+11. **StreamFactory (#12)**：`BootstrapConfig.stream_factory`（默认 identity）+
+    `allow_plaintext_cluster`（默认 true）。生产禁明文时设
+    `allow_plaintext_cluster=false`（非 loopback peer →
+    `PlaintextClusterForbidden`）；机密性仍靠 sidecar，不是 StreamFactory 本身。
+12. **集群高并发（纳入 1.0 能力面）**：计划见
+    `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（A–G/#15/#17 ✅；#16 P1 ✅；
+    #14 Linux 数字缺口；内置 TLS 仍等 std → sidecar #17）。历史文件名/标签仍可能写「1.1」。
+
+## v0.43.12
+
+1. **`DistributedEventBus.setClusterSecret`**（**Behaviour change**）：secret-only
+   配置会派生 `HMAC-SHA256(secret, node_id)` 作为 own/peer key，总线可真正建连
+   （此前 `authEnabled` 为真但无 key → 永远 `PeerKeyMissing`）。显式
+   `setOwnKey`/`setPeerKey` 仍优先，且关闭派生回退（与 Raft A-1 同形）。
+   `ClusterBootstrap` 在配了 `cluster_secret` 时也会转发 `own_key`/`peer_keys`。
+2. **`DistributedEventBus.start`**：`reuse_address = true`（与 Raft 端口一致）；
+   固定端口 `stop` 后立即 `start` 不再被 TIME_WAIT 挡成 `AddressInUse`。
+3. **`RequestUtil.getRealIp`**：生产路径改读 request headers（attrs 仍优先）；
+   此前只看 attrs → 恒 `"unknown"`。
+4. **集群拨号**：`netdial.resolveHost` 支持 DNS / `localhost`；gossip 使用
+   可解析的 IP 字面量广告地址（`0.0.0.0` 仍回落回环）。
+
 ## v0.43.11
 
 1. **zent** example / adapter pins **v0.97.5 → v0.97.6** — fix only: wide `Scan`

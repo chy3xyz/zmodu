@@ -212,19 +212,36 @@ pub fn dbCheck(client: anytype) Check {
         @compileError("Preflight.dbCheck expects a *pointer* to a client (e.g. `&db_client`); got " ++ @typeName(T) ++ ". Pass the address, not the value.");
     }
     const Client = @typeInfo(T).pointer.child;
-    if (!@hasDecl(Client, "queryRows")) {
-        @compileError("Preflight.dbCheck expects a type with `queryRows(T, sql, params)` (a sqlx Client or a wrapper); got " ++ @typeName(Client));
+    if (@hasDecl(Client, "queryRows")) {
+        return .{ .name = "database", .run = struct {
+            fn probe(userdata: ?*anyopaque, allocator: std.mem.Allocator) anyerror!void {
+                const c: *Client = @ptrCast(@alignCast(userdata.?));
+                const Row = struct { v: i64 };
+                var rows = try c.queryRows(Row, "SELECT 1 AS v", &.{});
+                defer rows.deinit(allocator);
+                if (rows.items.len == 0) return error.DatabaseProbeFailed;
+                if (rows.items[0].v != 1) return error.DatabaseProbeFailed;
+            }
+        }.probe, .ctx = @ptrCast(client) };
     }
-    return .{ .name = "database", .run = struct {
-        fn probe(userdata: ?*anyopaque, allocator: std.mem.Allocator) anyerror!void {
-            const c: *Client = @ptrCast(@alignCast(userdata.?));
-            const Row = struct { v: i64 };
-            var rows = try c.queryRows(Row, "SELECT 1 AS v", &.{});
-            defer rows.deinit(allocator);
-            if (rows.items.len == 0) return error.DatabaseProbeFailed;
-            if (rows.items[0].v != 1) return error.DatabaseProbeFailed;
-        }
-    }.probe, .ctx = @ptrCast(client) };
+    if (@hasDecl(Client, "ping")) {
+        return .{ .name = "database", .run = struct {
+            fn probe(userdata: ?*anyopaque, allocator: std.mem.Allocator) anyerror!void {
+                _ = allocator;
+                const c: *Client = @ptrCast(@alignCast(userdata.?));
+                try c.ping();
+            }
+        }.probe, .ctx = @ptrCast(client) };
+    }
+    @compileError("Preflight.dbCheck expects `queryRows` (sqlx) or `ping` (zent ConnPool / drivers); got " ++ @typeName(Client) ++ ". Or use `dbCheckFn`.");
+}
+
+/// Custom database probe (zent `Client.exec`, adapter wrappers, …).
+pub fn dbCheckFn(
+    ctx: ?*anyopaque,
+    probe: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror!void,
+) Check {
+    return .{ .name = "database", .run = probe, .ctx = ctx };
 }
 
 pub const MigrationCheck = struct {
@@ -395,6 +412,37 @@ test "preflight counts a failed check even when its finding cannot be recorded" 
     try std.testing.expectEqual(@as(usize, 1), report.failures);
     try std.testing.expectEqual(@as(usize, 0), report.findings.items.len);
     try std.testing.expectEqual(@as(usize, 0), report.passed);
+}
+
+test "dbCheck accepts ping when queryRows is absent" {
+    const allocator = std.testing.allocator;
+    const FakePing = struct {
+        called: bool = false,
+        pub fn ping(self: *@This()) !void {
+            self.called = true;
+        }
+    };
+    var fake = FakePing{};
+    var report = run(allocator, &.{dbCheck(&fake)});
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+    try std.testing.expect(fake.called);
+}
+
+test "dbCheckFn runs custom probe" {
+    const allocator = std.testing.allocator;
+    const Ctx = struct { ok: bool = false };
+    var ctx = Ctx{};
+    const probe = struct {
+        fn run(userdata: ?*anyopaque, _: std.mem.Allocator) anyerror!void {
+            const c: *Ctx = @ptrCast(@alignCast(userdata.?));
+            c.ok = true;
+        }
+    }.run;
+    var report = run(allocator, &.{dbCheckFn(@ptrCast(&ctx), probe)});
+    defer report.deinit();
+    try std.testing.expect(report.ok());
+    try std.testing.expect(ctx.ok);
 }
 
 test "dbCheck accepts any type with queryRows (kept as a contract test)" {

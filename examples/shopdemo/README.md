@@ -29,6 +29,27 @@ curl -s http://127.0.0.1:8080/health/live
 # {"status":"UP"}
 ```
 
+### HTTP limit hot-reload
+
+`main` watches `config.runtime.json` (or `CONFIG_RUNTIME=…`) via
+`ExternalizedConfig` + `Server.externalizedConfigListener`. Only HTTP
+limits/timeouts apply live — **not** `http.port` / DSN / `CLUSTER_*`.
+
+```bash
+cp ../_shared/config.runtime.example.json ./config.runtime.json
+# edit max_connections / *_timeout_ms while the server runs
+# full matrix: docs/guide/APP_CONFIG.md §4
+```
+
+Admin push (optional): set `CONFIG_ADMIN_TOKEN=secret` then
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/admin/runtime-config \
+  -H 'x-config-token: secret' -H 'content-type: application/json' \
+  -d '{"http":{"max_connections":512,"header_timeout_ms":8000}}'
+# {"applied":2}
+```
+
 ## What is included
 
 | Path | Purpose |

@@ -52,10 +52,18 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("║  zmodu — Best Practice Demo (ComptimeRouter: 3 modules)   ║", .{});
     std.log.info("╚══════════════════════════════════════════╝", .{});
 
-    const sqlite_path = init.environ_map.get("TENANT_MGMT_SQLITE") orelse ":memory:";
+    // Standard keys: docs/guide/APP_CONFIG.md — AppSettings; DB_SQLITE wins over TENANT_MGMT_SQLITE.
+    const settings = zmodu.AppSettings.load(init.environ_map, .{
+        .default_http_port = 18080,
+        .legacy_sqlite_keys = &.{"TENANT_MGMT_SQLITE"},
+        .default_jwt_secret = "dev-secret",
+    });
+    const sqlx_f = settings.toSqlx();
     var db_client = zmodu.data.Client.init(allocator, io, .{
         .driver = .sqlite,
-        .sqlite_path = sqlite_path,
+        .sqlite_path = sqlx_f.sqlite_path,
+        .max_open_conns = sqlx_f.max_open_conns,
+        .max_idle_conns = sqlx_f.max_idle_conns,
     });
     defer db_client.deinit();
     try db_client.connect();
@@ -66,7 +74,7 @@ pub fn main(init: std.process.Init) !void {
         init.environ_map,
         &.{"JWT_SECRET"},
     );
-    var secret_ctx = zmodu.Preflight.SecretCheck{ .secret = init.environ_map.get("JWT_SECRET") orelse "" };
+    var secret_ctx = zmodu.Preflight.SecretCheck{ .secret = settings.jwt.secret };
     var clock_ctx = zmodu.Preflight.ClockCheck{ .io = io };
     var secret_probe = zmodu.Preflight.secretCheck(&secret_ctx);
     // 演示与 CI 以 dev-secret 启动（README 同款指令）：占位 secret 记 warn
@@ -90,7 +98,7 @@ pub fn main(init: std.process.Init) !void {
     try zmodu.security.CatalogPermDb.grant(&db_client, "owner", zmodu.security.Rbac.Permissions.tenant_write);
     try zmodu.security.CatalogPermDb.grant(&db_client, "owner", zmodu.security.Rbac.Permissions.tenant_suspend);
     try zmodu.security.CatalogPermDb.grant(&db_client, "user", zmodu.security.Rbac.Permissions.tenant_read);
-    std.log.info("[main] SQLite ready at {s}", .{sqlite_path});
+    std.log.info("[main] SQLite ready at {s}", .{sqlx_f.sqlite_path});
 
     // ── 1. Scan modules ────────────────────────────
     var modules = try zmodu.scanModules(allocator, .{
@@ -128,15 +136,22 @@ pub fn main(init: std.process.Init) !void {
     var sub_api = subscription_mod.api.SubscriptionApi(@TypeOf(sub_svc)).init(&sub_svc);
 
     // ── 5. HTTP Server ──────────────────────────────
-    const port: u16 = blk: {
-        if (init.environ_map.get("HTTP_PORT")) |p| {
-            break :blk std.fmt.parseInt(u16, p, 10) catch 18080;
-        }
-        break :blk 18080;
-    };
+    const port = settings.http.port;
 
     var server = zmodu.http.Server.init(io, allocator, port);
     defer server.deinit();
+    // Align with Server.fromEnv / docs/guide/APP_CONFIG.md §1.3 (env overrides defaults).
+    settings.applyHttp(&server, .{ .default_max_connections = 4096 });
+
+    // HTTP limit hot-reload (not port/DSN/cluster). APP_CONFIG.md §4
+    var ext = zmodu.ExternalizedConfig.init(allocator, io);
+    defer ext.deinit();
+    const runtime_path = init.environ_map.get("CONFIG_RUNTIME") orelse "config.runtime.json";
+    try ext.watchFile(runtime_path, zmodu.jsonFlatFileLoader);
+    try ext.addListener(&server, zmodu.http.Server.externalizedConfigListener);
+    try ext.watch(.{ .interval_ms = 1000 });
+    defer ext.stopWatching();
+    std.log.info("[config] watching {s} for HTTP limit hot-reload", .{runtime_path});
 
     // ── 5b. 生产一行接入（必须在任何 addRoute / mountAll 之前）──
     //    连接背压 + 安全/观测中间件 + GET /metrics（按路由模板的黄金信号）
@@ -144,9 +159,9 @@ pub fn main(init: std.process.Init) !void {
     var profile = zmodu.http.ProductionProfileState.init(allocator);
     defer profile.deinit(allocator);
     try zmodu.http.productionProfile(&server, .{
-        .max_connections = 4096,
+        .max_connections = server.max_connections,
         .over_limit_response = .close,
-        .header_timeout_ms = 10_000,
+        .header_timeout_ms = server.header_timeout_ms,
         .http = .{
             // 显式列出来源：生产别用 "*"（profile 会告警）。
             .cors_origin = "http://localhost:5173",
@@ -157,8 +172,7 @@ pub fn main(init: std.process.Init) !void {
     }, &profile);
 
     // ── 6. Global Middleware (catalog slot filled after mount) ──
-    const jwt_secret = init.environ_map.get("JWT_SECRET") orelse "dev-secret";
-    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = jwt_secret });
+    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = settings.jwt.secret });
     var catalog_slot: zmodu.http.CatalogSlot = .{};
     defer catalog_slot.deinit();
     // Order: trace id → JWT(from catalog) → tenant resolution → ModuleGate → RBAC → data permission

@@ -1,0 +1,19 @@
+{
+  "http": {
+    "max_connections": 4096,
+    "max_body_size": 8388608,
+    "header_timeout_ms": 10000,
+    "idle_timeout_ms": 0,
+    "body_timeout_ms": 30000,
+    "response_write_timeout_ms": 30000,
+    "request_timeout_ms": 30000,
+    "ws_write_timeout_ms": 0,
+    "socket_buffer_bytes": 2048
+  },
+  "feature": {
+    "maintenance": false
+  },
+  "cache": {
+    "prefix": "app:"
+  }
+}

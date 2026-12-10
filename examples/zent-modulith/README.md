@@ -1,6 +1,6 @@
 # zent-modulith — zmodu + zent
 
-Demonstrates **zmodu** (Application / HTTP / **ComptimeRouter**) with **[zent](https://github.com/chy3xyz/zent)** v0.97.6 as the schema-as-code data layer (demos span v0.21–v0.97 capabilities).
+Demonstrates **zmodu** (Application / HTTP / **ComptimeRouter**) with **[zent](https://github.com/chy3xyz/zent)** v0.99.1 as the schema-as-code data layer (demos span v0.21–v0.99 capabilities).
 
 See framework guides: [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) · [`docs/reference/ROUTE_TABLE.md`](../../docs/reference/ROUTE_TABLE.md).
 
@@ -9,7 +9,7 @@ See framework guides: [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) �
 
 - Zig ≥ 0.17
 - No sibling checkout needed: `build.zig.zon` pins the released tag
-  `v0.97.6` via `git+https` (fetched by the build). For local development
+  `v0.99.1` via `git+https` (fetched by the build). For local development
   against a sibling checkout, replace it with
   `.zent = .{ .path = "../../../zent" }`.
 
@@ -96,12 +96,15 @@ curl -s -H "Authorization: Bearer $TOKEN" -X DELETE 'http://127.0.0.1:18100/api/
 ```bash
 # 事务入队（与业务变更原子提交）
 curl -s -X POST 'http://127.0.0.1:18100/api/v1/outbox/enqueue?aggregate_type=product&aggregate_id=1&event_type=product.created&payload=%7B%22id%22%3A1%7D'
-# 手动投递（cron 每分钟自动投递，需要 ZENT_SQLITE=文件路径）
+# 手动投递（cron 每分钟自动投递，需要 DB_SQLITE=文件路径；ZENT_SQLITE 仍可用）
 curl -s -X POST 'http://127.0.0.1:18100/api/v1/outbox/dispatch'
 ```
 
 后台 cron 使用**独立连接**（file-backed SQLite），不与请求 fiber 共享 driver；
 `:memory:` 模式会告警并跳过 cron（手动 dispatch 仍可用）。
+
+连接：`:memory:` → `StoreEnv`（单连接）；文件库 → `PooledEnv` + `ZENT_POOL_*`
+（见 [`APP_CONFIG.md`](../../docs/guide/APP_CONFIG.md) §1.2 / [`ZENT.md`](../../docs/reference/ZENT.md) §6.2）。
 
 ## Data-scope 行级权限（中间件下沉）
 

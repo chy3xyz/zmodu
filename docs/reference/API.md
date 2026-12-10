@@ -110,7 +110,9 @@ try loader.loadFile("app.toml", &config);
 const port = config.getInt("server.port") orelse 8080;
 ```
 
-`zmodu.ExternalizedConfig` merges sources by priority: `addSource(name, priority, loader)`, `load()`, `get(key)`, `watchFile(path, loader)`, `refresh()`.
+`zmodu.AppSettings` / `zmodu.app_settings` bind standard env keys (`DB_*` / `HTTP_*` / `JWT_*` / `AI_*` / `OTLP_*` / `ZENT_POOL_*` / `CLUSTER_*` / …) into one value object: `AppSettings.load(env, .{})` → `toSqlx` / `applyHttp` / `overlayFlat` / `applyJsonFileToHttp` / `applyJsonBodyToHttp` / `toBootstrapView`. Cluster: `zmodu.bootstrapConfigFromApp`. Helpers: `zmodu.env_bind` (`.env` / `${VAR}` / profile / `bindFromMap` / `bindFromFlat`). Guide: `docs/guide/APP_CONFIG.md` §4.4（admin 推送）.
+
+`zmodu.ExternalizedConfig` merges sources by priority: `addSource(name, priority, loader)`, `load()`, `get(key)`, `watchFile(path, PathLoaderFn)`, `addListener(ctx, cb)`, `refresh()`. JSON hot-reload: `zmodu.jsonFlatFileLoader` / `loadJsonFileFlat` / `freeFlatStringMap`. HTTP live limits: `Server.applyRuntimeConfigKey` / `externalizedConfigListener` (see `docs/guide/APP_CONFIG.md` §4).
 
 `zmodu.YamlParser` and `zmodu.TomlParser` flatten a file to `StringHashMap([]const u8)` with `parseFile(path)` / `parse(content)`; numbers and booleans stay strings. Hand the map back to `deinitMap(map)` rather than freeing its fields.
 

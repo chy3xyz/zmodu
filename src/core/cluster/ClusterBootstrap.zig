@@ -25,12 +25,14 @@
 //!   const owner = cluster.pick("order-1") orelse return error.NoHealthyNode;
 
 const std = @import("std");
+const Time = @import("../Time.zig");
 const netdial = @import("../netdial.zig");
 const PeerDiscovery = @import("PeerDiscovery.zig").PeerDiscovery;
 const NetworkTransport = @import("NetworkTransport.zig");
 const RaftTransport = @import("RaftTransport.zig");
 const ClusterMembership = @import("../ClusterMembership.zig").ClusterMembership;
 const DistributedEventBus = @import("../DistributedEventBus.zig").DistributedEventBus;
+const OutboundConfig = @import("../DistributedEventBus.zig").OutboundConfig;
 const RaftElection = @import("RaftElection.zig").RaftElection;
 const RaftState = @import("RaftElection.zig").RaftState;
 const ElectionConfig = @import("RaftElection.zig").ElectionConfig;
@@ -46,6 +48,8 @@ const default_max_snapshot_bytes = @import("RaftElection.zig").default_max_snaps
 const raft_recommended_snapshot_threshold_entries = @import("RaftElection.zig").recommended_snapshot_threshold_entries;
 const ClusterMetrics = @import("ClusterMetrics.zig").ClusterMetrics;
 const ClusterHealth = @import("ClusterHealth.zig");
+const StreamFactory = @import("StreamFactory.zig").StreamFactory;
+const stream_factory_plain = @import("StreamFactory.zig").plain;
 const MembershipView = @import("../../cluster/MembershipView.zig").MembershipView;
 const Member = @import("../../cluster/ClusterView.zig").Member;
 
@@ -148,6 +152,38 @@ pub const BootstrapConfig = struct {
     /// misbehaving leader can otherwise grow a follower's `pending_snapshot`
     /// without limit.
     max_snapshot_bytes: usize = default_max_snapshot_bytes,
+    /// Per-peer bus outbox (#11 / 1.1). Default `queue_capacity = 0` keeps sync
+    /// fan-out. Forwarded via `DistributedEventBus.setOutboundConfig` before the
+    /// bus listens.
+    outbound: OutboundConfig = .{},
+    /// #13a: how often `tick()` re-resolves every `AddressBook` host (0 = off).
+    /// Suggested production value: `5000`. Dial paths already re-resolve on
+    /// connect failure; this catches silent IP churn before the next failed dial.
+    rediscover_every_ms: u32 = 0,
+    /// #13b: DNS SRV zone for peer discovery (null = off). Merged with `peers`
+    /// at `start()` via `PeerDiscovery.resolveWithIo`. Id = first label of the
+    /// SRV target; host = full target hostname.
+    srv_domain: ?[]const u8 = null,
+    /// Service+proto labels for SRV (default `_zigmodu._tcp.<srv_domain>`).
+    srv_service: []const u8 = "_zigmodu._tcp",
+    /// Nameserver for the UDP SRV query (IPv4 literal or hostname).
+    srv_nameserver: []const u8 = "127.0.0.1",
+    srv_nameserver_port: u16 = 53,
+    srv_timeout_ms: u32 = 2000,
+    /// #13c: each `tick()` reconciles the event-bus peer set with the membership
+    /// view (connect missing, disconnect departed, reconnect on address change).
+    /// Default **false** — static dials / tests are unchanged; zim production
+    /// turns this on with `rediscover_every_ms`.
+    auto_mesh_bus: bool = false,
+    /// #12 stream wrap (default identity). Forwarded to the event bus and the
+    /// Raft inbound `ClusterServer`. Outbound Raft dials from an app-supplied
+    /// `TransportImpl` need `impl.setStreamFactory` separately.
+    stream_factory: StreamFactory = stream_factory_plain,
+    /// Loud ack that a multi-node cluster may dial non-loopback peers in
+    /// plaintext (no TLS / sidecar assumed). Default **true** keeps VPC-plain
+    /// deployments; set false in production when the edge policy forbids it
+    /// (pair with sidecar mTLS). Same idiom as `allow_unauthenticated_cluster`.
+    allow_plaintext_cluster: bool = true,
 
     /// Suggested production value for `snapshot_threshold_entries`. The field
     /// default stays `0` (off) so existing clusters do not suddenly compact;
@@ -165,6 +201,64 @@ pub const BootstrapConfig = struct {
         return c;
     }
 };
+
+/// Build `BootstrapConfig` from `zmodu.app_settings.ClusterBootstrapView` (or any
+/// duck-typed struct with the same fields) plus `peers` / A-1 `peer_keys`.
+/// `transport` and SRV nameserver knobs stay at defaults — set them after.
+/// `bus_connect_timeout_ms` on the view is app-side dial policy (not a Bootstrap field).
+pub fn bootstrapConfigFromApp(
+    view: anytype,
+    peers: []const []const u8,
+    peer_keys: []const PeerKey,
+) BootstrapConfig {
+    const overflow: @import("../eventbus/OutboundQueue.zig").OverflowPolicy = blk: {
+        const tag = @tagName(view.outbound_overflow);
+        if (std.mem.eql(u8, tag, "drop_newest")) break :blk .drop_newest;
+        if (std.mem.eql(u8, tag, "disconnect")) break :blk .disconnect;
+        break :blk .drop_oldest;
+    };
+    const DeliveryMode = @import("../DistributedEventBus.zig").DeliveryMode;
+    const delivery: DeliveryMode = blk: {
+        if (@hasField(@TypeOf(view), "outbound_delivery")) {
+            const tag = @tagName(view.outbound_delivery);
+            if (std.mem.eql(u8, tag, "at_least_once")) break :blk .at_least_once;
+        }
+        break :blk .at_most_once;
+    };
+    return .{
+        .node_id = view.node_id,
+        .port = view.port,
+        .peers = peers,
+        .raft_cluster_size = view.raft_cluster_size,
+        .cluster_secret = view.cluster_secret,
+        .own_key = view.own_key,
+        .peer_keys = peer_keys,
+        .allow_shared_cluster_secret = view.allow_shared_cluster_secret,
+        .allow_unauthenticated_cluster = view.allow_unauthenticated_cluster,
+        .snapshot_threshold_entries = view.snapshot_threshold_entries,
+        .outbound = .{
+            .queue_capacity = view.outbound_queue_capacity,
+            .drain_batch = view.outbound_drain_batch,
+            .overflow = overflow,
+            .delivery = delivery,
+            .ack_timeout_ms = if (@hasField(@TypeOf(view), "outbound_ack_timeout_ms"))
+                view.outbound_ack_timeout_ms
+            else
+                1_000,
+            .max_inflight = if (@hasField(@TypeOf(view), "outbound_max_inflight"))
+                view.outbound_max_inflight
+            else
+                64,
+            .max_retries = if (@hasField(@TypeOf(view), "outbound_max_retries"))
+                view.outbound_max_retries
+            else
+                8,
+        },
+        .rediscover_every_ms = view.rediscover_every_ms,
+        .srv_domain = if (view.srv_domain.len == 0) null else view.srv_domain,
+        .auto_mesh_bus = view.auto_mesh_bus,
+    };
+}
 
 pub const ClusterBootstrap = struct {
     const Self = @This();
@@ -193,6 +287,8 @@ pub const ClusterBootstrap = struct {
     /// Read side fed by `tick()`. Request paths use it instead of the
     /// membership hash map (`acquire`/`pick`, see `cluster/MembershipView.zig`).
     view: View,
+    /// Monotonic ms of the last `addresses.rediscover` (#13a); 0 = never.
+    last_rediscover_ms: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: BootstrapConfig) !Self {
         return .{
@@ -215,24 +311,49 @@ pub const ClusterBootstrap = struct {
 
     /// Start all cluster services.
     pub fn start(self: *Self) !void {
-        // 1. Discover peers
+        // 1. Discover peers (static + optional DNS SRV #13b)
         var disco = PeerDiscovery.init(self.allocator, .{
             .static_peers = self.config.peers,
             .local_port = self.config.port,
+            .srv_domain = self.config.srv_domain,
+            .srv_service = self.config.srv_service,
+            .srv_nameserver = self.config.srv_nameserver,
+            .srv_nameserver_port = self.config.srv_nameserver_port,
+            .srv_timeout_ms = self.config.srv_timeout_ms,
         });
         // Order matters: `deinit()` poisons the struct (`self.* = undefined`), and
         // `deinitResolved` reads `self.allocator` — so it must run *before* it.
         // Deferred first = runs last (LIFO).
         defer disco.deinit();
-        const peers = try disco.resolve();
+        const peers = try disco.resolveWithIo(self.io);
         defer disco.deinitResolved(peers);
+        self.metrics.addResolveFailures(disco.srv_resolve_failures);
         self.metrics.setNodeCount(1 + peers.len);
+
+        // #12 plaintext gate: multi-node + non-loopback peer + no loud ack.
+        if (!self.config.allow_plaintext_cluster and self.config.raft_cluster_size > 1) {
+            for (peers) |p| {
+                if (!hostIsLoopback(p.host)) {
+                    std.log.warn(
+                        "[ClusterBootstrap] refusing to start node {s}: peer {s}:{d} is not loopback and " ++
+                            "`allow_plaintext_cluster` is false (cluster sockets stay plaintext until a " ++
+                            "StreamFactory TLS impl or sidecar mTLS is in place). Acknowledge with " ++
+                            "`.allow_plaintext_cluster = true`, or keep peers on loopback / deploy the sidecar.",
+                        .{ self.config.node_id, p.host, p.port },
+                    );
+                    return error.PlaintextClusterForbidden;
+                }
+            }
+        }
 
         // 2. Create event bus (node communication backbone)
         const bus = try self.allocator.create(DistributedEventBus);
         bus.* = try DistributedEventBus.init(self.allocator, self.io, self.config.node_id);
         self.bus = bus;
         bus.setMetrics(&self.metrics);
+        bus.setStreamFactory(self.config.stream_factory);
+        self.server.setStreamFactory(self.config.stream_factory);
+        try bus.setOutboundConfig(self.config.outbound);
         // The bus is its own inbound surface — its own listener, its own wire
         // format (`docs/dev/cluster-auth-design.md` §3.3, threat #5) — so the
         // same key has to reach it: an authenticated Raft port next to an
@@ -240,18 +361,13 @@ pub const ClusterBootstrap = struct {
         // **one** secret source here (`config.cluster_secret`, the one the gate
         // above judged), never a second one.
         if (self.config.cluster_secret) |key| bus.setClusterSecret(key);
-        // The same argument covers the A-1 per-node scheme: when the gate was
-        // satisfied by `own_key`/`peer_keys` alone (no `cluster_secret`),
-        // forwarding nothing here would leave the bus on the bare-frame path
-        // while the raft port authenticates — the stronger scheme downgrading
-        // the other surface. Forward the same material to the bus in exactly
-        // that case. When `cluster_secret` IS set the bus keeps it untouched
-        // (existing deployments change zero behaviour); per-face overrides stay
-        // possible with `getEventBus().?.setOwnKey` / `setPeerKey` after init.
-        if (self.config.cluster_secret == null) {
-            if (self.config.own_key) |key| bus.setOwnKey(key);
-            for (self.config.peer_keys) |pk| try bus.setPeerKey(pk.id, pk.key);
-        }
+        // Always forward A-1 material when present. Skipping it whenever
+        // `cluster_secret` was set left the bus with authEnabled but no
+        // `own_key`/`peer_keys` — inbound refused, outbound `PeerKeyMissing`
+        // (issue #5). `setClusterSecret` also derives per-node keys from the
+        // secret so the shared-only path works; explicit keys below override.
+        if (self.config.own_key) |key| bus.setOwnKey(key);
+        for (self.config.peer_keys) |pk| try bus.setPeerKey(pk.id, pk.key);
 
         // 3. Create cluster membership (gossip + health)
         const addr = try std.Io.net.IpAddress.parseIp4("0.0.0.0", self.config.port);
@@ -657,8 +773,142 @@ pub const ClusterBootstrap = struct {
             else => return err,
         };
         if (self.raft) |raft| try raft.tick();
+        self.maybeRediscover();
+        self.maybeAutoMeshBus();
+    }
+
+    /// #13a: periodic DNS refresh of the Raft address book when
+    /// `rediscover_every_ms > 0`.
+    fn maybeRediscover(self: *Self) void {
+        const every = self.config.rediscover_every_ms;
+        if (every == 0) return;
+        if (self.addresses.entries.count() == 0) return;
+        const now = Time.monotonicNowMilliseconds();
+        if (self.last_rediscover_ms != 0 and now - self.last_rediscover_ms < every) return;
+        self.last_rediscover_ms = now;
+        const stats = self.addresses.rediscover(self.io);
+        self.metrics.addResolveFailures(stats.failures);
+        self.metrics.addResolveChanged(stats.changed);
+        if (stats.changed > 0) {
+            std.log.info(
+                "[ClusterBootstrap] rediscover: {d}/{d} peer address(es) changed ({d} resolve failure(s))",
+                .{ stats.changed, stats.checked, stats.failures },
+            );
+        }
+    }
+
+    /// #13c: copy the membership view then reconcile the event bus (blocking
+    /// dials happen **after** `view.release` so readers are not held).
+    fn maybeAutoMeshBus(self: *Self) void {
+        if (!self.config.auto_mesh_bus) return;
+        const bus = self.bus orelse return;
+
+        var id_bufs: [view_members][64]u8 = undefined;
+        var addr_bufs: [view_members][64]u8 = undefined;
+        var members: [view_members]Member = undefined;
+        var n: usize = 0;
+        {
+            const snap = self.view.acquire();
+            defer self.view.release(snap);
+            for (snap.members) |m| {
+                if (n >= view_members) break;
+                if (m.id.len == 0 or m.id.len >= id_bufs[0].len) continue;
+                if (m.address.len >= addr_bufs[0].len) continue;
+                @memcpy(id_bufs[n][0..m.id.len], m.id);
+                @memcpy(addr_bufs[n][0..m.address.len], m.address);
+                members[n] = .{
+                    .id = id_bufs[n][0..m.id.len],
+                    .address = addr_bufs[n][0..m.address.len],
+                    .healthy = m.healthy,
+                };
+                n += 1;
+            }
+        }
+        syncEventBusMesh(self.allocator, self.io, bus, self.config.node_id, members[0..n], &self.metrics);
     }
 };
+
+fn hostIsLoopback(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "localhost") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.eql(u8, host, "0.0.0.0");
+}
+
+/// Parse `host:port` (last colon). IPv6 literals without brackets are not supported.
+pub fn parseHostPort(spec: []const u8) ?struct { host: []const u8, port: u16 } {
+    const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return null;
+    if (colon == 0 or colon + 1 >= spec.len) return null;
+    const port = std.fmt.parseInt(u16, spec[colon + 1 ..], 10) catch return null;
+    return .{ .host = spec[0..colon], .port = port };
+}
+
+fn memberIdPresent(members: []const Member, id: []const u8) bool {
+    for (members) |m| {
+        if (std.mem.eql(u8, m.id, id)) return true;
+    }
+    return false;
+}
+
+fn findBusPeer(peers: []const DistributedEventBus.NodeSnapshot.Peer, id: []const u8) ?DistributedEventBus.NodeSnapshot.Peer {
+    for (peers) |p| {
+        if (std.mem.eql(u8, p.id, id)) return p;
+    }
+    return null;
+}
+
+/// #13c: reconcile `bus` peers with a membership census (connect / disconnect /
+/// reconnect on address change). Safe to call from tests without a full bootstrap.
+pub fn syncEventBusMesh(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    bus: *DistributedEventBus,
+    self_id: []const u8,
+    members: []const Member,
+    metrics: ?*ClusterMetrics,
+) void {
+    {
+        var snap = bus.snapshotNodes(allocator) catch return;
+        defer snap.deinit();
+        // Drop bus peers that left membership (or were never meant to be self).
+        for (snap.peers) |peer| {
+            if (std.mem.eql(u8, peer.id, self_id) or !memberIdPresent(members, peer.id)) {
+                bus.disconnectNode(peer.id);
+                if (metrics) |m| m.incMeshDisconnects();
+            }
+        }
+    }
+
+    // Fresh snapshot after removals so "already present" checks stay accurate.
+    var snap = bus.snapshotNodes(allocator) catch return;
+    defer snap.deinit();
+
+    for (members) |m| {
+        if (std.mem.eql(u8, m.id, self_id)) continue;
+        if (m.address.len == 0) continue;
+        const hp = parseHostPort(m.address) orelse continue;
+        const addr = netdial.resolveHost(io, hp.host, hp.port) catch {
+            if (metrics) |met| met.addResolveFailures(1);
+            continue;
+        };
+
+        if (findBusPeer(snap.peers, m.id)) |existing| {
+            if (existing.address.eql(&addr)) continue;
+            bus.disconnectNode(m.id);
+            bus.connectToNode(m.id, addr) catch |err| {
+                std.log.warn("[ClusterBootstrap] auto_mesh reconnect {s} failed: {}", .{ m.id, err });
+                continue;
+            };
+            if (metrics) |met| met.incMeshReconnects();
+        } else {
+            bus.connectToNode(m.id, addr) catch |err| {
+                std.log.warn("[ClusterBootstrap] auto_mesh connect {s} failed: {}", .{ m.id, err });
+                continue;
+            };
+            if (metrics) |met| met.incMeshConnects();
+        }
+    }
+}
 
 /// Poke a listener whose accept loop is blocked, so it can observe `running=false`.
 ///
@@ -1344,4 +1594,57 @@ test "ClusterBootstrap forwards key rotation and revocation to both planes" {
     try std.testing.expectEqual(@as(usize, 0), raft.config.peer_keys.len);
     raft.key_lock.release();
     try std.testing.expect(!(try cluster.revokePeerKey("peer-x")));
+}
+
+test "parseHostPort splits host and port" {
+    const hp = parseHostPort("10.0.0.1:9001") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("10.0.0.1", hp.host);
+    try std.testing.expectEqual(@as(u16, 9001), hp.port);
+    try std.testing.expect(parseHostPort("no-port") == null);
+    try std.testing.expect(parseHostPort(":9") == null);
+}
+
+test "ClusterBootstrap refuses non-loopback peers when allow_plaintext_cluster is false" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var cluster = try ClusterBootstrap.init(allocator, io, .{
+        .node_id = "node-a",
+        .port = 19890,
+        .peers = &.{"node-b@10.0.0.2:19891"},
+        .raft_cluster_size = 2,
+        .allow_stub_raft_transport = true,
+        .allow_plaintext_cluster = false,
+    });
+    defer cluster.deinit();
+    try std.testing.expectError(error.PlaintextClusterForbidden, cluster.start());
+}
+
+test "syncEventBusMesh connects missing peer then drops departed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const port: u16 = 19881;
+    var listener = try DistributedEventBus.init(allocator, io, "node-b");
+    defer listener.deinit();
+    try listener.start(port);
+    defer listener.stop();
+
+    var bus = try DistributedEventBus.init(allocator, io, "node-a");
+    defer bus.deinit();
+
+    var metrics = ClusterMetrics.init(allocator);
+    const members = [_]Member{
+        .{ .id = "node-a", .address = "127.0.0.1:0" },
+        .{ .id = "node-b", .address = "127.0.0.1:19881" },
+    };
+    syncEventBusMesh(allocator, io, &bus, "node-a", &members, &metrics);
+    try std.testing.expectEqual(@as(usize, 1), bus.getNodeCount());
+    try std.testing.expectEqual(@as(u64, 1), metrics.mesh_connects.load(.monotonic));
+
+    // Empty census → disconnect the mesh peer.
+    syncEventBusMesh(allocator, io, &bus, "node-a", &.{}, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), bus.getNodeCount());
+    try std.testing.expectEqual(@as(u64, 1), metrics.mesh_disconnects.load(.monotonic));
 }

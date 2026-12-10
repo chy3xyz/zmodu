@@ -24,6 +24,9 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run shared zent helper tests");
+
+    // AppSettings tests live in the framework (`src/config/AppSettings.zig` via `zig build test`).
+    // `env_settings.zig` here is a thin re-export shim for apps that still addImport it.
+    const test_step = b.step("test", "Run shared helper tests (zent)");
     test_step.dependOn(&run_tests.step);
 }

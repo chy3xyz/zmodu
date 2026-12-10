@@ -22,15 +22,20 @@ pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     const io = init.io;
 
-    const sqlite_path = init.environ_map.get("ZFSAAS_SQLITE") orelse ":memory:";
-    // 文件 DB 用连接池（cron outbox 后台线程与请求线程共用，线程安全）；
-    // :memory: 每连接独立库，保持单连接。
-    const pooled = !std.mem.eql(u8, sqlite_path, ":memory:");
+    // Standard keys: docs/guide/APP_CONFIG.md — AppSettings; DB_SQLITE / HTTP_PORT win over ZFSAAS_*.
+    const settings = zmodu.AppSettings.load(init.environ_map, .{
+        .default_http_port = 18080,
+        .legacy_port_keys = &.{"ZFSAAS_PORT"},
+        .legacy_sqlite_keys = &.{"ZFSAAS_SQLITE"},
+        .default_jwt_secret = "zmsaas-dev-secret",
+    });
+    const sqlx_f = settings.toSqlx();
+    // 文件 DB 用连接池（cron outbox 后台线程与请求线程共用）；:memory: → 1/1 via toSqlx.
     var db_client = zmodu.data.Client.init(allocator, io, .{
         .driver = .sqlite,
-        .sqlite_path = sqlite_path,
-        .max_open_conns = if (pooled) 4 else 1,
-        .max_idle_conns = if (pooled) 2 else 1,
+        .sqlite_path = sqlx_f.sqlite_path,
+        .max_open_conns = sqlx_f.max_open_conns,
+        .max_idle_conns = sqlx_f.max_idle_conns,
     });
     defer db_client.deinit();
     try db_client.connect();
@@ -41,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
         init.environ_map,
         &.{ "JWT_SECRET", "ZFSAAS_SHARD_DIR" },
     );
-    var secret_ctx = zmodu.Preflight.SecretCheck{ .secret = init.environ_map.get("JWT_SECRET") orelse "" };
+    var secret_ctx = zmodu.Preflight.SecretCheck{ .secret = settings.jwt.secret };
     var clock_ctx = zmodu.Preflight.ClockCheck{ .io = io };
     var preflight = zmodu.Preflight.run(allocator, &.{
         zmodu.Preflight.envCheck(&env_ctx),
@@ -55,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
     db_client.warmPool();
     try schema.apply(&db_client, allocator, io);
     try schema.grants(&db_client);
-    std.log.info("[zmsaas] sqlite ready at {s}", .{sqlite_path});
+    std.log.info("[zmsaas] sqlite ready at {s}", .{sqlx_f.sqlite_path});
 
     // ── 第 5 查 migrations：服务只应在 schema 完整迁移后启动 ──────────
     // 滚动发布语义 = 两层闸门：apply 内的跨实例 DistributedLock（另一副本
@@ -72,18 +77,13 @@ pub fn main(init: std.process.Init) !void {
     postflight.log();
     if (!postflight.ok()) return error.PreflightFailed;
 
-    const port: u16 = blk: {
-        if (init.environ_map.get("ZFSAAS_PORT")) |p| {
-            break :blk std.fmt.parseInt(u16, p, 10) catch 18080;
-        }
-        break :blk 18080;
-    };
+    const port = settings.http.port;
     var server = zmodu.http.Server.init(io, allocator, port);
     defer server.deinit();
+    settings.applyHttp(&server, .{});
 
     // ── Auth stack (ROUTE_TABLE §7 Path A) ──────────────
-    const jwt_secret = init.environ_map.get("JWT_SECRET") orelse "zmsaas-dev-secret";
-    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = jwt_secret });
+    var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = settings.jwt.secret });
     auth_mod.g_sec = &app_sec;
     // 多语言错误：respondErr 读 Accept-Language，zh 返回中文 detail。
     zmodu.http.setErrorLocalizations(&.{
@@ -231,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
     // 等于让 cron 线程拿悬空的 allocator（文件 DB 启动即崩，实测）。
     var cron_lock: ?zmodu.DistributedLock.SqlLock(@TypeOf(db_client)) = null;
     defer if (cron_lock) |*l| l.deinit();
-    if (pooled) {
+    if (!zmodu.app_settings.isMemorySqlite(sqlx_f.sqlite_path)) {
         var sched = zmodu.cron.Scheduler.init(allocator, io);
         // One replica drains the outbox per minute: without the lock every
         // replica would deliver the same batch (duplicate side effects).
