@@ -4,7 +4,7 @@ Best-practice glue for apps that combine **zmodu** (HTTP / JWT / modules) with
 **zent** (schema-as-code ORM). The framework core stays free of a zent
 dependency; this package is opt-in.
 
-Pin the same **zent** tag the adapter uses (currently **v0.99.0**). See
+Pin the same **zent** tag the adapter uses (currently **v0.99.1**). See
 [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) § Adapter.
 
 ## Depend
@@ -13,8 +13,8 @@ Pin the same **zent** tag the adapter uses (currently **v0.99.0**). See
 .dependencies = .{
     .zmodu = .{ .path = "…" }, // or git tag
     .zent = .{
-        .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.0#193ee212b8e000ea570e3543a77c664707ced852",
-        .hash = "zent-0.99.0-oiur-zS8NAD88Cw22EerNdKwQyNZxdjiPox_Rdq6Z0Hr",
+        .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.1#14ee9e2c9ce52227f7363db8fb717bcab34576d7",
+        .hash = "zent-0.99.1-oiur-wvENAApxcXinxFrX-IvevGPNpcaVAIibvgSCqa0",
     },
     .zmodu_zent = .{ .path = "…/adapters/zent" },
 },
@@ -42,6 +42,10 @@ Use the **same** `zmodu` / `zent` dependency instances the adapter resolves so
 | `installStdLog` | `SetLogger` → `std.log` |
 | `setMoneyFields` / `setMoneyFieldsNamed` | BulkInsert Decimal + cents |
 | `sqlite.open` | SQLite (`strict_numeric_text` on by default) |
+| `optionsFromZentPool` / `optionsFromSettings` | `AppSettings.zent_pool` → `ConnPool.Options` |
+| `openPooledSqlite` / `openPooledSqliteFromSettings` | 文件库 → `PooledEnv` + `ZENT_POOL_*`；`:memory:` → `error.MemorySqliteNeedsStoreEnv` |
+| `requireFileSqlite` | 池化前守卫（拒绝 `:memory:`） |
+| `dbCheckPing` / `dbCheckFn` | Preflight probes without sqlx `queryRows` |
 | `StoreEnv` / `TestEnv` / … | Re-export of `zent.helpers` |
 
 ## Startup (recommended)

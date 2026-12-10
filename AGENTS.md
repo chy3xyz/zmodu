@@ -18,13 +18,14 @@
 | zent ORM（电商/社交主推组合） | `docs/reference/ZENT.md`（勿与 sqlx 混事务；§4.8 场景能力矩阵） |
 | zmodu + zent 胶水 | `adapters/zent`（`@import("zmodu_zent")`：`CrudApi` / `withPrivacyFromCtx` / `installZentErrorMap` / `respondScan` / `sqlite.open`）+ `docs/reference/ZENT.md` § Adapter · §4.7 |
 | SQLx 驱动链接 | `docs/guide/SQLX_DRIVERS.md`（`-Ddb=` / `.db=`） |
+| 应用配置键 / bind-to-struct / 热更 | `docs/guide/APP_CONFIG.md` + `zmodu.AppSettings` / `app_settings` / `env_bind`；集群 `bootstrapConfigFromApp`；热更：`overlayFlat` / `ExternalizedConfig` + `jsonFlatFileLoader` |
 | 生产接线 / 背压 / 编排 | `docs/reference/ROUTE_TABLE.md` §7.4 + `docs/guide/BEST_PRACTICES.md`「韧性」 |
 | 文件上传 / 内容校验 / 限额顺序 | `docs/guide/BEST_PRACTICES.md`「上传与 multipart」 |
 | Worker / 邮箱 / 定时器 / RingBuffer / **池化（§12）** | `docs/reference/RUNTIME.md`（定位、契约、背压语义、兼容 10 条；§12.10 = WorkerPool Phase 1 落地边界） |
 | 架构检查 / 依赖图 / `zmodu doctor` | `docs/reference/ARCHITECTURE.md`「Architecture engine」+ `src/core/ModuleGraph.zig` |
 | 集群成员读侧（请求路径选节点/健康度） | `docs/reference/DISTRIBUTED.md`「集群读侧」+ `zmodu.ClusterView`（`acquire`/`release`，别读写入侧的哈希表） |
 | 集群传输 / Raft / 密钥轮换 / 混合版本对跑 | `docs/reference/DISTRIBUTED.md`（「传输加密边界」：HMAC=认证不加密，生产走边车 mTLS）· `scripts/ci-mixed-version.sh`（`MIXED_EXPECT=refuse\|interop`） |
-| 集群高并发 1.1（总线队列 / StreamFactory / SRV） | `docs/dev/cluster-high-concurrency-1.1-plan.md`（#11 B–D · #12 零依赖抽象 · #13；不进 0.43.x 周修） |
+| 集群高并发（**1.0 能力完整性**；原称 1.1 轨道） | `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（#15/#17 ✅；#16 P1 ✅ / P2 设计；#14 Linux 数字缺口；#12 blocked→sidecar；与 APP_CONFIG 同优先级） |
 | v1.0 差距与证据状态（勿重复报告已关项） | `docs/dev/v1.0-readiness-v0.35.md`（A/B/C 组逐条带证据 + 各批跟进注） |
 | 长流程 / 崩溃续跑（Saga、补偿、检查点） | `docs/guide/WORKFLOW.md` + `SagaOrchestrator.resumeInstance`（有副作用的一步必须幂等） |
 | 改 `src/ai/**` 前（它只能依赖领域缝） | `docs/reference/AI_BOUNDARY.md` + `src/test/AiBoundary.zig`（驱动层 import 数只减不增） |
@@ -495,26 +496,31 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
   release.sh 调用 = tag + Release 一起发，等同于 `--tag-only` 后再 publish。
 - 业务项目发布前置门禁：`zmodu ci`（build + fmt + verify + audit + deadcode + **doctor**，共 **6 步**）。
 
-### 发布节奏（第 158 批起强制）
+### 发布节奏（第 158 批起；**自用优先修订**）
 
-> **为什么**：2026-08 发 33 版、2026-09 发 48 版、2026-10 前 10 天发 10 版，99 个发布**全在 0.x**。
-> 这个节奏本身在否决 1.0——没人会把一天发两次的 0.x 当生产依赖；而且从 v0.32 升到 v0.39
-> 要跨 60+ 个版本，**等于把破坏性摊平成"随时会坏"**。
+> **为什么还要节奏**：历史上 0.x 发太密会把破坏性摊平成「随时会坏」。自用为主时
+> **不必**为「对外信任」冻死功能面，但仍建议**每周至多一版**，方便自己 pin 与回滚。
 
-- **每周至多一版**（周一发）。日常改动攒批次，不为单个 patch 单独发版本。
-  紧急修复（安全 / 数据损坏 / 阻塞性缺陷）可例外，但要在 CHANGELOG 里写明为何紧急。
-- **功能面冻结**：进入 1.0-alpha 候选期后**只做三件事**——修缺陷、补证据、改文档。
-  新增 `pub` 导出、扩 API 面、扩模块，**一律推到 1.1**。
-  已冻结的面：`src/` 现有公开 API 签名 + 18 个 `examples` 的用法。
-- **破坏性变更清零**：1.0 前不接受新的破坏性变更。确需破坏的，
-  先在 CHANGELOG 写"下一个大版本移除"并提供弃用期，**不即删**。
-  历史 99 版里破坏性仅 6次，这条记录要守住。
-- **例外机制**：为了赶节奏而破坏上述三条，等于用节奏换信任——
-  **节奏本来就是为信任服务的**。真需要加速时，改的是节奏约定本身，
-  并在 CHANGELOG 说明理由。
+**定位（现行）**：框架**主要自用**；**1.0 之前把该进 1.0 的能力做完**（含新 `pub`、扩 API、
+扩模块）。**对外开源 / 外部消费者叙事放到 1.0 之后**再考虑。旧「功能面冻结 → 一律推 1.1」
+仅适用于「已对外、要以 semver 锁信任」阶段——**当前不适用**。
 
-**判定"连续 4 周节奏稳定"**（1.0-alpha 停止线之一）：连续 4 个自然周内，
-每周**至多 1 个发布**，且期间无新增功能面。达成后才进入 `scripts/release.sh` 流程发版。
+- **每周至多一版**（建议周一）。日常改动攒批次；紧急修复（安全 / 数据损坏 / 阻塞性
+  缺陷）可例外，CHANGELOG 写明为何紧急。
+- **1.0 以内允许扩面**：新 `pub`、扩 API、扩模块、把约定层上抬为根 pub（如
+  `AppSettings`）——**优先做进 1.0**，不要为了「留给 1.1」而拖自用能力。
+- **能力完整性优先于版本标签**：原「1.1 高并发」轨道（总线 outbox / sidecar 证据 /
+  WS 容量 / 可选 at-least-once）与 APP_CONFIG **同等**，默认目标仍是 **1.0**；
+  可按里程碑拆批，但**不要**因为 issue 标题写了 `[1.1]`/`[1.2]` 就停工或降级。
+  物理阻塞（如 #12 等 std server TLS）可留缝 + sidecar 官方路径，其余能做的进 1.0。
+- **破坏性仍要克制**：能兼容就兼容；确需破坏时 CHANGELOG 写清影响面与改法，
+  自用下游（本仓示例 / 私有应用）同步改。对外承诺式「破坏性清零」等 1.0 后再收紧。
+- **1.1 的含义（现行）**：1.0 **之后**、面向外部或下一轮大主题的增强；**不是**
+  「1.0 前所有新 API / 高并发项的停车场」。
+
+**发 1.0 的实用停止线（自用）**：自用主路径门禁绿 + 示例/scaffold 跟得上 + 集群/
+配置等**你认定自用要的能力面已齐**（含高并发轨道里未阻塞项）。不必等独立外部
+审计（B-14）——那是对外阶段的事。
 
 ## Learned User Preferences
 
@@ -524,6 +530,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 - When generating framework code from SQL scripts (zmodu), follow zmodu best practices for complete module output and place reusable templates in a dedicated templates folder.
 - When refining architecture or best practices, land them in docs (`docs/reference/ZENT.md`, `MODULITH.md`, `MODULE_LAYERS.md`, `BEST_PRACTICES.md`, `ROUTE_TABLE.md`, `SQLX_DRIVERS.md`, **`AGENTS.md`**) rather than chat-only advice.
 - When restructuring examples, preserve existing domain/business logic unless explicitly asked to change it.
+- **自用优先到 1.0**：新 pub / 扩 API / 扩模块优先做进 **1.0**；对外开源放到 1.0 之后。勿再把「一律推 1.1」当默认冻结策略。
 
 ## Learned Workspace Facts
 
@@ -531,7 +538,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 - Sandbox cache：`ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test`.
 - Auth Path A + `CatalogPermLoadInput` 已落地；legacy JWT 只写 `auth_info`。
 - x402 fail-closed；OTLP/Vault 已支持 HTTPS（系统 CA）。
-- zent **v0.99.0**（示例按此验证；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布；**0.97.4** 补 `OnlyIn(arena)`、池释放路径不再持锁跨 `ROLLBACK`/`ping`/`close`、`Only`+`joinEdge` 不再丢 eager、`PreparedCache` 冷 miss 真正入库；**0.97.5** 加 `Query.Modify`/`Scan`/`GroupBy`+`Aggregate`、`Update.Modify`，SQLite `strict_numeric_text` 默认开；**0.97.6** 宽 `Scan` DTO 的 `sql/scan` comptime 配额；**0.98.0** `ConnPool.Options.productionRecommended` + `sql_pool_metrics.Bridge`、`StringShardRouter`/`PoolSet`、`ReadWritePool`，PG 丢失连接在 ping/exec 上标 dead；**0.99.0** `ReadWritePool`/`PoolSet` 副本·分片熔断，`read()`/`readIndex()` 可失败 `ReplicaUnavailable`，`Bridge.writePrometheusLabeled`）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
+- zent **v0.99.1**（示例按此验证；**0.99.1** `Options.with` + APP_CONFIG 池/副本键互操作文档；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布；**0.97.4** 补 `OnlyIn(arena)`、池释放路径不再持锁跨 `ROLLBACK`/`ping`/`close`、`Only`+`joinEdge` 不再丢 eager、`PreparedCache` 冷 miss 真正入库；**0.97.5** 加 `Query.Modify`/`Scan`/`GroupBy`+`Aggregate`、`Update.Modify`，SQLite `strict_numeric_text` 默认开；**0.97.6** 宽 `Scan` DTO 的 `sql/scan` comptime 配额；**0.98.0** `ConnPool.Options.productionRecommended` + `sql_pool_metrics.Bridge`、`StringShardRouter`/`PoolSet`、`ReadWritePool`，PG 丢失连接在 ping/exec 上标 dead；**0.99.0** `ReadWritePool`/`PoolSet` 副本·分片熔断，`read()`/`readIndex()` 可失败 `ReplicaUnavailable`，`Bridge.writePrometheusLabeled`）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
 - SQLx 选择性链接：`-Ddb=` / `.db=`，默认 `all`；框架测试勿收窄；见 `docs/guide/SQLX_DRIVERS.md`。
 - `zmodu life` issue/release：`.life/` markdown 存储（`LI-%04d.md` frontmatter）；core 状态机在 `src/life/`（14 迁移、必填字段强制、终态无出边），CLI 经 `life_core` 模块 import 共享；`zmodu ci --life` 把失败门禁按 fingerprint 去重自动开单；spec：`docs/dev/superpowers/specs/2026-10-16-life-issue-release-design.md`（P1 已落地）。
 - WS：`WsMessageFn` 含 `WsFrameKind`；fiber/io_uring 分发 text+binary（OpenIM protobuf OK）。

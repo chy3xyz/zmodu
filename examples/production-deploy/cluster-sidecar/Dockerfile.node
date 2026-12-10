@@ -8,14 +8,28 @@
 #
 # `-Ddb=none`: the harness links no SQL driver (docs/SQLX_DRIVERS.md).
 # Pinned to the same Zig the framework CI locks (.github/workflows/ci.yml).
+#
+# Hub 502 / China: override the base image, e.g.
+#   --build-arg DEBIAN_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim
+# or set DEBIAN_IMAGE in compose (.env). See README 「Docker Hub 502」.
 
-FROM debian:bookworm-slim AS build
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+FROM ${DEBIAN_IMAGE} AS build
 
-ARG ZIG_VERSION=0.17.0
+# Match CI / AGENTS.md (0.17.1). Offline: place the Linux tarball in
+# zig-offline/zig-<arch>-linux-0.17.1.tar.xz (or set ZIG_TARBALL_NAME) —
+# skips flaky curl of ~55 MB (#17).
+ARG ZIG_VERSION=0.17.1
+ARG ZIG_TARBALL_NAME=
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl xz-utils ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+# Optional pre-staged tarball (COPY is a no-op miss only if name empty — use a
+# wildcard dir). Prefer: copy into build context as zig-offline/zig.tar.xz.
+COPY examples/production-deploy/cluster-sidecar/zig-offline/ /tmp/zig-offline/
 
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
@@ -24,22 +38,34 @@ RUN set -eux; \
       arm64) zarch=aarch64 ;; \
       *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
-    case "$ZIG_VERSION" in \
-      *dev*) base="https://ziglang.org/builds" ;; \
-      *)     base="https://ziglang.org/download/${ZIG_VERSION}" ;; \
-    esac; \
-    curl -fsSL "${base}/zig-${zarch}-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz; \
+    tarball="/tmp/zig-offline/zig-${zarch}-linux-${ZIG_VERSION}.tar.xz"; \
+    if [ -n "${ZIG_TARBALL_NAME}" ] && [ -f "/tmp/zig-offline/${ZIG_TARBALL_NAME}" ]; then \
+      tarball="/tmp/zig-offline/${ZIG_TARBALL_NAME}"; \
+    fi; \
+    if [ -f "$tarball" ]; then \
+      echo "using offline Zig tarball: $tarball"; \
+      cp "$tarball" /tmp/zig.tar.xz; \
+    else \
+      case "$ZIG_VERSION" in \
+        *dev*) base="https://ziglang.org/builds" ;; \
+        *)     base="https://ziglang.org/download/${ZIG_VERSION}" ;; \
+      esac; \
+      url="${base}/zig-${zarch}-linux-${ZIG_VERSION}.tar.xz"; \
+      echo "fetching $url"; \
+      curl --retry 5 --retry-all-errors --connect-timeout 30 -fL "$url" -o /tmp/zig.tar.xz; \
+    fi; \
     mkdir -p /opt/zig; \
     tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1; \
     ln -s /opt/zig/zig /usr/local/bin/zig
 
-WORKDIR /src
 COPY . .
 
 ENV ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global-cache
 RUN zig build cluster-node -Doptimize=ReleaseSafe -Ddb=none
 
-FROM debian:bookworm-slim AS runtime
+# Re-declare: ARG before the first FROM is only in scope for FROM lines.
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+FROM ${DEBIAN_IMAGE} AS runtime
 
 RUN useradd --system --uid 10001 --no-create-home zigmodu
 COPY --from=build /src/zig-out/bin/cluster-node /app/bin/cluster-node

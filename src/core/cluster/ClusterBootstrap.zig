@@ -202,6 +202,64 @@ pub const BootstrapConfig = struct {
     }
 };
 
+/// Build `BootstrapConfig` from `zmodu.app_settings.ClusterBootstrapView` (or any
+/// duck-typed struct with the same fields) plus `peers` / A-1 `peer_keys`.
+/// `transport` and SRV nameserver knobs stay at defaults — set them after.
+/// `bus_connect_timeout_ms` on the view is app-side dial policy (not a Bootstrap field).
+pub fn bootstrapConfigFromApp(
+    view: anytype,
+    peers: []const []const u8,
+    peer_keys: []const PeerKey,
+) BootstrapConfig {
+    const overflow: @import("../eventbus/OutboundQueue.zig").OverflowPolicy = blk: {
+        const tag = @tagName(view.outbound_overflow);
+        if (std.mem.eql(u8, tag, "drop_newest")) break :blk .drop_newest;
+        if (std.mem.eql(u8, tag, "disconnect")) break :blk .disconnect;
+        break :blk .drop_oldest;
+    };
+    const DeliveryMode = @import("../DistributedEventBus.zig").DeliveryMode;
+    const delivery: DeliveryMode = blk: {
+        if (@hasField(@TypeOf(view), "outbound_delivery")) {
+            const tag = @tagName(view.outbound_delivery);
+            if (std.mem.eql(u8, tag, "at_least_once")) break :blk .at_least_once;
+        }
+        break :blk .at_most_once;
+    };
+    return .{
+        .node_id = view.node_id,
+        .port = view.port,
+        .peers = peers,
+        .raft_cluster_size = view.raft_cluster_size,
+        .cluster_secret = view.cluster_secret,
+        .own_key = view.own_key,
+        .peer_keys = peer_keys,
+        .allow_shared_cluster_secret = view.allow_shared_cluster_secret,
+        .allow_unauthenticated_cluster = view.allow_unauthenticated_cluster,
+        .snapshot_threshold_entries = view.snapshot_threshold_entries,
+        .outbound = .{
+            .queue_capacity = view.outbound_queue_capacity,
+            .drain_batch = view.outbound_drain_batch,
+            .overflow = overflow,
+            .delivery = delivery,
+            .ack_timeout_ms = if (@hasField(@TypeOf(view), "outbound_ack_timeout_ms"))
+                view.outbound_ack_timeout_ms
+            else
+                1_000,
+            .max_inflight = if (@hasField(@TypeOf(view), "outbound_max_inflight"))
+                view.outbound_max_inflight
+            else
+                64,
+            .max_retries = if (@hasField(@TypeOf(view), "outbound_max_retries"))
+                view.outbound_max_retries
+            else
+                8,
+        },
+        .rediscover_every_ms = view.rediscover_every_ms,
+        .srv_domain = if (view.srv_domain.len == 0) null else view.srv_domain,
+        .auto_mesh_bus = view.auto_mesh_bus,
+    };
+}
+
 pub const ClusterBootstrap = struct {
     const Self = @This();
 

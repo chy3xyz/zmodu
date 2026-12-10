@@ -2713,6 +2713,95 @@ pub const Server = struct {
         });
     }
 
+    /// Optional HTTP limits for live updates (see `docs/guide/APP_CONFIG.md` §4).
+    /// Does **not** include `port` — rebinding requires restart.
+    pub const RuntimeLimits = struct {
+        max_body_size: ?usize = null,
+        max_connections: ?usize = null,
+        header_timeout_ms: ?u32 = null,
+        idle_timeout_ms: ?u32 = null,
+        body_timeout_ms: ?u32 = null,
+        response_write_timeout_ms: ?u32 = null,
+        request_timeout_ms: ?u32 = null,
+        ws_write_timeout_ms: ?u32 = null,
+        socket_buffer_bytes: ?u32 = null,
+    };
+
+    /// Apply optional runtime HTTP limits (subsequent accepts / request phases).
+    pub fn applyRuntimeLimits(self: *Server, limits: RuntimeLimits) void {
+        if (limits.max_body_size) |v| self.max_body_size = v;
+        if (limits.max_connections) |v| self.max_connections = v;
+        if (limits.header_timeout_ms) |v| self.header_timeout_ms = v;
+        if (limits.idle_timeout_ms) |v| self.idle_timeout_ms = v;
+        if (limits.body_timeout_ms) |v| self.body_timeout_ms = v;
+        if (limits.response_write_timeout_ms) |v| self.response_write_timeout_ms = v;
+        if (limits.request_timeout_ms) |v| self.request_timeout_ms = v;
+        if (limits.ws_write_timeout_ms) |v| self.ws_write_timeout_ms = v;
+        if (limits.socket_buffer_bytes) |v| self.socket_buffer_bytes = v;
+    }
+
+    /// Apply one flat config key from `ExternalizedConfig` / JSON flatten.
+    /// Accepts dotted (`http.max_connections`) and env-style (`HTTP_MAX_CONNECTIONS`) names.
+    /// Ignores `http.port` / `HTTP_PORT` (must restart). Returns true when a known key was applied.
+    pub fn applyRuntimeConfigKey(self: *Server, key: []const u8, value: []const u8) bool {
+        const parseUsize = struct {
+            fn go(raw: []const u8) ?usize {
+                return std.fmt.parseInt(usize, raw, 10) catch null;
+            }
+        }.go;
+        const parseU32 = struct {
+            fn go(raw: []const u8) ?u32 {
+                return std.fmt.parseInt(u32, raw, 10) catch null;
+            }
+        }.go;
+
+        if (std.mem.eql(u8, key, "http.port") or std.mem.eql(u8, key, "HTTP_PORT")) return false;
+
+        if (std.mem.eql(u8, key, "http.max_connections") or std.mem.eql(u8, key, "HTTP_MAX_CONNECTIONS")) {
+            self.max_connections = parseUsize(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.max_body_size") or std.mem.eql(u8, key, "HTTP_MAX_BODY")) {
+            self.max_body_size = parseUsize(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.header_timeout_ms") or std.mem.eql(u8, key, "HTTP_HEADER_TIMEOUT_MS")) {
+            self.header_timeout_ms = parseU32(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.idle_timeout_ms") or std.mem.eql(u8, key, "HTTP_IDLE_TIMEOUT_MS")) {
+            self.idle_timeout_ms = parseU32(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.body_timeout_ms") or std.mem.eql(u8, key, "HTTP_BODY_TIMEOUT_MS")) {
+            self.body_timeout_ms = parseU32(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.response_write_timeout_ms") or std.mem.eql(u8, key, "HTTP_RESPONSE_WRITE_TIMEOUT_MS")) {
+            self.response_write_timeout_ms = parseU32(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.request_timeout_ms") or std.mem.eql(u8, key, "HTTP_REQUEST_TIMEOUT_MS")) {
+            self.request_timeout_ms = parseU32(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.ws_write_timeout_ms") or std.mem.eql(u8, key, "WS_WRITE_TIMEOUT_MS")) {
+            self.ws_write_timeout_ms = parseU32(value) orelse return false;
+            return true;
+        }
+        if (std.mem.eql(u8, key, "http.socket_buffer_bytes") or std.mem.eql(u8, key, "HTTP_SOCKET_BUFFER_BYTES")) {
+            self.socket_buffer_bytes = parseU32(value) orelse return false;
+            return true;
+        }
+        return false;
+    }
+
+    /// `ExternalizedConfig.addListener(server, Server.externalizedConfigListener)` wiring.
+    pub fn externalizedConfigListener(ctx: ?*anyopaque, key: []const u8, value: []const u8) void {
+        const self: *Server = @ptrCast(@alignCast(ctx orelse return));
+        _ = self.applyRuntimeConfigKey(key, value);
+    }
+
     /// Effective keep-alive idle wait: explicit `idle_timeout_ms`, else header budget.
     fn effectiveIdleTimeoutMs(self: *const Server) u32 {
         if (self.idle_timeout_ms != 0) return self.idle_timeout_ms;
@@ -7113,6 +7202,24 @@ test "fromEnv falls back to defaults when a variable is malformed" {
     var server = try Server.fromEnv(std.testing.io, allocator, &env);
     defer server.deinit();
     try std.testing.expectEqual(@as(u16, 8080), server.port);
+}
+
+test "applyRuntimeConfigKey updates limits and ignores port" {
+    const allocator = std.testing.allocator;
+    var server = Server.init(std.testing.io, allocator, 8080);
+    defer server.deinit();
+
+    try std.testing.expect(server.applyRuntimeConfigKey("http.max_connections", "512"));
+    try std.testing.expectEqual(@as(usize, 512), server.max_connections);
+    try std.testing.expect(server.applyRuntimeConfigKey("HTTP_HEADER_TIMEOUT_MS", "1234"));
+    try std.testing.expectEqual(@as(u32, 1234), server.header_timeout_ms);
+    try std.testing.expect(!server.applyRuntimeConfigKey("http.port", "9999"));
+    try std.testing.expectEqual(@as(u16, 8080), server.port);
+    try std.testing.expect(!server.applyRuntimeConfigKey("unknown.key", "1"));
+
+    server.applyRuntimeLimits(.{ .body_timeout_ms = 7_000, .request_timeout_ms = 9_000 });
+    try std.testing.expectEqual(@as(u32, 7_000), server.body_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 9_000), server.request_timeout_ms);
 }
 
 // ── response framing + body budget ─────────────────────────────────────────

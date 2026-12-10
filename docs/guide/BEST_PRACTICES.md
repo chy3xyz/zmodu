@@ -134,11 +134,15 @@ try http.productionProfile(&server, .{
 
 Call `http.useRfc7807Errors()` at startup (or pass `.reject = http.problemReject` to individual gates) so middleware rejections, 404s, and `http.respondErr` all emit RFC 7807 `application/problem+json` responses. Validation failures return HTTP `422` with a non-zero error code.
 
-### 4.3 Startup Preflight (`zmodu.Preflight`)
+### 4.3 Application configuration keys
+
+Use the standard env key table in [`APP_CONFIG.md`](APP_CONFIG.md) (`DB_*`, `REDIS_*`, `CACHE_PREFIX`, `JWT_SECRET`, `HTTP_PORT`) for both **sqlx** and **zent**. Prefer **`zmodu.AppSettings.load`** (or scaffold `src/env_settings.zig` re-export) over inventing per-app names; keep legacy `*_SQLITE` only as fallbacks. Optional TOML overlay: `examples/_shared/config.example.toml` via `ConfigManager` + `TomlLoader`.
+
+### 4.4 Startup Preflight (`zmodu.Preflight`)
 
 Run `zmodu.Preflight.run(...)` before `server.start()` to verify required environment variables, reject placeholder JWT secrets, ping the database, check pending migrations, and validate system clock sanity.
 
-### 4.4 Multi-Replica Background Tasks & Distributed Transactions
+### 4.5 Multi-Replica Background Tasks & Distributed Transactions
 
 - **Cron and Migrations**: Attach `zmodu.DistributedLock` via `cron.setLock(&lock)` and `migration_runner.setLock(&lock)` so only one replica executes scheduled jobs or DDL migrations at a time.
 - **2PC Recovery**: Attach `zmodu.TransactionJournal.initWithBackend(allocator, backend)` to `TwoPhaseCommit` and call `recover()` on startup to surface in-doubt (`prepared`) transactions for operator resolution.

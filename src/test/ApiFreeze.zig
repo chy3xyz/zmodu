@@ -1091,14 +1091,14 @@ const FREEZE_CATEGORIES = [_]FreezeCategory{
         .anchors = &.{
             "CircuitBreaker", "RateLimiter",     "Bulkhead",  "retry",
             "cron",           "DistributedLock", "Preflight", "SagaOrchestrator",
-            "ClusterView",    "MembershipView",
+            "ClusterView",    "MembershipView",  "bootstrapConfigFromApp",
         },
     },
     .{
         .name = "DI / 事件 / 配置 / 工具",
         .anchors = &.{
             "Container", "ScopedContainer", "EventBus",      "ThreadSafeEventBus",
-            "FrozenMap", "Params",          "ConfigManager", "TomlLoader",
+            "FrozenMap", "Params", "AppSettings", "app_settings", "env_bind", "ConfigManager", "TomlLoader",
             "Validator", "panicHook",
         },
     },

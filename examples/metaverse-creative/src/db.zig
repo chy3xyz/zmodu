@@ -17,7 +17,8 @@ pub const Db = struct {
     client_ready: bool = false,
 
     pub fn open(allocator: std.mem.Allocator, env: *const std.process.Environ.Map) !Db {
-        const kind = parseKind(env.get("ZENT_DRIVER") orelse "postgres");
+        // Prefer APP_CONFIG `DB_DRIVER`; keep `ZENT_DRIVER` as legacy alias.
+        const kind = parseKind(env.get("DB_DRIVER") orelse env.get("ZENT_DRIVER") orelse "postgres");
         var self: Db = .{
             .kind = kind,
             .allocator = allocator,
@@ -25,7 +26,8 @@ pub const Db = struct {
 
         switch (kind) {
             .sqlite => {
-                const path = env.get("SQLITE_PATH") orelse ":memory:";
+                // Prefer `DB_SQLITE`; keep `SQLITE_PATH` / `ZENT_SQLITE` aliases.
+                const path = env.get("DB_SQLITE") orelse env.get("SQLITE_PATH") orelse env.get("ZENT_SQLITE") orelse ":memory:";
                 self.sqlite = try zmodu_zent.sqlite.open(allocator, path);
                 std.log.info("[db] sqlite at {s}", .{path});
             },
@@ -72,14 +74,15 @@ fn parseKind(s: []const u8) DriverKind {
 }
 
 fn openPostgres(allocator: std.mem.Allocator, env: *const std.process.Environ.Map) !zent.sql_postgres.PostgresDriver {
-    if (env.get("PGCONNINFO") orelse env.get("DATABASE_URL")) |conninfo| {
+    // APP_CONFIG first, then libpq / historical aliases (docs/guide/APP_CONFIG.md).
+    if (env.get("DB_POSTGRES_CONNINFO") orelse env.get("DATABASE_URL") orelse env.get("PGCONNINFO")) |conninfo| {
         return zent.sql_postgres.PostgresDriver.connect(allocator, conninfo);
     }
-    const host = env.get("PGHOST") orelse "127.0.0.1";
-    const port_s = env.get("PGPORT") orelse "5432";
+    const host = env.get("DB_HOST") orelse env.get("PGHOST") orelse "127.0.0.1";
+    const port_s = env.get("DB_PORT") orelse env.get("PGPORT") orelse "5432";
     const port = std.fmt.parseInt(u16, port_s, 10) catch 5432;
-    const dbname = env.get("PGDATABASE") orelse "metaverse";
-    const user = env.get("PGUSER") orelse "postgres";
-    const password = env.get("PGPASSWORD") orelse "postgres";
+    const dbname = env.get("DB_NAME") orelse env.get("PGDATABASE") orelse "metaverse";
+    const user = env.get("DB_USER") orelse env.get("PGUSER") orelse "postgres";
+    const password = env.get("DB_PASS") orelse env.get("PGPASSWORD") orelse "postgres";
     return zent.sql_postgres.PostgresDriver.connectDb(allocator, host, port, dbname, user, password);
 }

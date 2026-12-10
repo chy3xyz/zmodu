@@ -238,8 +238,16 @@ Mount `http.productionProfile` **before** registering any routes:
 
 These are **planning defaults**, not a published 10k/50k bench result (GitHub #14).
 Measure on your host with `examples/http-stress-test` (HTTP) and
-`bash scripts/ws-capacity-notes.sh` (knobs + formula). Full 10k/50k WS soak remains
-out of tree until a Linux CI job lands numbers.
+`bash scripts/ws-capacity-notes.sh` (knobs + formula; `PRINT_LINUX_SOAK=1` for the
+10k/50k recipe).
+
+**Evidence status (2026-12-10)**
+
+| Host | Result | Claim |
+|------|--------|-------|
+| zim macOS Intel ReleaseFast | 1,100/1,100 WS soak 10m, 0 errors, p99 handshake 33 ms | Baseline only — **not** a 10k claim |
+| Linux 10k / 50k idle+light-push soak | *not run in-tree* (no Linux capacity host this cycle) | Keep recipe; paste RSS/fd/p99/errors into #14 when available |
+| Nightly CI 10k WS | deferred until a runner class matches the baseline host | — |
 
 | Knob | Default / note | Capacity meaning |
 |------|----------------|------------------|

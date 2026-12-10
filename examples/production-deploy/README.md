@@ -46,9 +46,15 @@ HTTP_MAX_CONNECTIONS=4096        # Server.fromEnv
 HTTP_HEADER_TIMEOUT_MS=10000
 WS_WRITE_TIMEOUT_MS=10000        # 慢 WS 客户端不再无限阻塞写线程
 JWT_SECRET=<来自 Secret 管理，勿写进镜像>
+
+# DB / Redis / zent pool / cluster — 标准键见 docs/guide/APP_CONFIG.md
+# DB_DRIVER=sqlite DB_SQLITE=./app.db
+# ZENT_POOL_PRESET=production
+# CLUSTER_NODE_ID=n1 CLUSTER_PORT=9000 CLUSTER_PEERS=n2@…:9001
+# CLUSTER_SECRET=<64 hex；边车 demo 见 cluster-sidecar/certs/cluster.env>
 ```
 
-`Server.fromEnv(io, allocator, init.environ_map)` 会读取以上变量。
+`Server.fromEnv(io, allocator, init.environ_map)` 会读取 HTTP_* / WS_*。数据库、zent 池与集群键由应用经 `zmodu.AppSettings.load`（或等价）读取，不进 `fromEnv`。
 
 ## 冒烟
 

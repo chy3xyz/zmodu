@@ -138,6 +138,18 @@ zig build -Doptimize=ReleaseSafe -Ddb=sqlite
 ./zig-out/bin/tenant-mgmt
 ```
 
+## Configuration notes
+
+Standard keys: [`docs/guide/APP_CONFIG.md`](../../docs/guide/APP_CONFIG.md) via
+`zmodu.AppSettings.load`（`DB_*` / `HTTP_*` / `JWT_*`；历史别名 `TENANT_MGMT_SQLITE`）。
+
+**Redis / Cache**：[`.env.example`](.env.example) 已预留 `REDIS_*` 与 `CACHE_PREFIX`，
+`AppSettings` 可 `load` 出结构体；本示例请求路径**尚未**打开 Redis 客户端或挂
+`CACHE_PREFIX`——需要缓存时按 APP_CONFIG §3 接线，否则可忽略这些键。
+
+**HTTP 热更**：启动后 watch `config.runtime.json`（或 `CONFIG_RUNTIME=…`），与
+`shopdemo` 同形；样例见 [`../_shared/config.runtime.example.json`](../_shared/config.runtime.example.json)。
+
 ## File Count
 
 ```

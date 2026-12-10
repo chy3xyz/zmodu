@@ -1,12 +1,15 @@
-# 集群高并发 1.1 轨道：#11 B–D / #12 / #13
+# 集群高并发轨道（**纳入 1.0 能力完整性**；文件名保留历史 `1.1`）
 
-> 状态：规划 v2（2026-12-09）；**1.1-A..G 已随 v0.43.13 发布**（#7/#11/#13 已关）  
-> **#15（drain_batch + per-peer 指标）已在树内**（`[Unreleased]`；zim 复测后可关）  
-> **#17 清单已齐**（E2E + latency + probe-gates + rotate-and-verify；需 docker 主机实跑）  
-> **#15** 复测矩阵：`scripts/bench-bus-fanout.sh`  
-> **仍开**：#14（Linux 10k/50k 实测）· #12（内置 TLS blocked）· #16（1.2 at-least-once）· zim 对 #15 的 10k 复测数字  
-> 前提：#7 Phase A 已在 v0.43.13；#12 选型 = **零依赖不变**（`StreamFactory` + 生产 sidecar；std server TLS 后再填）。  
-> 轨道：**1.1**（扩 API / 新模块面；不塞进 0.43.x 周修。紧急安全缺陷除外。）  
+> **口径修订（2026-12-10）**：与 APP_CONFIG 相同——**zmodu 能力齐备优先于版本标签**。  
+> 本轨道默认目标版本是 **1.0**，不是「推到 1.1/1.2 再做」。issue 标题里的 `[1.1]`/`[1.2]`  
+> 只作历史分类；排期以本文件 + `AGENTS.md`「自用优先到 1.0」为准。  
+>
+> 状态：规划 v5；**A..G 已随 v0.43.13 发布**（#7/#11/#13 已关）  
+> **#15 ✅**：`drain_batch` + 合并写 + **本仓 `bench-bus-fanout` ReleaseFast**（2026-12-10 macOS arm64：batch=1 ≈256k delivered/s，batch=64 ≈247k，20k×300B，drop=0）≫ 9.5k 门槛 → **不做 per-peer drain**  
+> **#17 ✅**：sidecar E2E `./run.sh --require` ALL CHECKS PASSED（Hub 绕开：`pull-base-images.sh` / `zig-offline` / `--pull=false`）  
+> **#16 Phase 1 ✅ / Phase 2 开**：内存 ack 已齐；Phase 2 = 持久化 inflight + 接收幂等约定（见 `DISTRIBUTED.md`）  
+> **1.0 仍开**：#14 Linux 10k WS 数字（无 Linux 机则配方 + 不宣称）· #12 blocked（std TLS；生产 sidecar）  
+> 前提：#7 Phase A 已在 v0.43.13；#12 选型 = **零依赖不变**（`StreamFactory` + 生产 sidecar）。  
 > 下游：zim 跨副本推送（10k+ msg/s）+ K8s/Compose 滚动。
 
 ---
@@ -31,7 +34,10 @@ flowchart LR
 | P1 | **#13a → 13b → 13c** | 滚动换 IP；SRV 次于重解析 + 成员联动 |
 | P2 | **#12 抽象** | 短期无真加密；先留缝 |
 
-**本轨道不做**：at-least-once / ack（→ 1.2+）；OpenSSL；0.43.x 破坏性默认行为变更。
+**本轨道仍不做（或另缝）**：OpenSSL / 第三方 TLS 依赖（除非显式决策改零依赖铁律）；默认行为破坏性变更。
+
+**#16 at-least-once Phase 1（已接线）**：`delivery = .at_least_once` → 内存 inflight + `__bus_ack` + 同 seq 重试；需认证路径；窗口满 fail-open。  
+**#16 后续**：持久化 outbox / 指标族 / bare-path ack（若需要）——仍属 1.0 能力完整性，不进停车场。
 
 **兼容铁律**：所有新旋钮 **opt-in**，默认保持 v0.43 同步扇出 / 明文 TCP / 无 SRV。
 

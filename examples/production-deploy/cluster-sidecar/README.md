@@ -71,6 +71,45 @@ docker compose logs -f node1  # 等 LEADER_ELECTED / VIEW members=3 / MESH conne
 docker compose stop && docker compose down -v
 ```
 
+### Docker Hub 502 / 国内拉不动基础镜像
+
+`debian:bookworm-slim` / `nginx:1.27-alpine` 默认走 Docker Hub。Hub 502、超时、
+或 `daemon.json` 里旧镜像（`registry.docker-cn.com` / 失效的 USTC）都会让
+`compose build` 卡在 `FROM`。
+
+**推荐（不改 Dockerfile 语义）**：
+
+```bash
+./pull-base-images.sh                 # 默认 DaoCloud → 本地打成 debian:/nginx: 官方名
+docker compose build --pull=false     # 禁止 BuildKit 再去 Hub 校验
+# 或直接 ./run.sh（已带 --pull=false）
+```
+
+**或 compose build-arg / `.env`**（见 `.env.example`）：
+
+```bash
+export DEBIAN_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim
+export NGINX_IMAGE=docker.m.daocloud.io/library/nginx:1.27-alpine
+docker compose build --pull=false
+```
+
+长期可把 `~/.docker/daemon.json` 的 `registry-mirrors` 换成仍可用的源（如
+`https://docker.m.daocloud.io`），并重启 Docker/OrbStack；BuildKit 仍可能绕过
+mirror，所以「镜像前缀 pull + tag」或 build-arg 更稳。
+
+### 离线 Zig tarball（#17：curl 截断时）
+
+`Dockerfile.node` 默认拉 **0.17.1**（与 CI 一致），并带 `--retry`。若公网拉
+`~55 MB` 仍被截断，把官方 Linux 包放进构建上下文：
+
+```bash
+# 在仓库根或本目录执行（arch 按目标镜像：x86_64 / aarch64）
+mkdir -p examples/production-deploy/cluster-sidecar/zig-offline
+curl -fL -o examples/production-deploy/cluster-sidecar/zig-offline/zig-aarch64-linux-0.17.1.tar.xz \
+  https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz
+# 然后照常 docker compose build（Dockerfile 优先用该文件，跳过下载）
+```
+
 ## 两层凭证，各管各的
 
 | 层 | 凭证 | 回答的问题 |

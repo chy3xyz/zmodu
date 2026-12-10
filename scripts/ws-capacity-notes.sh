@@ -34,6 +34,10 @@ Rough budget (validate on YOUR host — not a published bench):
 Known external baseline (zim, macOS Intel, ReleaseFast, #14 comment):
   1,100/1,100 WS soak 10m, 0 errors, p99 handshake 33 ms — NOT a 10k claim.
 
+Evidence gap (2026-12-10): Linux 10k/50k numbers still absent in-tree.
+  Use PRINT_LINUX_SOAK=1, run on a real Linux host, paste into GitHub #14.
+  Do not publish 10k/50k claims from Darwin-only evidence.
+
 TLS: terminate at LB/sidecar for capacity runs (examples/production-deploy/).
 Docs: docs/reference/ROUTE_TABLE.md §5.1 · docs/guide/BEST_PRACTICES.md §4 item 9
 HTTP smoke example: examples/http-stress-test (32×50 requests, not WS)

@@ -26,6 +26,9 @@ pub const module_minimal_root_zig = @embedFile("templates/module/root.zig.tpl");
 /// `zmodu api <name>` — standalone API template.
 pub const api_standalone_tpl = @embedFile("templates/api_standalone.zig.tpl");
 
+/// Scaffold `src/env_settings.zig` — thin re-export of `zmodu.AppSettings` (APP_CONFIG.md).
+pub const env_settings_zig = @embedFile("templates/env_settings.zig.tpl");
+
 /// `zmodu event <name>` — event handler template.
 pub const event_tpl = @embedFile("templates/event.zig.tpl");
 

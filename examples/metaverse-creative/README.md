@@ -14,9 +14,9 @@ zig build demo    # sqlite :memory:，DID + 三域 + P0 购买/对账/outbox
 ```
 
 ```bash
-# Postgres（默认驱动）
-ZENT_DRIVER=postgres PGHOST=127.0.0.1 PGDATABASE=metaverse \
-  PGUSER=postgres PGPASSWORD=postgres zig-out/bin/metaverse-creative cli demo
+# Postgres（默认驱动；优先 APP_CONFIG DB_*，PG*/ZENT_DRIVER 仍为别名）
+DB_DRIVER=postgres DB_HOST=127.0.0.1 DB_NAME=metaverse \
+  DB_USER=postgres DB_PASS=postgres zig-out/bin/metaverse-creative cli demo
 ```
 
 ## DID 业务面（与旧 demo 对齐）

@@ -1,0 +1,80 @@
+# zmodu application config skeleton (optional file overlay).
+# Env keys in docs/guide/APP_CONFIG.md win in production for secrets.
+# Load with: ConfigManager + TomlLoader.loadFile("config.toml", &cm)
+
+[database]
+driver = "sqlite"          # sqlite | mysql | postgres
+host = "127.0.0.1"
+port = 3306                # postgres default 5432 when driver=postgres
+user = "root"
+password = ""
+name = "app"
+sqlite_path = ":memory:"   # same as env DB_SQLITE
+max_open = 10
+max_idle = 5
+max_wait_ms = 5000
+max_lifetime_secs = 3600
+max_idle_secs = 300
+query_timeout_ms = 30000
+
+# zent ConnPool.Options (zent ≥0.98). Preset "production" ≈ productionRecommended().
+[zent_pool]
+preset = "default"         # default | production → productionRecommended().with(…)
+min = 1
+max = 8                    # falls back to database.max_open when unset in env
+max_wait_ms = 0            # production preset uses 2000
+max_idle_secs = 300
+max_lifetime_secs = 3600
+# query_timeout_ms = 30000
+health_check_on_borrow = true  # env: ZENT_POOL_HEALTH_CHECK_ON_BORROW
+
+# ReadWritePool replica (env: DB_REPLICA_URL or PG_REPLICA_DSN)
+# [database.replica]
+# url = ""
+
+[redis]
+host = "127.0.0.1"
+port = 6379
+password = ""
+db = 0
+
+[cache]
+prefix = "app:"
+
+[http]
+port = 8080                # 必须重启；热更用 config.runtime.json 的 http.* 超时/限额
+max_body_size = 8388608
+max_connections = 4096
+header_timeout_ms = 10000
+idle_timeout_ms = 0
+body_timeout_ms = 30000
+response_write_timeout_ms = 30000
+request_timeout_ms = 30000
+ws_write_timeout_ms = 0
+socket_buffer_bytes = 2048
+
+[jwt]
+# Prefer JWT_SECRET in the environment / SecretsManager.
+secret = ""
+
+# ClusterBootstrap + bus outbox — docs/reference/DISTRIBUTED.md
+[cluster]
+node_id = ""               # empty = cluster disabled
+port = 9000
+peers = ""                 # "n2@10.0.0.2:9001,n3@10.0.0.3:9002"
+raft_size = 3
+# secret / own_key: 64 hex chars via env CLUSTER_SECRET / CLUSTER_OWN_KEY only
+allow_shared_secret = true
+allow_unauth = false
+snapshot_threshold = 0     # production: 1024
+outbound_queue = 0         # zim: 1024
+outbound_drain_batch = 1   # high fan-out: 64
+outbound_overflow = "drop_oldest"
+# outbound_delivery = "at_most_once"  # or at_least_once (#16; both sides; auth mesh)
+# outbound_ack_timeout_ms = 1000
+# outbound_max_inflight = 64
+# outbound_max_retries = 8
+rediscover_ms = 0          # production: 5000
+srv_domain = ""
+auto_mesh_bus = false
+bus_connect_timeout_ms = 5000

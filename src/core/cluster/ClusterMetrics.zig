@@ -50,6 +50,11 @@ pub const ClusterMetrics = struct {
     bus_queue_depth: std.atomic.Value(u64),
     bus_queue_depth_max: std.atomic.Value(u64),
     bus_oldest_queued_ms: std.atomic.Value(u64),
+    /// #16 at-least-once inflight window (opt-in).
+    bus_reliable_acked_total: std.atomic.Value(u64),
+    bus_reliable_retry_total: std.atomic.Value(u64),
+    bus_reliable_expired_total: std.atomic.Value(u64),
+    bus_reliable_inflight: std.atomic.Value(u64),
     /// #13a periodic `AddressBook.rediscover`
     resolve_failures: std.atomic.Value(u64),
     resolve_changed: std.atomic.Value(u64),
@@ -88,6 +93,10 @@ pub const ClusterMetrics = struct {
             .bus_queue_depth = std.atomic.Value(u64).init(0),
             .bus_queue_depth_max = std.atomic.Value(u64).init(0),
             .bus_oldest_queued_ms = std.atomic.Value(u64).init(0),
+            .bus_reliable_acked_total = std.atomic.Value(u64).init(0),
+            .bus_reliable_retry_total = std.atomic.Value(u64).init(0),
+            .bus_reliable_expired_total = std.atomic.Value(u64).init(0),
+            .bus_reliable_inflight = std.atomic.Value(u64).init(0),
             .resolve_failures = std.atomic.Value(u64).init(0),
             .resolve_changed = std.atomic.Value(u64).init(0),
             .mesh_connects = std.atomic.Value(u64).init(0),
@@ -159,6 +168,20 @@ pub const ClusterMetrics = struct {
     }
     pub fn incBusDrained(self: *Self) void {
         _ = self.bus_drained_total.fetchAdd(1, .monotonic);
+    }
+    pub fn incBusReliableAcked(self: *Self) void {
+        _ = self.bus_reliable_acked_total.fetchAdd(1, .monotonic);
+    }
+    pub fn addBusReliableRetry(self: *Self, n: u64) void {
+        if (n == 0) return;
+        _ = self.bus_reliable_retry_total.fetchAdd(n, .monotonic);
+    }
+    pub fn addBusReliableExpired(self: *Self, n: u64) void {
+        if (n == 0) return;
+        _ = self.bus_reliable_expired_total.fetchAdd(n, .monotonic);
+    }
+    pub fn setBusReliableInflight(self: *Self, n: u64) void {
+        self.bus_reliable_inflight.store(n, .monotonic);
     }
     /// Replace the capped per-peer bus gauge table (#15). Extra peers beyond
     /// `max_peer_bus_stats` are omitted here (still in aggregates / snapshots).
@@ -257,6 +280,18 @@ pub const ClusterMetrics = struct {
             \\# HELP zigmodu_cluster_bus_oldest_queued_ms Age of the oldest queued bus frame
             \\# TYPE zigmodu_cluster_bus_oldest_queued_ms gauge
             \\zigmodu_cluster_bus_oldest_queued_ms {d}
+            \\# HELP zigmodu_cluster_bus_reliable_acked_total At-least-once frames cleared by __bus_ack (#16)
+            \\# TYPE zigmodu_cluster_bus_reliable_acked_total counter
+            \\zigmodu_cluster_bus_reliable_acked_total {d}
+            \\# HELP zigmodu_cluster_bus_reliable_retry_total At-least-once resend attempts (#16)
+            \\# TYPE zigmodu_cluster_bus_reliable_retry_total counter
+            \\zigmodu_cluster_bus_reliable_retry_total {d}
+            \\# HELP zigmodu_cluster_bus_reliable_expired_total At-least-once frames dropped after max_retries (#16)
+            \\# TYPE zigmodu_cluster_bus_reliable_expired_total counter
+            \\zigmodu_cluster_bus_reliable_expired_total {d}
+            \\# HELP zigmodu_cluster_bus_reliable_inflight Unacked at-least-once frames in memory (#16)
+            \\# TYPE zigmodu_cluster_bus_reliable_inflight gauge
+            \\zigmodu_cluster_bus_reliable_inflight {d}
             \\# HELP zigmodu_cluster_resolve_failures_total DNS resolve failures during AddressBook.rediscover
             \\# TYPE zigmodu_cluster_resolve_failures_total counter
             \\zigmodu_cluster_resolve_failures_total {d}
@@ -294,6 +329,10 @@ pub const ClusterMetrics = struct {
             self.bus_queue_depth.load(.monotonic),
             self.bus_queue_depth_max.load(.monotonic),
             self.bus_oldest_queued_ms.load(.monotonic),
+            self.bus_reliable_acked_total.load(.monotonic),
+            self.bus_reliable_retry_total.load(.monotonic),
+            self.bus_reliable_expired_total.load(.monotonic),
+            self.bus_reliable_inflight.load(.monotonic),
             self.resolve_failures.load(.monotonic),
             self.resolve_changed.load(.monotonic),
             self.mesh_connects.load(.monotonic),
@@ -414,4 +453,15 @@ test "ClusterMetrics bus outbox counters in Prometheus" {
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_oldest_queued_ms 12") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_queue_depth{peer=\"n2\"} 3") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_dropped_queue_full_total{peer=\"n2\"} 1") != null);
+
+    m.incBusReliableAcked();
+    m.addBusReliableRetry(2);
+    m.addBusReliableExpired(1);
+    m.setBusReliableInflight(3);
+    const out2 = try m.toPrometheus(allocator);
+    defer allocator.free(out2);
+    try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_acked_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_retry_total 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_expired_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2, "zigmodu_cluster_bus_reliable_inflight 3") != null);
 }

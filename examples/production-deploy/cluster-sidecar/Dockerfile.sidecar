@@ -1,6 +1,9 @@
 # Sidecar image: nginx stream module (mTLS) + iptables (plaintext lockdown) +
 # openssl CLI (used by the probe containers in run.sh, not by the proxy path).
-FROM nginx:1.27-alpine
+#
+# Hub 502 / China: --build-arg NGINX_IMAGE=docker.m.daocloud.io/library/nginx:1.27-alpine
+ARG NGINX_IMAGE=nginx:1.27-alpine
+FROM ${NGINX_IMAGE}
 
 # apk's CDN fetch can be flaky behind a fresh base-image re-pull; retry
 # a few times before giving up (build-layer cache keeps retries cheap).

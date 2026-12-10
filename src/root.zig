@@ -219,6 +219,8 @@ pub const WAL = @import("core/eventbus/WAL.zig").WAL;
 pub const WALConfig = @import("core/eventbus/WAL.zig").WALConfig;
 /// Opt-in per-peer outbound queue for `DistributedEventBus` (1.1 / #11).
 pub const OutboundConfig = @import("core/DistributedEventBus.zig").OutboundConfig;
+/// Opt-in bus delivery mode (#16): default `.at_most_once`.
+pub const DeliveryMode = @import("core/DistributedEventBus.zig").DeliveryMode;
 /// Cap for `OutboundConfig.drain_batch` (#15).
 pub const max_drain_batch = @import("core/DistributedEventBus.zig").max_drain_batch;
 /// Per-peer outbox snapshot row from `DistributedEventBus.snapshotPeerOutboxes` (#15).
@@ -232,6 +234,8 @@ pub const OutboundOverflowPolicy = @import("core/eventbus/OutboundQueue.zig").Ov
 // ============================================================
 /// One-shot cluster bring-up for multi-node deployments.
 pub const ClusterBootstrap = @import("core/cluster/ClusterBootstrap.zig").ClusterBootstrap;
+/// `BootstrapConfig` from `AppSettings.Cluster` / `ClusterBootstrapView` (+ peers / peer_keys).
+pub const bootstrapConfigFromApp = @import("core/cluster/ClusterBootstrap.zig").bootstrapConfigFromApp;
 /// Read side of a cluster: refcounted membership snapshots + rendezvous routing.
 pub const ClusterView = @import("cluster/ClusterView.zig").ClusterView;
 /// One node inside a `ClusterSnapshot`.
@@ -406,8 +410,20 @@ pub const Validator = @import("validation/ObjectValidator.zig").Validator;
 // ============================================================
 // 9. CONFIG
 // ============================================================
+/// Env bind-to-struct module (`loadDatabase`, `LoadOpts`, …) — `docs/guide/APP_CONFIG.md`.
+pub const app_settings = @import("config/AppSettings.zig");
+/// Nested app config: `AppSettings.load(env, .{})` → `toSqlx` / `applyHttp` / `overlayFlat`.
+pub const AppSettings = app_settings.AppSettings;
+/// `${VAR}` / `.env` / profile / reflect-bind helpers (`docs/guide/APP_CONFIG.md` §7).
+pub const env_bind = @import("config/EnvBind.zig");
 /// Config from env / files / custom loaders, with optional hot reload.
 pub const ExternalizedConfig = @import("config/ExternalizedConfig.zig").ExternalizedConfig;
+/// Flatten JSON file → dotted string map (`PathLoaderFn` for `watchFile`).
+pub const jsonFlatFileLoader = @import("config/ExternalizedConfig.zig").jsonFlatFileLoader;
+/// One-shot JSON flatten load (same semantics as `jsonFlatFileLoader`).
+pub const loadJsonFileFlat = @import("config/ExternalizedConfig.zig").loadJsonFileFlat;
+/// Free maps from `loadJsonFileFlat` / `jsonFlatFileLoader`.
+pub const freeFlatStringMap = @import("config/ExternalizedConfig.zig").freeFlatStringMap;
 /// Typed key/value config store: JSON loading, `ModuleConfig` key prefixes.
 ///
 /// Positioning: user-facing; the store loads JSON itself, and TOML arrives

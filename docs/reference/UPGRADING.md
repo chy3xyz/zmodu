@@ -112,9 +112,45 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.14 之后（未发布批次）
+
+**有窄破坏** — 热更 API 收紧；zent pin 无破坏。**新增根 pub** `zmodu.AppSettings`。
+
+0. **#15 drain**：`drain_batch>1` 合并为一写；活套接字失败即停该 peer 本轮 batch
+   （行为收紧：慢 peer 不再堆 `batch × SO_SNDTIMEO`）。`#17` Dockerfile 可用
+   `zig-offline/` 离线包。
+
+1. **`zmodu.AppSettings`（根 pub）**：`load` / `toSqlx` / `applyHttp` / `overlayFlat` /
+   `toBootstrapView`；段含 **Ai** / **Otlp** / Cluster / Redis…。见 APP_CONFIG。
+2. **集群接线**：`bootstrapConfigFromApp(view, peers, peer_keys)`；A-1 表用
+   `CLUSTER_PEER_KEYS_FILE`（勿把整表塞进单一 env）。
+3. **`zmodu.env_bind`**：`.env` / `${VAR}` / `APP_PROFILE` / `bindFromMap`。
+4. **Preflight**：`dbCheck` 现亦接受 `ping`；自定义探针用 `dbCheckFn`。
+5. **zent 池**：`optionsFromZentPool`；文件库一键
+   `openPooledSqliteFromSettings(infos, alloc, settings)`（`:memory:` 仍用 `StoreEnv`）。
+6. **zent v0.99.0 → v0.99.1**：示例 / `adapters/zent` 已 pin；`Options.with`；
+   `ZENT_POOL_HEALTH_CHECK_ON_BORROW`；`DB_REPLICA_URL` / `PG_REPLICA_DSN`。
+7. **`ExternalizedConfig` 窄破坏**：
+   - `addListener(fn(key,value))` → `addListener(ctx, cb)`
+   - `watchFile` → `PathLoaderFn`；用 `jsonFlatFileLoader`；删除 `jsonFileLoader`
+8. **HTTP 有条件热更**：`applyRuntimeConfigKey` / `externalizedConfigListener`；
+   端口/DSN/集群仍须重启。APP_CONFIG §4。
+9. **JSON 展平反射**：`env_bind.bindFromFlat`；一次推 HTTP：
+   `AppSettings.applyJsonFileToHttp` / `applyJsonBodyToHttp`；释放：`freeFlatStringMap`。
+10. **scaffold**：生成 main 默认挂 `ExternalizedConfig` watch（`CONFIG_RUNTIME` /
+    `config.runtime.json`）。
+11. **Admin 推送**：§4.4；演示 `CONFIG_ADMIN_TOKEN` + `POST /admin/runtime-config`。
+12. **#16 at-least-once Phase 1（opt-in，非破坏）**：`OutboundConfig.delivery = .at_least_once`
+    或 `CLUSTER_OUTBOUND_DELIVERY=at_least_once`（+ ack/inflight/retries 键，见
+    APP_CONFIG）。默认仍 at-most-once。根导出 `zmodu.DeliveryMode`。指标
+    `zigmodu_cluster_bus_reliable_*`。契约：内存窗口、需认证 mesh、两侧都开。
+    Phase 2（持久化 inflight + 接收幂等约定）见 `DISTRIBUTED.md`——仍未默认开启。
+13. **#15 吞吐证据**：`zig build bench-bus-fanout -Doptimize=ReleaseFast`；本仓
+    macOS arm64 已 ≫9.5k delivered/s → 无需 per-peer drain；zim WAN 数字另贴。
+
 ## v0.43.14
 
-对应 CHANGELOG `[Unreleased]`。zmodu 自身无破坏性 API 删除；zent pin 有一处窄破坏（见下）。
+对应 CHANGELOG `[0.43.14]`。zmodu 自身无破坏性 API 删除；zent pin 有一处窄破坏（见下）。
 
 1. **zent v0.98.0 → v0.99.0**：示例 / `adapters/zent` 已 pin。若应用调用了
    `ReadWritePool.read()` / `readIndex()`，改为 `try` 并处理
@@ -169,8 +205,9 @@ The full removed list for framework contributors, including POSIX signals and `c
     `allow_plaintext_cluster`（默认 true）。生产禁明文时设
     `allow_plaintext_cluster=false`（非 loopback peer →
     `PlaintextClusterForbidden`）；机密性仍靠 sidecar，不是 StreamFactory 本身。
-12. **1.1 规划**：`docs/dev/cluster-high-concurrency-1.1-plan.md`（A–G 已齐；
-    真 TLS 等 std）。
+12. **集群高并发（纳入 1.0 能力面）**：计划见
+    `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（A–G/#15/#17 ✅；#16 P1 ✅；
+    #14 Linux 数字缺口；内置 TLS 仍等 std → sidecar #17）。历史文件名/标签仍可能写「1.1」。
 
 ## v0.43.12
 

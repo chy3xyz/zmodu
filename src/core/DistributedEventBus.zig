@@ -162,6 +162,10 @@ pub const PeerKeyWindow = struct {
 
 /// Opt-in per-peer outbound queue (GitHub #11 / 1.1-A). Default keeps the
 /// v0.43 sync fan-out path (`queue_capacity = 0`).
+pub const DeliveryMode = @import("eventbus/ReliableDelivery.zig").DeliveryMode;
+const ReliableDelivery = @import("eventbus/ReliableDelivery.zig");
+const InflightWindow = ReliableDelivery.InflightWindow;
+
 pub const OutboundConfig = struct {
     /// 0 = synchronous send after unlock (default). >0 allocates a bounded
     /// outbox per peer and a shared drain fiber.
@@ -171,6 +175,14 @@ pub const OutboundConfig = struct {
     /// (pre-#15 shape). Raise (e.g. 32–128) so a shared drain can clear ~10k/s
     /// without per-peer fibers. Clamped to `max_drain_batch` in `setOutboundConfig`.
     drain_batch: u32 = 1,
+    /// GitHub #16 / 1.0: default stays at-most-once (zero inflight cost).
+    delivery: DeliveryMode = .at_most_once,
+    /// Wait before resending an unacked frame (`delivery = .at_least_once`).
+    ack_timeout_ms: u32 = 1_000,
+    /// Cap on concurrent unacked frames (fail-open: excess stays at-most-once).
+    max_inflight: u32 = 64,
+    /// Drop from inflight after this many send attempts (including the first).
+    max_retries: u32 = 8,
 };
 
 /// Hard cap for `OutboundConfig.drain_batch` (avoids a misconfig stalling the
@@ -375,6 +387,9 @@ pub const DistributedEventBus = struct {
     outbound_pending: std.atomic.Value(bool) = .init(false),
     /// Frames rejected or evicted because an outbox was full (before ClusterMetrics Phase C).
     dropped_queue_full: std.atomic.Value(u64) = .init(0),
+    /// #16: present only when `outbound.delivery == .at_least_once`.
+    reliable: ?InflightWindow = null,
+    reliable_mu: std.Io.Mutex = .init,
 
     pub const NetworkEvent = struct {
         topic: []const u8,
@@ -455,6 +470,8 @@ pub const DistributedEventBus = struct {
         /// before releasing `nodes_lock`; `takeNode` transfers the registry's
         /// ref to the caller; `releaseNode` destroys at zero (issue #7 Phase A).
         refs: std.atomic.Value(u32) = .init(1),
+        /// #16: at most one `outboundReadLoop` per entry (acks on the dialled fd).
+        has_outbound_reader: std.atomic.Value(bool) = .init(false),
         /// Bounded send queue when `OutboundConfig.queue_capacity > 0`. Null on
         /// the sync path. Owned by this `Node`; freed in `destroyNode`.
         outbox: ?*OutboundQueue = null,
@@ -517,6 +534,8 @@ pub const DistributedEventBus = struct {
         self.peer_keys.deinit();
 
         self.tearDownRegistry();
+        if (self.reliable) |*w| w.deinit();
+        self.reliable = null;
         self.* = undefined;
     }
 
@@ -658,16 +677,56 @@ pub const DistributedEventBus = struct {
                 return self.abortStart(err);
             };
         }
+
+        // #16: retry unacked frames even when there is no outbox drain fiber.
+        if (self.reliable != null) {
+            self.fiber_group.concurrent(self.io, reliableRetryLoop, .{self}) catch |err| {
+                return self.abortStart(err);
+            };
+            // Peers connected before start() still need an outbound reader for acks.
+            if (self.lockNodes()) |_| {
+                var ids: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (ids.items) |id| self.allocator.free(id);
+                    ids.deinit(self.allocator);
+                }
+                for (self.nodes.items) |node| {
+                    if (node.socket == null) continue;
+                    const id = self.allocator.dupe(u8, node.id) catch continue;
+                    ids.append(self.allocator, id) catch {
+                        self.allocator.free(id);
+                        continue;
+                    };
+                }
+                self.nodes_lock.unlock(self.io);
+                for (ids.items) |id| self.ensureOutboundReader(id);
+            } else |_| {}
+        }
     }
 
-    /// Configure per-peer outboxes. Must be called before `start()`. When
-    /// `queue_capacity > 0`, existing registry entries that lack an outbox get one.
+    /// Configure per-peer outboxes / delivery mode. Must be called before `start()`.
+    /// When `queue_capacity > 0`, existing registry entries that lack an outbox get one.
+    /// `delivery = .at_least_once` allocates an in-memory inflight window (#16).
     pub fn setOutboundConfig(self: *Self, cfg: OutboundConfig) !void {
         if (self.is_running) return error.AlreadyStarted;
         var normalized = cfg;
         if (normalized.drain_batch == 0) normalized.drain_batch = 1;
         if (normalized.drain_batch > max_drain_batch) normalized.drain_batch = max_drain_batch;
         self.outbound = normalized;
+
+        if (self.reliable) |*w| {
+            w.deinit();
+            self.reliable = null;
+        }
+        if (normalized.delivery == .at_least_once) {
+            self.reliable = InflightWindow.init(
+                self.allocator,
+                normalized.max_inflight,
+                normalized.max_retries,
+                normalized.ack_timeout_ms,
+            );
+        }
+
         if (normalized.queue_capacity == 0) return;
 
         try self.lockNodes();
@@ -676,6 +735,14 @@ pub const DistributedEventBus = struct {
             if (node.outbox != null) continue;
             node.outbox = try self.allocOutbox();
         }
+    }
+
+    /// Inflight depth when `delivery = .at_least_once`; else 0.
+    pub fn reliableInflightDepth(self: *Self) u32 {
+        self.reliable_mu.lock(self.io) catch return 0;
+        defer self.reliable_mu.unlock(self.io);
+        const w = self.reliable orelse return 0;
+        return w.depth();
     }
 
     pub fn outboundConfig(self: *const Self) OutboundConfig {
@@ -962,20 +1029,182 @@ pub const DistributedEventBus = struct {
     /// from under it (`takeNodeSocket`), and writing a stale handle would be an
     /// fd-reuse hazard, not just an error.
     fn sendFramed(self: *Self, node: *Node, topic: []const u8, payload: []const u8, timestamp: i64) !void {
-        node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
-        defer node.write_lock.unlock(self.io);
+        try self.sendFramedWithSeq(node, topic, payload, timestamp, self.nextSeq(), true);
+    }
 
-        const sock = node.socket orelse return error.NotConnected;
+    /// Wire one frame with an explicit seq. `track_inflight` is false for retries
+    /// (already in the window) and for `__bus_ack` itself.
+    fn sendFramedWithSeq(
+        self: *Self,
+        node: *Node,
+        topic: []const u8,
+        payload: []const u8,
+        timestamp: i64,
+        seq: u64,
+        track_inflight: bool,
+    ) !void {
+        {
+            node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
+            defer node.write_lock.unlock(self.io);
+
+            const sock = node.socket orelse return error.NotConnected;
+            const event = NetworkEvent{
+                .topic = topic,
+                .payload = payload,
+                .source_node = self.node_id,
+                .timestamp = timestamp,
+                .seq = seq,
+            };
+            const json = try serializeEventAlloc(self.allocator, event);
+            defer self.allocator.free(json);
+            try self.sendEventFrame(sock, json);
+        }
+        // Track outside write_lock (reliable_mu must not nest under write_lock).
+        if (track_inflight) self.maybeTrackAfterSend(node.id, seq, topic, payload, timestamp);
+    }
+
+    fn shouldTrackTopic(topic: []const u8) bool {
+        if (std.mem.eql(u8, topic, "__heartbeat")) return false;
+        if (std.mem.eql(u8, topic, ReliableDelivery.ack_topic)) return false;
+        return true;
+    }
+
+    fn maybeTrackAfterSend(
+        self: *Self,
+        peer_id: []const u8,
+        seq: u64,
+        topic: []const u8,
+        payload: []const u8,
+        timestamp: i64,
+    ) void {
+        if (self.reliable == null) return;
+        if (!shouldTrackTopic(topic)) return;
+        self.reliable_mu.lock(self.io) catch return;
+        defer self.reliable_mu.unlock(self.io);
+        const w = &(self.reliable orelse return);
+        _ = w.track(seq, peer_id, topic, payload, timestamp) catch |err| {
+            std.log.warn("[DEB] inflight track failed seq={d}: {}", .{ seq, err });
+        };
+        if (self.metrics) |m| m.setBusReliableInflight(w.depth());
+    }
+
+    /// Write `__bus_ack` on the connection that just delivered a frame. Prefer
+    /// this over the registry path: inbound accepts are not installed as
+    /// `Node.socket`, so `sendFramed` to the peer id often has nowhere to go.
+    fn writeAckOnConn(self: *Self, conn: std.Io.net.Stream, seq: u64) void {
+        if (self.reliable == null) return;
+        var buf: [32]u8 = undefined;
+        const payload = ReliableDelivery.formatAckPayload(&buf, seq);
         const event = NetworkEvent{
-            .topic = topic,
+            .topic = ReliableDelivery.ack_topic,
             .payload = payload,
             .source_node = self.node_id,
-            .timestamp = timestamp,
+            .timestamp = Time.monotonicNowMilliseconds(),
             .seq = self.nextSeq(),
         };
-        const json = try serializeEventAlloc(self.allocator, event);
+        const json = serializeEventAlloc(self.allocator, event) catch return;
         defer self.allocator.free(json);
-        try self.sendEventFrame(sock, json);
+        self.sendEventFrame(conn, json) catch {};
+    }
+
+    fn applyInboundAck(self: *Self, payload: []const u8) void {
+        const seq = ReliableDelivery.parseAckPayload(payload) orelse return;
+        self.reliable_mu.lock(self.io) catch return;
+        defer self.reliable_mu.unlock(self.io);
+        const w = &(self.reliable orelse return);
+        if (w.ack(seq)) {
+            if (self.metrics) |m| {
+                m.incBusReliableAcked();
+                m.setBusReliableInflight(w.depth());
+            }
+        }
+    }
+
+    /// Read the dialled socket for `__bus_ack` (and other peer frames). Needed
+    /// because acks travel back on the same TCP connection the publisher wrote.
+    fn outboundReadLoop(self: *Self, peer_id: []u8) void {
+        defer self.allocator.free(peer_id);
+        var msg_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer msg_arena.deinit();
+        var body = ArrayList(u8).init(self.allocator);
+        defer body.deinit();
+
+        while (self.is_running) {
+            const sock = self.socketForPeer(peer_id) orelse {
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(20), .real) catch break;
+                continue;
+            };
+            var len_buf: [4]u8 = undefined;
+            sockread.readFull(sock, &len_buf) catch {
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(20), .real) catch break;
+                continue;
+            };
+            const body_len = std.mem.readInt(u32, &len_buf, .big);
+            if (body_len == 0 or body_len > max_frame_size) break;
+            body.resize(body_len) catch break;
+            sockread.readFull(sock, body.items) catch break;
+
+            const data = blk: {
+                if (self.authEnabled()) {
+                    const keys = self.peerKey(peer_id) orelse break;
+                    break :blk openEventFrameWindowed(keys, body.items) orelse continue;
+                }
+                break :blk openEventFrame(null, body.items) orelse continue;
+            };
+            const ma = msg_arena.allocator();
+            const maybe_event = parseEvent(ma, data) catch {
+                _ = msg_arena.reset(.retain_capacity);
+                continue;
+            };
+            if (maybe_event) |event| {
+                if (std.mem.eql(u8, event.topic, ReliableDelivery.ack_topic)) {
+                    self.applyInboundAck(event.payload);
+                } else if (!std.mem.eql(u8, event.topic, "__heartbeat")) {
+                    // App frames on the dialled socket (unusual one-way mesh).
+                    switch (self.admitInbound(event, self.authEnabled())) {
+                        .dispatch => {
+                            self.publishToTopic(event);
+                            self.local_bus.publish(event);
+                        },
+                        else => {},
+                    }
+                }
+            }
+            _ = msg_arena.reset(.retain_capacity);
+        }
+    }
+
+    fn socketForPeer(self: *Self, peer_id: []const u8) ?std.Io.net.Stream {
+        self.lockNodes() catch return null;
+        defer self.nodes_lock.unlock(self.io);
+        for (self.nodes.items) |node| {
+            if (std.mem.eql(u8, node.id, peer_id)) return node.socket;
+        }
+        return null;
+    }
+
+    fn ensureOutboundReader(self: *Self, peer_id: []const u8) void {
+        if (self.reliable == null) return;
+        if (!self.is_running) return;
+        self.lockNodes() catch return;
+        var node_ptr: ?*Node = null;
+        for (self.nodes.items) |node| {
+            if (!std.mem.eql(u8, node.id, peer_id)) continue;
+            if (node.socket == null) break;
+            if (node.has_outbound_reader.swap(true, .acq_rel)) break;
+            node_ptr = node;
+            break;
+        }
+        self.nodes_lock.unlock(self.io);
+        const node = node_ptr orelse return;
+        const id = self.allocator.dupe(u8, node.id) catch {
+            node.has_outbound_reader.store(false, .release);
+            return;
+        };
+        self.fiber_group.concurrent(self.io, outboundReadLoop, .{ self, id }) catch {
+            self.allocator.free(id);
+            node.has_outbound_reader.store(false, .release);
+        };
     }
 
     /// The teardown half of `sendFramed`'s lock contract: take ownership of
@@ -1010,6 +1239,7 @@ pub const DistributedEventBus = struct {
             return null;
         };
         node.socket = null;
+        node.has_outbound_reader.store(false, .release);
         node.write_lock.unlock(self.io);
         return sock;
     }
@@ -1198,7 +1428,13 @@ pub const DistributedEventBus = struct {
             if (stream) |s| s.close(self.io);
             return;
         };
-        defer self.nodes_lock.unlock(self.io);
+
+        var spawn_reader_for: ?[]const u8 = null;
+        defer {
+            self.nodes_lock.unlock(self.io);
+            // Outside nodes_lock: ensureOutboundReader takes it again.
+            if (spawn_reader_for) |id| self.ensureOutboundReader(id);
+        }
 
         for (self.nodes.items) |node| {
             if (node.reservation != token or !std.mem.eql(u8, node.id, node_id)) continue;
@@ -1219,6 +1455,8 @@ pub const DistributedEventBus = struct {
             node.reservation = 0;
             node.last_seen = Time.monotonicNowSeconds();
             node.write_lock.unlock(self.io);
+            // #16: dialled sockets must be read for `__bus_ack` (and peer frames).
+            if (stream != null) spawn_reader_for = node.id;
             return;
         }
 
@@ -1763,19 +2001,25 @@ pub const DistributedEventBus = struct {
 
                 switch (self.admitInbound(event, binding != null)) {
                     .dispatch => {
-                        // Topic callback lookup is fast with StringHashMap
-                        self.publishToTopic(event);
-
-                        // Local bus dispatch
-                        self.local_bus.publish(event);
+                        if (std.mem.eql(u8, event.topic, ReliableDelivery.ack_topic)) {
+                            self.applyInboundAck(event.payload);
+                            // Control-plane only — never app-dispatch.
+                        } else {
+                            self.publishToTopic(event);
+                            self.local_bus.publish(event);
+                            // #16: ack on this conn (inbound accepts have no Node.socket).
+                            if (binding != null and shouldTrackTopic(event.topic)) {
+                                self.writeAckOnConn(conn, event.seq);
+                            }
+                        }
                     },
-                    // A heartbeat (liveness only) or a sequence that is not
-                    // ahead of the last accepted one: a verdict about the
-                    // frame, logged by the gate that decided it.
-                    .drop => {},
-                    // Not a verdict at all — a gate could not be evaluated, so
-                    // nothing about the frame is recorded in either direction,
-                    // and the gate has already logged the real cause.
+                    // Heartbeat or stale seq. #16: re-ack duplicates so a lost
+                    // `__bus_ack` does not leave the publisher retrying forever.
+                    .drop => {
+                        if (binding != null and shouldTrackTopic(event.topic)) {
+                            self.writeAckOnConn(conn, event.seq);
+                        }
+                    },
                     .unreadable => {},
                 }
             } else if (self.dlq) |_| {
@@ -2193,6 +2437,11 @@ pub const DistributedEventBus = struct {
 
     /// One round-robin pass: up to `outbound.drain_batch` frames per peer.
     /// Returns true if any frame was sent (or attempted).
+    ///
+    /// #15: when the peer still has a socket, a send failure stops **this** peer's
+    /// batch (so a slow `SO_SNDTIMEO` cannot stack `drain_batch` times before RR
+    /// moves on). No-socket peers still consume up to `batch` (at-most-once drop).
+    /// Connected peers with `batch > 1` use one coalesced write (`sendFramedBatch`).
     fn drainOutboundPass(self: *Self) bool {
         var stack_buf: [64]*Node = undefined;
         var heap_buf: ?[]*Node = null;
@@ -2223,18 +2472,239 @@ pub const DistributedEventBus = struct {
         var any = false;
         for (targets) |node| {
             const box = node.outbox orelse continue;
-            var sent: u32 = 0;
-            while (sent < batch) : (sent += 1) {
-                const frame = box.tryPop() orelse break;
-                defer frame.deinit(self.allocator);
-                any = true;
-                if (self.sendToNode(node, frame.topic, frame.payload, frame.timestamp)) {
+            if (@atomicLoad(u32, &node.send_failures, .monotonic) >= self.max_send_failures) {
+                // Quarantined: drop up to batch without touching the wire.
+                var dropped: u32 = 0;
+                while (dropped < batch) : (dropped += 1) {
+                    const frame = box.tryPop() orelse break;
+                    frame.deinit(self.allocator);
+                    any = true;
+                }
+                continue;
+            }
+
+            var stack_frames: [64]OutboundFrame = undefined;
+            var heap_frames: ?[]OutboundFrame = null;
+            defer if (heap_frames) |hf| self.allocator.free(hf);
+            const frame_slots: []OutboundFrame = if (batch <= stack_frames.len)
+                stack_frames[0..batch]
+            else blk: {
+                heap_frames = self.allocator.alloc(OutboundFrame, batch) catch {
+                    // Fall back to single-frame path if alloc fails.
+                    const frame = box.tryPop() orelse continue;
+                    defer frame.deinit(self.allocator);
+                    any = true;
+                    if (self.sendToNode(node, frame.topic, frame.payload, frame.timestamp)) {
+                        if (self.metrics) |m| m.incBusDrained();
+                    }
+                    continue;
+                };
+                break :blk heap_frames.?;
+            };
+
+            var n_pop: u32 = 0;
+            while (n_pop < batch) : (n_pop += 1) {
+                frame_slots[n_pop] = box.tryPop() orelse break;
+            }
+            if (n_pop == 0) continue;
+            any = true;
+            const popped = frame_slots[0..n_pop];
+            defer for (popped) |f| f.deinit(self.allocator);
+
+            if (node.socket == null) {
+                // Cheap NotConnected — consume the batch (at-most-once).
+                continue;
+            }
+
+            if (n_pop == 1) {
+                if (self.sendToNode(node, popped[0].topic, popped[0].payload, popped[0].timestamp)) {
                     if (self.metrics) |m| m.incBusDrained();
                 }
+                // Failure with live socket: do not pull more this pass (#15 isolation).
+                continue;
             }
+
+            const sent_n = self.sendFramedBatch(node, popped) catch 0;
+            if (self.metrics) |m| {
+                var i: u32 = 0;
+                while (i < sent_n) : (i += 1) m.incBusDrained();
+            }
+            // Partial/zero send: remaining frames in `popped` are dropped (at-most-once);
+            // do not continue this peer's batch after a wire failure.
         }
         if (any) self.refreshBusQueueGauges();
         return any;
+    }
+
+    /// Under one `write_lock`, stamp seqs and write `frames.len` bus frames as a
+    /// single `writeFull` (concatenated). Returns how many frames left the wire
+    /// (all-or-nothing: 0 or `frames.len`). On failure, counts one send failure.
+    fn sendFramedBatch(self: *Self, node: *Node, frames: []const OutboundFrame) !u32 {
+        if (frames.len == 0) return 0;
+        if (@atomicLoad(u32, &node.send_failures, .monotonic) >= self.max_send_failures) return error.NotConnected;
+
+        var seq_stack: [64]u64 = undefined;
+        var seq_heap: ?[]u64 = null;
+        defer if (seq_heap) |h| self.allocator.free(h);
+        const seqs: []u64 = if (frames.len <= seq_stack.len)
+            seq_stack[0..frames.len]
+        else blk: {
+            seq_heap = try self.allocator.alloc(u64, frames.len);
+            break :blk seq_heap.?;
+        };
+
+        {
+            node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
+            defer node.write_lock.unlock(self.io);
+
+            const sock = node.socket orelse return error.NotConnected;
+            const mac_len: usize = if (self.authEnabled()) auth_mac_bytes else 0;
+            const key = if (mac_len != 0) (self.ownKey() orelse return error.PeerKeyMissing) else null;
+
+            var total: usize = 0;
+            var jsons: std.ArrayList([]u8) = .empty;
+            defer {
+                for (jsons.items) |j| self.allocator.free(j);
+                jsons.deinit(self.allocator);
+            }
+            try jsons.ensureTotalCapacity(self.allocator, frames.len);
+
+            for (frames, 0..) |fr, i| {
+                const seq = self.nextSeq();
+                seqs[i] = seq;
+                const event = NetworkEvent{
+                    .topic = fr.topic,
+                    .payload = fr.payload,
+                    .source_node = self.node_id,
+                    .timestamp = fr.timestamp,
+                    .seq = seq,
+                };
+                const json = try serializeEventAlloc(self.allocator, event);
+                errdefer self.allocator.free(json);
+                const body_len = mac_len + json.len;
+                if (body_len > max_frame_size) {
+                    self.allocator.free(json);
+                    return error.MessageTooLarge;
+                }
+                total += 4 + body_len;
+                try jsons.append(self.allocator, json);
+            }
+
+            const wire = try self.allocator.alloc(u8, total);
+            defer self.allocator.free(wire);
+            var off: usize = 0;
+            for (jsons.items) |json| {
+                const body_len = mac_len + json.len;
+                std.mem.writeInt(u32, wire[off..][0..4], @intCast(body_len), .big);
+                off += 4;
+                if (mac_len != 0) {
+                    std.crypto.auth.hmac.sha2.HmacSha256.create(wire[off..][0..auth_mac_bytes], json, &key.?);
+                    off += auth_mac_bytes;
+                }
+                @memcpy(wire[off..][0..json.len], json);
+                off += json.len;
+            }
+
+            sockread.writeFull(sock, wire) catch |err| {
+                if (self.metrics) |m| m.incMessagesFailed();
+                if (node.socket != null) self.recordSendFailure(node, frames[0].topic, frames[0].payload, err);
+                return err;
+            };
+            if (self.metrics) |m| m.incMessagesSent(@intCast(wire.len));
+            @atomicStore(u32, &node.send_failures, 0, .monotonic);
+        }
+        for (frames, 0..) |fr, i| {
+            self.maybeTrackAfterSend(node.id, seqs[i], fr.topic, fr.payload, fr.timestamp);
+        }
+        return @intCast(frames.len);
+    }
+
+    fn reliableRetryLoop(self: *Self) void {
+        while (self.is_running) {
+            _ = self.retryReliableDue();
+            const ms = self.outbound.ack_timeout_ms;
+            const half: u32 = if (ms < 2) 1 else ms / 2;
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(half), .real) catch break;
+        }
+    }
+
+    /// Resend frames whose ack timed out (#16). Returns how many retries were attempted.
+    fn retryReliableDue(self: *Self) u32 {
+        const OwnedDue = struct {
+            seq: u64,
+            peer_id: []u8,
+            topic: []u8,
+            payload: []u8,
+            timestamp: i64,
+
+            fn deinit(d: @This(), allocator: std.mem.Allocator) void {
+                allocator.free(d.peer_id);
+                allocator.free(d.topic);
+                allocator.free(d.payload);
+            }
+        };
+
+        self.reliable_mu.lock(self.io) catch return 0;
+        var due_buf: [32]InflightWindow.Due = undefined;
+        const collected = blk: {
+            const w = &(self.reliable orelse {
+                self.reliable_mu.unlock(self.io);
+                return 0;
+            });
+            const r = w.collectDue(Time.monotonicNowMilliseconds(), &due_buf);
+            if (self.metrics) |m| {
+                m.addBusReliableRetry(@intCast(r.due));
+                m.addBusReliableExpired(@intCast(r.expired));
+                m.setBusReliableInflight(w.depth());
+            }
+            break :blk r;
+        };
+        const n = collected.due;
+        // Own copies: Due slices live in the map and may be freed by ack after unlock.
+        var owned: [32]?OwnedDue = @splat(null);
+        defer for (&owned) |*slot| {
+            if (slot.*) |d| d.deinit(self.allocator);
+        };
+        for (0..n) |i| {
+            const peer = self.allocator.dupe(u8, due_buf[i].peer_id) catch continue;
+            const topic = self.allocator.dupe(u8, due_buf[i].topic) catch {
+                self.allocator.free(peer);
+                continue;
+            };
+            const payload = self.allocator.dupe(u8, due_buf[i].payload) catch {
+                self.allocator.free(topic);
+                self.allocator.free(peer);
+                continue;
+            };
+            owned[i] = .{
+                .seq = due_buf[i].seq,
+                .peer_id = peer,
+                .topic = topic,
+                .payload = payload,
+                .timestamp = due_buf[i].timestamp,
+            };
+        }
+        self.reliable_mu.unlock(self.io);
+
+        var sent: u32 = 0;
+        for (0..n) |i| {
+            const d = owned[i] orelse continue;
+            self.lockNodes() catch continue;
+            var target: ?*Node = null;
+            for (self.nodes.items) |node| {
+                if (std.mem.eql(u8, node.id, d.peer_id)) {
+                    retainNode(node);
+                    target = node;
+                    break;
+                }
+            }
+            self.nodes_lock.unlock(self.io);
+            const node = target orelse continue;
+            defer self.releaseNode(node);
+            self.sendFramedWithSeq(node, d.topic, d.payload, d.timestamp, d.seq, false) catch continue;
+            sent += 1;
+        }
+        return sent;
     }
 
     /// Snapshot outbox depths into `ClusterMetrics` gauges (sum / max / oldest)
@@ -6758,6 +7228,71 @@ test "queued publish stays fast when peer would block on write" {
     bus.setMetrics(&metrics);
     bus.refreshBusQueueGauges();
     try std.testing.expect(metrics.bus_queue_depth.load(.monotonic) > 0);
+}
+
+test "at_least_once OutboundConfig allocates inflight window and clears on ack" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "rel");
+    defer bus.deinit();
+
+    try std.testing.expect(bus.reliable == null);
+    try bus.setOutboundConfig(.{
+        .delivery = .at_least_once,
+        .ack_timeout_ms = 50,
+        .max_inflight = 4,
+        .max_retries = 3,
+    });
+    try std.testing.expect(bus.reliable != null);
+    try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+    try std.testing.expectEqual(DeliveryMode.at_least_once, bus.outboundConfig().delivery);
+
+    try std.testing.expect(try bus.reliable.?.track(42, "peer", "orders", "hi", 1));
+    try std.testing.expectEqual(@as(u32, 1), bus.reliableInflightDepth());
+    bus.applyInboundAck("42");
+    try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
+
+    // Default mode tears the window down.
+    try bus.setOutboundConfig(.{});
+    try std.testing.expect(bus.reliable == null);
+}
+
+test "at_least_once authenticated mesh clears inflight after peer ack" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const port_a: u16 = 19042;
+    const port_b: u16 = 19043;
+    const topic = "reliable.e2e";
+    const secret: [32]u8 = @splat(0x16);
+
+    var received: usize = 0;
+    var bus_a = try framedBus(allocator, "rel-a", topic, &received);
+    defer bus_a.deinit();
+    bus_a.setClusterSecret(secret);
+    try bus_a.setOutboundConfig(.{ .delivery = .at_least_once, .ack_timeout_ms = 100 });
+    try bus_a.start(port_a);
+    defer bus_a.stop();
+
+    var bus_b = try DistributedEventBus.init(allocator, io, "rel-b");
+    defer bus_b.deinit();
+    bus_b.setClusterSecret(secret);
+    try bus_b.setOutboundConfig(.{ .delivery = .at_least_once, .ack_timeout_ms = 100 });
+    // start() so settleConnect can spawn outboundReadLoop for `__bus_ack`.
+    try bus_b.start(port_b);
+    defer bus_b.stop();
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port_a);
+    try bus_b.connectToNode("rel-a", addr);
+    try std.testing.expect(bus_b.nodes.items[0].socket != null);
+
+    try bus_b.publish(topic, "payload-16");
+    var waited: usize = 0;
+    while ((received == 0 or bus_b.reliableInflightDepth() > 0) and waited < 300) : (waited += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), received);
+    try std.testing.expectEqual(@as(u32, 0), bus_b.reliableInflightDepth());
 }
 
 test "DistributedEventBus start then stop then start on a fixed port" {

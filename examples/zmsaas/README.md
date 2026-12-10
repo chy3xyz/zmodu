@@ -26,6 +26,12 @@ examples/zmsaas/
 └── README.md
 ```
 
+## 配置
+
+标准键见 [`docs/guide/APP_CONFIG.md`](../../docs/guide/APP_CONFIG.md)（`zmodu.AppSettings`）。
+`backend/.env.example` 已预留 `REDIS_*` / `CACHE_PREFIX`；当前演示路径**未**打开
+Redis——需要缓存时按 APP_CONFIG §3 接线，否则可忽略。
+
 ## 运行
 
 ```bash

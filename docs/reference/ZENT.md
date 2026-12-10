@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v0.99.0** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
+- zent **v0.99.1** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -167,6 +167,8 @@ try repo.updatePartial(allocator, entity);       // only non-null fields change
 
 ## 6. Startup pipeline
 
+Env / pool knobs shared with sqlx apps: [`docs/guide/APP_CONFIG.md`](../guide/APP_CONFIG.md) §1.1–1.2 (`DB_*`, `ZENT_POOL_*`, `loadZentPool`, `loadReplicaDsn`). Prefer `ZENT_POOL_PRESET=production` then zent ≥0.99.1 `Options.productionRecommended().with(.{…})` for field overlays (pool size / `connect` = restart-only).
+
 Minimal path:
 
 ```zig
@@ -320,8 +322,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.0#193ee212b8e000ea570e3543a77c664707ced852",
-    .hash = "zent-0.99.0-oiur-zS8NAD88Cw22EerNdKwQyNZxdjiPox_Rdq6Z0Hr",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.1#14ee9e2c9ce52227f7363db8fb717bcab34576d7",
+    .hash = "zent-0.99.1-oiur-wvENAApxcXinxFrX-IvevGPNpcaVAIibvgSCqa0",
 },
 ```
 
@@ -339,7 +341,7 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.98.0 → v0.99.0 was verified this way for both examples (`zent-modulith` build + smoke; `metaverse-creative` `zig build`).
+Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.99.0 → v0.99.1 was verified this way for both examples (`zent-modulith` / `metaverse-creative` `zig build`).
 
 ## Adapter (`zmodu_zent`)
 
@@ -347,7 +349,7 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 
 ```zon
 .zmodu = .{ .path = "…" },
-.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.0#…", .hash = "zent-0.99.0-…" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.1#…", .hash = "zent-0.99.1-…" },
 .zmodu_zent = .{ .path = "…/adapters/zent" },
 ```
 
@@ -362,6 +364,8 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 | `setMoneyFields` / `setMoneyFieldsNamed` / `centsToDecimalText` | BulkInsert / Create: cents + Decimal text |
 | `sqlite.open` / `openWithOptions` | SQLite open with explicit `strict_numeric_text` (default on) |
 | `StoreEnv` / `TestEnv` / `PooledEnv` / `ShardedEnv` | Re-exports of `zent.helpers` |
+| `openPooledSqlite` / `openPooledSqliteFromSettings` | File SQLite + `AppSettings.zent_pool` → `PooledEnv`；`:memory:` → use `StoreEnv` |
+| `optionsFromZentPool` / `optionsFromSettings` | Map `ZentPool` onto `ConnPool.Options` (full idle/wait when self-init) |
 
 Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`installStdLog`, `installZentErrorMapExtra`, `CrudApi` masked list/get, `products/counts` via Aggregate+`ScanStrict`, `setMoneyFields`). Orthogonal-stack rules in §1–3 still apply — the adapter does not share transactions or drivers with `data.sqlx`.
 
@@ -403,6 +407,7 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v0.99.1 | **Consumer pool env interop + `Options.with` (#8)** — documents `ZENT_POOL_*` / `DB_REPLICA_URL`·`PG_REPLICA_DSN` as app-side keys; `ConnPool.Options.with(.{…})` overlays onto `productionRecommended()` without reading env. Pool size / `connect` restart-only. | Optional: adopt `.with` overlays from `loadZentPool`; align health key to `ZENT_POOL_HEALTH_CHECK_ON_BORROW`. Repin. |
 | v0.99.0 | **`ReadWritePool` replica circuit + `PoolSet` shard circuit** — `Options.on_replica_error` (`.fallback_primary` / `.fail` / `.retry_other_replica`) with per-replica streak/cooldown; `noteReplicaFailure` / `noteReplicaSuccess` / `probeReplicas`. **`read()` / `readIndex()` are now fallible** (`error.ReplicaUnavailable`). `PoolSet` has matching shard circuit (`error.ShardUnavailable`, `poolForTenantChecked` / `driverForTenant`) without cross-shard fallback. `Bridge.writePrometheusLabeled` + `Labels{ pool, role, replica, shard }`. | If you call `ReadWritePool.read()` / `readIndex()` from 0.98, add `try` / handle `ReplicaUnavailable`. Optional: wire replica/shard circuits + labeled metrics. Fluent CRUD unchanged. Repin and rebuild. |
 | v0.98.0 | **Pool production preset + metrics** — `ConnPool(D).Options.productionRecommended()` (`max_wait_ms=2000`, borrow health check, idle/lifetime caps); `zent.sql_pool_metrics.Bridge` → `zent_pool_*` OpenMetrics. **`StringShardRouter` + `PoolSet`** (string-key FNV routing; i64 `ShardRouter`/`ShardSet` unchanged). **`ReadWritePool`** — explicit `write()`/`read()`/`readYourWrites()` (fluent CRUD not auto-routed). **PG fix**: `exec`/`query`/`ping` mark lost connections `dead` on NULL libpq / failed ping (pool no longer recycles corpses). | Optional: adopt `productionRecommended` + scrape bridge in production; use `StringShardRouter`/`ReadWritePool` when needed. Repin and rebuild; no fluent API break. |
 | v0.97.6 | **`sql/scan.zig` comptime branch quota** — row scanners (`scanRow*`, `zeroInit`/`defaultInit`, `freeScannedFields`/`freeDto`, …) set `@setEvalBranchQuota(budget.flat)` so wide `Scan` DTOs (≈120 fields) no longer fail with `evaluation exceeded 1000 backwards branches`. | None; repin and rebuild. Wide-struct `Scan`/`ScanStrict` pages that failed comptime on 0.97.5 should compile. |

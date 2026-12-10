@@ -3,17 +3,32 @@ const std = @import("std");
 /// Externalized configuration manager.
 /// Multiple sources are supported: environment variables, config files, or any custom loader.
 /// Config hot reload is supported through file watching.
+///
+/// **Breaking (APP_CONFIG batch):** `addListener` takes `(ctx, cb)`; `watchFile` uses
+/// `PathLoaderFn(allocator, io, path)` so loaders need no captured filepath (use
+/// `jsonFlatFileLoader`).
 pub const ExternalizedConfig = struct {
     const Self = @This();
 
-    /// Property loader: receives allocator, returns key-value map.
+    /// Property loader for `addSource` (no path — capture or ignore).
     pub const LoaderFn = *const fn (std.mem.Allocator) anyerror!std.StringHashMap([]const u8);
+
+    /// File loader for `watchFile` / hot reload — path and `io` are arguments.
+    pub const PathLoaderFn = *const fn (std.mem.Allocator, std.Io, []const u8) anyerror!std.StringHashMap([]const u8);
+
+    /// Change notification: `ctx` is whatever was passed to `addListener` (e.g. `*Server`).
+    pub const ChangeFn = *const fn (ctx: ?*anyopaque, key: []const u8, value: []const u8) void;
+
+    pub const Listener = struct {
+        ctx: ?*anyopaque = null,
+        cb: ChangeFn,
+    };
 
     allocator: std.mem.Allocator,
     io: std.Io,
     sources: std.ArrayList(ConfigSource),
     properties: std.StringHashMap([]const u8),
-    listeners: std.ArrayList(*const fn ([]const u8, []const u8) void),
+    listeners: std.ArrayList(Listener),
     file_watchers: std.ArrayList(FileWatcher),
     watch_thread: ?std.Thread = null,
     should_stop: std.atomic.Value(bool),
@@ -25,7 +40,7 @@ pub const ExternalizedConfig = struct {
             .io = io,
             .sources = std.ArrayList(ConfigSource).empty,
             .properties = std.StringHashMap([]const u8).init(allocator),
-            .listeners = std.ArrayList(*const fn ([]const u8, []const u8) void).empty,
+            .listeners = std.ArrayList(Listener).empty,
             .file_watchers = std.ArrayList(FileWatcher).empty,
             .watch_thread = null,
             .should_stop = std.atomic.Value(bool).init(false),
@@ -36,14 +51,14 @@ pub const ExternalizedConfig = struct {
     pub const ConfigSource = struct {
         name: []const u8,
         priority: u8, // Priority, lower number = higher priority
-        loader: *const fn (allocator: std.mem.Allocator) anyerror!std.StringHashMap([]const u8),
+        loader: LoaderFn,
     };
 
     /// File watcher - watches a config file for changes.
     pub const FileWatcher = struct {
         filepath: []const u8,
         last_modified: i128,
-        loader: *const fn (std.mem.Allocator) anyerror!std.StringHashMap([]const u8),
+        loader: PathLoaderFn,
     };
 
     pub const WatchConfig = struct {
@@ -171,13 +186,13 @@ pub const ExternalizedConfig = struct {
         return try std.fmt.parseInt(i64, value, 10);
     }
 
-    /// Get a boolean config value: true/1/yes and false/0/no; other values give null.
+    /// Get a boolean config value: true/1/yes/on and false/0/no/off; other values give null.
     pub fn getBool(self: *Self, key: []const u8) ?bool {
         const value = self.properties.get(key) orelse return null;
-        if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "yes")) {
+        if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "yes") or std.mem.eql(u8, value, "on")) {
             return true;
         }
-        if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "no")) {
+        if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "no") or std.mem.eql(u8, value, "off")) {
             return false;
         }
         return null;
@@ -209,17 +224,18 @@ pub const ExternalizedConfig = struct {
 
         // Notify the listeners
         for (self.listeners.items) |listener| {
-            listener(key, value);
+            listener.cb(listener.ctx, key, value);
         }
     }
 
-    /// Add a config change listener.
-    pub fn addListener(self: *Self, listener: *const fn ([]const u8, []const u8) void) !void {
-        try self.listeners.append(self.allocator, listener);
+    /// Add a config change listener. Pass `server` (or other state) as `ctx` for hot-apply.
+    /// Example: `try ext.addListener(server, http.Server.externalizedConfigListener);`
+    pub fn addListener(self: *Self, ctx: ?*anyopaque, cb: ChangeFn) !void {
+        try self.listeners.append(self.allocator, .{ .ctx = ctx, .cb = cb });
     }
 
-    /// Add a config file watcher (used for hot reload).
-    pub fn watchFile(self: *Self, filepath: []const u8, loader: *const fn (std.mem.Allocator) anyerror!std.StringHashMap([]const u8)) !void {
+    /// Add a config file watcher (used for hot reload). Prefer `jsonFlatFileLoader`.
+    pub fn watchFile(self: *Self, filepath: []const u8, loader: PathLoaderFn) !void {
         const path_copy = try self.allocator.dupe(u8, filepath);
         errdefer self.allocator.free(path_copy);
 
@@ -279,11 +295,13 @@ pub const ExternalizedConfig = struct {
                 std.log.err("Error checking file changes: {}", .{err});
             };
 
-            // Use shorter sleep intervals for stop signal responsiveness
+            // Sleep in short slices so `stopWatching` can join promptly.
+            // (0.17: do not use removed `std.Thread.sleep`; busy-loop without
+            // sleep spun a core and never waited for mtime changes.)
             var remaining_ms = self.watch_interval_ms;
             while (remaining_ms > 0 and !self.should_stop.load(.acquire)) {
-                const sleep_ms = @min(remaining_ms, 100);
-                // std.Thread.sleep(@as(u64, sleep_ms) * std.time.ns_per_ms);
+                const sleep_ms: u64 = @min(remaining_ms, 100);
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(@intCast(sleep_ms)), .real) catch break;
                 remaining_ms -= sleep_ms;
             }
         }
@@ -311,17 +329,10 @@ pub const ExternalizedConfig = struct {
         }
     }
 
-    /// Reload config from listener
+    /// Reload config from watcher (path passed into PathLoaderFn).
     fn reloadFromWatcher(self: *Self, watcher: FileWatcher) !void {
-        var new_props = try watcher.loader(self.allocator);
-        defer {
-            var iter = new_props.iterator();
-            while (iter.next()) |entry| {
-                self.allocator.free(entry.key_ptr.*);
-                self.allocator.free(entry.value_ptr.*);
-            }
-            new_props.deinit();
-        }
+        var new_props = try watcher.loader(self.allocator, self.io, watcher.filepath);
+        defer freeOwnedMap(self.allocator, &new_props);
 
         // Record which keys changed
         var changed_keys = std.ArrayList([]const u8).empty;
@@ -344,7 +355,7 @@ pub const ExternalizedConfig = struct {
                     const key_copy = try self.allocator.dupe(u8, key);
                     try changed_keys.append(self.allocator, key_copy);
 
-                    // Update the config
+                    // Update the config (existing HashMap key pointer stays owned)
                     self.allocator.free(old_value);
                     const new_value_copy = try self.allocator.dupe(u8, new_value);
                     try self.properties.put(key, new_value_copy);
@@ -368,7 +379,7 @@ pub const ExternalizedConfig = struct {
         for (changed_keys.items) |key| {
             if (self.properties.get(key)) |value| {
                 for (self.listeners.items) |listener| {
-                    listener(key, value);
+                    listener.cb(listener.ctx, key, value);
                 }
             }
         }
@@ -438,29 +449,95 @@ pub fn envVarLoader(allocator: std.mem.Allocator) !std.StringHashMap([]const u8)
     return props;
 }
 
-pub fn jsonFileLoader(filepath: []const u8, io: std.Io) *const fn (std.mem.Allocator) anyerror!std.StringHashMap([]const u8) {
-    return struct {
-        fn load(allocator: std.mem.Allocator) !std.StringHashMap([]const u8) {
-            var props = std.StringHashMap([]const u8).init(allocator);
+/// Free a map produced by `loadJsonFileFlat` / `jsonFlatFileLoader` (owns keys+values).
+pub fn freeFlatStringMap(allocator: std.mem.Allocator, map: *std.StringHashMap([]const u8)) void {
+    var iter = map.iterator();
+    while (iter.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        allocator.free(entry.value_ptr.*);
+    }
+    map.deinit();
+}
 
-            const file = std.Io.Dir.cwd().openFile(io, filepath, .{}) catch return props;
-            defer std.Io.File.close(file, io);
+const freeOwnedMap = freeFlatStringMap;
 
-            const file_len = try std.Io.File.length(file, io);
-            const content = try allocator.alloc(u8, file_len);
-            defer allocator.free(content);
-            _ = try std.Io.File.readPositionalAll(file, io, content, 0);
+fn putFlat(allocator: std.mem.Allocator, out: *std.StringHashMap([]const u8), key: []const u8, value: []const u8) !void {
+    const k = try allocator.dupe(u8, key);
+    errdefer allocator.free(k);
+    const v = try allocator.dupe(u8, value);
+    errdefer allocator.free(v);
+    if (out.fetchRemove(k)) |old| {
+        allocator.free(old.key);
+        allocator.free(old.value);
+    }
+    try out.put(k, v);
+}
 
-            // Simplified implementation: parse JSON and flatten it into key-value pairs
-            // A real implementation should parse it with std.json
-            // content holds the file contents, which currently stay unparsed
-            const dummy_key = try allocator.dupe(u8, "config.loaded");
-            const dummy_value = try allocator.dupe(u8, "true");
-            try props.put(dummy_key, dummy_value);
+/// Flatten `std.json.Value` into dotted string keys (objects nested; arrays as `.0`, `.1`, …).
+/// Caller owns every key/value in `out`.
+pub fn flattenJsonValue(allocator: std.mem.Allocator, prefix: []const u8, value: std.json.Value, out: *std.StringHashMap([]const u8)) !void {
+    switch (value) {
+        .null => try putFlat(allocator, out, prefix, "null"),
+        .bool => |b| try putFlat(allocator, out, prefix, if (b) "true" else "false"),
+        .integer => |i| {
+            var buf: [32]u8 = undefined;
+            const s = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            try putFlat(allocator, out, prefix, s);
+        },
+        .float => |f| {
+            var buf: [64]u8 = undefined;
+            const s = try std.fmt.bufPrint(&buf, "{d}", .{f});
+            try putFlat(allocator, out, prefix, s);
+        },
+        .number_string => |s| try putFlat(allocator, out, prefix, s),
+        .string => |s| try putFlat(allocator, out, prefix, s),
+        .array => |arr| {
+            for (arr.items, 0..) |item, i| {
+                const child = if (prefix.len == 0)
+                    try allocator.print("{d}", .{i})
+                else
+                    try allocator.print("{s}.{d}", .{ prefix, i });
+                defer allocator.free(child);
+                try flattenJsonValue(allocator, child, item, out);
+            }
+        },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const child = if (prefix.len == 0)
+                    try allocator.dupe(u8, entry.key_ptr.*)
+                else
+                    try allocator.print("{s}.{s}", .{ prefix, entry.key_ptr.* });
+                defer allocator.free(child);
+                try flattenJsonValue(allocator, child, entry.value_ptr.*, out);
+            }
+        },
+    }
+}
 
-            return props;
-        }
-    }.load;
+/// Read a JSON file and flatten to string map. Missing file → empty map (no error).
+/// Invalid JSON → error. Max size 1 MiB.
+pub fn loadJsonFileFlat(allocator: std.mem.Allocator, io: std.Io, filepath: []const u8) !std.StringHashMap([]const u8) {
+    var props = std.StringHashMap([]const u8).init(allocator);
+    errdefer freeOwnedMap(allocator, &props);
+
+    const content = std.Io.Dir.cwd().readFileAlloc(io, filepath, allocator, .limited(1024 * 1024)) catch |err| {
+        if (err == error.FileNotFound) return props;
+        return err;
+    };
+    defer allocator.free(content);
+
+    if (std.mem.trim(u8, content, " \t\r\n").len == 0) return props;
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+    defer parsed.deinit();
+    try flattenJsonValue(allocator, "", parsed.value, &props);
+    return props;
+}
+
+/// `PathLoaderFn` for `watchFile` — real JSON flatten (replaces the old stub `jsonFileLoader`).
+pub fn jsonFlatFileLoader(allocator: std.mem.Allocator, io: std.Io, filepath: []const u8) anyerror!std.StringHashMap([]const u8) {
+    return loadJsonFileFlat(allocator, io, filepath);
 }
 
 test "ExternalizedConfig basic operations" {
@@ -511,7 +588,8 @@ test "ExternalizedConfig listener notification" {
     var notified = false;
     const listener = struct {
         var flag: *bool = undefined;
-        fn cb(key: []const u8, value: []const u8) void {
+        fn cb(ctx: ?*anyopaque, key: []const u8, value: []const u8) void {
+            _ = ctx;
             if (std.mem.eql(u8, key, "key1") and std.mem.eql(u8, value, "new_val")) {
                 flag.* = true;
             }
@@ -519,7 +597,7 @@ test "ExternalizedConfig listener notification" {
     };
     listener.flag = &notified;
 
-    try config.addListener(listener.cb);
+    try config.addListener(null, listener.cb);
     try config.set("key1", "new_val");
     try std.testing.expect(notified);
 }
@@ -560,7 +638,7 @@ test "ExternalizedConfig file watcher lifecycle" {
     try tmp.writeStreamingAll(std.testing.io, "{}");
 
     const dummyLoader = struct {
-        fn load(a: std.mem.Allocator) !std.StringHashMap([]const u8) {
+        fn load(a: std.mem.Allocator, _: std.Io, _: []const u8) !std.StringHashMap([]const u8) {
             return std.StringHashMap([]const u8).init(a);
         }
     }.load;
@@ -573,4 +651,48 @@ test "ExternalizedConfig file watcher lifecycle" {
 
     config.stopWatching();
     try std.testing.expect(!config.isWatching());
+}
+
+test "jsonFlatFileLoader flattens nested objects" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "zmodu_test_config_flat.json";
+    var tmp = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer {
+        tmp.close(io);
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+    try tmp.writeStreamingAll(io,
+        \\{"http":{"max_connections":128,"header_timeout_ms":5000},"feature":{"enabled":true},"tags":["a","b"]}
+    );
+
+    var props = try loadJsonFileFlat(allocator, io, path);
+    defer freeOwnedMap(allocator, &props);
+
+    try std.testing.expectEqualStrings("128", props.get("http.max_connections").?);
+    try std.testing.expectEqualStrings("5000", props.get("http.header_timeout_ms").?);
+    try std.testing.expectEqualStrings("true", props.get("feature.enabled").?);
+    try std.testing.expectEqualStrings("a", props.get("tags.0").?);
+    try std.testing.expectEqualStrings("b", props.get("tags.1").?);
+}
+
+test "jsonFlatFileLoader missing file yields empty map" {
+    const allocator = std.testing.allocator;
+    var props = try loadJsonFileFlat(allocator, std.testing.io, "zmodu_definitely_missing_config_9f3a.json");
+    defer freeOwnedMap(allocator, &props);
+    try std.testing.expectEqual(@as(usize, 0), props.count());
+}
+
+test "jsonFlatFileLoader rejects invalid JSON" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "zmodu_test_config_bad.json";
+    var tmp = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer {
+        tmp.close(io);
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+    try tmp.writeStreamingAll(io, "{not-json");
+
+    try std.testing.expectError(error.SyntaxError, loadJsonFileFlat(allocator, io, path));
 }

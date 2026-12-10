@@ -15,7 +15,7 @@ pub const info = zmodu.api.Module{
 // ── Configuration ──────────────────────────────────────────
 pub const Config = struct {
     // Add module-specific settings here.
-    // Use zmodu.data.ExternalizedConfig to load from env/file.
+    // App config: zmodu.AppSettings / ExternalizedConfig — docs/guide/APP_CONFIG.md
 };
 
 var config: Config = .{};

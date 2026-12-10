@@ -47,8 +47,10 @@ trap 'cd "$HERE" && ${COMPOSE[@]} down -v >/dev/null 2>&1 || true' EXIT
 echo "==> gen-certs"
 ./gen-certs.sh
 
+# Avoid BuildKit re-checking Hub when local tags / zig-offline already exist
+# (Hub 502 is common; see README 「Docker Hub 502」 + pull-base-images.sh).
 echo "==> docker compose build (node image compiles the framework — first run is slow)"
-${COMPOSE[@]} build --quiet
+${COMPOSE[@]} build --pull=false --quiet
 
 echo "==> docker compose up -d"
 ${COMPOSE[@]} up -d
