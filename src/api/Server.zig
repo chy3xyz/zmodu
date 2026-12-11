@@ -39,6 +39,8 @@ const sockread = @import("../core/sockread.zig");
 const OsLimits = @import("../kit/OsLimits.zig");
 /// Process-wide: Darwin Threaded-Io budget warn fires at most once (#24).
 var darwin_threaded_io_budget_warned: std.atomic.Value(bool) = .init(false);
+/// Process-wide: Darwin Threaded-Io budget warn fires at most once (#24).
+var darwin_threaded_io_budget_warned: std.atomic.Value(bool) = .init(false);
 
 // ---- Types moved to `http/types.zig` (re-exported for compatibility) ----
 const types = @import("../http/types.zig");
