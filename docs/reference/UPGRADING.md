@@ -112,9 +112,24 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.16
+## v0.43.16 之后（未发布批次）
 
 对应 CHANGELOG `[Unreleased]`。
+
+1. **#24 macOS WS/HTTP 并发天花板**：原生 Threaded Io 下 ≈4095 是 Darwin
+   `kern.num_taskthreads`，不是框架 knobs。看 `http_connections_rejected_total`；
+   `over_limit_response=.unavailable` 时 concurrent shed 也会 raw 503。多 k 生产仍走
+   Linux / `ws-capacity-orbstack.sh`。选型：`zmodu.OsLimits.recommendedMaxConnections()`；
+   启动：`Preflight.threadedIoBudgetCheck`（warn）+ `Server.start` 一次 Darwin 告警。
+   旗舰 / scaffold 已在 `applyHttp` 后接预算预检。
+2. **#16 bare-path ack + durable 指标**：无 secret 的 at-least-once mesh 也会 caps/ack
+   （开发/VPC；生产仍认证）。新增 `bus_reliable_durable_{enabled,recovered_total,compact_total}`；
+   告警表见 `OBSERVABILITY.md` §4.1 / §5 与 `DISTRIBUTED.md` §2.2。重导
+   `docs/grafana/zigmodu-overview.json` 可看 HTTP shed + bus durable/degrade/drops 面板。
+
+## v0.43.16
+
+对应 CHANGELOG `[0.43.16]`。
 
 1. **#22 per-peer gauges（行为变化）**：Prometheus 导出压力最高的 32 个 peer（depth→oldest→drops），不是注册顺序前 32；看 `bus_peer_metrics_omitted` 与 `snapshotPeerOutboxes`。
 2. **#21 at-least-once**：两侧升级并广告 `__bus_caps`/`ack_v1` 后才进 inflight；滚动时先升接收端。新增 `bus_reliable_degraded_*`。
@@ -122,6 +137,7 @@ The full removed list for framework contributors, including POSIX signals and `c
 4. **#16 Phase 2**：跨重启 inflight 用 `CLUSTER_OUTBOUND_DURABLE_PATH`（仅 `at_least_once`）；业务去重用 `SourceSeqGate`。默认仍内存窗口。
 5. **#12 明文闸门**：生产 + sidecar 时设 `CLUSTER_ALLOW_PLAINTEXT=false`（或
    `BootstrapConfig.allow_plaintext_cluster = false`）；默认仍 `true` 不打碎 VPC。
+6. **#14 WS 容量**：`http_connections_rejected_total` + OrbStack 10k；`ws_buffer_pool_max` ≥ 并发。
 
 ## v0.43.15
 

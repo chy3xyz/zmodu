@@ -66,6 +66,10 @@ pub const ClusterMetrics = struct {
     /// #21: at-least-once fail-open / capability degrade (label-free totals).
     bus_reliable_degraded_peer_unsupported_total: std.atomic.Value(u64),
     bus_reliable_degraded_inflight_full_total: std.atomic.Value(u64),
+    /// #16 Phase 2 durable journal observability.
+    bus_reliable_durable_enabled: std.atomic.Value(u64),
+    bus_reliable_durable_recovered_total: std.atomic.Value(u64),
+    bus_reliable_durable_compact_total: std.atomic.Value(u64),
     /// #13a periodic `AddressBook.rediscover`
     resolve_failures: std.atomic.Value(u64),
     resolve_changed: std.atomic.Value(u64),
@@ -112,6 +116,9 @@ pub const ClusterMetrics = struct {
             .bus_reliable_inflight = std.atomic.Value(u64).init(0),
             .bus_reliable_degraded_peer_unsupported_total = std.atomic.Value(u64).init(0),
             .bus_reliable_degraded_inflight_full_total = std.atomic.Value(u64).init(0),
+            .bus_reliable_durable_enabled = std.atomic.Value(u64).init(0),
+            .bus_reliable_durable_recovered_total = std.atomic.Value(u64).init(0),
+            .bus_reliable_durable_compact_total = std.atomic.Value(u64).init(0),
             .resolve_failures = std.atomic.Value(u64).init(0),
             .resolve_changed = std.atomic.Value(u64).init(0),
             .mesh_connects = std.atomic.Value(u64).init(0),
@@ -204,6 +211,16 @@ pub const ClusterMetrics = struct {
     }
     pub fn incBusReliableDegradedInflightFull(self: *Self) void {
         _ = self.bus_reliable_degraded_inflight_full_total.fetchAdd(1, .monotonic);
+    }
+    pub fn setBusReliableDurableEnabled(self: *Self, on: bool) void {
+        self.bus_reliable_durable_enabled.store(if (on) 1 else 0, .monotonic);
+    }
+    pub fn addBusReliableDurableRecovered(self: *Self, n: u64) void {
+        if (n == 0) return;
+        _ = self.bus_reliable_durable_recovered_total.fetchAdd(n, .monotonic);
+    }
+    pub fn incBusReliableDurableCompact(self: *Self) void {
+        _ = self.bus_reliable_durable_compact_total.fetchAdd(1, .monotonic);
     }
     /// Replace the capped per-peer bus gauge table (#15/#22). Selects the worst
     /// `max_peer_bus_stats` peers (depth → oldest → drops); stores omitted count.
@@ -344,24 +361,6 @@ pub const ClusterMetrics = struct {
             \\# HELP zigmodu_cluster_bus_reliable_degraded_inflight_full_total At-least-once skipped: inflight window full (#21)
             \\# TYPE zigmodu_cluster_bus_reliable_degraded_inflight_full_total counter
             \\zigmodu_cluster_bus_reliable_degraded_inflight_full_total {d}
-            \\# HELP zigmodu_cluster_resolve_failures_total DNS resolve failures during AddressBook.rediscover
-            \\# TYPE zigmodu_cluster_resolve_failures_total counter
-            \\zigmodu_cluster_resolve_failures_total {d}
-            \\# HELP zigmodu_cluster_resolve_changed_total Peer address changes detected by rediscover
-            \\# TYPE zigmodu_cluster_resolve_changed_total counter
-            \\zigmodu_cluster_resolve_changed_total {d}
-            \\# HELP zigmodu_cluster_mesh_connects_total auto_mesh_bus new peer connects
-            \\# TYPE zigmodu_cluster_mesh_connects_total counter
-            \\zigmodu_cluster_mesh_connects_total {d}
-            \\# HELP zigmodu_cluster_mesh_disconnects_total auto_mesh_bus peer removals
-            \\# TYPE zigmodu_cluster_mesh_disconnects_total counter
-            \\zigmodu_cluster_mesh_disconnects_total {d}
-            \\# HELP zigmodu_cluster_mesh_reconnects_total auto_mesh_bus address-change reconnects
-            \\# TYPE zigmodu_cluster_mesh_reconnects_total counter
-            \\zigmodu_cluster_mesh_reconnects_total {d}
-            \\# HELP zigmodu_cluster_bus_peer_metrics_omitted Peers with outboxes not in the top-N gauge table (#22)
-            \\# TYPE zigmodu_cluster_bus_peer_metrics_omitted gauge
-            \\zigmodu_cluster_bus_peer_metrics_omitted {d}
             \\
         , .{
             self.node_count.load(.monotonic),
@@ -390,6 +389,43 @@ pub const ClusterMetrics = struct {
             self.bus_reliable_inflight.load(.monotonic),
             self.bus_reliable_degraded_peer_unsupported_total.load(.monotonic),
             self.bus_reliable_degraded_inflight_full_total.load(.monotonic),
+        });
+        errdefer allocator.free(head);
+
+        // Second print: Zig format calls cap at 32 args; durable + mesh live here.
+        const mid = try allocator.print(
+            \\# HELP zigmodu_cluster_bus_reliable_durable_enabled Durable inflight journal configured (#16 Phase 2)
+            \\# TYPE zigmodu_cluster_bus_reliable_durable_enabled gauge
+            \\zigmodu_cluster_bus_reliable_durable_enabled {d}
+            \\# HELP zigmodu_cluster_bus_reliable_durable_recovered_total Frames restored from durable journal (#16 Phase 2)
+            \\# TYPE zigmodu_cluster_bus_reliable_durable_recovered_total counter
+            \\zigmodu_cluster_bus_reliable_durable_recovered_total {d}
+            \\# HELP zigmodu_cluster_bus_reliable_durable_compact_total Durable journal compact completions (#16 Phase 2)
+            \\# TYPE zigmodu_cluster_bus_reliable_durable_compact_total counter
+            \\zigmodu_cluster_bus_reliable_durable_compact_total {d}
+            \\# HELP zigmodu_cluster_resolve_failures_total DNS resolve failures during AddressBook.rediscover
+            \\# TYPE zigmodu_cluster_resolve_failures_total counter
+            \\zigmodu_cluster_resolve_failures_total {d}
+            \\# HELP zigmodu_cluster_resolve_changed_total Peer address changes detected by rediscover
+            \\# TYPE zigmodu_cluster_resolve_changed_total counter
+            \\zigmodu_cluster_resolve_changed_total {d}
+            \\# HELP zigmodu_cluster_mesh_connects_total auto_mesh_bus new peer connects
+            \\# TYPE zigmodu_cluster_mesh_connects_total counter
+            \\zigmodu_cluster_mesh_connects_total {d}
+            \\# HELP zigmodu_cluster_mesh_disconnects_total auto_mesh_bus peer removals
+            \\# TYPE zigmodu_cluster_mesh_disconnects_total counter
+            \\zigmodu_cluster_mesh_disconnects_total {d}
+            \\# HELP zigmodu_cluster_mesh_reconnects_total auto_mesh_bus address-change reconnects
+            \\# TYPE zigmodu_cluster_mesh_reconnects_total counter
+            \\zigmodu_cluster_mesh_reconnects_total {d}
+            \\# HELP zigmodu_cluster_bus_peer_metrics_omitted Peers with outboxes not in the top-N gauge table (#22)
+            \\# TYPE zigmodu_cluster_bus_peer_metrics_omitted gauge
+            \\zigmodu_cluster_bus_peer_metrics_omitted {d}
+            \\
+        , .{
+            self.bus_reliable_durable_enabled.load(.monotonic),
+            self.bus_reliable_durable_recovered_total.load(.monotonic),
+            self.bus_reliable_durable_compact_total.load(.monotonic),
             self.resolve_failures.load(.monotonic),
             self.resolve_changed.load(.monotonic),
             self.mesh_connects.load(.monotonic),
@@ -397,15 +433,24 @@ pub const ClusterMetrics = struct {
             self.mesh_reconnects.load(.monotonic),
             self.peer_bus_omitted.load(.monotonic),
         });
-        errdefer allocator.free(head);
+        errdefer allocator.free(mid);
 
         const peer_n = self.peer_bus_len.load(.acquire);
-        if (peer_n == 0) return head;
+        if (peer_n == 0) {
+            const joined = try allocator.alloc(u8, head.len + mid.len);
+            @memcpy(joined[0..head.len], head);
+            @memcpy(joined[head.len..], mid);
+            allocator.free(head);
+            allocator.free(mid);
+            return joined;
+        }
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, head);
         allocator.free(head);
+        try out.appendSlice(allocator, mid);
+        allocator.free(mid);
 
         try out.appendSlice(allocator,
             \\# HELP zigmodu_cluster_bus_peer_queue_depth Per-peer outbox depth (top-N by pressure)
@@ -530,6 +575,16 @@ test "ClusterMetrics bus outbox counters in Prometheus" {
     defer allocator.free(out3);
     try std.testing.expect(std.mem.indexOf(u8, out3, "zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out3, "zigmodu_cluster_bus_reliable_degraded_inflight_full_total 2") != null);
+
+    m.setBusReliableDurableEnabled(true);
+    m.addBusReliableDurableRecovered(4);
+    m.incBusReliableDurableCompact();
+    m.incBusReliableDurableCompact();
+    const out4 = try m.toPrometheus(allocator);
+    defer allocator.free(out4);
+    try std.testing.expect(std.mem.indexOf(u8, out4, "zigmodu_cluster_bus_reliable_durable_enabled 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out4, "zigmodu_cluster_bus_reliable_durable_recovered_total 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out4, "zigmodu_cluster_bus_reliable_durable_compact_total 2") != null);
 }
 
 test "ClusterMetrics peer gauges select top-N by depth and report omitted" {

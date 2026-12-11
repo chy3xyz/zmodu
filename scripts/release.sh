@@ -247,6 +247,7 @@ fi
 bash scripts/check-deadcode.sh
 bash scripts/check-version.sh
 bash scripts/check-doc-paths.sh
+bash scripts/check-observability-assets.sh
 bash scripts/check-tenant-scope.sh
 bash scripts/check-pool-guard.sh
 bash scripts/check-test-collection.sh

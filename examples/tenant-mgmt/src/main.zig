@@ -142,6 +142,13 @@ pub fn main(init: std.process.Init) !void {
     defer server.deinit();
     // Align with Server.fromEnv / docs/guide/APP_CONFIG.md §1.3 (env overrides defaults).
     settings.applyHttp(&server, .{ .default_max_connections = 4096 });
+    // Darwin Threaded-Io ceiling (#24): warn when accept budget can hit kern.num_taskthreads.
+    var budget_ctx = zmodu.Preflight.ThreadedIoBudgetCheck{ .max_connections = server.max_connections };
+    var budget_report = zmodu.Preflight.run(allocator, &.{
+        zmodu.Preflight.threadedIoBudgetCheck(&budget_ctx),
+    });
+    defer budget_report.deinit();
+    budget_report.log();
 
     // HTTP limit hot-reload (not port/DSN/cluster). APP_CONFIG.md §4
     var ext = zmodu.ExternalizedConfig.init(allocator, io);

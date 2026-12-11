@@ -29,9 +29,17 @@ Overload semantics (code-backed):
   hit max_connections → increment connections_rejected_total, then:
     .close       → TCP close, zero HTTP bytes (preferred under flood)
     .unavailable → best-effort raw "HTTP/1.1 503 …" then close (accept thread; never blocks io path)
-  concurrent dispatch fail → same reject counter + close (never runs on accept thread)
+  concurrent dispatch fail → same reject counter + same over_limit_response
+    (never runs the fiber on the accept thread)
   Metrics (productionProfile prometheus): http_active_connections,
     http_connections_rejected_total (scraped gauges from Server atomics)
+
+Darwin / macOS ceiling (#24):
+  kern.num_taskthreads is often 4096. Threaded Io parks each blocked WS/HTTP
+  connection on an OS thread → native soak tops out near handshake_ok≈4095 with
+  ConcurrencyUnavailable sheds (rejected metric ticks; not silent). Multi-k WS
+  production path remains Linux + ws_uring / OrbStack soak script.
+  Code: zmodu.OsLimits.recommendedMaxConnections(); Preflight.threadedIoBudgetCheck.
 
 Slow clients:
   set ws_write_timeout_ms; fan-out should probe WsFramer.isWritable() and drop

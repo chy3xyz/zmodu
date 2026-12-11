@@ -128,13 +128,14 @@ pub const DurableInflight = struct {
     }
 
     /// Replay journal into an empty window (caller owns window).
-    pub fn recoverInto(self: *Self, window: *InflightWindow) !void {
+    /// Returns how many frames were restored into `window`.
+    pub fn recoverInto(self: *Self, window: *InflightWindow) !usize {
         const size = try self.file.length(self.io);
-        if (size <= 6) return;
+        if (size <= 6) return 0;
         const content = try self.allocator.alloc(u8, size);
         defer self.allocator.free(content);
         const n = try self.file.readPositionalAll(self.io, content, 0);
-        if (n < 6) return;
+        if (n < 6) return 0;
 
         // seq → provisional frame (duped into window.allocator on commit to map)
         var live: std.AutoHashMap(u64, InflightFrame) = .init(self.allocator);
@@ -205,6 +206,7 @@ pub const DurableInflight = struct {
             }
         }
 
+        var restored: usize = 0;
         var it = live.iterator();
         while (it.next()) |e| {
             if (window.by_seq.count() >= window.max_inflight) break;
@@ -225,7 +227,9 @@ pub const DurableInflight = struct {
                 .attempts = f.attempts,
                 .next_attempt_ms = f.next_attempt_ms,
             });
+            restored += 1;
         }
+        return restored;
     }
 
     /// Rewrite file with only frames still in `window`.
@@ -278,11 +282,14 @@ pub const DurableInflight = struct {
         self.bytes_since_compact = 0;
     }
 
-    pub fn maybeCompact(self: *Self, window: *const InflightWindow) void {
-        if (self.bytes_since_compact < self.compact_after_bytes) return;
+    /// Returns true when a compact completed successfully.
+    pub fn maybeCompact(self: *Self, window: *const InflightWindow) bool {
+        if (self.bytes_since_compact < self.compact_after_bytes) return false;
         self.compact(window) catch |err| {
             std.log.warn("[durable-inflight] compact failed: {}", .{err});
+            return false;
         };
+        return true;
     }
 };
 
@@ -325,7 +332,8 @@ test "DurableInflight track ack recover" {
     {
         var d = try DurableInflight.open(allocator, io, path);
         defer d.deinit();
-        try d.recoverInto(&window);
+        const n = try d.recoverInto(&window);
+        try std.testing.expectEqual(@as(usize, 1), n);
     }
     try std.testing.expectEqual(@as(u32, 1), window.depth());
     try std.testing.expect(window.by_seq.contains(8));
@@ -347,13 +355,13 @@ test "DurableInflight compact drops acked" {
 
     var window = InflightWindow.init(allocator, 64, 8, 1000);
     defer window.deinit();
-    try d.recoverInto(&window);
+    try std.testing.expectEqual(@as(usize, 1), try d.recoverInto(&window));
     try std.testing.expectEqual(@as(u32, 1), window.depth());
     try d.compact(&window);
 
     var window2 = InflightWindow.init(allocator, 64, 8, 1000);
     defer window2.deinit();
-    try d.recoverInto(&window2);
+    try std.testing.expectEqual(@as(usize, 1), try d.recoverInto(&window2));
     try std.testing.expectEqual(@as(u32, 1), window2.depth());
     try std.testing.expect(window2.by_seq.contains(2));
 }

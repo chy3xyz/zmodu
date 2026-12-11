@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### 完善：#16 bare-path at-least-once caps/ack + durable 指标（**破坏性：否**）
+
+- 无 cluster secret 时，`.delivery = .at_least_once` 仍交换 `__bus_caps` / `__bus_ack`（loopback / 可信 VPC）。
+- 生产仍推荐认证 mesh（MAC + seq gate）；裸路径可被伪 ack 停重试。
+- Durable 指标：`bus_reliable_durable_enabled` / `_recovered_total` / `_compact_total`；`recoverInto` 返回恢复帧数。
+- 观测：`OBSERVABILITY.md` §4.1 总线指标表 + 告警行；`DISTRIBUTED.md` §2.2 durable 告警建议。
+- Grafana：`docs/grafana/zigmodu-overview.json` 增 HTTP shed、bus durable / degrade / outbox drops 面板；Target-up `job="zmodu"` 与 deploy scrape 对齐。
+- 部署参考：`examples/production-deploy/prometheus-alerts.yml`（OBSERVABILITY §5，含 outbox/DB pool）+ compose 挂载；`k8s.yaml` 可选 `PrometheusRule`；README 路径修正 + dashboard 指针。
+- 门禁：`scripts/check-observability-assets.sh`（Grafana job/`shed|durable|degrade` 面板、alerts、compose、k8s）已接 CI。
+- 专测：`at_least_once bare-path mesh…`；durable recover 测断言 recovered 计数；`ClusterMetrics` Prometheus 含 durable 行。
+
+### 完善：#24 macOS 并发封顶根因 + concurrent shed 可见性（**破坏性：否**）
+
+- 根因：Darwin `kern.num_taskthreads`（常为 4096）+ `std.Io.Threaded` 每个阻塞连接占一条 OS 线程 → 原生 soak ≈4095 后 `ConcurrencyUnavailable`（非 zmodu 软上限；Linux/OrbStack 10k 仍成立）。
+- `conn_group.concurrent` shed 与 `max_connections` 对齐：尊重 `over_limit_response`（`.unavailable` → raw 503）；`http_connections_rejected_total` 照常计数；warn 按 1/1000 节流并在 Darwin 打出线程天花板提示。
+- 根导出 `zmodu.OsLimits`（`taskThreadLimit` / `recommendedMaxConnections`）；`Preflight.threadedIoBudgetCheck`（warn）；`Server.start` Darwin 预算告警一次。
+- 旗舰接线：`examples/tenant-mgmt`、`examples/zmsaas`；`zmodu scaffold` 生成 main 在 `applyHttp` 后挂预算预检。
+- 文档：`ROUTE_TABLE` §5.1 / `ws-capacity-notes.sh` / BEST_PRACTICES / API / API_FREEZE。
+
 ## [0.43.16] - 2026-12-10
 
 ### 完善：#12 明文闸门进 APP_CONFIG（**破坏性：否**）

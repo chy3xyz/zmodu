@@ -388,8 +388,10 @@ pub const Http2 = @import("http/Http2.zig");
 pub const cron = @import("scheduler/Cron.zig");
 /// Cross-instance mutual exclusion for background work (cron, migrations).
 pub const DistributedLock = @import("core/DistributedLock.zig");
-/// Startup preflight checks (env / secret / DB / migrations / clock).
+/// Startup preflight checks (env / secret / DB / migrations / clock / Threaded-Io budget).
 pub const Preflight = @import("core/Preflight.zig");
+/// Host OS capacity probes (`taskThreadLimit`, Darwin Threaded-Io ceiling — #24).
+pub const OsLimits = @import("kit/OsLimits.zig");
 
 // ============================================================
 // 8. UTILITIES

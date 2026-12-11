@@ -186,7 +186,7 @@ gRPC 的价值与**通信距离**成正比，modulith 的核心通信都在**进
   + `/health/*`），顺序约束见 `ROUTE_TABLE.md` §7.4。
 - ✅ WS 出站背压 `ws_write_timeout_ms`（`SO_SNDTIMEO`）+ `WsFramer.isWritable()`。
 - ✅ 并发浸泡测试 `zig build soak`；沙箱隔离 `-Dnet-tests=false`。
-- ✅ 观测闭环：`docs/OBSERVABILITY.md` + `docs/grafana/zmodu-overview.json`。
+- ✅ 观测闭环：`docs/reference/OBSERVABILITY.md` + `docs/grafana/zigmodu-overview.json` + `examples/production-deploy/prometheus-alerts.yml`。
 - ✅ 部署参考拓扑 `examples/production-deploy/`（nginx/Envoy/k8s/systemd）。
 - ✅ 韧性三件套：`FrozenMap` / `panicHook` / audit b19–b24（b23 = 分配器归属，b24 = 非 CSPRNG 熵源）。
 - ✅ 启动预检 `Preflight`（env / 占位 secret / DB / 待应用迁移 / 时钟）；

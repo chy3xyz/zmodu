@@ -1,0 +1,112 @@
+# Reference alert rules for docs/reference/OBSERVABILITY.md §5.
+# Loaded by prometheus.yml when the observability compose profile is on.
+#
+# Metric names: HTTP golden signals are unprefixed; runtime/cluster use zigmodu_*.
+# Scrape job_name must stay `zmodu` (matches Grafana Target-up + Instance Down).
+
+groups:
+  - name: zmodu-golden
+    rules:
+      - alert: ZmoduInstanceDown
+        expr: up{job="zmodu"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "zmodu scrape target down"
+          description: "Check supervisor / panicHook stderr (OBSERVABILITY §5)."
+
+      - alert: ZmoduHigh5xxRate
+        expr: |
+          sum(rate(http_responses_5xx_total[5m]))
+            / clamp_min(sum(rate(http_requests_total[5m])), 0.001) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "5xx ratio > 1% (5m)"
+
+      - alert: ZmoduHighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_milliseconds_bucket[5m])) by (le)) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP P95 > 500ms (10m)"
+
+      - alert: ZmoduHttpConnectionShed
+        expr: sum(rate(http_connections_rejected_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP connections being shed (#14/#24)"
+          description: "Check max_connections / OsLimits / Darwin kern.num_taskthreads."
+
+      - alert: ZmoduOutboxBacklog
+        expr: outbox_pending > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional outbox backlog growing"
+          description: "Also check outbox_failed_total / broker connectivity."
+
+      - alert: ZmoduOutboxFailed
+        expr: sum(rate(outbox_failed_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox deliveries failing"
+
+      - alert: ZmoduDbPoolSaturation
+        expr: db_pool_waiters > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DB pool has waiters"
+
+  - name: zmodu-runtime-cluster
+    rules:
+      - alert: ZmoduRuntimePoolStarvation
+        expr: |
+          zigmodu_runtime_pool_starvation_events_high
+            + zigmodu_runtime_pool_starvation_events_normal
+            + zigmodu_runtime_pool_starvation_events_low > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Runtime pool starvation_events must stay 0"
+
+      - alert: ZmoduBusOutboxDrops
+        expr: sum(rate(zigmodu_cluster_bus_dropped_queue_full_total[5m])) > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cluster bus outbox dropping (queue full)"
+          description: "Raise queue_capacity or isolate slow peer (DISTRIBUTED.md §2.2)."
+
+      - alert: ZmoduBusReliableDegrade
+        expr: |
+          sum(rate(zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total[5m]))
+            + sum(rate(zigmodu_cluster_bus_reliable_degraded_inflight_full_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "at-least-once peer degrade (#21)"
+
+      - alert: ZmoduBusDurableRecoverSpike
+        expr: sum(increase(zigmodu_cluster_bus_reliable_durable_recovered_total[10m])) > 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "Durable inflight recover after restart (#16)"
+          description: "Expected once per journaled crash; sustained growth ⇒ peers not acking."

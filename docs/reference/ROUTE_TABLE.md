@@ -246,9 +246,12 @@ Measure on your host with `examples/http-stress-test` (HTTP) and
 | Host | Result | Claim |
 |------|--------|-------|
 | zim macOS Intel ReleaseFast | 1,100/1,100 WS soak 10m, 0 errors, p99 handshake 33 ms | Baseline only — **not** a 10k claim |
+| macOS native `ws-capacity` (Threaded Io) | handshake_ok ≈ **4095**, then `ConcurrencyUnavailable` shed; `http_connections_rejected_total` matches handshake_err | **Platform ceiling** — Darwin `kern.num_taskthreads` (often 4096) + one OS thread per blocked conn (#24). Not a framework soft-cap. |
 | OrbStack Docker Linux aarch64 (`7.0.14-orbstack`, ~10 CPU / 12 GiB), `ReleaseFast`, `-Ddb=none` | **10 000/10 000** idle hold 60 s + **10 000×1 msg/s** hold 30 s: handshake_err=0, dropped=0, p99 handshake ≈ 7 ms; peak ≈ 10 004 fd, ≈ 2.9 GiB RSS, `http_connections_rejected_total=0` | **OrbStack VM 10k evidence** — not bare-metal; see `bash scripts/ws-capacity-orbstack.sh` |
 | Linux bare-metal 10k / 50k | *not run* | Optional; 50k ≈ 线性外推需 ≳14 GiB RSS on this build |
 | Nightly CI 10k WS | deferred until a runner class matches the baseline host | — |
+
+**macOS vs Linux:** production multi-k WS = **Linux** (`ws_uring` / no per-connection fiber). On Darwin, `std.Io.Threaded` + `conn_group.concurrent` holds an OS thread for each blocked connection; past `kern.num_taskthreads` the accept loop sheds with `http_connections_rejected_total` (+ optional raw 503 when `over_limit_response = .unavailable`). Do not treat ~4095 as a zmodu knob — raise host thread budget, split processes, or run on Linux. Probe: `zmodu.OsLimits.recommendedMaxConnections()`; warn at boot with `Preflight.threadedIoBudgetCheck` (and `Server.start` once when over budget).
 
 **OrbStack formula (this build, pool ≥ concurrent WS):** ≈ **290 KiB RSS / idle WS** + small baseline; **≈ 1 fd / connection**.  
 `ws_buffer_pool_max` **must be ≥ concurrent WS** — otherwise `acquire` fails and the read loop ends (first 10k attempt capped at ~4096 alive).

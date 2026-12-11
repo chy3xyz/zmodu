@@ -737,6 +737,7 @@ pub const DistributedEventBus = struct {
             d.deinit();
             self.durable_inflight = null;
         }
+        if (self.metrics) |m| m.setBusReliableDurableEnabled(false);
         if (normalized.delivery == .at_least_once) {
             self.reliable = InflightWindow.init(
                 self.allocator,
@@ -747,12 +748,17 @@ pub const DistributedEventBus = struct {
             if (normalized.durable_inflight_path) |path| {
                 var durable = try DurableInflight.open(self.allocator, self.io, path);
                 errdefer durable.deinit();
-                try durable.recoverInto(&self.reliable.?);
+                const recovered = try durable.recoverInto(&self.reliable.?);
                 self.durable_inflight = durable;
-                if (self.reliable.?.depth() > 0) {
+                if (self.metrics) |m| {
+                    m.setBusReliableDurableEnabled(true);
+                    m.addBusReliableDurableRecovered(recovered);
+                    m.setBusReliableInflight(self.reliable.?.depth());
+                }
+                if (recovered > 0) {
                     std.log.info(
                         "[DEB] recovered {d} durable inflight frame(s) from {s}",
-                        .{ self.reliable.?.depth(), path },
+                        .{ recovered, path },
                     );
                 }
             }
@@ -1243,7 +1249,9 @@ pub const DistributedEventBus = struct {
                 d.appendAck(seq) catch |err| {
                     std.log.warn("[DEB] durable inflight ack append failed seq={d}: {}", .{ seq, err });
                 };
-                d.maybeCompact(w);
+                if (d.maybeCompact(w)) {
+                    if (self.metrics) |m| m.incBusReliableDurableCompact();
+                }
             }
             if (self.metrics) |m| {
                 m.incBusReliableAcked();
@@ -2040,6 +2048,11 @@ pub const DistributedEventBus = struct {
             // on outboundReadLoop (and may reply). Do not mark the peer here —
             // only their caps frame proves they speak ack_v1.
             self.writeCapsOnConn(conn);
+        } else if (self.reliable != null) {
+            // Bare-path at-least-once (#16 follow-up): still exchange caps/acks.
+            // No MAC — suitable for loopback / trusted VPC only; spoofed acks
+            // can stop retries. Prefer authenticated mesh in production.
+            self.writeCapsOnConn(conn);
         }
 
         // Use an Arena for parsing-related allocations that can be cleared per message
@@ -2158,7 +2171,9 @@ pub const DistributedEventBus = struct {
                             self.publishToTopic(event);
                             self.local_bus.publish(event);
                             // #16: ack on this conn (inbound accepts have no Node.socket).
-                            if (binding != null and shouldTrackTopic(event.topic)) {
+                            // Auth path preferred; bare path also acks when reliable
+                            // is configured (trusted mesh / loopback).
+                            if (self.reliable != null and shouldTrackTopic(event.topic)) {
                                 self.writeAckOnConn(conn, event.seq);
                             }
                         }
@@ -2166,7 +2181,7 @@ pub const DistributedEventBus = struct {
                     // Heartbeat or stale seq. #16: re-ack duplicates so a lost
                     // `__bus_ack` does not leave the publisher retrying forever.
                     .drop => {
-                        if (binding != null and shouldTrackTopic(event.topic)) {
+                        if (self.reliable != null and shouldTrackTopic(event.topic)) {
                             self.writeAckOnConn(conn, event.seq);
                         }
                     },
@@ -2812,7 +2827,9 @@ pub const DistributedEventBus = struct {
                         std.log.warn("[DEB] durable inflight expire append failed seq={d}: {}", .{ seq, err });
                     };
                 }
-                if (r.expired > 0) d.maybeCompact(w);
+                if (r.expired > 0 and d.maybeCompact(w)) {
+                    if (self.metrics) |m| m.incBusReliableDurableCompact();
+                }
             }
             if (self.metrics) |m| {
                 m.addBusReliableRetry(@intCast(r.due));
@@ -7455,6 +7472,43 @@ test "at_least_once authenticated mesh clears inflight after peer ack" {
     try std.testing.expectEqual(@as(u32, 0), bus_b.reliableInflightDepth());
 }
 
+test "at_least_once bare-path mesh clears inflight after peer ack" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    // No cluster secret: same caps/ack exchange as the authenticated path, for
+    // loopback / trusted-VPC meshes (#16 bare-path follow-up).
+    const port_a: u16 = 19044;
+    const port_b: u16 = 19045;
+    const topic = "reliable.bare";
+
+    var received: usize = 0;
+    var bus_a = try framedBus(allocator, "bare-a", topic, &received);
+    defer bus_a.deinit();
+    try bus_a.setOutboundConfig(.{ .delivery = .at_least_once, .ack_timeout_ms = 100 });
+    try bus_a.start(port_a);
+    defer bus_a.stop();
+
+    var bus_b = try DistributedEventBus.init(allocator, io, "bare-b");
+    defer bus_b.deinit();
+    try bus_b.setOutboundConfig(.{ .delivery = .at_least_once, .ack_timeout_ms = 100 });
+    try bus_b.start(port_b);
+    defer bus_b.stop();
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port_a);
+    try bus_b.connectToNode("bare-a", addr);
+    try std.testing.expect(bus_b.nodes.items[0].socket != null);
+
+    try bus_b.publish(topic, "payload-bare");
+    var waited: usize = 0;
+    while ((received == 0 or bus_b.reliableInflightDepth() > 0) and waited < 300) : (waited += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expectEqual(@as(usize, 1), received);
+    try std.testing.expectEqual(@as(u32, 0), bus_b.reliableInflightDepth());
+}
+
 test "at_least_once skips inflight until peer advertises ack_v1 (#21)" {
     const allocator = std.testing.allocator;
     var metrics = ClusterMetrics.init(allocator);
@@ -7511,14 +7565,18 @@ test "durable_inflight_path recovers unacked frames across setOutboundConfig (#1
     }
 
     {
+        var metrics = ClusterMetrics.init(allocator);
         var bus = try DistributedEventBus.init(allocator, io, "dur-b");
         defer bus.deinit();
+        bus.setMetrics(&metrics);
         try bus.setOutboundConfig(.{
             .delivery = .at_least_once,
             .max_inflight = 8,
             .durable_inflight_path = path,
         });
         try std.testing.expectEqual(@as(u32, 1), bus.reliableInflightDepth());
+        try std.testing.expectEqual(@as(u64, 1), metrics.bus_reliable_durable_enabled.load(.monotonic));
+        try std.testing.expectEqual(@as(u64, 1), metrics.bus_reliable_durable_recovered_total.load(.monotonic));
         bus.applyInboundAck("77");
         try std.testing.expectEqual(@as(u32, 0), bus.reliableInflightDepth());
     }

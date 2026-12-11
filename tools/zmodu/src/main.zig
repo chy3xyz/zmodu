@@ -9949,6 +9949,13 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\    var server = zmodu.http.Server.init(init.io, allocator, settings.http.port);
         \\    defer server.deinit();
         \\    settings.applyHttp(&server, .{});
+        \\    // Darwin Threaded-Io ceiling (#24): warn when accept budget can hit kern.num_taskthreads.
+        \\    var budget_ctx = zmodu.Preflight.ThreadedIoBudgetCheck{ .max_connections = server.max_connections };
+        \\    var budget_report = zmodu.Preflight.run(allocator, &.{
+        \\        zmodu.Preflight.threadedIoBudgetCheck(&budget_ctx),
+        \\    });
+        \\    defer budget_report.deinit();
+        \\    budget_report.log();
         \\    // Hot-reload HTTP limits (not port/DSN/cluster). See APP_CONFIG.md §4.
         \\    // Sample: cp examples/_shared/config.runtime.example.json ./config.runtime.json
         \\    var ext = zmodu.ExternalizedConfig.init(allocator, init.io);

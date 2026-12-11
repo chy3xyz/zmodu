@@ -18,7 +18,7 @@
     {
       "id": 1,
       "type": "timeseries",
-      "title": "Traffic — requests/sec",
+      "title": "Traffic \u2014 requests/sec",
       "datasource": "${DS_PROMETHEUS}",
       "gridPos": {
         "h": 8,
@@ -47,7 +47,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Error rate — 5xx (error budget burn)",
+      "title": "Error rate \u2014 5xx (error budget burn)",
       "datasource": "${DS_PROMETHEUS}",
       "gridPos": {
         "h": 8,
@@ -93,7 +93,7 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "Client errors — 4xx ratio",
+      "title": "Client errors \u2014 4xx ratio",
       "datasource": "${DS_PROMETHEUS}",
       "gridPos": {
         "h": 8,
@@ -122,7 +122,7 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Latency — P50 / P95 / P99 (ms)",
+      "title": "Latency \u2014 P50 / P95 / P99 (ms)",
       "datasource": "${DS_PROMETHEUS}",
       "gridPos": {
         "h": 9,
@@ -161,7 +161,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Status classes — req/sec (stacked)",
+      "title": "Status classes \u2014 req/sec (stacked)",
       "datasource": "${DS_PROMETHEUS}",
       "gridPos": {
         "h": 9,
@@ -280,7 +280,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=\"zigmodu\"}"
+          "expr": "up{job=\"zmodu\"}"
         }
       ]
     },
@@ -485,12 +485,242 @@
           "legendFormat": "low"
         }
       ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "HTTP connections \u2014 active & rejected (#14/#24)",
+      "datasource": "${DS_PROMETHEUS}",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 41
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rejected/sec"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ops"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "http_active_connections",
+          "legendFormat": "active",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(http_connections_rejected_total[5m]))",
+          "legendFormat": "rejected/sec",
+          "refId": "B"
+        }
+      ],
+      "description": "Active HTTP connections vs shed rate (#14/#24). rejected ticks on max_connections and Darwin Threaded-Io / kern.num_taskthreads ceiling."
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Bus reliable durable inflight (#16 Phase 2)",
+      "datasource": "${DS_PROMETHEUS}",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 41
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "fillOpacity": 20,
+            "lineWidth": 2
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 32
+              },
+              {
+                "color": "red",
+                "value": 256
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "zigmodu_cluster_bus_reliable_durable_enabled",
+          "legendFormat": "durable enabled",
+          "refId": "A"
+        },
+        {
+          "expr": "zigmodu_cluster_bus_reliable_inflight",
+          "legendFormat": "inflight depth",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(increase(zigmodu_cluster_bus_reliable_durable_recovered_total[10m]))",
+          "legendFormat": "recovered (10m)",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(zigmodu_cluster_bus_reliable_durable_compact_total[5m]))",
+          "legendFormat": "compact/sec",
+          "refId": "D"
+        }
+      ],
+      "description": "Durable inflight journal (#16 Phase 2): enabled flag, live inflight, recover spikes after restart, compact rate."
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Bus reliable degrade (#21)",
+      "datasource": "${DS_PROMETHEUS}",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 47
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "fillOpacity": 20,
+            "lineWidth": 2
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.01
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(zigmodu_cluster_bus_reliable_degraded_peer_unsupported_total[5m]))",
+          "legendFormat": "peer_unsupported/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(zigmodu_cluster_bus_reliable_degraded_inflight_full_total[5m]))",
+          "legendFormat": "inflight_full/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(zigmodu_cluster_bus_reliable_expired_total[5m]))",
+          "legendFormat": "expired/s"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Bus outbox drops (#11/#23)",
+      "datasource": "${DS_PROMETHEUS}",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 47
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "fillOpacity": 20,
+            "lineWidth": 2
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.01
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(zigmodu_cluster_bus_dropped_queue_full_total[5m]))",
+          "legendFormat": "queue_full/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(zigmodu_cluster_bus_dropped_send_failed_total[5m]))",
+          "legendFormat": "send_failed/s"
+        },
+        {
+          "refId": "C",
+          "expr": "zigmodu_cluster_bus_queue_depth",
+          "legendFormat": "queue_depth"
+        },
+        {
+          "refId": "D",
+          "expr": "zigmodu_cluster_bus_oldest_queued_ms",
+          "legendFormat": "oldest_ms"
+        }
+      ]
     }
   ],
   "refresh": "30s",
   "schemaVersion": 39,
   "tags": [
-    "zigmodu"
+    "zigmodu",
+    "cluster-bus",
+    "ws-capacity"
   ],
   "templating": {
     "list": []
@@ -499,7 +729,7 @@
     "from": "now-6h",
     "to": "now"
   },
-  "title": "ZigModu — Service Overview (golden signals)",
+  "title": "ZigModu \u2014 Service Overview (golden signals)",
   "uid": "zigmodu-overview",
   "version": 1
 }

@@ -121,5 +121,12 @@ pub fn main(init: std.process.Init) !void {
         "ws-capacity listening :{d} max_connections={d} ws_pool={d}",
         .{ cfg.port, cfg.max_connections, cfg.ws_pool },
     );
+    if (zmodu.OsLimits.taskThreadLimit()) |limit| {
+        const plan = zmodu.OsLimits.recommendedMaxConnections() orelse limit;
+        std.log.warn(
+            "Darwin host: kern.num_taskthreads={d}; plan max_connections≤{d} under Threaded Io. Multi-k soak → bash scripts/ws-capacity-orbstack.sh",
+            .{ limit, plan },
+        );
+    }
     try server.start();
 }

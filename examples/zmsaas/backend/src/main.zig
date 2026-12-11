@@ -81,6 +81,13 @@ pub fn main(init: std.process.Init) !void {
     var server = zmodu.http.Server.init(io, allocator, port);
     defer server.deinit();
     settings.applyHttp(&server, .{});
+    // Darwin Threaded-Io ceiling (#24): warn when accept budget can hit kern.num_taskthreads.
+    var budget_ctx = zmodu.Preflight.ThreadedIoBudgetCheck{ .max_connections = server.max_connections };
+    var budget_report = zmodu.Preflight.run(allocator, &.{
+        zmodu.Preflight.threadedIoBudgetCheck(&budget_ctx),
+    });
+    defer budget_report.deinit();
+    budget_report.log();
 
     // ── Auth stack (ROUTE_TABLE §7 Path A) ──────────────
     var app_sec = zmodu.security.AppSecurity.init(allocator, io, .{ .jwt_secret = settings.jwt.secret });

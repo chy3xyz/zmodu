@@ -68,11 +68,13 @@ services:
       - ./certs:/etc/nginx/certs:ro
     restart: always
 
-  # Optional: Prometheus scraping both replicas (see docs/OBSERVABILITY.md).
+  # Optional: Prometheus scraping both replicas (see docs/reference/OBSERVABILITY.md).
+  # Dashboard: docs/grafana/zigmodu-overview.json (job="zmodu").
   prometheus:
     image: prom/prometheus:v2.54.1
     profiles: ["observability"]
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
     ports:
       - "9090:9090"

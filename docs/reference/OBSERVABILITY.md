@@ -43,7 +43,7 @@ Override default paths via `metrics_path`, `liveness_path`, and `readiness_path`
 | `http_responses_5xx_total` | Counter | 5xx server error responses |
 | `http_request_duration_milliseconds` | Histogram | Request latency (buckets: 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 ms) |
 | `http_active_connections` | Gauge | Accepted connections currently served (#14) |
-| `http_connections_rejected_total` | Gauge | Shed by `max_connections` or concurrent backpressure (monotonic; #14) |
+| `http_connections_rejected_total` | Gauge | Shed by `max_connections` or concurrent backpressure (monotonic; #14). On Darwin Threaded Io this also ticks when `kern.num_taskthreads` is hit (#24) — see `zmodu.OsLimits` / `Preflight.threadedIoBudgetCheck` |
 
 ### Bounded Route Labels
 
@@ -110,6 +110,22 @@ metrics.setScrapeHook(struct {
 }.sample, &db);
 ```
 
+## 4.1 Cluster bus metrics (`ClusterMetrics` / Bootstrap)
+
+Wire with `bus.setMetrics(&cluster_metrics)` (or `ClusterBootstrap`). Series are label-free totals unless noted. Full contract: [`DISTRIBUTED.md`](./DISTRIBUTED.md) §2.
+
+| Metric | Type | When it moves |
+|--------|------|----------------|
+| `zigmodu_cluster_bus_{enqueue,drained}_total` | Counter | Outbox path (`queue_capacity > 0`) |
+| `zigmodu_cluster_bus_dropped_{queue_full,send_failed,quarantined}_total` | Counter | Loss windows |
+| `zigmodu_cluster_bus_queue_depth{,_max}` / `bus_oldest_queued_ms` | Gauge | Drain lag |
+| `zigmodu_cluster_bus_reliable_{acked,retry,expired}_total` / `bus_reliable_inflight` | Counter/Gauge | `#16` at-least-once |
+| `zigmodu_cluster_bus_reliable_degraded_{peer_unsupported,inflight_full}_total` | Counter | `#21` fail-open |
+| `zigmodu_cluster_bus_reliable_durable_enabled` | Gauge | `1` when `durable_inflight_path` set |
+| `zigmodu_cluster_bus_reliable_durable_recovered_total` | Counter | Frames restored on `setOutboundConfig` |
+| `zigmodu_cluster_bus_reliable_durable_compact_total` | Counter | Journal compact completions |
+| `zigmodu_cluster_bus_peer_*` + `bus_peer_metrics_omitted` | Gauge | Top-N peer pressure (#22) |
+
 ## 5. PromQL Queries & Alert Thresholds
 
 ```text
@@ -133,8 +149,12 @@ histogram_quantile(0.99, sum(rate(http_request_duration_milliseconds_bucket[5m])
 | Pool Saturation | `db_pool_waiters > 0` for 1m | Increase pool capacity or optimize slow queries |
 | Runtime pool starvation | any `zigmodu_runtime_pool_starvation_events_* > 0` | Fairness contract broken — inspect pooled-worker load / priority mix; must stay 0 |
 | Runtime pool claim wait | `zigmodu_runtime_pool_wait_max_ms_*` rising under load | Cap concurrent `.pooled` workers or raise pool size; see `docs/grafana/zigmodu-overview.json` panels |
+| HTTP connection shed | `rate(http_connections_rejected_total[5m]) > 0` | Cap / Darwin thread ceiling / flood — check `max_connections`, `OsLimits`, Linux soak path |
+| Bus outbox drops | `rate(zigmodu_cluster_bus_dropped_queue_full_total[5m]) > 0` for >30s | Raise `queue_capacity` or isolate slow peer (`DISTRIBUTED.md` §2.2) |
+| Reliable degrade | `rate(zigmodu_cluster_bus_reliable_degraded_*_total[5m]) > 0` | Finish rolling receivers before enabling at-least-once (#21) |
+| Durable recover spike | `increase(zigmodu_cluster_bus_reliable_durable_recovered_total[10m]) > 0` after restart | Expected once per journaled crash; sustained growth ⇒ peers not acking |
 
-Import `docs/grafana/zigmodu-overview.json` for golden signals plus runtime pool fairness (`pool_wait_max_ms_*` / `pool_starvation_events_*`).
+Import `docs/grafana/zigmodu-overview.json` for golden signals, runtime pool fairness (`pool_wait_max_ms_*` / `pool_starvation_events_*`), HTTP connection shed (`http_active_connections` / `http_connections_rejected_*`, #14/#24), and cluster bus panels (durable inflight #16, degrade #21, outbox drops #11/#23). Scrape job must be `zmodu`（与 `examples/production-deploy/prometheus.yml` / Target-up 一致）。参考告警规则：`examples/production-deploy/prometheus-alerts.yml`（compose profile `observability`）；k8s 可用同文件表达式的 `PrometheusRule`（`k8s.yaml` 末尾，需 prometheus-operator）。CI 门禁：`bash scripts/check-observability-assets.sh`（dashboard job 标签 / 必备面板 / alerts / compose 挂载 / k8s rule）。
 
 ## 6. Logs, Tracing & Panic Attribution
 

@@ -253,6 +253,12 @@ jobs:
         # arrives as a source edit to every comment that cited it.
         run: bash scripts/check-doc-paths.sh
 
+      - name: Observability assets gate
+        # Grafana job label / shed+bus panels / prometheus-alerts.yml /
+        # compose mount / k8s PrometheusRule — silent drift already shipped once
+        # (Target-up job="zigmodu" vs scrape job_name zmodu).
+        run: bash scripts/check-observability-assets.sh
+
       - name: Tenant-scope compile gate
         run: bash scripts/check-tenant-scope.sh
 

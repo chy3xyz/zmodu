@@ -7,6 +7,9 @@
 //! **Phase 2:** `DurableInflight` journal via `OutboundConfig.durable_inflight_path`
 //! (still opt-in); bus `admitSeq` + app `SourceSeqGate` for `(source, seq)`
 //! idempotency — see `docs/reference/DISTRIBUTED.md`.
+//!
+//! Caps/acks also work on the **bare** (unauthenticated) path when both peers
+//! enable at-least-once — trusted VPC / loopback only; production should use MAC.
 
 const std = @import("std");
 const Time = @import("../Time.zig");

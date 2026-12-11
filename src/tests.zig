@@ -377,6 +377,7 @@ test "compile all source files" {
     _ = @import("util.zig");
     _ = @import("kit/json.zig");
     _ = @import("kit/random.zig");
+    _ = @import("kit/OsLimits.zig");
 
     // Util
     _ = @import("util/csv.zig");

@@ -23,6 +23,7 @@
 //!   - One PR per § block when possible; Context/connFiber changes need Middleware tests too.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const RouteRegistrar = @import("RouteRegistrar.zig").RouteRegistrar;
 const PanicHook = @import("PanicHook.zig");
 const WsFramer = @import("../http/WsFramer.zig").WsFramer;
@@ -35,6 +36,7 @@ const Hpack = @import("../http/Hpack.zig");
 const GrpcServiceRegistry = @import("../extensions/GrpcTransport.zig").GrpcServiceRegistry;
 const Time = @import("../core/Time.zig");
 const sockread = @import("../core/sockread.zig");
+const OsLimits = @import("../kit/OsLimits.zig");
 
 // ---- Types moved to `http/types.zig` (re-exported for compatibility) ----
 const types = @import("../http/types.zig");
@@ -2529,6 +2531,19 @@ pub const Server = struct {
 
         self.running.store(true, .monotonic);
         std.log.info("Server listening on port {d} ({d} routes)", .{ self.port, self.route_count });
+        // Darwin Threaded Io: one OS thread per blocked connection (#24). Warn once
+        // at listen time when the configured accept budget can hit kern.num_taskthreads.
+        if (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
+            if (OsLimits.exceedsThreadedIoBudget(self.max_connections, OsLimits.default_thread_headroom)) {
+                if (OsLimits.taskThreadLimit()) |limit| {
+                    const ceiling = OsLimits.threadedIoConnectionCeiling(OsLimits.default_thread_headroom) orelse limit;
+                    std.log.warn(
+                        "[Server] Darwin Threaded Io: max_connections={d} can exceed kern.num_taskthreads={d} (plan ≤{d}). Past the wall, accepts shed with http_connections_rejected_total; multi-k WS → Linux/ws_uring",
+                        .{ self.max_connections, limit, ceiling },
+                    );
+                }
+            }
+        }
 
         while (self.running.load(.monotonic)) {
             const stream = (self.listener orelse break).accept(self.io) catch |err| {
@@ -2576,10 +2591,31 @@ pub const Server = struct {
             // (default `.unlimited`) and never falls back to eager execution:
             // at the limit it returns an error we can reject the connection
             // with, instead of hijacking the accept loop.
+            //
+            // On Darwin, `std.Io.Threaded` parks each blocked connection on an
+            // OS thread. Hitting `kern.num_taskthreads` (often 4096) surfaces
+            // here as `ConcurrencyUnavailable` — same reject counter / optional
+            // 503 as `max_connections`, not a silent RST with no metrics.
             self.conn_group.concurrent(self.io, connFiber, .{ self, stream, self.allocator }) catch |err| {
-                std.log.warn("[Server] connection rejected (concurrent limit): {}", .{err});
                 _ = self.active_connections.fetchSub(1, .monotonic);
-                _ = self.connections_rejected_total.fetchAdd(1, .monotonic);
+                const rejected = self.connections_rejected_total.fetchAdd(1, .monotonic) + 1;
+                if (self.over_limit_response == .unavailable) {
+                    writeOverLimit503(stream, self.response_write_timeout_ms);
+                }
+                // Rate-limit the warn storm (thousands of identical lines under soak).
+                if (rejected == 1 or rejected % 1000 == 0) {
+                    if (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
+                        std.log.warn(
+                            "[Server] connection rejected (concurrent limit): {} (count={d}); Darwin Threaded Io holds one OS thread per blocked connection — ceiling ≈ kern.num_taskthreads (often 4096). Prefer Linux + ws_uring for multi-k WS, or split processes / lower max_connections",
+                            .{ err, rejected },
+                        );
+                    } else {
+                        std.log.warn(
+                            "[Server] connection rejected (concurrent limit): {} (count={d})",
+                            .{ err, rejected },
+                        );
+                    }
+                }
                 stream.close(self.io);
                 continue;
             };
@@ -6648,6 +6684,7 @@ test "a connection that cannot be dispatched is closed, never run on the accept 
     const n = std.posix.read(rejected.socket.handle, &buf) catch 0;
     // Closed with no bytes: the accept loop rejected it instead of serving it.
     try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expect(server.connections_rejected_total.load(.monotonic) >= 1);
 
     // And the accept loop itself is intact — it is still listening.
     try std.testing.expect(server.running.load(.monotonic));
@@ -6655,6 +6692,64 @@ test "a connection that cannot be dispatched is closed, never run on the accept 
 
     // Close both before stop(): the holder's fiber is parked in a read, and
     // `start()`'s drain (`conn_group.await`) waits for it.
+    rejected.close(io);
+    holder.close(io);
+    server.stop();
+}
+
+test "concurrent-dispatch shed honors over_limit_response 503" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    var threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = Server.initWithConfig(io, allocator, .{
+        .port = 0,
+        .over_limit_response = .unavailable,
+        .header_timeout_ms = 3000,
+    });
+    defer server.deinit();
+    var group = RouteRegistrar.init(&server, "");
+    try group.get("ping", struct {
+        fn h(ctx: *Context) anyerror!void {
+            try ctx.jsonStruct(200, .{ .ok = true });
+        }
+    }.h, null);
+
+    const th = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, struct {
+        fn run(s: *Server) void {
+            s.start() catch {};
+        }
+    }.run, .{&server});
+    defer th.join();
+
+    var port: u16 = 0;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        if (server.listener) |*l| {
+            port = l.socket.address.getPort();
+            break;
+        }
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
+    }
+    try std.testing.expect(port != 0);
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+
+    var holder = try addr.connect(io, .{ .mode = .stream });
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
+
+    var rejected = try addr.connect(io, .{ .mode = .stream });
+    var pfds = [_]std.posix.pollfd{.{ .fd = rejected.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = try std.posix.poll(&pfds, 2000);
+    try std.testing.expect(ready > 0);
+    var buf: [256]u8 = undefined;
+    const n = try std.posix.read(rejected.socket.handle, &buf);
+    try std.testing.expect(n > 0);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "503") != null);
+    try std.testing.expect(server.connections_rejected_total.load(.monotonic) >= 1);
+
     rejected.close(io);
     holder.close(io);
     server.stop();

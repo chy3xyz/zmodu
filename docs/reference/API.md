@@ -491,7 +491,7 @@ const host = sm.get("DB_HOST");         // env > file > vault > default
 
 `zmodu.panicHook` records `METHOD /path` in a thread-local before dispatch; on panic it prints that to stderr without allocating, then delegates to `std.debug.defaultPanic`. Wire it in the application root file (the one with `main`) with `pub const panic = zmodu.panicHook;`. The process still aborts; recovery comes from a supervisor (`Restart=always`, Kubernetes `restartPolicy: Always`).
 
-`zmodu.Preflight.run(allocator, checks)` returns a `Report` and never panics; one failure does not hide the others. Ready-made probes: `envCheck`, `secretCheck` (rejects placeholders and short values), `dbCheck` (`SELECT 1`), `migrationCheck` (pending migrations fail), `clockCheck`. Severity is `.warn` or `.fatal`.
+`zmodu.Preflight.run(allocator, checks)` returns a `Report` and never panics; one failure does not hide the others. Ready-made probes: `envCheck`, `secretCheck` (rejects placeholders and short values), `dbCheck` (`SELECT 1`), `migrationCheck` (pending migrations fail), `clockCheck`, `threadedIoBudgetCheck` (Darwin Threaded-Io / `kern.num_taskthreads` warn). Severity is `.warn` or `.fatal`. Host probes: `zmodu.OsLimits.taskThreadLimit` / `recommendedMaxConnections` (#24).
 
 `zmodu.DistributedLock` gives cross-instance exclusion for cron jobs and migrations: `tryAcquire(name, ttl_ms)`, `release(name)`, `SqlLock(Client)` with a `sqlite` / `postgres` / `mysql` dialect. Claiming is one atomic statement (`ON CONFLICT DO NOTHING` / `INSERT IGNORE`), so contention is `rows_affected == 0`, not an error; a crashed holder is reaped after `ttl_ms`.
 

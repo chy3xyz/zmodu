@@ -1089,10 +1089,11 @@ const FREEZE_CATEGORIES = [_]FreezeCategory{
     .{
         .name = "韧性 / 调度 / 分布式",
         .anchors = &.{
-            "CircuitBreaker",  "RateLimiter",     "Bulkhead",               "retry",
-            "cron",            "DistributedLock", "Preflight",              "SagaOrchestrator",
-            "ClusterView",     "MembershipView",  "bootstrapConfigFromApp", "DeliveryMode",
-            "DurableInflight", "SourceSeqGate",   "StreamFactory",          "tlsUnavailableFactory",
+            "CircuitBreaker",        "RateLimiter",     "Bulkhead",       "retry",
+            "cron",                  "DistributedLock", "Preflight",      "OsLimits",
+            "SagaOrchestrator",      "ClusterView",     "MembershipView", "bootstrapConfigFromApp",
+            "DeliveryMode",          "DurableInflight", "SourceSeqGate",  "StreamFactory",
+            "tlsUnavailableFactory",
         },
     },
     .{

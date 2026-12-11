@@ -13,6 +13,8 @@
 //!     zmodu.Preflight.secretCheck(&secret_ctx),
 //!     zmodu.Preflight.dbCheck(&db_client),
 //!     zmodu.Preflight.clockCheck(),
+//!     // Darwin Threaded-Io ceiling (#24): warn-only when max_connections is over budget
+//!     // zmodu.Preflight.threadedIoBudgetCheck(&budget_ctx),
 //! });
 //! defer report.deinit(allocator);
 //! report.log();
@@ -309,6 +311,64 @@ pub fn clockCheck(ctx: *ClockCheck) Check {
 /// the probe should join a preflight report instead.
 pub fn clockProbe(io: std.Io) error{ ClockUnreadable, ClockSkewed }!void {
     return probeClock(io, default_min_year);
+}
+
+const OsLimits = @import("../kit/OsLimits.zig");
+
+/// Warn when `max_connections` is likely to hit Darwin's Threaded-Io thread
+/// ceiling (`kern.num_taskthreads`, GitHub #24). No-op on Linux/other hosts.
+pub const ThreadedIoBudgetCheck = struct {
+    /// Server `max_connections` (0 = unlimited).
+    max_connections: usize,
+    /// Threads reserved for accept / misc (default matches `OsLimits.default_thread_headroom`).
+    headroom: usize = OsLimits.default_thread_headroom,
+};
+
+/// Severity defaults to **warn** — overshoot still starts, but operators see the
+/// Darwin ceiling before a soak silently sheds at ~4095.
+pub fn threadedIoBudgetCheck(ctx: *ThreadedIoBudgetCheck) Check {
+    return .{
+        .name = "threaded-io-budget",
+        .severity = .warn,
+        .run = struct {
+            fn probe(userdata: ?*anyopaque, allocator: std.mem.Allocator) anyerror!void {
+                _ = allocator;
+                const c: *ThreadedIoBudgetCheck = @ptrCast(@alignCast(userdata.?));
+                if (OsLimits.exceedsThreadedIoBudget(c.max_connections, c.headroom)) {
+                    return error.DarwinThreadedIoOverBudget;
+                }
+            }
+        }.probe,
+        .ctx = @ptrCast(ctx),
+    };
+}
+
+test "threadedIoBudgetCheck warns only when Darwin budget is exceeded" {
+    const allocator = std.testing.allocator;
+    const builtin = @import("builtin");
+    var over = ThreadedIoBudgetCheck{ .max_connections = 0 }; // unlimited
+    var report = run(allocator, &.{threadedIoBudgetCheck(&over)});
+    defer report.deinit();
+    switch (builtin.target.os.tag) {
+        .macos, .ios => {
+            try std.testing.expect(report.ok()); // warn, not fatal
+            try std.testing.expectEqual(@as(usize, 1), report.warnings);
+            try std.testing.expectEqualStrings("DarwinThreadedIoOverBudget", report.findings.items[0].message);
+        },
+        else => {
+            try std.testing.expect(report.ok());
+            try std.testing.expectEqual(@as(usize, 1), report.passed);
+            try std.testing.expectEqual(@as(usize, 0), report.warnings);
+        },
+    }
+
+    if (OsLimits.recommendedMaxConnections()) |ceiling| {
+        var ok_budget = ThreadedIoBudgetCheck{ .max_connections = ceiling };
+        var ok_report = run(allocator, &.{threadedIoBudgetCheck(&ok_budget)});
+        defer ok_report.deinit();
+        try std.testing.expect(ok_report.ok());
+        try std.testing.expectEqual(@as(usize, 1), ok_report.passed);
+    }
 }
 
 test "preflight collects findings and does not block on warnings" {
