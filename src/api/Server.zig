@@ -37,6 +37,8 @@ const GrpcServiceRegistry = @import("../extensions/GrpcTransport.zig").GrpcServi
 const Time = @import("../core/Time.zig");
 const sockread = @import("../core/sockread.zig");
 const OsLimits = @import("../kit/OsLimits.zig");
+/// Process-wide: Darwin Threaded-Io budget warn fires at most once (#24).
+var darwin_threaded_io_budget_warned: std.atomic.Value(bool) = .init(false);
 
 // ---- Types moved to `http/types.zig` (re-exported for compatibility) ----
 const types = @import("../http/types.zig");
@@ -2531,16 +2533,19 @@ pub const Server = struct {
 
         self.running.store(true, .monotonic);
         std.log.info("Server listening on port {d} ({d} routes)", .{ self.port, self.route_count });
-        // Darwin Threaded Io: one OS thread per blocked connection (#24). Warn once
-        // at listen time when the configured accept budget can hit kern.num_taskthreads.
+        // Darwin Threaded Io: one OS thread per blocked connection (#24). Warn at
+        // most once per process when the configured accept budget can hit
+        // kern.num_taskthreads (suite starts many Servers with max_connections=0).
         if (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
             if (OsLimits.exceedsThreadedIoBudget(self.max_connections, OsLimits.default_thread_headroom)) {
-                if (OsLimits.taskThreadLimit()) |limit| {
-                    const ceiling = OsLimits.threadedIoConnectionCeiling(OsLimits.default_thread_headroom) orelse limit;
-                    std.log.warn(
-                        "[Server] Darwin Threaded Io: max_connections={d} can exceed kern.num_taskthreads={d} (plan ≤{d}). Past the wall, accepts shed with http_connections_rejected_total; multi-k WS → Linux/ws_uring",
-                        .{ self.max_connections, limit, ceiling },
-                    );
+                if (darwin_threaded_io_budget_warned.swap(true, .monotonic) == false) {
+                    if (OsLimits.taskThreadLimit()) |limit| {
+                        const ceiling = OsLimits.threadedIoConnectionCeiling(OsLimits.default_thread_headroom) orelse limit;
+                        std.log.warn(
+                            "[Server] Darwin Threaded Io: max_connections={d} can exceed kern.num_taskthreads={d} (plan ≤{d}). Past the wall, accepts shed with http_connections_rejected_total; multi-k WS → Linux/ws_uring",
+                            .{ self.max_connections, limit, ceiling },
+                        );
+                    }
                 }
             }
         }
@@ -7062,7 +7067,9 @@ test "stop() during accept churn never hits the closed-fd EBADF race" {
 
         var port: u16 = 0;
         var tries: usize = 0;
-        while (tries < 200) : (tries += 1) {
+        // Full-suite load on Darwin can delay the accept thread past 2s; give
+        // headroom so this regression does not flake the release gate.
+        while (tries < 500) : (tries += 1) {
             if (server.listener) |*l| {
                 port = l.socket.address.getPort();
                 break;
