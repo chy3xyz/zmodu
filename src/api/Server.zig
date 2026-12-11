@@ -2531,7 +2531,8 @@ pub const Server = struct {
         // (`on_connect` / `on_message` / `on_close`, handlers): see `stop()`.
         defer self.conn_group.await(self.io) catch |err| std.log.warn("[Server] conn_group await: {}", .{err});
 
-        self.running.store(true, .monotonic);
+        // Release: publish `listener` to other threads (tests poll `running`).
+        self.running.store(true, .release);
         std.log.info("Server listening on port {d} ({d} routes)", .{ self.port, self.route_count });
         // Darwin Threaded Io: one OS thread per blocked connection (#24). Warn at
         // most once per process when the configured accept budget can hit
@@ -2550,9 +2551,9 @@ pub const Server = struct {
             }
         }
 
-        while (self.running.load(.monotonic)) {
+        while (self.running.load(.acquire)) {
             const stream = (self.listener orelse break).accept(self.io) catch |err| {
-                if (!self.running.load(.monotonic)) break;
+                if (!self.running.load(.acquire)) break;
                 std.log.err("Accept error: {any}", .{err});
                 continue;
             };
@@ -2561,7 +2562,7 @@ pub const Server = struct {
             // completed accept (its loopback wake, or a real client racing
             // shutdown): don't dispatch new work while stopping — close the
             // connection and unwind. The loopback wake connection ends here.
-            if (!self.running.load(.monotonic)) {
+            if (!self.running.load(.acquire)) {
                 stream.close(self.io);
                 break;
             }
@@ -2693,7 +2694,7 @@ pub const Server = struct {
     /// Idempotent: a second call finds no listener, an empty wake set, and (if
     /// `start()` has unwound) a drained group.
     pub fn stop(self: *Server) void {
-        self.running.store(false, .monotonic);
+        self.running.store(false, .release);
         self.wakeAccept();
         // ... and the same maneuver for the upgraded WebSocket connections that
         // accept loop produced. Ordered after the listener wake so the accept
@@ -7067,12 +7068,14 @@ test "stop() during accept churn never hits the closed-fd EBADF race" {
 
         var port: u16 = 0;
         var tries: usize = 0;
-        // Full-suite load on Darwin can delay the accept thread past 2s; give
-        // headroom so this regression does not flake the release gate.
+        // Wait on `running` (.acquire) so the accept-thread `listener` write is
+        // visible — a bare `listener` poll races under full-suite load on Darwin.
         while (tries < 500) : (tries += 1) {
-            if (server.listener) |*l| {
-                port = l.socket.address.getPort();
-                break;
+            if (server.running.load(.acquire)) {
+                if (server.listener) |*l| {
+                    port = l.socket.address.getPort();
+                    break;
+                }
             }
             std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
         }
