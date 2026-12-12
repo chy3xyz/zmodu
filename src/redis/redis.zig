@@ -167,7 +167,12 @@ pub const RedisConfig = struct {
     /// server. `fromUrl` is what turns a `REDIS_URL` into this.
     host: []const u8 = "127.0.0.1",
     port: u16 = 6379,
+    /// ACL username (Redis 6+). With `password`, `connect` sends `AUTH user pass`.
+    /// Slices may alias the `fromUrl` input — keep that URL alive for the config lifetime.
+    username: ?[]const u8 = null,
+    /// `requirepass` / ACL password. `connect` and every new pooled dial send `AUTH`.
     password: ?[]const u8 = null,
+    /// Logical DB index. Non-zero → `SELECT` after AUTH on every new connection.
     db: u32 = 0,
     pool_size: u32 = 100,
     read_timeout_ms: u32 = 3000,
@@ -178,16 +183,26 @@ pub const RedisConfig = struct {
     /// black-holed link-local address.
     connect_timeout_ms: u32 = 0,
 
-    /// Config from a URL-shaped address (`redis://127.0.0.1:6379`, the shape
-    /// `REDIS_URL` carries). Scheme, `user:password@` and any path are dropped;
-    /// host and port are taken from what is left.
+    /// Config from a URL-shaped address (`redis://user:pass@127.0.0.1:6379/2`).
+    /// Parses host/port, optional `user:password@` (or `:password@`), and `/db` path.
+    /// Credential and host slices alias `url` — caller owns the string lifetime.
     pub fn fromUrl(url: []const u8) RedisConfig {
         var rest = url;
         if (std.mem.indexOf(u8, rest, "://")) |i| rest = rest[i + 3 ..];
-        if (std.mem.lastIndexOfScalar(u8, rest, '@')) |i| rest = rest[i + 1 ..];
-        if (std.mem.indexOfAny(u8, rest, "/?#")) |i| rest = rest[0..i];
 
         var cfg = RedisConfig{};
+        var userinfo: ?[]const u8 = null;
+        if (std.mem.lastIndexOfScalar(u8, rest, '@')) |i| {
+            userinfo = rest[0..i];
+            rest = rest[i + 1 ..];
+        }
+
+        var path: ?[]const u8 = null;
+        if (std.mem.indexOfAny(u8, rest, "/?#")) |i| {
+            path = rest[i..];
+            rest = rest[0..i];
+        }
+
         if (std.mem.lastIndexOfScalar(u8, rest, ':')) |i| {
             // Inside brackets is an IPv6 literal, not a port.
             if (std.mem.indexOfScalar(u8, rest, '[') == null) {
@@ -196,6 +211,28 @@ pub const RedisConfig = struct {
             }
         }
         if (rest.len > 0) cfg.host = rest;
+
+        if (userinfo) |ui| {
+            if (std.mem.indexOfScalar(u8, ui, ':')) |colon| {
+                const user = ui[0..colon];
+                const pass = ui[colon + 1 ..];
+                if (user.len > 0) cfg.username = user;
+                if (pass.len > 0) cfg.password = pass;
+            } else if (ui.len > 0) {
+                // `redis://password@host` — treat whole userinfo as password.
+                cfg.password = ui;
+            }
+        }
+
+        if (path) |p| {
+            if (p.len >= 2 and p[0] == '/') {
+                var end: usize = 1;
+                while (end < p.len and p[end] >= '0' and p[end] <= '9') : (end += 1) {}
+                if (end > 1) {
+                    cfg.db = std.fmt.parseInt(u32, p[1..end], 10) catch 0;
+                }
+            }
+        }
         return cfg;
     }
 };
@@ -263,14 +300,61 @@ pub const Redis = struct {
     }
 
     /// Connect to Redis server (opens primary stream; pool fills on demand).
+    /// Runs `AUTH` / `SELECT` when configured (#25) before returning success.
     pub fn connect(self: *Redis) !void {
         const address = std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port) catch return error.RedisError;
         // netdial, not std: a signal inside std's blocking connect panics on
         // the EINTR retry's EISCONN (`errnoBug`) — core/netdial.zig.
-        self.stream = netdial.connectTimeout(self.io, address, self.config.connect_timeout_ms) catch return error.RedisError;
+        const s = netdial.connectTimeout(self.io, address, self.config.connect_timeout_ms) catch return error.RedisError;
+        errdefer s.close(self.io);
         // `write_timeout_ms` used to be declared and never applied: a stalled
         // Redis made writes block forever (and held `stream_mu` while doing it).
-        if (self.stream) |s| sockread.setSendTimeout(s, self.config.write_timeout_ms);
+        sockread.setSendTimeout(s, self.config.write_timeout_ms);
+        try self.handshakeStream(s);
+        self.stream = s;
+    }
+
+    /// AUTH / SELECT on a freshly dialed stream. Shared by `connect` and pool fills.
+    fn handshakeStream(self: *Redis, stream: std.Io.net.Stream) errors.Result {
+        if (self.config.password) |password| {
+            const cmd = if (self.config.username) |user|
+                self.allocator.print(
+                    "*3\r\n$4\r\nAUTH\r\n${d}\r\n{s}\r\n${d}\r\n{s}\r\n",
+                    .{ user.len, user, password.len, password },
+                ) catch return error.RedisError
+            else
+                self.allocator.print(
+                    "*2\r\n$4\r\nAUTH\r\n${d}\r\n{s}\r\n",
+                    .{ password.len, password },
+                ) catch return error.RedisError;
+            defer self.allocator.free(cmd);
+            try self.expectSimpleOk(stream, cmd, error.RedisAuthFailed);
+        }
+        if (self.config.db != 0) {
+            const db_digits = std.fmt.count("{d}", .{self.config.db});
+            const cmd = self.allocator.print(
+                "*2\r\n$6\r\nSELECT\r\n${d}\r\n{d}\r\n",
+                .{ db_digits, self.config.db },
+            ) catch return error.RedisError;
+            defer self.allocator.free(cmd);
+            try self.expectSimpleOk(stream, cmd, error.RedisSelectFailed);
+        }
+    }
+
+    fn expectSimpleOk(self: *Redis, stream: std.Io.net.Stream, cmd: []const u8, fail: errors.Error) errors.Result {
+        writeCmd(&stream, self.io, cmd) catch return fail;
+        var response_list = std.ArrayList(u8).empty;
+        defer response_list.deinit(self.allocator);
+        var reply_reader = ReplyReader{
+            .stream = stream,
+            .io = self.io,
+            .allocator = self.allocator,
+            .timeout_ms = self.config.read_timeout_ms,
+        };
+        readWholeReply(&reply_reader, &response_list) catch return fail;
+        const response = response_list.items;
+        if (response.len >= 5 and std.mem.eql(u8, response[0..5], "+OK\r\n")) return;
+        return fail;
     }
 
     /// Borrowed connection handle. Named on purpose: an inline struct type
@@ -296,6 +380,11 @@ pub const Redis = struct {
                 }
                 const address = std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port) catch return error.RedisError;
                 const s = netdial.connectTimeout(self.io, address, self.config.connect_timeout_ms) catch return error.RedisError;
+                sockread.setSendTimeout(s, self.config.write_timeout_ms);
+                self.handshakeStream(s) catch |err| {
+                    s.close(self.io);
+                    return err;
+                };
                 slot.* = s;
                 p.in_use[i] = true;
                 return .{ .stream = s, .pool_idx = i };
@@ -1110,10 +1199,18 @@ test "RedisConfig.fromUrl reads host and port from REDIS_URL" {
     try std.testing.expectEqualStrings("10.1.2.3", b.host);
     try std.testing.expectEqual(@as(u16, 16379), b.port);
 
-    // Credentials and a path do not end up in the host.
+    // Credentials and path become password/username/db; host stays clean.
     const c = RedisConfig.fromUrl("redis://user:pass@192.168.1.9:6380/3");
     try std.testing.expectEqualStrings("192.168.1.9", c.host);
     try std.testing.expectEqual(@as(u16, 6380), c.port);
+    try std.testing.expectEqualStrings("user", c.username.?);
+    try std.testing.expectEqualStrings("pass", c.password.?);
+    try std.testing.expectEqual(@as(u32, 3), c.db);
+
+    const c2 = RedisConfig.fromUrl("redis://:secret@10.0.0.1:6379/0");
+    try std.testing.expect(c2.username == null);
+    try std.testing.expectEqualStrings("secret", c2.password.?);
+    try std.testing.expectEqual(@as(u32, 0), c2.db);
 
     // Bare address: the default port survives.
     const d = RedisConfig.fromUrl("192.168.1.9");

@@ -120,6 +120,13 @@ pub fn wallClockMilliseconds(io: std.Io) i64 {
     return @intCast(@divTrunc(ts.raw.nanoseconds, std.time.ns_per_ms));
 }
 
+/// Returns wall-clock nanoseconds since the Unix epoch (OTLP `*UnixNano` fields).
+pub fn wallClockNanoseconds(io: std.Io) i64 {
+    const ts = std.Io.Clock.Timestamp.now(io, .real);
+    // `Timestamp` stores i96; Unix ns until ~2262 fits i64.
+    return @as(i64, @truncate(ts.raw.nanoseconds));
+}
+
 test "monotonicNow returns positive value" {
     const t = monotonicNow();
     try std.testing.expect(t > 0);

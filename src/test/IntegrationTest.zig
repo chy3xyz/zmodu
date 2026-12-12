@@ -230,7 +230,7 @@ pub const IntegrationTest = struct {
         pub fn init(self: *InstrumentationContext, allocator: std.mem.Allocator) !void {
             self.metrics = PrometheusMetrics.init(allocator);
             errdefer self.metrics.deinit();
-            self.tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+            self.tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
             errdefer self.tracer.deinit();
             self.auto_instrumentation = try AutoInstrumentation.init(allocator, &self.metrics, &self.tracer);
         }

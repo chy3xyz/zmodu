@@ -112,9 +112,16 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.17 之后（未发布批次）
+
+1. **#25 Redis AUTH/SELECT**：`password` / `username` / `db` 在 `connect` 与池新建连接上生效；
+   `fromUrl` 解析凭据与 `/db`。失败：`RedisAuthFailed` / `RedisSelectFailed`。
+2. **#26 OTLP**：`DistributedTracer.init` 现需 `io`；导出含 attributes/status/events，
+   时间戳为 Unix 纪元纳秒（非单调时钟）。
+
 ## v0.43.17
 
-对应 CHANGELOG `[Unreleased]`。
+对应 CHANGELOG `[0.43.17]`。
 
 1. **#24 macOS WS/HTTP 并发天花板**：原生 Threaded Io 下 ≈4095 是 Darwin
    `kern.num_taskthreads`，不是框架 knobs。看 `http_connections_rejected_total`；

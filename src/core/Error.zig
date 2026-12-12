@@ -128,6 +128,10 @@ pub const ZmoduError = error{
     /// A Redis command failed. Every parse/connect/read/write failure in
     /// `src/redis/redis.zig` collapses to this one name. → 500.
     RedisError,
+    /// Redis `AUTH` rejected the configured password/ACL user (#25). → 500.
+    RedisAuthFailed,
+    /// Redis `SELECT` rejected the configured database index (#25). → 500.
+    RedisSelectFailed,
     /// SQL driver disabled at compile time (`-Ddb=` / `build_options.enable_*`).
     /// Produced by `toErrorContext`. → 400 — fix the build/dependency config.
     DriverNotEnabled,

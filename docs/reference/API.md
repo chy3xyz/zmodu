@@ -180,7 +180,7 @@ pub const Config = struct {
 
 ## 7. Observability
 
-`zmodu.observability.DistributedTracer` is OpenTelemetry-compatible: `init(allocator, tracer_name, service_name)`, `startTrace(name)`, `startSpan(parent, name)`, `endSpan(span)`, `exportJaeger(span, allocator)`, `exportZipkin(span, allocator)`, `injectContext(span, headers)`, `extractContext(headers)`. Spans support `setAttribute(allocator, key, value)`, `addEvent(allocator, name)` and `end()`.
+`zmodu.observability.DistributedTracer` is OpenTelemetry-compatible: `init(allocator, tracer_name, service_name, io)`, `startTrace(name)`, `startSpan(parent, name)`, `endSpan(span)`, `exportJaeger(span, allocator)`, `exportZipkin(span, allocator)`, `injectContext(span, headers)`, `extractContext(headers)`. Spans support `setAttribute(allocator, key, value)`, `addEvent(allocator, name)` and `end()`. Wall-clock Unix ns (`start_time_unix_ns` / events) is recorded via `io` for OTLP; monotonic fields stay for duration. `OtlpExporter.serializeSpansJson` emits attributes, status, and events.
 
 ```zig
 pub fn init(allocator: std.mem.Allocator) Self

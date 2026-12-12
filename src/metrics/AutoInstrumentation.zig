@@ -536,7 +536,7 @@ test "AutoInstrumentation basic" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -555,7 +555,7 @@ test "InstrumentedLifecycleListener" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -601,7 +601,7 @@ test "InstrumentedLifecycleListener records a measured duration" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -633,7 +633,7 @@ test "InstrumentedEventListener records a measured duration" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -660,7 +660,7 @@ test "InstrumentedEventListener deinit releases an unended consume" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -703,7 +703,7 @@ test "InstrumentedEventListener publish side is bounded by distinct pairs, not b
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -745,7 +745,7 @@ test "instrumentFunction frees its span and leaves the name to the caller" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);
@@ -773,7 +773,7 @@ test "recordApiRequestEnd leaves the span to the caller" {
     var metrics = PrometheusMetrics.init(allocator);
     defer metrics.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service");
+    var tracer = try DistributedTracer.init(allocator, "test_tracer", "test_service", std.testing.io);
     defer tracer.deinit();
 
     var instrumentation = try AutoInstrumentation.init(allocator, &metrics, &tracer);

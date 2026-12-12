@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### 修复：#25 Redis AUTH/SELECT（**破坏性：窄**）
+
+- `connect()` 与连接池新建连接：配置了 `password` 则发 `AUTH`（可选 `username` ACL），
+  `db != 0` 则发 `SELECT`；失败分别 `RedisAuthFailed` / `RedisSelectFailed`。
+- `RedisConfig.fromUrl` 解析 `user:pass@` / `:pass@` 与 `/db`；凭据切片别名 URL 字符串。
+
+### 修复：#26 OTLP attributes/status/events + Unix 时间戳（**破坏性：窄**）
+
+- `DistributedTracer.init(..., io)`；Span 记录 `start_time_unix_ns` / event `timestamp_unix_ns`
+  （墙钟），单调字段仍用于耗时。
+- `OtlpExporter.serializeSpansJson` 输出 attributes、events、status 与 Unix-epoch `*UnixNano`。
+
 ## [0.43.17] - 2026-12-11
 
 ### 完善：#16 bare-path at-least-once caps/ack + durable 指标（**破坏性：否**）

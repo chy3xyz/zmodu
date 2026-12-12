@@ -4,11 +4,11 @@ const Time = @import("../core/Time.zig");
 var prng_seed = std.atomic.Value(u64).init(0);
 
 /// Distributed tracer
-/// Distributed tracer
 pub const DistributedTracer = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
+    io: std.Io,
     tracer_name: []const u8,
     service_name: []const u8,
     active_spans: std.ArrayList(*Span),
@@ -51,19 +51,27 @@ pub const DistributedTracer = struct {
     };
 
     pub const Span = struct {
+        io: std.Io,
         trace_id: TraceId,
         span_id: SpanId,
         parent_span_id: ?SpanId,
         name: []const u8,
+        /// Monotonic ns — duration / relative timing only (#26).
         start_time: i64,
         end_time: ?i64,
+        /// Unix-epoch ns for OTLP `startTimeUnixNano` (#26).
+        start_time_unix_ns: i64,
+        end_time_unix_ns: ?i64,
         attributes: std.StringHashMap([]const u8),
         events: std.ArrayList(SpanEvent),
         status: SpanStatus,
 
         pub const SpanEvent = struct {
             name: []const u8,
+            /// Monotonic ns (duration-relative).
             timestamp: i64,
+            /// Unix-epoch ns for OTLP event `timeUnixNano`.
+            timestamp_unix_ns: i64,
             attributes: std.StringHashMap([]const u8),
         };
 
@@ -73,14 +81,17 @@ pub const DistributedTracer = struct {
             ERROR,
         };
 
-        pub fn init(allocator: std.mem.Allocator, trace_id: TraceId, span_id: SpanId, parent_span_id: ?SpanId, name: []const u8) !Span {
+        pub fn init(allocator: std.mem.Allocator, io: std.Io, trace_id: TraceId, span_id: SpanId, parent_span_id: ?SpanId, name: []const u8) !Span {
             return .{
+                .io = io,
                 .trace_id = trace_id,
                 .span_id = span_id,
                 .parent_span_id = parent_span_id,
                 .name = try allocator.dupe(u8, name),
                 .start_time = Time.monotonicNow(),
                 .end_time = null,
+                .start_time_unix_ns = Time.wallClockNanoseconds(io),
+                .end_time_unix_ns = null,
                 .attributes = std.StringHashMap([]const u8).init(allocator),
                 .events = std.ArrayList(SpanEvent).empty,
                 .status = .UNSET,
@@ -119,22 +130,25 @@ pub const DistributedTracer = struct {
             try self.events.append(allocator, .{
                 .name = try allocator.dupe(u8, name),
                 .timestamp = Time.monotonicNow(),
+                .timestamp_unix_ns = Time.wallClockNanoseconds(self.io),
                 .attributes = std.StringHashMap([]const u8).init(allocator),
             });
         }
 
         pub fn end(self: *Span) void {
             self.end_time = Time.monotonicNow();
+            self.end_time_unix_ns = Time.wallClockNanoseconds(self.io);
         }
     };
 
-    pub fn init(allocator: std.mem.Allocator, tracer_name: []const u8, service_name: []const u8) !Self {
+    pub fn init(allocator: std.mem.Allocator, tracer_name: []const u8, service_name: []const u8, io: std.Io) !Self {
         const tracer_copy = try allocator.dupe(u8, tracer_name);
         errdefer allocator.free(tracer_copy);
         const service_copy = try allocator.dupe(u8, service_name);
         errdefer allocator.free(service_copy);
         return .{
             .allocator = allocator,
+            .io = io,
             .tracer_name = tracer_copy,
             .service_name = service_copy,
             .active_spans = std.ArrayList(*Span).empty,
@@ -159,7 +173,7 @@ pub const DistributedTracer = struct {
         const span_id = SpanId.generate();
 
         const span = try self.allocator.create(Span);
-        span.* = try Span.init(self.allocator, trace_id, span_id, null, span_name);
+        span.* = try Span.init(self.allocator, self.io, trace_id, span_id, null, span_name);
 
         try self.active_spans.append(self.allocator, span);
         return span;
@@ -170,7 +184,7 @@ pub const DistributedTracer = struct {
         const span_id = SpanId.generate();
 
         const span = try self.allocator.create(Span);
-        span.* = try Span.init(self.allocator, parent.trace_id, span_id, parent.span_id, span_name);
+        span.* = try Span.init(self.allocator, self.io, parent.trace_id, span_id, parent.span_id, span_name);
 
         try self.active_spans.append(self.allocator, span);
         return span;
@@ -179,7 +193,6 @@ pub const DistributedTracer = struct {
     /// End span
     pub fn endSpan(self: *Self, span: *Span) void {
         span.end();
-
         // Remove from active list
         for (self.active_spans.items, 0..) |s, i| {
             if (s == span) {
@@ -295,7 +308,7 @@ pub const Sampler = struct {
 test "DistributedTracer.init releases the first copy when the second allocation fails" {
     const Scan = struct {
         fn run(a: std.mem.Allocator) !void {
-            var tracer = try DistributedTracer.init(a, "tracer", "svc");
+            var tracer = try DistributedTracer.init(a, "tracer", "svc", std.testing.io);
             tracer.deinit();
         }
     };
@@ -304,7 +317,7 @@ test "DistributedTracer.init releases the first copy when the second allocation 
 
 test "DistributedTracer trace lifecycle" {
     const allocator = std.testing.allocator;
-    var tracer = try DistributedTracer.init(allocator, "test-tracer", "test-service");
+    var tracer = try DistributedTracer.init(allocator, "test-tracer", "test-service", std.testing.io);
     defer tracer.deinit();
 
     const span = try tracer.startTrace("root-span");
@@ -327,7 +340,7 @@ test "DistributedTracer trace lifecycle" {
 
 test "DistributedTracer export formats" {
     const allocator = std.testing.allocator;
-    var tracer = try DistributedTracer.init(allocator, "test-tracer", "test-service");
+    var tracer = try DistributedTracer.init(allocator, "test-tracer", "test-service", std.testing.io);
     defer tracer.deinit();
 
     const span = try tracer.startTrace("export-span");
@@ -349,7 +362,7 @@ test "DistributedTracer export formats" {
 
 test "DistributedTracer context propagation" {
     const allocator = std.testing.allocator;
-    var tracer = try DistributedTracer.init(allocator, "test-tracer", "test-service");
+    var tracer = try DistributedTracer.init(allocator, "test-tracer", "test-service", std.testing.io);
     defer tracer.deinit();
 
     const span = try tracer.startTrace("propagation-span");

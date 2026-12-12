@@ -98,14 +98,62 @@ pub const OtlpExporter = struct {
         return client;
     }
 
-    /// Serialize a slice of spans into OTLP JSON payload format.
+    fn appendJsonString(allocator: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
+        try list.append(allocator, '"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try list.appendSlice(allocator, "\\\""),
+                '\\' => try list.appendSlice(allocator, "\\\\"),
+                '\n' => try list.appendSlice(allocator, "\\n"),
+                '\r' => try list.appendSlice(allocator, "\\r"),
+                '\t' => try list.appendSlice(allocator, "\\t"),
+                else => {
+                    if (c < 0x20) {
+                        var hex: [6]u8 = undefined;
+                        const written = try std.fmt.bufPrint(&hex, "\\u{x:0>4}", .{c});
+                        try list.appendSlice(allocator, written);
+                    } else {
+                        try list.append(allocator, c);
+                    }
+                },
+            }
+        }
+        try list.append(allocator, '"');
+    }
+
+    fn appendOtlpAttributes(allocator: std.mem.Allocator, list: *std.ArrayList(u8), attrs: std.StringHashMap([]const u8)) !void {
+        try list.appendSlice(allocator, "[");
+        var first = true;
+        var iter = attrs.iterator();
+        while (iter.next()) |entry| {
+            if (!first) try list.appendSlice(allocator, ",");
+            first = false;
+            try list.appendSlice(allocator, "{\"key\":");
+            try appendJsonString(allocator, list, entry.key_ptr.*);
+            try list.appendSlice(allocator, ",\"value\":{\"stringValue\":");
+            try appendJsonString(allocator, list, entry.value_ptr.*);
+            try list.appendSlice(allocator, "}}");
+        }
+        try list.appendSlice(allocator, "]");
+    }
+
+    fn otlpStatusCode(status: Span.SpanStatus) u8 {
+        return switch (status) {
+            .UNSET => 0,
+            .OK => 1,
+            .ERROR => 2,
+        };
+    }
+
+    /// Serialize a slice of spans into OTLP JSON payload format (#26: attributes /
+    /// status / events + Unix-epoch timestamps).
     pub fn serializeSpansJson(self: *Self, spans: []const Span) ![]const u8 {
         var list = std.ArrayList(u8).empty;
         errdefer list.deinit(self.allocator);
 
-        try list.appendSlice(self.allocator, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
-        try list.appendSlice(self.allocator, self.service_name);
-        try list.appendSlice(self.allocator, "\"}}]},\"scopeSpans\":[{\"spans\":[");
+        try list.appendSlice(self.allocator, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
+        try appendJsonString(self.allocator, &list, self.service_name);
+        try list.appendSlice(self.allocator, "}}]},\"scopeSpans\":[{\"spans\":[");
 
         for (spans, 0..) |span, i| {
             if (i > 0) try list.appendSlice(self.allocator, ",");
@@ -114,20 +162,40 @@ pub const OtlpExporter = struct {
             const sid = try span.span_id.toString(self.allocator);
             defer self.allocator.free(sid);
 
-            const end_time_val = span.end_time orelse span.start_time;
-            const st_ns: u64 = @as(u64, @intCast(@max(0, span.start_time))) *% 1_000_000;
-            const et_ns: u64 = @as(u64, @intCast(@max(0, end_time_val))) *% 1_000_000;
+            const st_ns: u64 = @intCast(@max(0, span.start_time_unix_ns));
+            const et_ns: u64 = @intCast(@max(0, span.end_time_unix_ns orelse span.start_time_unix_ns));
 
-            const buf = try self.allocator.print("{{\"traceId\":\"{s}\",\"spanId\":\"{s}\",\"name\":\"{s}\",\"kind\":1,\"startTimeUnixNano\":{d},\"endTimeUnixNano\":{d}}}", .{
-                tid,
-                sid,
-                span.name,
-                st_ns,
-                et_ns,
-            });
+            try list.appendSlice(self.allocator, "{\"traceId\":");
+            try appendJsonString(self.allocator, &list, tid);
+            try list.appendSlice(self.allocator, ",\"spanId\":");
+            try appendJsonString(self.allocator, &list, sid);
+            if (span.parent_span_id) |parent| {
+                const pid = try parent.toString(self.allocator);
+                defer self.allocator.free(pid);
+                try list.appendSlice(self.allocator, ",\"parentSpanId\":");
+                try appendJsonString(self.allocator, &list, pid);
+            }
+            try list.appendSlice(self.allocator, ",\"name\":");
+            try appendJsonString(self.allocator, &list, span.name);
+            try list.print(self.allocator, ",\"kind\":1,\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\"", .{ st_ns, et_ns });
 
-            defer self.allocator.free(buf);
-            try list.appendSlice(self.allocator, buf);
+            try list.appendSlice(self.allocator, ",\"attributes\":");
+            try appendOtlpAttributes(self.allocator, &list, span.attributes);
+
+            try list.appendSlice(self.allocator, ",\"events\":[");
+            for (span.events.items, 0..) |event, ei| {
+                if (ei > 0) try list.appendSlice(self.allocator, ",");
+                const ev_ns: u64 = @intCast(@max(0, event.timestamp_unix_ns));
+                try list.print(self.allocator, "{{\"timeUnixNano\":\"{d}\",\"name\":", .{ev_ns});
+                try appendJsonString(self.allocator, &list, event.name);
+                try list.appendSlice(self.allocator, ",\"attributes\":");
+                try appendOtlpAttributes(self.allocator, &list, event.attributes);
+                try list.appendSlice(self.allocator, "}");
+            }
+            try list.appendSlice(self.allocator, "]");
+
+            try list.print(self.allocator, ",\"status\":{{\"code\":{d}}}", .{otlpStatusCode(span.status)});
+            try list.appendSlice(self.allocator, "}");
         }
 
         try list.appendSlice(self.allocator, "]}]}]}");
@@ -194,7 +262,7 @@ test "OtlpExporter JSON serialization" {
     var exporter = try OtlpExporter.init(allocator, "shop-service", "http://localhost:4318/v1/traces");
     defer exporter.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "test-tracer", "shop-service");
+    var tracer = try DistributedTracer.init(allocator, "test-tracer", "shop-service", std.testing.io);
     defer tracer.deinit();
 
     const span = try tracer.startTrace("GET /api/users");
@@ -203,6 +271,10 @@ test "OtlpExporter JSON serialization" {
         span.deinit(allocator);
         allocator.destroy(span);
     }
+    try span.setAttribute(allocator, "http.method", "GET");
+    try span.addEvent(allocator, "handler.enter");
+    span.status = .OK;
+    span.end();
 
     const spans = &[_]Span{span.*};
     const json = try exporter.serializeSpansJson(spans);
@@ -210,6 +282,17 @@ test "OtlpExporter JSON serialization" {
 
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "shop-service"));
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "GET /api/users"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "http.method"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "handler.enter"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"status\":{\"code\":1}"));
+    // Unix-epoch ns for 2020..2100 is roughly 1.5e18 .. 4e18 — not monotonic ~1e19.
+    const marker = "\"startTimeUnixNano\":\"";
+    const idx = std.mem.indexOf(u8, json, marker) orelse return error.TestUnexpectedResult;
+    const start = idx + marker.len;
+    const end = std.mem.indexOfScalar(u8, json[start..], '"') orelse return error.TestUnexpectedResult;
+    const st = try std.fmt.parseInt(u64, json[start .. start + end], 10);
+    try std.testing.expect(st > 1_500_000_000_000_000_000);
+    try std.testing.expect(st < 4_000_000_000_000_000_000);
 }
 
 test "OtlpExporter.init releases the first copy when the second allocation fails" {
@@ -233,9 +316,6 @@ test "OtlpExporter accepts https endpoint (routes via HttpClient TLS)" {
     const allocator = std.testing.allocator;
     var exporter = try OtlpExporter.init(allocator, "svc", "https://collector.example/v1/traces");
     defer exporter.deinit();
-    // No live network in unit tests: an unreachable collector surfaces as a
-    // transport error, NOT OtlpTlsNotSupported — https is now a supported
-    // scheme routed through std.http.Client.
     if (exporter.postJsonWithRetry(std.testing.io, "{}", .{ .max_retries = 0 })) |_| {
         return error.ExpectedFailure;
     } else |err| {
@@ -356,7 +436,7 @@ test "OtlpExporter reuses one connection across exports (resident client)" {
         var exporter = try OtlpExporter.init(allocator, "svc", url);
         defer exporter.deinit();
 
-        var tracer = try DistributedTracer.init(allocator, "reuse", "svc");
+        var tracer = try DistributedTracer.init(allocator, "reuse", "svc", std.testing.io);
         defer tracer.deinit();
         const span = try tracer.startTrace("otlp.reuse");
         defer {
@@ -445,7 +525,7 @@ test "OtlpExporter live HTTP export" {
     var exporter = try OtlpExporter.init(allocator, "zmodu-test", ep);
     defer exporter.deinit();
 
-    var tracer = try DistributedTracer.init(allocator, "live", "zmodu-test");
+    var tracer = try DistributedTracer.init(allocator, "live", "zmodu-test", std.testing.io);
     defer tracer.deinit();
     const span = try tracer.startTrace("otlp.live");
     defer {
