@@ -110,7 +110,7 @@ try loader.loadFile("app.toml", &config);
 const port = config.getInt("server.port") orelse 8080;
 ```
 
-`zmodu.AppSettings` / `zmodu.app_settings` bind standard env keys (`DB_*` / `HTTP_*` / `JWT_*` / `AI_*` / `OTLP_*` / `ZENT_POOL_*` / `CLUSTER_*` / …) into one value object: `AppSettings.load(env, .{})` → `toSqlx` / `applyHttp` / `overlayFlat` / `applyJsonFileToHttp` / `applyJsonBodyToHttp` / `toBootstrapView`. Cluster: `zmodu.bootstrapConfigFromApp`. Helpers: `zmodu.env_bind` (`.env` / `${VAR}` / profile / `bindFromMap` / `bindFromFlat`). Guide: `docs/guide/APP_CONFIG.md` §4.4（admin 推送）.
+`zmodu.AppSettings` / `zmodu.app_settings` bind standard env keys (`DB_*` / `HTTP_*` / `JWT_*` / `AI_*` / `OTLP_*` / `REDIS_*` / `ZENT_POOL_*` / `CLUSTER_*` / …) into one value object: `AppSettings.load(env, .{})` → `toSqlx` / `toRedis` / `applyHttp` / …。`OTLP_HEADERS` / `OTLP_SAMPLE_RATIO` / `OTLP_DEPLOYMENT_ENV`；`Span.setStatusMessage`。Cluster: `zmodu.bootstrapConfigFromApp`. Guide: `docs/guide/APP_CONFIG.md`。
 
 `zmodu.ExternalizedConfig` merges sources by priority: `addSource(name, priority, loader)`, `load()`, `get(key)`, `watchFile(path, PathLoaderFn)`, `addListener(ctx, cb)`, `refresh()`. JSON hot-reload: `zmodu.jsonFlatFileLoader` / `loadJsonFileFlat` / `freeFlatStringMap`. HTTP live limits: `Server.applyRuntimeConfigKey` / `externalizedConfigListener` (see `docs/guide/APP_CONFIG.md` §4).
 
@@ -180,7 +180,7 @@ pub const Config = struct {
 
 ## 7. Observability
 
-`zmodu.observability.DistributedTracer` is OpenTelemetry-compatible: `init(allocator, tracer_name, service_name, io)`, `startTrace(name)`, `startSpan(parent, name)`, `endSpan(span)`, `exportJaeger(span, allocator)`, `exportZipkin(span, allocator)`, `injectContext(span, headers)`, `extractContext(headers)`. Spans support `setAttribute(allocator, key, value)`, `addEvent(allocator, name)` and `end()`. Wall-clock Unix ns (`start_time_unix_ns` / events) is recorded via `io` for OTLP; monotonic fields stay for duration. `OtlpExporter.serializeSpansJson` emits attributes, status, and events.
+`zmodu.observability.DistributedTracer` is OpenTelemetry-compatible: `init(allocator, tracer_name, service_name, io)`, `startTrace(name)`, `startContinued(PropagatedContext, name)`, `startSpan(parent, name)`, `endSpan(span)`, `exportJaeger` / `exportZipkin`, `injectContext`（`x-trace-id`/`x-span-id`/`traceparent`，map 拥有切片 → `freePropagatedHeaders`）, `extractContext` → `?PropagatedContext`。Spans：`setAttribute` / `setStatus` / `setKind` / `addEvent` / `end`。OTLP：`OtlpExporter.init` / `initWith(.{ .headers, .deployment_environment, .service_version })`；`serializeSpansJson` 含 attributes/status/kind/events + Unix ns。HTTP：`tracing()` = 关联 id；`tracingWithTracer(&TracingWithTracerOpts)` = server span（勿叠挂）。
 
 ```zig
 pub fn init(allocator: std.mem.Allocator) Self

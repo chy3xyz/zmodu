@@ -193,8 +193,12 @@ pub const JwtFromCatalogConfig = http_middleware.JwtFromCatalogConfig;
 pub const ModuleGateConfig = http_middleware.ModuleGateConfig;
 /// Tracing middleware module (it also hosts the rate-limit middleware).
 pub const tracing_middleware = @import("api/middleware/Tracing.zig");
-/// Adds trace ids and span timing to each request.
+/// Adds trace ids and span timing to each request (correlation only).
 pub const tracingMiddleware = @import("api/middleware/Tracing.zig").tracing;
+/// HTTP server spans on a `DistributedTracer` (see `TracingWithTracerOpts`).
+pub const tracingWithTracer = @import("api/middleware/Tracing.zig").tracingWithTracer;
+/// Options for `tracingWithTracer` (must outlive the server).
+pub const TracingWithTracerOpts = @import("api/middleware/Tracing.zig").TracingWithTracerOpts;
 /// Per-key rate limiting middleware for a route or group.
 pub const rateLimitMiddleware = @import("api/middleware/Tracing.zig").rateLimit;
 /// Validates a request body against rules; renders 400 on failure.

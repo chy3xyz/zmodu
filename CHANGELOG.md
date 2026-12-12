@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### 完善：HTTP `tracingWithTracer` + OTLP `service.version`（**破坏性：否**）
+
+- `http.tracingWithTracer` / `TracingWithTracerOpts`：请求路径建 kind=server span
+  （`http.method` / `http.route` / `http.status_code`；5xx→ERROR）；续跑入站
+  `traceparent`；响应 TP 用真实 span id。`on_finished` 接手导出（默认中间件释放）。
+- `tracing()` 回写 `traceparent` **继承入站 sampled flags**（不再无条件 `-01`）。
+- `OTLP_SERVICE_VERSION` / `OTEL_SERVICE_VERSION` → resource `service.version`。
+
+### 完善：AppSettings Redis ACL username + OTLP_HEADERS（**破坏性：否**）
+
+- `REDIS_USERNAME` / URL `user:pass@` → `AppSettings.Redis.username`；`toRedis()` /
+  `RedisFields` 对齐 `RedisConfig`（空 username/password 接线时传 `null`）。
+- `OTLP_HEADERS`（别名 `OTEL_EXPORTER_OTLP_HEADERS`）→ `otlp.headers_csv`；
+  `parseOtlpHeadersCsv` + `OtlpExporter.initWith(.{ .headers })` 带鉴权导出。
+- `Span.setStatus`；APP_CONFIG §1.3 / §3.3b / §3.4 接线样例。
+
+### 完善：OTLP SpanKind + AutoInstrumentation 语义（**破坏性：否**）
+
+- `Span.SpanKind`（internal/server/client/producer/consumer）+ `setKind`；导出器用真实
+  `kind`（不再写死 `1`）。
+- AutoInstrumentation：API → `server`，publish → `producer`，consume → `consumer`；
+  结束路径统一 `setStatus`。
+
+### 修复：trace context 传播（**破坏性：窄**）
+
+- `injectContext` 不再 UAF（值交给 map 所有；配 `freePropagatedHeaders`）；并写 W3C
+  `traceparent`。
+- `extractContext` 真解析 `traceparent` / `x-trace-id`（不再生成新 id）；返回
+  `PropagatedContext`；`startContinued` 接远程父 span。
+- HTTP `tracing()` 中间件：优先 `traceparent`，无入站时铸造 32-hex TraceId，并回写
+  本跳 `traceparent`（新 span id）；不透明旧式 `x-trace-id` 仍可传播、不发 TP。
+
+### 完善：OTLP 采样率（**破坏性：否**）
+
+- `OTLP_SAMPLE_RATIO` / `OTEL_TRACES_SAMPLER_ARG` → `AppSettings.otlp.sample_ratio`；
+  `DistributedTracer.sample_probability`；根 span 掷硬币，子/`startContinued` 继承；
+  `traceparent` flags 与 `injectContext` 对齐；`serializeSpansJson` 跳过未采样。
+
+### 完善：OTLP status.message + deployment.environment（**破坏性：否**）
+
+- `Span.setStatusMessage`；导出 `status.message`；全未采样时 `exportSpans` 不发 HTTP。
+- `OTLP_DEPLOYMENT_ENV` → resource `deployment.environment`（`initWith`）。
+
+### 修复：`rediss://` 静默明文（**破坏性：窄**）
+
+- `rediss://` / `REDIS_TLS` → `use_tls`；`connect`/池拨号 **`RedisTlsNotSupported`**
+  （客户端尚无 TLS，fail-closed）。旗舰 `.env.example` 补 `REDIS_USERNAME` / OTLP 键。
+
 ### 修复：#25 Redis AUTH/SELECT（**破坏性：窄**）
 
 - `connect()` 与连接池新建连接：配置了 `password` 则发 `AUTH`（可选 `username` ACL），

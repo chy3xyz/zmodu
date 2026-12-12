@@ -49,8 +49,9 @@ zent ≥**0.99.1**：`Options.productionRecommended().with(.{ .max_connections =
 
 | 键 | 默认 | 备注 |
 |----|------|------|
-| `REDIS_URL` | `""` | 解析 `redis://[user:]password@host:port/db`（填 host/port/password/db）；拆分键非空时优先 |
-| `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB` | `127.0.0.1` / `6379` / `""` / `0` | 未设时回退 URL 解析结果 |
+| `REDIS_URL` | `""` | 解析 `redis://[user:]password@host:port/db`；`rediss://` 置 `use_tls`（客户端**尚无 TLS**，`connect` → `RedisTlsNotSupported`，防静默明文） |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_DB` | `127.0.0.1` / `6379` / `""` / `""` / `0` | 未设时回退 URL；`REDIS_USERNAME` = Redis 6+ ACL |
+| `REDIS_TLS` | `false` | 或 URL `rediss://`；真 → 启动即拒（等客户端 TLS） |
 | `REDIS_POOL_SIZE` | `100` | |
 | `REDIS_READ_TIMEOUT_MS` / `REDIS_WRITE_TIMEOUT_MS` | `3000` | |
 | `REDIS_CONNECT_TIMEOUT_MS` | `0`（内核默认） | |
@@ -71,12 +72,16 @@ zent ≥**0.99.1**：`Options.productionRecommended().with(.{ .max_connections =
 | `AI_BASE_URL` | `""` | 空 = 未配置；别名 `LLM_ENDPOINT` | **必须重启** |
 | `AI_API_KEY` | `""` | 别名 `LLM_API_KEY` | **必须重启**（或走 KeyManager 轮换 API） |
 | `AI_MODEL` | `gpt-4o-mini` | 别名 `LLM_MODEL` | **必须重启** |
-| `OTLP_ENDPOINT` | `""` | `http(s)://…` → `OtlpExporter.init`；空 = 不开导出 | **必须重启**（无 `setEndpoint`；重建 exporter） |
+| `OTLP_ENDPOINT` | `""` | `http(s)://…` → `OtlpExporter.init` / `initWith`；空 = 不开导出 | **必须重启**（无 `setEndpoint`；重建 exporter） |
 | `OTLP_SERVICE_NAME` | `zmodu` | resource `service.name` | **必须重启** |
+| `OTLP_HEADERS` | `""` | `key=value,key2=value2`（别名 `OTEL_EXPORTER_OTLP_HEADERS`）；`parseOtlpHeadersCsv` → `OtlpExporter.initWith` | **必须重启** |
+| `OTLP_SAMPLE_RATIO` | `1.0` | `[0,1]` 根 span 采样率（别名 `OTEL_TRACES_SAMPLER_ARG`）→ `DistributedTracer.sample_probability` | **必须重启** |
+| `OTLP_DEPLOYMENT_ENV` | `""` | resource `deployment.environment`（别名 `DEPLOYMENT_ENVIRONMENT` / `OTEL_DEPLOYMENT_ENVIRONMENT`） | **必须重启** |
+| `OTLP_SERVICE_VERSION` | `""` | resource `service.version`（别名 `OTEL_SERVICE_VERSION`） | **必须重启** |
 
-`settings.ai` / `settings.otlp`；`configured()` 看 URL/endpoint 非空。
+`settings.ai` / `settings.otlp`；`configured()` 看 URL/endpoint 非空。`settings.otlp.headers_csv` 原样保留；接线时用 `app_settings.parseOtlpHeadersCsv` 填入 `initWith`。采样：`tracer.sample_probability = settings.otlp.sample_ratio`（子 span / `startContinued` 继承父/`traceparent` flags）。HTTP 真 span：`http.tracingWithTracer(&opts)`（`tracing()` 只做关联 id）。
 
-**尚未进 AppSettings / 导出器**（勿发明环境变量当真能力）：`OTLP_HEADERS`、采样率 / `OTEL_*` 采样器——当前 `OtlpExporter` 只持有 endpoint + service_name + 重试；采样在 tracer 侧另行配置（见 `docs/reference/OBSERVABILITY.md`）。Vault / `AgentSpec` / Guard **不**进 `AppSettings`。
+**尚未进 AppSettings**（勿发明环境变量当真能力）：完整 `OTEL_TRACES_SAMPLER` 名表（仅支持 ratio ARG）。Vault / `AgentSpec` / Guard **不**进 `AppSettings`。
 
 ### 1.4 zmodu 集群（`ClusterBootstrap.BootstrapConfig` + bus outbox）
 
@@ -278,6 +283,26 @@ if (c.enabled()) {
 }
 ```
 
+### 3.3b Redis
+
+```zig
+const settings = zmodu.AppSettings.load(init.environ_map, .{});
+const f = settings.toRedis(); // 或 settings.redis.toRedisFields()
+var redis = try zmodu.data.redis.Redis.new(allocator, init.io, .{
+    .host = f.host,
+    .port = f.port,
+    .username = if (f.username.len > 0) f.username else null,
+    .password = if (f.password.len > 0) f.password else null,
+    .db = f.db,
+    .pool_size = f.pool_size,
+    .read_timeout_ms = f.read_timeout_ms,
+    .write_timeout_ms = f.write_timeout_ms,
+    .connect_timeout_ms = f.connect_timeout_ms,
+    .use_tls = f.use_tls, // rediss:// / REDIS_TLS → connect 报 RedisTlsNotSupported
+});
+defer redis.deinit();
+```
+
 ### 3.4 AI / OTLP
 
 ```zig
@@ -286,7 +311,26 @@ if (settings.ai.configured()) {
     // AiProvider.init(allocator, &http, settings.ai.base_url, settings.ai.api_key, settings.ai.model)
 }
 if (settings.otlp.configured()) {
-    // OtlpExporter.init(allocator, settings.otlp.service_name, settings.otlp.endpoint)
+    var csv_buf: [8]zmodu.app_settings.OtlpHeader = undefined;
+    const parsed = zmodu.app_settings.parseOtlpHeadersCsv(settings.otlp.headers_csv, &csv_buf);
+    var hdrs: [8]zmodu.observability.OtlpHeader = undefined;
+    for (parsed, 0..) |h, i| hdrs[i] = .{ .name = h.name, .value = h.value };
+    var exporter = try zmodu.observability.OtlpExporter.initWith(allocator, .{
+        .service_name = settings.otlp.service_name,
+        .endpoint_url = settings.otlp.endpoint,
+        .headers = hdrs[0..parsed.len],
+        .deployment_environment = settings.otlp.deployment_environment,
+        .service_version = settings.otlp.service_version,
+    });
+    defer exporter.deinit();
+    var tracer = try zmodu.observability.DistributedTracer.init(
+        allocator, "app", settings.otlp.service_name, init.io,
+    );
+    defer tracer.deinit();
+    tracer.sample_probability = settings.otlp.sample_ratio;
+    // HTTP: var opts = http.TracingWithTracerOpts{ .tracer = &tracer, .on_finished = … };
+    // try server.addMiddleware(http.tracingWithTracer(&opts)); // 勿与 tracing() 叠两份
+    _ = exporter;
 }
 ```
 
@@ -398,7 +442,8 @@ try zmodu.TomlLoader.loadFile("config.toml", &cm);
 ## 7. 已落地（1.0 扩面）与仍可做
 
 **已落地**：`Ai` / `Otlp` 段；`Cluster.toBootstrapView` + `zmodu.bootstrapConfigFromApp`；
-`CLUSTER_PEER_KEYS_FILE` + `loadPeerKeysFile`；Redis URL 解析 password/db；
+`CLUSTER_PEER_KEYS_FILE` + `loadPeerKeysFile`；Redis URL 解析 username/password/db + `toRedis`；
+`OTLP_HEADERS` / `parseOtlpHeadersCsv` → `OtlpExporter.initWith`；
 `zmodu.env_bind`（`${VAR}` / `.env` / `APP_PROFILE` / `bindFromMap`）；
 `Preflight.dbCheck` 认 `ping` + `dbCheckFn`；`zmodu_zent.optionsFromZentPool`。
 

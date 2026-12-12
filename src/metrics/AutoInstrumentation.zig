@@ -136,6 +136,7 @@ pub const AutoInstrumentation = struct {
         try span.setAttribute(self.allocator, "event.name", event_name);
         try span.setAttribute(self.allocator, "module.name", module_name);
         try span.setAttribute(self.allocator, "event.type", "published");
+        span.setKind(.producer);
 
         std.log.info("[AutoInstrumentation] Event {s} published from module {s}", .{ event_name, module_name });
 
@@ -166,6 +167,7 @@ pub const AutoInstrumentation = struct {
         try span.setAttribute(self.allocator, "event.name", event_name);
         try span.setAttribute(self.allocator, "module.name", module_name);
         try span.setAttribute(self.allocator, "event.type", "consumed");
+        span.setKind(.consumer);
 
         std.log.info("[AutoInstrumentation] Event {s} consumed by module {s}", .{ event_name, module_name });
 
@@ -182,11 +184,7 @@ pub const AutoInstrumentation = struct {
     pub fn recordEventProcessed(self: *Self, span: *DistributedTracer.Span, duration_seconds: f64, success: bool) void {
         self.event_processing_duration.observe(duration_seconds);
 
-        if (!success) {
-            span.status = .ERROR;
-        } else {
-            span.status = .OK;
-        }
+        span.setStatus(if (success) .OK else .ERROR);
 
         self.tracer.endSpan(span);
 
@@ -212,6 +210,7 @@ pub const AutoInstrumentation = struct {
 
         try span.setAttribute(self.allocator, "api.name", api_name);
         try span.setAttribute(self.allocator, "module.name", module_name);
+        span.setKind(.server);
 
         return span;
     }
@@ -225,10 +224,8 @@ pub const AutoInstrumentation = struct {
 
         if (!success) {
             self.api_error_total.inc();
-            span.status = .ERROR;
-        } else {
-            span.status = .OK;
         }
+        span.setStatus(if (success) .OK else .ERROR);
 
         span.addEvent(self.allocator, "api_request_complete") catch |err| std.log.debug("[metrics] span event dropped ({s})", .{@errorName(err)});
         self.tracer.endSpan(span);
@@ -269,7 +266,7 @@ pub const AutoInstrumentation = struct {
         const result = func() catch |err| {
             const duration = elapsedSecondsSince(start_ns);
 
-            span.status = .ERROR;
+            try span.setStatusMessage(self.allocator, .ERROR, @errorName(err));
             try span.setAttribute(self.allocator, "error.type", @errorName(err));
 
             std.log.err("[AutoInstrumentation] Function {s} failed: {s}, duration: {d:.3}s", .{
@@ -282,7 +279,7 @@ pub const AutoInstrumentation = struct {
         };
 
         const duration = elapsedSecondsSince(start_ns);
-        span.status = .OK;
+        span.setStatus(.OK);
 
         std.log.info("[AutoInstrumentation] Function {s} succeeded, duration: {d:.3}s", .{
             name,

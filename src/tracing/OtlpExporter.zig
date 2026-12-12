@@ -14,12 +14,33 @@ pub const ExportOptions = struct {
     timeout_ms: u64 = 5_000,
 };
 
+/// Extra request header for collector auth (Grafana Cloud, API keys, …).
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const InitOptions = struct {
+    service_name: []const u8,
+    endpoint_url: []const u8,
+    /// Copied into the exporter; empty = Content-Type only.
+    headers: []const Header = &.{},
+    /// Optional resource attribute `deployment.environment` (empty = omit).
+    deployment_environment: []const u8 = "",
+    /// Optional resource attribute `service.version` (empty = omit).
+    service_version: []const u8 = "",
+};
+
 pub const OtlpExporter = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
     service_name: []const u8,
     endpoint_url: []const u8,
+    deployment_environment: []const u8,
+    service_version: []const u8,
+    /// Owned name/value pairs applied on every export POST.
+    headers: []Header,
     /// The exporter's `HttpClient`, created on the first export and kept until
     /// `deinit` so the connection it pools survives from one export to the next.
     /// A client per export re-dials (and, for `https://`, re-handshakes and
@@ -34,15 +55,56 @@ pub const OtlpExporter = struct {
     client: std.atomic.Value(?*HttpClient) = .init(null),
 
     pub fn init(allocator: std.mem.Allocator, service_name: []const u8, endpoint_url: []const u8) !Self {
-        const service_copy = try allocator.dupe(u8, service_name);
+        return initWith(allocator, .{ .service_name = service_name, .endpoint_url = endpoint_url });
+    }
+
+    pub fn initWith(allocator: std.mem.Allocator, opts: InitOptions) !Self {
+        const service_copy = try allocator.dupe(u8, opts.service_name);
         errdefer allocator.free(service_copy);
-        const endpoint_copy = try allocator.dupe(u8, endpoint_url);
+        const endpoint_copy = try allocator.dupe(u8, opts.endpoint_url);
         errdefer allocator.free(endpoint_copy);
+        const env_copy = try allocator.dupe(u8, opts.deployment_environment);
+        errdefer allocator.free(env_copy);
+        const ver_copy = try allocator.dupe(u8, opts.service_version);
+        errdefer allocator.free(ver_copy);
+        const headers = try dupHeaders(allocator, opts.headers);
+        errdefer freeHeaders(allocator, headers);
         return .{
             .allocator = allocator,
             .service_name = service_copy,
             .endpoint_url = endpoint_copy,
+            .deployment_environment = env_copy,
+            .service_version = ver_copy,
+            .headers = headers,
         };
+    }
+
+    fn dupHeaders(allocator: std.mem.Allocator, src: []const Header) ![]Header {
+        if (src.len == 0) return &.{};
+        const out = try allocator.alloc(Header, src.len);
+        errdefer allocator.free(out);
+        var i: usize = 0;
+        errdefer {
+            for (out[0..i]) |h| {
+                allocator.free(h.name);
+                allocator.free(h.value);
+            }
+        }
+        while (i < src.len) : (i += 1) {
+            out[i] = .{
+                .name = try allocator.dupe(u8, src[i].name),
+                .value = try allocator.dupe(u8, src[i].value),
+            };
+        }
+        return out;
+    }
+
+    fn freeHeaders(allocator: std.mem.Allocator, headers: []Header) void {
+        for (headers) |h| {
+            allocator.free(h.name);
+            allocator.free(h.value);
+        }
+        if (headers.len > 0) allocator.free(headers);
     }
 
     /// Frees the resident client along with the strings.
@@ -59,6 +121,9 @@ pub const OtlpExporter = struct {
         }
         self.allocator.free(self.service_name);
         self.allocator.free(self.endpoint_url);
+        self.allocator.free(self.deployment_environment);
+        self.allocator.free(self.service_version);
+        freeHeaders(self.allocator, self.headers);
         self.* = undefined;
     }
 
@@ -153,10 +218,24 @@ pub const OtlpExporter = struct {
 
         try list.appendSlice(self.allocator, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
         try appendJsonString(self.allocator, &list, self.service_name);
-        try list.appendSlice(self.allocator, "}}]},\"scopeSpans\":[{\"spans\":[");
+        try list.appendSlice(self.allocator, "}}");
+        if (self.deployment_environment.len > 0) {
+            try list.appendSlice(self.allocator, ",{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":");
+            try appendJsonString(self.allocator, &list, self.deployment_environment);
+            try list.appendSlice(self.allocator, "}}");
+        }
+        if (self.service_version.len > 0) {
+            try list.appendSlice(self.allocator, ",{\"key\":\"service.version\",\"value\":{\"stringValue\":");
+            try appendJsonString(self.allocator, &list, self.service_version);
+            try list.appendSlice(self.allocator, "}}");
+        }
+        try list.appendSlice(self.allocator, "]},\"scopeSpans\":[{\"spans\":[");
 
-        for (spans, 0..) |span, i| {
-            if (i > 0) try list.appendSlice(self.allocator, ",");
+        var first_span = true;
+        for (spans) |span| {
+            if (!span.sampled) continue;
+            if (!first_span) try list.appendSlice(self.allocator, ",");
+            first_span = false;
             const tid = try span.trace_id.toString(self.allocator);
             defer self.allocator.free(tid);
             const sid = try span.span_id.toString(self.allocator);
@@ -177,7 +256,7 @@ pub const OtlpExporter = struct {
             }
             try list.appendSlice(self.allocator, ",\"name\":");
             try appendJsonString(self.allocator, &list, span.name);
-            try list.print(self.allocator, ",\"kind\":1,\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\"", .{ st_ns, et_ns });
+            try list.print(self.allocator, ",\"kind\":{d},\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\"", .{ @intFromEnum(span.kind), st_ns, et_ns });
 
             try list.appendSlice(self.allocator, ",\"attributes\":");
             try appendOtlpAttributes(self.allocator, &list, span.attributes);
@@ -194,7 +273,12 @@ pub const OtlpExporter = struct {
             }
             try list.appendSlice(self.allocator, "]");
 
-            try list.print(self.allocator, ",\"status\":{{\"code\":{d}}}", .{otlpStatusCode(span.status)});
+            try list.print(self.allocator, ",\"status\":{{\"code\":{d}", .{otlpStatusCode(span.status)});
+            if (span.status_message) |msg| {
+                try list.appendSlice(self.allocator, ",\"message\":");
+                try appendJsonString(self.allocator, &list, msg);
+            }
+            try list.appendSlice(self.allocator, "}}");
             try list.appendSlice(self.allocator, "}");
         }
 
@@ -209,10 +293,31 @@ pub const OtlpExporter = struct {
 
     /// POST serialized spans to `endpoint_url` (OTLP/HTTP JSON).
     /// Retries on transport errors and retryable HTTP statuses.
+    /// No-op (no HTTP) when every span is unsampled.
     pub fn exportSpans(self: *Self, io: std.Io, spans: []const Span, opts: ExportOptions) !void {
+        var any_sampled = false;
+        for (spans) |s| {
+            if (s.sampled) {
+                any_sampled = true;
+                break;
+            }
+        }
+        if (!any_sampled) return;
+
         const json = try self.serializeSpansJson(spans);
         defer self.allocator.free(json);
         try self.postJsonWithRetry(io, json, opts);
+    }
+
+    fn postOnce(self: *Self, client: *HttpClient, json: []const u8) !HttpClient.HttpResponse {
+        var req = HttpClient.HttpRequest.init(self.allocator, "POST", self.endpoint_url);
+        defer req.deinit();
+        try req.setBody(json);
+        try req.setHeader("Content-Type", "application/json");
+        for (self.headers) |h| {
+            try req.setHeader(h.name, h.value);
+        }
+        return client.request(req);
     }
 
     pub fn postJsonWithRetry(self: *Self, io: std.Io, json: []const u8, opts: ExportOptions) !void {
@@ -229,7 +334,7 @@ pub const OtlpExporter = struct {
         var last_err: anyerror = error.OtlpExportFailed;
 
         while (attempt < max_attempts) : (attempt += 1) {
-            var resp = client.post(self.endpoint_url, json) catch |err| {
+            var resp = self.postOnce(client, json) catch |err| {
                 last_err = err;
                 if (attempt + 1 >= max_attempts) return err;
                 try sleepBackoff(io, opts.retry_base_ms, attempt);
@@ -273,7 +378,8 @@ test "OtlpExporter JSON serialization" {
     }
     try span.setAttribute(allocator, "http.method", "GET");
     try span.addEvent(allocator, "handler.enter");
-    span.status = .OK;
+    span.setKind(.server);
+    try span.setStatusMessage(allocator, .ERROR, "boom");
     span.end();
 
     const spans = &[_]Span{span.*};
@@ -284,7 +390,8 @@ test "OtlpExporter JSON serialization" {
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "GET /api/users"));
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "http.method"));
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "handler.enter"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"status\":{\"code\":1}"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"kind\":2"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"status\":{\"code\":2,\"message\":\"boom\"}"));
     // Unix-epoch ns for 2020..2100 is roughly 1.5e18 .. 4e18 — not monotonic ~1e19.
     const marker = "\"startTimeUnixNano\":\"";
     const idx = std.mem.indexOf(u8, json, marker) orelse return error.TestUnexpectedResult;
@@ -303,6 +410,90 @@ test "OtlpExporter.init releases the first copy when the second allocation fails
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scan.run, .{});
+}
+
+test "OtlpExporter emits deployment.environment resource attr" {
+    const allocator = std.testing.allocator;
+    var exporter = try OtlpExporter.initWith(allocator, .{
+        .service_name = "svc",
+        .endpoint_url = "http://127.0.0.1:4318/v1/traces",
+        .deployment_environment = "staging",
+    });
+    defer exporter.deinit();
+    var tracer = try DistributedTracer.init(allocator, "t", "svc", std.testing.io);
+    defer tracer.deinit();
+    const span = try tracer.startTrace("x");
+    defer {
+        tracer.endSpan(span);
+        span.deinit(allocator);
+        allocator.destroy(span);
+    }
+    span.end();
+    const json = try exporter.serializeSpansJson(&.{span.*});
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "deployment.environment"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "staging"));
+}
+
+test "OtlpExporter emits service.version resource attr" {
+    const allocator = std.testing.allocator;
+    var exporter = try OtlpExporter.initWith(allocator, .{
+        .service_name = "svc",
+        .endpoint_url = "http://127.0.0.1:4318/v1/traces",
+        .service_version = "0.43.17",
+    });
+    defer exporter.deinit();
+    var tracer = try DistributedTracer.init(allocator, "t", "svc", std.testing.io);
+    defer tracer.deinit();
+    const span = try tracer.startTrace("y");
+    defer {
+        tracer.endSpan(span);
+        span.deinit(allocator);
+        allocator.destroy(span);
+    }
+    span.end();
+    const json = try exporter.serializeSpansJson(&.{span.*});
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "service.version"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "0.43.17"));
+}
+
+test "OtlpExporter skips unsampled spans" {
+    const allocator = std.testing.allocator;
+    var exporter = try OtlpExporter.init(allocator, "svc", "http://127.0.0.1:4318/v1/traces");
+    defer exporter.deinit();
+
+    var tracer = try DistributedTracer.init(allocator, "t", "svc", std.testing.io);
+    defer tracer.deinit();
+    tracer.sample_probability = 0.0;
+    const span = try tracer.startTrace("drop-me");
+    defer {
+        tracer.endSpan(span);
+        span.deinit(allocator);
+        allocator.destroy(span);
+    }
+    span.end();
+    const json = try exporter.serializeSpansJson(&.{span.*});
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"spans\":[]"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, json, 1, "drop-me"));
+}
+
+test "OtlpExporter.initWith copies headers" {
+    const allocator = std.testing.allocator;
+    var exporter = try OtlpExporter.initWith(allocator, .{
+        .service_name = "svc",
+        .endpoint_url = "http://127.0.0.1:4318/v1/traces",
+        .headers = &.{
+            .{ .name = "Authorization", .value = "Bearer tok" },
+            .{ .name = "X-Scope-OrgID", .value = "1" },
+        },
+    });
+    defer exporter.deinit();
+    try std.testing.expect(exporter.headers.len == 2);
+    try std.testing.expectEqualStrings("Authorization", exporter.headers[0].name);
+    try std.testing.expectEqualStrings("Bearer tok", exporter.headers[0].value);
+    try std.testing.expectEqualStrings("X-Scope-OrgID", exporter.headers[1].name);
 }
 
 test "OtlpExporter isRetryableStatus" {

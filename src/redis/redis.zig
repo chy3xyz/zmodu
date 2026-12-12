@@ -182,15 +182,21 @@ pub const RedisConfig = struct {
     /// otherwise costs that default — measured >25 s on macOS for a
     /// black-holed link-local address.
     connect_timeout_ms: u32 = 0,
+    /// Set by `rediss://` URLs. `connect` returns `RedisTlsNotSupported` —
+    /// there is no client TLS yet; fail-closed beats silent plaintext.
+    use_tls: bool = false,
 
     /// Config from a URL-shaped address (`redis://user:pass@127.0.0.1:6379/2`).
     /// Parses host/port, optional `user:password@` (or `:password@`), and `/db` path.
+    /// `rediss://` sets `use_tls` (connect refuses until TLS exists).
     /// Credential and host slices alias `url` — caller owns the string lifetime.
     pub fn fromUrl(url: []const u8) RedisConfig {
+        var cfg = RedisConfig{};
+        if (std.mem.startsWith(u8, url, "rediss://")) cfg.use_tls = true;
+
         var rest = url;
         if (std.mem.indexOf(u8, rest, "://")) |i| rest = rest[i + 3 ..];
 
-        var cfg = RedisConfig{};
         var userinfo: ?[]const u8 = null;
         if (std.mem.lastIndexOfScalar(u8, rest, '@')) |i| {
             userinfo = rest[0..i];
@@ -302,6 +308,7 @@ pub const Redis = struct {
     /// Connect to Redis server (opens primary stream; pool fills on demand).
     /// Runs `AUTH` / `SELECT` when configured (#25) before returning success.
     pub fn connect(self: *Redis) !void {
+        if (self.config.use_tls) return error.RedisTlsNotSupported;
         const address = std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port) catch return error.RedisError;
         // netdial, not std: a signal inside std's blocking connect panics on
         // the EINTR retry's EISCONN (`errnoBug`) — core/netdial.zig.
@@ -378,6 +385,7 @@ pub const Redis = struct {
                     p.in_use[i] = true;
                     return .{ .stream = slot.*.?, .pool_idx = i };
                 }
+                if (self.config.use_tls) return error.RedisTlsNotSupported;
                 const address = std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port) catch return error.RedisError;
                 const s = netdial.connectTimeout(self.io, address, self.config.connect_timeout_ms) catch return error.RedisError;
                 sockread.setSendTimeout(s, self.config.write_timeout_ms);
@@ -1221,6 +1229,18 @@ test "RedisConfig.fromUrl reads host and port from REDIS_URL" {
     // reason it is a literal and not "localhost".
     const e = RedisConfig{};
     _ = try std.Io.net.IpAddress.parseIp4(e.host, e.port);
+
+    const tls = RedisConfig.fromUrl("rediss://:pw@10.0.0.1:6380/1");
+    try std.testing.expect(tls.use_tls);
+    try std.testing.expectEqualStrings("10.0.0.1", tls.host);
+    try std.testing.expectEqualStrings("pw", tls.password.?);
+}
+
+test "redis connect refuses rediss without TLS" {
+    const allocator = std.testing.allocator;
+    var r = try Redis.new(allocator, std.testing.io, RedisConfig.fromUrl("rediss://127.0.0.1:6379"));
+    defer r.deinit();
+    try std.testing.expectError(error.RedisTlsNotSupported, r.connect());
 }
 
 test "redis client" {

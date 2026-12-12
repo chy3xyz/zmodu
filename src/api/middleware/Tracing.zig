@@ -10,6 +10,7 @@ const api = @import("../../api/Server.zig");
 const Time = @import("../../core/Time.zig");
 const CircutBreaker = @import("../../resilience/CircuitBreaker.zig").CircuitBreaker;
 const RateLimiter = @import("../../resilience/RateLimiter.zig").RateLimiter;
+const DistributedTracer = @import("../../tracing/DistributedTracer.zig").DistributedTracer;
 
 // ═══════════════════════════════════════════════════════════════
 // Tracing middleware
@@ -17,52 +18,79 @@ const RateLimiter = @import("../../resilience/RateLimiter.zig").RateLimiter;
 
 var trace_id_counter = std.atomic.Value(u64).init(0);
 
-/// Tracing middleware — injects `x-trace-id` and logs request timing.
-/// Integrates with DistributedTracer when available.
-/// Usage: `server.addMiddleware(tracing(&tracer))`
+fn isPrintableAsciiToken(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |ch| {
+        if (ch < 0x21 or ch > 0x7e) return false;
+    }
+    return true;
+}
+
+/// Prefer W3C `traceparent`, then opaque/hex `x-trace-id`, else mint a TraceId.
+/// When the correlation id is a real 32-hex TraceId, also emit response
+/// `traceparent` with a fresh span id for this hop (`sampled` from inbound flags,
+/// or `true` when minting).
+fn resolveRequestTrace(ctx: *api.Context) !struct { id: []u8, emit_traceparent: bool, sampled: bool } {
+    if (ctx.header("traceparent")) |tp| {
+        if (DistributedTracer.parseTraceparent(tp)) |prop| {
+            const id = try prop.trace_id.toString(ctx.allocator);
+            return .{ .id = id, .emit_traceparent = true, .sampled = prop.sampled };
+        }
+    }
+
+    if (ctx.header("x-trace-id")) |raw| {
+        if (isPrintableAsciiToken(raw)) {
+            if (DistributedTracer.TraceId.parseHex(raw)) |_| {
+                return .{ .id = try ctx.allocator.dupe(u8, raw), .emit_traceparent = true, .sampled = true };
+            }
+            return .{ .id = try ctx.allocator.dupe(u8, raw), .emit_traceparent = false, .sampled = true };
+        }
+    }
+
+    const tid = DistributedTracer.TraceId.generate();
+    return .{ .id = try tid.toString(ctx.allocator), .emit_traceparent = true, .sampled = true };
+}
+
+fn setResponseTraceparent(ctx: *api.Context, trace_id_hex: []const u8, span_id_hex: []const u8, sampled: bool) !void {
+    const flags: []const u8 = if (sampled) "01" else "00";
+    const tp = try ctx.allocator.print("00-{s}-{s}-{s}", .{ trace_id_hex, span_id_hex, flags });
+    defer ctx.allocator.free(tp);
+    try ctx.setHeader("traceparent", tp);
+}
+
+fn setResponseTraceparentFreshSpan(ctx: *api.Context, trace_id_hex: []const u8, sampled: bool) !void {
+    const sid = try DistributedTracer.SpanId.generate().toString(ctx.allocator);
+    defer ctx.allocator.free(sid);
+    try setResponseTraceparent(ctx, trace_id_hex, sid, sampled);
+}
+
+/// Tracing middleware — injects `x-trace-id` (+ W3C `traceparent` when applicable)
+/// and logs request timing. Correlation only — no `DistributedTracer` span.
+/// For real server spans + OTLP, use `tracingWithTracer`.
+/// Usage: `server.addMiddleware(tracing())`.
 pub fn tracing() api.Middleware {
     return .{
         .func = struct {
             fn mw(ctx: *api.Context, next: api.HandlerFn, _: ?*anyopaque) anyerror!void {
-                // Propagate an inbound id when the caller supplied one (an
-                // upstream service, or a client correlating its own traces),
-                // otherwise mint one. Bounded on purpose: the value ends up in
-                // an attribute, so an unbounded header is a memory lever.
-                const inbound: ?[]const u8 = blk: {
-                    const raw = ctx.header("x-trace-id") orelse break :blk null;
-                    if (raw.len == 0 or raw.len > 128) break :blk null;
-                    for (raw) |ch| {
-                        if (ch < 0x21 or ch > 0x7e) break :blk null;
-                    }
-                    break :blk raw;
-                };
-
-                const trace_id = if (inbound) |id|
-                    try ctx.allocator.dupe(u8, id)
-                else blk: {
-                    const now_ns: u64 = @intCast(Time.monotonicNow());
-                    const counter = trace_id_counter.fetchAdd(1, .monotonic);
-                    break :blk try ctx.allocator.print("{x:016}-{x:016}", .{ now_ns, counter });
-                };
-                defer ctx.allocator.free(trace_id);
+                const resolved = try resolveRequestTrace(ctx);
+                defer ctx.allocator.free(resolved.id);
 
                 // Hand it to the request, not just to the response header: this
                 // is what lets a handler do `ctx.logScope("m")` and get every
                 // line tagged, and what makes the timing line below correlate
                 // with the handler's own lines.
-                try ctx.setTraceId(trace_id);
-                try ctx.setHeader("x-trace-id", trace_id);
+                try ctx.setTraceId(resolved.id);
+                try ctx.setHeader("x-trace-id", resolved.id);
+                if (resolved.emit_traceparent) {
+                    try setResponseTraceparentFreshSpan(ctx, resolved.id, resolved.sampled);
+                }
 
-                // Record start time
                 const start_ns = Time.monotonicNow();
-
-                // Execute downstream
                 try next(ctx);
 
-                // Log with trace-id for correlation
                 const elapsed_us = @divTrunc(Time.monotonicNow() - start_ns, std.time.ns_per_us);
                 std.log.info("[trace={s}] {s} {s} → {d} ({d}μs)", .{
-                    trace_id,
+                    resolved.id,
                     ctx.method.toString(),
                     ctx.raw_path,
                     ctx.status_code,
@@ -70,6 +98,94 @@ pub fn tracing() api.Middleware {
                 });
             }
         }.mw,
+    };
+}
+
+/// Options for `tracingWithTracer`. Must outlive the server (stored as `user_data`).
+pub const TracingWithTracerOpts = struct {
+    tracer: *DistributedTracer,
+    /// When set, owns the ended span (export / queue, then `deinit` + destroy).
+    /// When null, the middleware frees the span after `endSpan`.
+    on_finished: ?*const fn (?*anyopaque, *DistributedTracer.Span) void = null,
+    on_finished_ctx: ?*anyopaque = null,
+};
+
+fn httpServerStatus(code: u16) DistributedTracer.Span.SpanStatus {
+    return if (code >= 500) .ERROR else .OK;
+}
+
+/// HTTP server spans on `opts.tracer` (kind=server; `http.method` / `http.route` /
+/// `http.status_code`). Continues inbound W3C `traceparent` via `startContinued`;
+/// otherwise `startTrace`. Response `traceparent` uses the real span id + sampled
+/// flags. Pair with `OtlpExporter` via `on_finished` (do not export on the request
+/// thread synchronously unless the collector is local and cheap).
+pub fn tracingWithTracer(opts: *TracingWithTracerOpts) api.Middleware {
+    return .{
+        .func = struct {
+            fn mw(ctx: *api.Context, next: api.HandlerFn, user_data: ?*anyopaque) anyerror!void {
+                const o: *TracingWithTracerOpts = @ptrCast(@alignCast(user_data.?));
+                const tracer = o.tracer;
+                const method = ctx.method.toString();
+                const provisional = try ctx.allocator.print("{s} {s}", .{ method, ctx.raw_path });
+                defer ctx.allocator.free(provisional);
+
+                const span: *DistributedTracer.Span = blk: {
+                    if (ctx.header("traceparent")) |tp| {
+                        if (DistributedTracer.parseTraceparent(tp)) |prop| {
+                            break :blk try tracer.startContinued(prop, provisional);
+                        }
+                    }
+                    break :blk try tracer.startTrace(provisional);
+                };
+                var finished = false;
+                errdefer if (!finished) {
+                    tracer.endSpan(span);
+                    span.deinit(tracer.allocator);
+                    tracer.allocator.destroy(span);
+                };
+
+                span.setKind(.server);
+                try span.setAttribute(tracer.allocator, "http.method", method);
+
+                const tid = try span.trace_id.toString(ctx.allocator);
+                defer ctx.allocator.free(tid);
+                const sid = try span.span_id.toString(ctx.allocator);
+                defer ctx.allocator.free(sid);
+
+                try ctx.setTraceId(tid);
+                try ctx.setHeader("x-trace-id", tid);
+                try setResponseTraceparent(ctx, tid, sid, span.sampled);
+
+                const start_ns = Time.monotonicNow();
+                try next(ctx);
+
+                const route = ctx.route_template orelse ctx.raw_path;
+                try span.setAttribute(tracer.allocator, "http.route", route);
+                var status_buf: [5]u8 = undefined;
+                const status_s = try std.fmt.bufPrint(&status_buf, "{d}", .{ctx.status_code});
+                try span.setAttribute(tracer.allocator, "http.status_code", status_s);
+                span.setStatus(httpServerStatus(ctx.status_code));
+
+                tracer.endSpan(span);
+                finished = true;
+                if (o.on_finished) |cb| {
+                    cb(o.on_finished_ctx, span);
+                } else {
+                    span.deinit(tracer.allocator);
+                    tracer.allocator.destroy(span);
+                }
+
+                const elapsed_us = @divTrunc(Time.monotonicNow() - start_ns, std.time.ns_per_us);
+                std.log.info("[trace={s}] {s} {s} → {d} ({d}μs)", .{
+                    tid,
+                    method,
+                    ctx.raw_path,
+                    ctx.status_code,
+                    elapsed_us,
+                });
+            }
+        }.mw,
+        .user_data = @ptrCast(opts),
     };
 }
 
@@ -344,4 +460,133 @@ test "tracing() hands the trace id to the request and reuses a sane inbound one"
         try std.testing.expect(ctx.traceId() != null);
         try std.testing.expect(!std.mem.eql(u8, junk, ctx.traceId().?));
     }
+
+    // W3C traceparent wins over x-trace-id; response carries a fresh span id.
+    {
+        Next.seen = null;
+        var ctx = try api.Context.init(allocator, .GET, "/orders");
+        defer ctx.deinit();
+        const tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        try ctx.headers.put(try allocator.dupe(u8, "traceparent"), try allocator.dupe(u8, tp));
+        try ctx.headers.put(try allocator.dupe(u8, "x-trace-id"), try allocator.dupe(u8, "should-not-win"));
+        const mw = tracing();
+        try mw.func(&ctx, next, mw.user_data);
+        try std.testing.expectEqualStrings("0af7651916cd43dd8448eb211c80319c", ctx.traceId().?);
+        const out_tp = ctx.response_headers.get("traceparent") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.startsWith(u8, out_tp, "00-0af7651916cd43dd8448eb211c80319c-"));
+        try std.testing.expect(out_tp.len == 55);
+        // New hop span ≠ inbound parent span.
+        try std.testing.expect(!std.mem.eql(u8, out_tp[36..52], "b7ad6b7169203331"));
+    }
+}
+
+test "tracing() mints W3C-shaped ids when none inbound" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.init(allocator, .GET, "/health");
+    defer ctx.deinit();
+    const mw = tracing();
+    try mw.func(&ctx, struct {
+        fn n(_: *api.Context) anyerror!void {}
+    }.n, mw.user_data);
+    const id = ctx.traceId().?;
+    try std.testing.expect(id.len == 32);
+    try std.testing.expect(DistributedTracer.TraceId.parseHex(id) != null);
+    try std.testing.expect(ctx.response_headers.get("traceparent") != null);
+}
+
+test "tracing() preserves inbound sampled=0 flags on response traceparent" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.init(allocator, .GET, "/orders");
+    defer ctx.deinit();
+    const tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
+    try ctx.headers.put(try allocator.dupe(u8, "traceparent"), try allocator.dupe(u8, tp));
+    const mw = tracing();
+    try mw.func(&ctx, struct {
+        fn n(_: *api.Context) anyerror!void {}
+    }.n, mw.user_data);
+    const out = ctx.response_headers.get("traceparent").?;
+    try std.testing.expect(std.mem.endsWith(u8, out, "-00"));
+}
+
+test "tracingWithTracer creates server span and continues traceparent" {
+    const allocator = std.testing.allocator;
+    var tracer = try DistributedTracer.init(allocator, "http", "svc", std.testing.io);
+    defer tracer.deinit();
+
+    var held: ?*DistributedTracer.Span = null;
+    const Hold = struct {
+        fn finish(ud: ?*anyopaque, span: *DistributedTracer.Span) void {
+            const p: *?*DistributedTracer.Span = @ptrCast(@alignCast(ud.?));
+            p.* = span;
+        }
+    };
+    var opts = TracingWithTracerOpts{
+        .tracer = &tracer,
+        .on_finished = Hold.finish,
+        .on_finished_ctx = @ptrCast(&held),
+    };
+    defer if (held) |s| {
+        s.deinit(allocator);
+        allocator.destroy(s);
+    };
+
+    var ctx = try api.Context.init(allocator, .GET, "/api/orders/1");
+    defer ctx.deinit();
+    const tp_in = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    try ctx.headers.put(try allocator.dupe(u8, "traceparent"), try allocator.dupe(u8, tp_in));
+    ctx.route_template = "/api/orders/{id}";
+    ctx.status_code = 200;
+
+    const mw = tracingWithTracer(&opts);
+    try mw.func(&ctx, struct {
+        fn n(c: *api.Context) anyerror!void {
+            c.status_code = 200;
+        }
+    }.n, mw.user_data);
+
+    const span = held orelse return error.TestUnexpectedResult;
+    try std.testing.expect(span.kind == .server);
+    try std.testing.expect(span.status == .OK);
+    try std.testing.expectEqualStrings("GET", span.attributes.get("http.method").?);
+    try std.testing.expectEqualStrings("/api/orders/{id}", span.attributes.get("http.route").?);
+    try std.testing.expectEqualStrings("200", span.attributes.get("http.status_code").?);
+    try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", ctx.traceId().?);
+    const out_tp = ctx.response_headers.get("traceparent").?;
+    try std.testing.expect(std.mem.startsWith(u8, out_tp, "00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+    try std.testing.expect(std.mem.endsWith(u8, out_tp, "-01"));
+    const span_hex = try span.span_id.toString(allocator);
+    defer allocator.free(span_hex);
+    try std.testing.expectEqualStrings(span_hex, out_tp[36..52]);
+}
+
+test "tracingWithTracer marks 5xx as ERROR" {
+    const allocator = std.testing.allocator;
+    var tracer = try DistributedTracer.init(allocator, "http", "svc", std.testing.io);
+    defer tracer.deinit();
+    var held: ?*DistributedTracer.Span = null;
+    const Hold = struct {
+        fn finish(ud: ?*anyopaque, span: *DistributedTracer.Span) void {
+            const p: *?*DistributedTracer.Span = @ptrCast(@alignCast(ud.?));
+            p.* = span;
+        }
+    };
+    var opts = TracingWithTracerOpts{
+        .tracer = &tracer,
+        .on_finished = Hold.finish,
+        .on_finished_ctx = @ptrCast(&held),
+    };
+    defer if (held) |s| {
+        s.deinit(allocator);
+        allocator.destroy(s);
+    };
+    var ctx = try api.Context.init(allocator, .POST, "/fail");
+    defer ctx.deinit();
+    const mw = tracingWithTracer(&opts);
+    try mw.func(&ctx, struct {
+        fn n(c: *api.Context) anyerror!void {
+            c.status_code = 503;
+        }
+    }.n, mw.user_data);
+    try std.testing.expect(held.?.status == .ERROR);
+    try std.testing.expectEqualStrings("503", held.?.attributes.get("http.status_code").?);
 }

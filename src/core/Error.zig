@@ -132,6 +132,9 @@ pub const ZmoduError = error{
     RedisAuthFailed,
     /// Redis `SELECT` rejected the configured database index (#25). → 500.
     RedisSelectFailed,
+    /// `rediss://` / `use_tls` requested but the client has no TLS stack yet.
+    /// Fail-closed so a TLS URL never silently dials plaintext. → 500.
+    RedisTlsNotSupported,
     /// SQL driver disabled at compile time (`-Ddb=` / `build_options.enable_*`).
     /// Produced by `toErrorContext`. → 400 — fix the build/dependency config.
     DriverNotEnabled,

@@ -27,3 +27,5 @@ pub const LogScope = @import("log/ModuleLogger.zig").ModuleLogger.LogScope;
 pub const Sampler = @import("tracing/DistributedTracer.zig").Sampler;
 /// Exports spans to an OTLP endpoint over http(s), with retries.
 pub const OtlpExporter = @import("tracing/OtlpExporter.zig").OtlpExporter;
+pub const OtlpHeader = @import("tracing/OtlpExporter.zig").Header;
+pub const OtlpInitOptions = @import("tracing/OtlpExporter.zig").InitOptions;

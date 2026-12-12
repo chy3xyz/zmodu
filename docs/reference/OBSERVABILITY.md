@@ -158,6 +158,10 @@ Import `docs/grafana/zigmodu-overview.json` for golden signals, runtime pool fai
 
 ## 6. Logs, Tracing & Panic Attribution
 
-- **Request trace correlation**: `tracingMiddleware` (enabled by `productionProfile`) reads or generates `X-Trace-Id` (ignoring untrusted headers longer than 128 bytes or containing non-printable characters) and calls `ctx.setTraceId()`. Inside handlers, call `const log = ctx.logScope("orders");` so every log line includes `trace_id=...`.
-- **OTLP Export**: Use `zmodu.observability.OtlpExporter` (`exportSpans`) to push spans over `http://` or `https://`.
+- **Request trace correlation**: `tracingMiddleware` / `tracing()`（`productionProfile` 默认挂这个）只做关联：优先 W3C `traceparent`，再 `x-trace-id`（拒 >128 / 非打印）；否则铸造 32-hex TraceId。`ctx.setTraceId` + 回写 `x-trace-id`；W3C 形时回写本跳 `traceparent`（新 span id，**继承入站 sampled flags**）。Handler：`ctx.logScope("orders")`。
+- **HTTP server spans**：`http.tracingWithTracer(&opts)`（`TracingWithTracerOpts` 须活过 server）在 `DistributedTracer` 上建 kind=server span（`http.method` / `http.route` / `http.status_code`；5xx→ERROR）；入站 TP → `startContinued`。`on_finished` 接手导出/释放；勿与 `tracing()` 叠挂。
+- **OTLP Export**: Use `zmodu.observability.OtlpExporter` (`exportSpans`) to push spans over `http://` or `https://`. Collector auth: `initWith(.{ .headers = &.{ .{ .name = "Authorization", .value = "Bearer …" } } })` or env `OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` via `AppSettings` + `parseOtlpHeadersCsv`（见 `APP_CONFIG.md` §1.3b / §3.4）。Span kind：`span.setKind(.server\|.client\|.producer\|.consumer\|.internal)`（默认 internal）；`AutoInstrumentation` 已按 API/事件语义标注。
+- **跨服务传播**：出站 `injectContext(span, &headers)`（W3C `traceparent` + `x-trace-id`/`x-span-id`）；入站 `extractContext` → `startContinued`。header map 拥有注入的切片，收尾 `freePropagatedHeaders`。
+- **采样**：`tracer.sample_probability = settings.otlp.sample_ratio`（`OTLP_SAMPLE_RATIO` / `OTEL_TRACES_SAMPLER_ARG`，默认 1.0）。根 span 按概率；子 span / 续跑继承父或远程 flags；`OtlpExporter` 跳过 `sampled=false`（全未采样则不发 HTTP）。
+- **Status / resource**：`span.setStatusMessage(alloc, .ERROR, "…")` → OTLP `status.message`；`OTLP_DEPLOYMENT_ENV` → `deployment.environment`；`OTLP_SERVICE_VERSION` → `service.version`。
 - **Panic attribution**: Export `pub const panic = zmodu.panicHook;` in your root `main.zig` to print the active `METHOD /path` to stderr when a panic occurs.

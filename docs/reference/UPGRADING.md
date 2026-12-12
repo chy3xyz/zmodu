@@ -118,6 +118,24 @@ The full removed list for framework contributors, including POSIX signals and `c
    `fromUrl` 解析凭据与 `/db`。失败：`RedisAuthFailed` / `RedisSelectFailed`。
 2. **#26 OTLP**：`DistributedTracer.init` 现需 `io`；导出含 attributes/status/events，
    时间戳为 Unix 纪元纳秒（非单调时钟）。
+3. **AppSettings Redis ACL + OTLP headers**（非破坏）：`REDIS_USERNAME` / URL user →
+   `settings.redis.username`；`toRedis()`；`OTLP_HEADERS` → `headers_csv` +
+   `parseOtlpHeadersCsv` → `OtlpExporter.initWith`；`Span.setStatus`。
+4. **SpanKind**（非破坏）：`Span.setKind`；OTLP JSON 导出真实 kind；AutoInstrumentation
+   标 server/producer/consumer。
+5. **trace 传播**（窄破坏）：`extractContext` → `?PropagatedContext`（真解析，不再造新
+   id）；`injectContext` 写出拥有权给 map 的切片 + `traceparent`，用完
+   `freePropagatedHeaders`；跨服务续跑用 `startContinued`。
+6. **HTTP `tracing()`**（行为收紧）：无入站时 `x-trace-id` 现为 32-hex（非
+   `{time}-{counter}`）；认 `traceparent` 并回写本跳 TP。不透明旧 id 仍可用。
+7. **OTLP 采样**（非破坏）：`settings.otlp.sample_ratio` →
+   `tracer.sample_probability`；未采样 span 仍可本地计时，OTLP 导出跳过。
+8. **OTLP status/message + env**（非破坏）：`setStatusMessage`；
+   `OTLP_DEPLOYMENT_ENV` → resource；空采样批次不 POST。
+9. **`rediss://`**（行为收紧）：不再当明文连；`RedisTlsNotSupported` 直至客户端 TLS。
+10. **HTTP spans / `service.version`**（非破坏）：真 OTLP server span 用
+    `http.tracingWithTracer`（`tracing()` 仍只做关联 id）；响应 TP 继承入站
+    sampled；`OTLP_SERVICE_VERSION` → resource。勿与 `tracing()` 叠两份。
 
 ## v0.43.17
 

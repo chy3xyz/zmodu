@@ -45,6 +45,21 @@ pub fn parseBool(env: *const EnvMap, key: []const u8, default_value: bool) bool 
     return default_value;
 }
 
+/// Parse `f64` from env; out of range or garbage → `default_value`.
+pub fn parseF64(env: *const EnvMap, key: []const u8, default_value: f64) f64 {
+    const raw = env.get(key) orelse return default_value;
+    const v = std.fmt.parseFloat(f64, raw) catch return default_value;
+    if (std.math.isNan(v) or std.math.isInf(v)) return default_value;
+    return v;
+}
+
+/// Clamp to `[0, 1]` for sampling ratios.
+pub fn clampUnitInterval(v: f64) f64 {
+    if (v <= 0.0) return 0.0;
+    if (v >= 1.0) return 1.0;
+    return v;
+}
+
 /// Decode 64 hex chars into 32 bytes (cluster secrets / A-1 keys). Empty → null.
 pub fn parseHex32Optional(hex: []const u8) error{InvalidHex}!?[32]u8 {
     if (hex.len == 0) return null;
@@ -246,6 +261,8 @@ pub fn loadReplicaDsn(env: *const EnvMap) []const u8 {
 pub const Redis = struct {
     host: []const u8,
     port: u16,
+    /// Redis 6+ ACL user; empty = omit `AUTH` username (requirepass-only).
+    username: []const u8,
     password: []const u8,
     db: u32,
     url: []const u8,
@@ -253,28 +270,68 @@ pub const Redis = struct {
     read_timeout_ms: u32,
     write_timeout_ms: u32,
     connect_timeout_ms: u32,
+    /// From `rediss://` or `REDIS_TLS=1`. Client fail-closes with `RedisTlsNotSupported`.
+    use_tls: bool,
+
+    /// Field bag mirroring `zmodu.data.redis.RedisConfig` (no redis import).
+    /// Empty `username`/`password` → pass `null` at the call site.
+    pub fn toRedisFields(self: Redis) RedisFields {
+        return .{
+            .host = self.host,
+            .port = self.port,
+            .username = self.username,
+            .password = self.password,
+            .db = self.db,
+            .pool_size = self.pool_size,
+            .read_timeout_ms = self.read_timeout_ms,
+            .write_timeout_ms = self.write_timeout_ms,
+            .connect_timeout_ms = self.connect_timeout_ms,
+            .use_tls = self.use_tls,
+        };
+    }
 };
 
-/// Parse `redis://[user:]password@host:port/db` (also `rediss://`). Returns
-/// slices into `url` (or empty). IPv6 bracket hosts are not supported — use split keys.
+/// Neutral Redis client fields — wire into `RedisConfig` at the call site.
+pub const RedisFields = struct {
+    host: []const u8,
+    port: u16,
+    username: []const u8,
+    password: []const u8,
+    db: u32,
+    pool_size: u32,
+    read_timeout_ms: u32,
+    write_timeout_ms: u32,
+    connect_timeout_ms: u32,
+    use_tls: bool,
+};
+
+/// Parse `redis://[user:]password@host:port/db` (also `rediss://` → `use_tls`).
+/// Returns slices into `url` (or empty). IPv6 bracket hosts are not supported — use split keys.
 pub const ParsedRedisUrl = struct {
     host: []const u8 = "",
     port: u16 = 6379,
+    username: []const u8 = "",
     password: []const u8 = "",
     db: u32 = 0,
+    use_tls: bool = false,
 };
 
 pub fn parseRedisUrl(url: []const u8) ParsedRedisUrl {
     var out: ParsedRedisUrl = .{};
     if (url.len == 0) return out;
+    if (std.mem.startsWith(u8, url, "rediss://")) out.use_tls = true;
     var rest = url;
     if (std.mem.indexOf(u8, rest, "://")) |i| rest = rest[i + 3 ..];
     if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
         const userinfo = rest[0..at];
         rest = rest[at + 1 ..];
         if (std.mem.lastIndexOfScalar(u8, userinfo, ':')) |colon| {
-            out.password = userinfo[colon + 1 ..];
+            const user = userinfo[0..colon];
+            const pass = userinfo[colon + 1 ..];
+            if (user.len > 0) out.username = user;
+            if (pass.len > 0) out.password = pass;
         } else if (userinfo.len > 0) {
+            // `redis://password@host` — whole userinfo is the password.
             out.password = userinfo;
         }
     }
@@ -297,12 +354,13 @@ pub fn parseRedisUrl(url: []const u8) ParsedRedisUrl {
     return out;
 }
 
-/// Split keys win when set; otherwise `REDIS_URL` fills host/port/password/db.
+/// Split keys win when set; otherwise `REDIS_URL` fills host/port/username/password/db.
 pub fn loadRedis(env: *const EnvMap) Redis {
     const url = get(env, "REDIS_URL", "");
     const parsed = parseRedisUrl(url);
     const host_env = env.get("REDIS_HOST");
     const port_env = env.get("REDIS_PORT");
+    const user_env = env.get("REDIS_USERNAME");
     const pass_env = env.get("REDIS_PASSWORD");
     const db_env = env.get("REDIS_DB");
     return .{
@@ -311,6 +369,7 @@ pub fn loadRedis(env: *const EnvMap) Redis {
             (if (p.len > 0) std.fmt.parseInt(u16, p, 10) catch 6379 else parsed.port)
         else
             parsed.port,
+        .username = if (user_env) |u| (if (u.len > 0) u else parsed.username) else parsed.username,
         .password = if (pass_env) |pw| (if (pw.len > 0) pw else parsed.password) else parsed.password,
         .db = if (db_env) |d|
             (if (d.len > 0) std.fmt.parseInt(u32, d, 10) catch parsed.db else parsed.db)
@@ -321,6 +380,7 @@ pub fn loadRedis(env: *const EnvMap) Redis {
         .read_timeout_ms = parseU32(env, "REDIS_READ_TIMEOUT_MS", 3000),
         .write_timeout_ms = parseU32(env, "REDIS_WRITE_TIMEOUT_MS", 3000),
         .connect_timeout_ms = parseU32(env, "REDIS_CONNECT_TIMEOUT_MS", 0),
+        .use_tls = parseBool(env, "REDIS_TLS", false) or parsed.use_tls,
     };
 }
 
@@ -433,10 +493,22 @@ pub fn loadAi(env: *const EnvMap) Ai {
     };
 }
 
-/// OTLP/HTTP JSON exporter surface (`OtlpExporter.init`).
+/// OTLP/HTTP JSON exporter surface (`OtlpExporter.init` / `initWith`).
 pub const Otlp = struct {
     endpoint: []const u8,
     service_name: []const u8,
+    /// Raw `key=value,key2=value2` (OTEL `OTEL_EXPORTER_OTLP_HEADERS` shape).
+    /// Empty = no extra headers. Parse with `parseOtlpHeadersCsv` into a buffer.
+    headers_csv: []const u8,
+    /// Root-span sample probability `[0, 1]` → `DistributedTracer.sample_probability`.
+    /// From `OTLP_SAMPLE_RATIO` or `OTEL_TRACES_SAMPLER_ARG` (default `1.0`).
+    sample_ratio: f64,
+    /// Resource `deployment.environment` (empty = omit). Keys:
+    /// `OTLP_DEPLOYMENT_ENV` / `DEPLOYMENT_ENVIRONMENT` / `OTEL_DEPLOYMENT_ENVIRONMENT`.
+    deployment_environment: []const u8,
+    /// Resource `service.version` (empty = omit). Keys:
+    /// `OTLP_SERVICE_VERSION` / `OTEL_SERVICE_VERSION`.
+    service_version: []const u8,
 
     pub fn configured(self: Otlp) bool {
         return self.endpoint.len > 0;
@@ -444,10 +516,56 @@ pub const Otlp = struct {
 };
 
 pub fn loadOtlp(env: *const EnvMap) Otlp {
+    const raw_ratio = blk: {
+        if (env.get("OTLP_SAMPLE_RATIO")) |v| {
+            if (v.len > 0) break :blk parseF64(env, "OTLP_SAMPLE_RATIO", 1.0);
+        }
+        if (env.get("OTEL_TRACES_SAMPLER_ARG")) |v| {
+            if (v.len > 0) break :blk parseF64(env, "OTEL_TRACES_SAMPLER_ARG", 1.0);
+        }
+        break :blk 1.0;
+    };
     return .{
         .endpoint = get(env, "OTLP_ENDPOINT", ""),
         .service_name = get(env, "OTLP_SERVICE_NAME", "zmodu"),
+        .headers_csv = first(env, &.{ "OTLP_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS" }, ""),
+        .sample_ratio = clampUnitInterval(raw_ratio),
+        .deployment_environment = first(env, &.{
+            "OTLP_DEPLOYMENT_ENV",
+            "DEPLOYMENT_ENVIRONMENT",
+            "OTEL_DEPLOYMENT_ENVIRONMENT",
+        }, ""),
+        .service_version = first(env, &.{ "OTLP_SERVICE_VERSION", "OTEL_SERVICE_VERSION" }, ""),
     };
+}
+
+/// One OTLP request header after `parseOtlpHeadersCsv` (slices alias the csv).
+pub const OtlpHeader = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Parse `key=value,key2=value2` into `out` (max `out.len` pairs). Skips empty
+/// segments and pairs without `=`. Returns the filled prefix. Values keep
+/// literal text (no percent-decode) — put the decoded Bearer token in env.
+pub fn parseOtlpHeadersCsv(csv: []const u8, out: []OtlpHeader) []OtlpHeader {
+    if (csv.len == 0 or out.len == 0) return out[0..0];
+    var n: usize = 0;
+    var rest = csv;
+    while (rest.len > 0 and n < out.len) {
+        const comma = std.mem.indexOfScalar(u8, rest, ',');
+        const segment = if (comma) |c| rest[0..c] else rest;
+        rest = if (comma) |c| rest[c + 1 ..] else "";
+        const trimmed = std.mem.trim(u8, segment, " \t");
+        if (trimmed.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const name = std.mem.trim(u8, trimmed[0..eq], " \t");
+        const value = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
+        if (name.len == 0) continue;
+        out[n] = .{ .name = name, .value = value };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 pub const OutboundOverflow = enum { drop_oldest, drop_newest, disconnect };
@@ -702,6 +820,11 @@ pub const AppSettings = struct {
         return toSqlxFields(self.database);
     }
 
+    /// Same as `settings.redis.toRedisFields()` — wire into `RedisConfig`.
+    pub fn toRedis(self: AppSettings) RedisFields {
+        return self.redis.toRedisFields();
+    }
+
     pub fn applyHttp(self: AppSettings, server: anytype, opts: ApplyHttpOpts) void {
         applyHttpToServer(server, self.http, opts);
     }
@@ -953,18 +1076,97 @@ test "parseRedisUrl extracts password host port db" {
     const p = parseRedisUrl("redis://:s3cret@10.0.0.5:6380/2");
     try std.testing.expectEqualStrings("10.0.0.5", p.host);
     try std.testing.expect(p.port == 6380);
+    try std.testing.expectEqualStrings("", p.username);
     try std.testing.expectEqualStrings("s3cret", p.password);
     try std.testing.expect(p.db == 2);
+}
+
+test "parseRedisUrl extracts ACL username" {
+    const p = parseRedisUrl("redis://acluser:s3cret@10.0.0.5:6380/2");
+    try std.testing.expectEqualStrings("acluser", p.username);
+    try std.testing.expectEqualStrings("s3cret", p.password);
+    try std.testing.expect(!p.use_tls);
+}
+
+test "parseRedisUrl rediss sets use_tls" {
+    const p = parseRedisUrl("rediss://:pw@redis.internal:6380/0");
+    try std.testing.expect(p.use_tls);
+    try std.testing.expectEqualStrings("redis.internal", p.host);
 }
 
 test "loadRedis URL fills when split keys absent" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    try env.put("REDIS_URL", "redis://:pw@redis.internal:6379/3");
+    try env.put("REDIS_URL", "redis://acl:pw@redis.internal:6379/3");
     const r = loadRedis(&env);
     try std.testing.expectEqualStrings("redis.internal", r.host);
+    try std.testing.expectEqualStrings("acl", r.username);
     try std.testing.expectEqualStrings("pw", r.password);
     try std.testing.expect(r.db == 3);
+    const f = r.toRedisFields();
+    try std.testing.expectEqualStrings("acl", f.username);
+}
+
+test "loadRedis REDIS_USERNAME overrides URL user" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("REDIS_URL", "redis://urluser:pw@127.0.0.1:6379/0");
+    try env.put("REDIS_USERNAME", "envuser");
+    const r = loadRedis(&env);
+    try std.testing.expectEqualStrings("envuser", r.username);
+}
+
+test "parseOtlpHeadersCsv splits key=value pairs" {
+    var buf: [4]OtlpHeader = undefined;
+    const h = parseOtlpHeadersCsv("Authorization=Bearer tok, X-Scope=org1", &buf);
+    try std.testing.expect(h.len == 2);
+    try std.testing.expectEqualStrings("Authorization", h[0].name);
+    try std.testing.expectEqualStrings("Bearer tok", h[0].value);
+    try std.testing.expectEqualStrings("X-Scope", h[1].name);
+    try std.testing.expectEqualStrings("org1", h[1].value);
+}
+
+test "loadOtlp reads OTLP_HEADERS" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("OTLP_ENDPOINT", "http://127.0.0.1:4318/v1/traces");
+    try env.put("OTLP_HEADERS", "Authorization=Bearer x");
+    const o = loadOtlp(&env);
+    try std.testing.expect(o.configured());
+    try std.testing.expectEqualStrings("Authorization=Bearer x", o.headers_csv);
+    try std.testing.expect(o.sample_ratio == 1.0);
+}
+
+test "loadOtlp sample_ratio from OTLP_SAMPLE_RATIO" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("OTLP_SAMPLE_RATIO", "0.25");
+    const o = loadOtlp(&env);
+    try std.testing.expect(o.sample_ratio == 0.25);
+}
+
+test "loadOtlp clamps sample_ratio" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("OTEL_TRACES_SAMPLER_ARG", "2.5");
+    const o = loadOtlp(&env);
+    try std.testing.expect(o.sample_ratio == 1.0);
+}
+
+test "loadOtlp reads deployment environment" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("OTLP_DEPLOYMENT_ENV", "prod");
+    const o = loadOtlp(&env);
+    try std.testing.expectEqualStrings("prod", o.deployment_environment);
+}
+
+test "loadOtlp reads service version" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("OTLP_SERVICE_VERSION", "1.2.3");
+    const o = loadOtlp(&env);
+    try std.testing.expectEqualStrings("1.2.3", o.service_version);
 }
 
 test "loadAi prefers AI_* over LLM_*" {
