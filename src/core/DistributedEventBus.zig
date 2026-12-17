@@ -143,6 +143,12 @@ const heartbeat_interval_ms: u32 = 5_000;
 const default_outbound_send_timeout_ms: u32 = 5_000;
 const default_connect_timeout_ms: u32 = 5_000;
 
+/// Default teardown budget for outbound writes (`stop_write_grace_ms`): once
+/// `stop()` begins, every frame write — including one **already parked** on a
+/// peer that stopped reading — must finish or fail by this deadline, however
+/// the peer trickles and whatever `SO_SNDTIMEO` does on this platform (issue #27).
+const default_stop_write_grace_ms: u32 = 2_000;
+
 /// Cap on one frame body (`mac32 + json`). The same 1 MiB
 /// `NetworkTransport.MAX_MESSAGE_SIZE` puts on a Raft frame: same cluster, same
 /// kind of socket, and it is checked **before** the body is buffered, so a peer
@@ -338,6 +344,23 @@ pub const DistributedEventBus = struct {
     /// disables it; see `default_outbound_send_timeout_ms` for what the bound
     /// turns into.
     outbound_send_timeout_ms: u32 = default_outbound_send_timeout_ms,
+
+    /// Teardown budget for outbound frame writes. `stop()` publishes
+    /// `now + stop_write_grace_ms` in `stop_write_deadline_ms`; every write
+    /// (`sendEventFrame`, the coalesced drain batch) polls against it and fails
+    /// with `error.WriteTimeout` once it passes — **including a write that was
+    /// already parked when `stop()` began**. This is independent of
+    /// `outbound_send_timeout_ms` (which bounds *idle* time per write and can be
+    /// 0 = off): even with the idle bound disabled, or a peer that trickles one
+    /// byte per wait, `stop()` / `deinit` finish within this budget plus one
+    /// 100 ms poll slice. The final drain flush at stop still delivers to healthy
+    /// peers (the first non-blocking `send` takes the bytes); only stalled peers
+    /// hit the deadline. 0 = stalled writes abort at once when stopping.
+    stop_write_grace_ms: u32 = default_stop_write_grace_ms,
+
+    /// `Time.monotonicNowMilliseconds()` deadline set by `stop()`; 0 = not
+    /// stopping. Cleared by `start()`.
+    stop_write_deadline_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
     /// Bound on the TCP dial to a peer (`connectToNode` and every re-dial
     /// path). 0 keeps the kernel's default. A black-holed peer otherwise
@@ -632,6 +655,8 @@ pub const DistributedEventBus = struct {
     /// `docs/reference/DISTRIBUTED.md` 「并发额度耗尽分支（A-8 定界）」.
     pub fn start(self: *Self, port: u16) !void {
         if (self.is_running) return;
+        // A restart after `stop()` must not inherit its (expired) teardown deadline.
+        self.stop_write_deadline_ms.store(0, .release);
 
         const address = try std.Io.net.IpAddress.parseIp4("0.0.0.0", port);
         // Same as NetworkTransport / Server: SO_REUSEADDR so stop()+start() on a
@@ -847,6 +872,13 @@ pub const DistributedEventBus = struct {
 
     pub fn stop(self: *Self) void {
         self.is_running = false;
+        // Publish the shared write deadline **before** anything waits: a writer
+        // parked on a peer that stopped reading (it holds that node's
+        // `write_lock`, which `destroyNode` needs) re-reads this on every poll
+        // slice, so teardown is bounded by `stop_write_grace_ms` rather than by
+        // the peer. First `stop()` wins (`deinit` calls it again).
+        const deadline = @max(1, Time.monotonicNowMilliseconds() + @as(i64, self.stop_write_grace_ms));
+        _ = self.stop_write_deadline_ms.cmpxchgStrong(0, deadline, .acq_rel, .acquire);
         self.heartbeat_thread = null;
         if (self.listener) |*l| {
             // Wake only, close after the drain — the same EBADF race as
@@ -927,8 +959,14 @@ pub const DistributedEventBus = struct {
     /// `disconnectNode`/`deinit` can finish instead of waiting for a peer that
     /// will never read.
     fn applySendTimeout(self: *Self, conn: std.Io.net.Stream) void {
-        const timeout_ms = self.outbound_send_timeout_ms;
-        if (timeout_ms == 0) return;
+        // The socket always carries the short slice `writeWire` relies on (even
+        // with the idle bound off): it is what turns a peer that stopped reading
+        // into an `EAGAIN` the write loop can check its deadlines on. The idle
+        // bound itself (`outbound_send_timeout_ms`) is enforced by the loop.
+        const timeout_ms: u32 = if (self.outbound_send_timeout_ms == 0)
+            sockread.write_slice_ms
+        else
+            @min(self.outbound_send_timeout_ms, sockread.write_slice_ms);
         const tv = std.posix.timeval{
             .sec = @intCast(timeout_ms / 1000),
             .usec = @intCast((timeout_ms % 1000) * 1000),
@@ -1639,12 +1677,24 @@ pub const DistributedEventBus = struct {
         return q;
     }
 
+    /// One bounded wire write: **idle** bound `outbound_send_timeout_ms` (no byte
+    /// accepted for that long → `error.WriteTimeout`; 0 = off) plus the shared
+    /// teardown deadline `stop()` publishes (`stop_write_grace_ms`). Never blocks
+    /// in `send` past one slice — see `sockread.writeFullDeadline` for why `SO_SNDTIMEO` alone
+    /// is not enough (issue #27).
+    fn writeWire(self: *Self, sock: std.Io.net.Stream, bytes: []const u8) sockread.WriteError!void {
+        return sockread.writeFullDeadline(sock, bytes, .{
+            .idle_ms = self.outbound_send_timeout_ms,
+            .stop_deadline = &self.stop_write_deadline_ms,
+        });
+    }
+
     /// Frame `json` for the wire (see the wire-format comment at the top of this
     /// file) and write it with a single `writeAll`-style loop, so the whole
     /// message — MAC included — leaves as one call. The write goes through
-    /// `sockread.writeFull`, which is the only form that reports a timed-out
-    /// `SO_SNDTIMEO` as `error.WriteTimeout` instead of aborting inside std — see
-    /// the comment at the write below. The MAC is keyed with **this node's own
+    /// `writeWire` (`sockread.writeFullDeadline`), which is the only form that
+    /// reports a stalled write as `error.WriteTimeout` instead of aborting inside
+    /// std — see the comment at the write below. The MAC is keyed with **this node's own
     /// key**: the peer verifies it with `peer_keys[self.node_id]`, i.e. with the
     /// credential the handshake already proved for this connection.
     ///
@@ -1672,12 +1722,12 @@ pub const DistributedEventBus = struct {
         // `std.Io.Threaded`'s posix write path classifies `EAGAIN` as an OS bug —
         // `errnoBug` is `std.debug.panic("programmer bug caused syscall error:
         // {t}")` in a Debug build, an abort from inside std that no caller can
-        // catch. `writeFull` maps it to `error.WriteTimeout` instead, which the
-        // failure path above already knows what to do with
+        // catch. `writeWire` maps a stall to `error.WriteTimeout` instead, which
+        // the failure path above already knows what to do with
         // (`recordSendFailure` → counter → DLQ at the threshold → quarantine).
         // The whole frame still leaves as one `writeAll`-style loop, so framing is
         // unchanged.
-        sockread.writeFull(sock, frame) catch |err| {
+        self.writeWire(sock, frame) catch |err| {
             if (self.metrics) |m| m.incMessagesFailed();
             return err;
         };
@@ -2772,7 +2822,7 @@ pub const DistributedEventBus = struct {
                 off += json.len;
             }
 
-            sockread.writeFull(sock, wire) catch |err| {
+            self.writeWire(sock, wire) catch |err| {
                 if (self.metrics) |m| m.incMessagesFailed();
                 if (node.socket != null) self.recordSendFailure(node, frames[0].topic, frames[0].payload, err);
                 return err;
@@ -6207,6 +6257,79 @@ test "an outbound write to a peer that never reads gives up instead of parking" 
 
     try std.testing.expect(!stalled);
     try std.testing.expect(timed_out.load(.acquire));
+}
+
+// ── Issue #27: `stop()` bounds a writer that is *already parked* ─────────────
+//
+// `SO_SNDTIMEO` bounds one wait inside `send`, not the write: a peer that drains
+// a little (or a platform where the option does not fire) keeps the writer — and
+// the node's `write_lock`, which `destroyNode` needs — parked far past the
+// configured bound, and `stop()`/`deinit` wait with it. `stop()` now publishes a
+// shared deadline that `writeWire` polls against, so teardown no longer depends
+// on the peer or on the idle bound (here deliberately 0 = off).
+
+test "stop() ends a writer already parked on a peer that never reads (#27)" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "stop-node");
+    defer bus.deinit();
+    bus.outbound_send_timeout_ms = 0; // idle bound off: only the teardown deadline can end it
+    bus.stop_write_grace_ms = 200;
+
+    const pair = try openSocketPair();
+    var peer_closed = false;
+    defer if (!peer_closed) pair.peer.close(std.testing.io);
+    bus.applySendTimeout(pair.conn); // the short slice writeWire's loop acts on
+    const node = try bus.registerNode("stalled-peer", try std.Io.net.IpAddress.parseIp4("127.0.0.1", 19110), pair.conn);
+
+    const payload = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(payload);
+    @memset(payload, 'g');
+
+    var timed_out = std.atomic.Value(bool).init(false);
+    var done = std.atomic.Value(bool).init(false);
+    const Writer = struct {
+        fn run(
+            b: *DistributedEventBus,
+            n: *DistributedEventBus.Node,
+            bytes: []const u8,
+            out: *std.atomic.Value(bool),
+            finished: *std.atomic.Value(bool),
+        ) void {
+            defer finished.store(true, .release);
+            for (0..64) |_| {
+                b.sendFramed(n, "stop.topic", bytes, 1) catch |err| {
+                    if (err == error.WriteTimeout) out.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    const writer = try std.Thread.spawn(.{}, Writer.run, .{ &bus, node, payload, &timed_out, &done });
+
+    // Let it park on the full buffer: with the idle bound off it cannot end alone.
+    var parked_ms: usize = 0;
+    while (parked_ms < 150) : (parked_ms += 10) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expect(!done.load(.acquire));
+
+    const t0 = Time.monotonicNowMilliseconds();
+    bus.stop();
+
+    var waited_ms: usize = 0;
+    while (!done.load(.acquire) and waited_ms < 3000) : (waited_ms += 10) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    const stalled = !done.load(.acquire);
+    if (stalled) {
+        pair.peer.close(std.testing.io);
+        peer_closed = true;
+    }
+    writer.join();
+
+    try std.testing.expect(!stalled);
+    try std.testing.expect(timed_out.load(.acquire));
+    try std.testing.expect(Time.monotonicNowMilliseconds() - t0 < 3000);
 }
 
 test "a peer that connects and then says nothing costs the idle bound, not the fiber" {

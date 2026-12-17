@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### 修复：#27 `DistributedEventBus.stop()` 可能无限挂起（**破坏性：否**，行为收紧）
+
+- 根因未能复现；加固为**有界收尾**，不再依赖内核遵守 `SO_SNDTIMEO`：出站写改走
+  `sockread.writeFullDeadline`——≤64 KiB 分块 `send`，块间与每个停滞片（`write_slice_ms`=100 ms）后
+  自查 `idle_ms`（= `outbound_send_timeout_ms`，0=关）与共享收尾截止。
+- `stop()` 一次性发布截止（`stop_write_grace_ms`，默认 2000 ms）：**已经停在写上**的 writer 也在
+  截止处以 `WriteTimeout` 返回，`write_lock` 释放，`Group.await` 不再等对端。
+- `applySendTimeout` 现总是在 socket 上装 ≤100 ms 的 `SO_SNDTIMEO` 片（即使 idle 界为 0）——
+  这是 `writeFullDeadline` 的前置条件。**不要**改用 `MSG_DONTWAIT`：Darwin 对阻塞 socket 忽略它
+  （实测 4 MiB `send` 照样阻塞）；也不要切 `O_NONBLOCK`（会破坏同 fd 的并发读）。
+- 仍无法取消：`publishToTopic` 里**用户回调**自己阻塞在调用 `stop()` 的线程所持资源上。
+
 ### 完善：HTTP `tracingWithTracer` + OTLP `service.version`（**破坏性：否**）
 
 - `http.tracingWithTracer` / `TracingWithTracerOpts`：请求路径建 kind=server span

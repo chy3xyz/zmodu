@@ -114,6 +114,11 @@ The full removed list for framework contributors, including POSIX signals and `c
 
 ## v0.43.17 之后（未发布批次）
 
+0. **#27 `DistributedEventBus.stop()` 有界收尾**（行为收紧，非破坏）：出站写改为分块 +
+   自带时钟（`sockread.writeFullDeadline`）；`stop()` 发布共享截止 `stop_write_grace_ms`
+   （默认 2000 ms）。连接 socket 上的 `SO_SNDTIMEO` 现固定为 ≤100 ms 的“片”，真正的 idle 界
+   仍是 `outbound_send_timeout_ms`（0=关）。自写 writer 若直接调 `writeFullDeadline`，须先
+   `sockread.setSendTimeout(stream, sockread.write_slice_ms)`。
 1. **#25 Redis AUTH/SELECT**：`password` / `username` / `db` 在 `connect` 与池新建连接上生效；
    `fromUrl` 解析凭据与 `/db`。失败：`RedisAuthFailed` / `RedisSelectFailed`。
 2. **#26 OTLP**：`DistributedTracer.init` 现需 `io`；导出含 attributes/status/events，

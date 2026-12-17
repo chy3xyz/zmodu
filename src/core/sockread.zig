@@ -9,6 +9,7 @@
 //! these helpers instead of `io.operate(net_read)`.
 
 const std = @import("std");
+const Time = @import("Time.zig");
 
 /// Read once into `buf` (blocking; sockets from std.Io are blocking so a bare
 /// `read` already waits for data — no poll needed, and it halves syscalls).
@@ -240,6 +241,85 @@ pub fn writeFull(stream: std.Io.net.Stream, bytes: []const u8) WriteError!void {
         const n: usize = @intCast(rc);
         if (n == 0) return error.ConnectionClosed;
         sent += n;
+    }
+}
+
+/// Bounds for `writeFullDeadline`.
+pub const DeadlineOpts = struct {
+    /// Longest wait during which the peer accepts **no** byte (0 = unbounded).
+    /// Progress resets it — a peer that trickles still holds the writer, which is
+    /// what `stop_deadline` is for. Granularity is `write_slice_ms`.
+    idle_ms: u32 = 0,
+    /// Shared teardown deadline in `Time.monotonicNowMilliseconds()` units;
+    /// 0 = not stopping. Re-read before every chunk and after every stalled
+    /// slice, so a writer that is **already parked** when teardown begins
+    /// notices it within one slice.
+    stop_deadline: ?*const std.atomic.Value(i64) = null,
+};
+
+/// The `SO_SNDTIMEO` slice `writeFullDeadline` expects the socket to carry
+/// (`setSendTimeout(stream, write_slice_ms)`): the reaction time to a
+/// `stop_deadline` published while the writer is parked.
+pub const write_slice_ms: u32 = 100;
+
+/// Most bytes one `send` is asked to take. Bounds how long a peer that drains a
+/// few bytes per slice can keep a single syscall (and so the writer) in the
+/// kernel before the deadline checks run again.
+const write_chunk_bytes: usize = 64 * 1024;
+
+/// `writeFull` with a bound the **kernel is not trusted to enforce**.
+///
+/// `SO_SNDTIMEO` is per wait inside `send`: a peer that drains a few bytes per
+/// wait keeps one `send` in the kernel for as long as it likes, and (observed on
+/// macOS, issue #27) a writer can stay parked there far past the configured
+/// bound — while holding the node's `write_lock` that every teardown waits for.
+///
+/// This helper takes the clock back: it sends in chunks of at most 64 KiB and,
+/// between chunks and after every stalled slice, checks its own bounds:
+///
+/// - `idle_ms`: no byte accepted for that long → `error.WriteTimeout`;
+/// - `stop_deadline`: the shared deadline `stop()` publishes → `error.WriteTimeout`
+///   even if the peer is still trickling.
+///
+/// **Precondition:** the socket carries a *short* `SO_SNDTIMEO`
+/// (`setSendTimeout(stream, write_slice_ms)`), which is what turns "peer not
+/// reading" into an `EAGAIN` this loop can act on. Without it the first stalled
+/// `send` blocks until the peer reads. (`MSG_DONTWAIT` is **not** an
+/// alternative: Darwin ignores it for a blocking socket — measured, a 4 MiB
+/// `send` on an `AF_UNIX` stream parked regardless — and toggling `O_NONBLOCK`
+/// would break the concurrent readers of the same fd.)
+///
+/// A healthy peer is unaffected: the first `send` takes the bytes. `MSG_NOSIGNAL`
+/// as in `writeFull`. A timeout leaves a partial frame on the wire, exactly as
+/// `writeFull`'s does — callers treat it as a failed send.
+pub fn writeFullDeadline(stream: std.Io.net.Stream, bytes: []const u8, opts: DeadlineOpts) WriteError!void {
+    const fd = stream.socket.handle;
+    var sent: usize = 0;
+    var last_progress = Time.monotonicNowMilliseconds();
+    while (sent < bytes.len) {
+        if (opts.stop_deadline) |d| {
+            const deadline = d.load(.acquire);
+            if (deadline != 0 and Time.monotonicNowMilliseconds() >= deadline) return error.WriteTimeout;
+        }
+        const chunk = @min(bytes.len - sent, write_chunk_bytes);
+        const rc = std.c.send(fd, bytes[sent..].ptr, chunk, std.posix.MSG.NOSIGNAL);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) return error.ConnectionClosed;
+                sent += n;
+                last_progress = Time.monotonicNowMilliseconds();
+                continue;
+            },
+            .INTR => continue,
+            .AGAIN => {},
+            else => return error.ConnectionError,
+        }
+
+        // A whole slice passed with no byte accepted.
+        if (opts.idle_ms != 0 and Time.monotonicNowMilliseconds() - last_progress >= @as(i64, opts.idle_ms)) {
+            return error.WriteTimeout;
+        }
     }
 }
 
@@ -618,6 +698,134 @@ test "setSendTimeout(0) keeps the blocking default" {
     var buf: [5]u8 = undefined;
     const n = try std.posix.read(fds[1], &buf);
     try std.testing.expectEqualStrings("hello", buf[0..n]);
+}
+
+fn deadlineTestPair() !struct { stream: std.Io.net.Stream, peer_fd: std.posix.socket_t } {
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    return .{
+        .stream = .{ .socket = .{ .handle = fds[0], .address = undefined } },
+        .peer_fd = fds[1],
+    };
+}
+
+test "writeFullDeadline gives up on a peer that never reads (idle bound)" {
+    const p = try deadlineTestPair();
+    defer p.stream.close(std.testing.io);
+    defer _ = std.posix.system.close(p.peer_fd);
+
+    setSendTimeout(p.stream, 50);
+    const big = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'i');
+
+    const t0 = Time.monotonicNowMilliseconds();
+    try std.testing.expectError(error.WriteTimeout, writeFullDeadline(p.stream, big, .{ .idle_ms = 150 }));
+    const elapsed = Time.monotonicNowMilliseconds() - t0;
+    try std.testing.expect(elapsed >= 100);
+    try std.testing.expect(elapsed < 3000);
+}
+
+test "writeFullDeadline: a stop deadline ends a writer whose idle bound is off" {
+    const p = try deadlineTestPair();
+    defer p.stream.close(std.testing.io);
+    defer _ = std.posix.system.close(p.peer_fd);
+
+    setSendTimeout(p.stream, 50);
+    const big = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(big);
+    @memset(big, 's');
+
+    var deadline = std.atomic.Value(i64).init(Time.monotonicNowMilliseconds() + 200);
+    const t0 = Time.monotonicNowMilliseconds();
+    try std.testing.expectError(
+        error.WriteTimeout,
+        writeFullDeadline(p.stream, big, .{ .idle_ms = 0, .stop_deadline = &deadline }),
+    );
+    const elapsed = Time.monotonicNowMilliseconds() - t0;
+    try std.testing.expect(elapsed < 3000);
+}
+
+test "writeFullDeadline: a deadline published while the writer is parked still ends it" {
+    // The issue-#27 shape: the writer is already blocked when teardown begins.
+    const p = try deadlineTestPair();
+    defer p.stream.close(std.testing.io);
+    defer _ = std.posix.system.close(p.peer_fd);
+
+    setSendTimeout(p.stream, 50);
+    const big = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'p');
+
+    var deadline = std.atomic.Value(i64).init(0);
+    var done = std.atomic.Value(bool).init(false);
+    var result = std.atomic.Value(u8).init(0); // 1 = WriteTimeout
+    const W = struct {
+        fn run(s: std.Io.net.Stream, b: []const u8, d: *std.atomic.Value(i64), fin: *std.atomic.Value(bool), out: *std.atomic.Value(u8)) void {
+            defer fin.store(true, .release);
+            writeFullDeadline(s, b, .{ .idle_ms = 0, .stop_deadline = d }) catch |err| {
+                if (err == error.WriteTimeout) out.store(1, .release);
+            };
+        }
+    };
+    const t = try std.Thread.spawn(.{}, W.run, .{ p.stream, big, &deadline, &done, &result });
+    // Let it park on the full buffer, then publish the deadline.
+    var waited: usize = 0;
+    while (waited < 100) : (waited += 10) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expect(!done.load(.acquire));
+    deadline.store(Time.monotonicNowMilliseconds() + 150, .release);
+
+    waited = 0;
+    while (!done.load(.acquire) and waited < 3000) : (waited += 10) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    const stalled = !done.load(.acquire);
+    if (stalled) _ = std.posix.system.shutdown(p.peer_fd, std.posix.SHUT.RDWR); // let the thread join
+    t.join();
+    try std.testing.expect(!stalled);
+    try std.testing.expectEqual(@as(u8, 1), result.load(.acquire));
+}
+
+test "writeFullDeadline delivers every byte to a peer that drains" {
+    const p = try deadlineTestPair();
+    defer p.stream.close(std.testing.io);
+    defer _ = std.posix.system.close(p.peer_fd);
+
+    const total: usize = 1024 * 1024;
+    const big = try std.testing.allocator.alloc(u8, total);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'd');
+
+    var got = std.atomic.Value(usize).init(0);
+    const R = struct {
+        fn run(fd: std.posix.socket_t, want: usize, out: *std.atomic.Value(usize)) void {
+            var buf: [16 * 1024]u8 = undefined;
+            var n: usize = 0;
+            while (n < want) {
+                const k = std.posix.read(fd, &buf) catch break;
+                if (k == 0) break;
+                n += k;
+                out.store(n, .release);
+            }
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, R.run, .{ p.peer_fd, total, &got });
+    try writeFullDeadline(p.stream, big, .{ .idle_ms = 2_000 });
+    reader.join();
+    try std.testing.expectEqual(total, got.load(.acquire));
+}
+
+test "writeFullDeadline reports a peer that is gone as ConnectionError" {
+    const p = try deadlineTestPair();
+    defer p.stream.close(std.testing.io);
+    _ = std.posix.system.close(p.peer_fd);
+    try std.testing.expectError(error.ConnectionError, writeFullDeadline(p.stream, "x", .{ .idle_ms = 100 }));
 }
 
 test "writeFull and writevAll report a peer that is gone instead of dying of SIGPIPE" {
