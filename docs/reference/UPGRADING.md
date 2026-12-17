@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.18 之后（未发布批次）
+## v0.43.19
 
 1. **#28 drain 自死锁修复**（非破坏）：批量发送失败改在 `write_lock` 之外记录。
    行为变化：单次发送失败日志由 `err` 降为 `warn`（隔离仍有 `warn`、DLQ 与指标）；

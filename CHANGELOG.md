@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.19] - 2026-12-17
 
 ### 修复：#28 共享 drain fiber 自死锁（**破坏性：否**）
 
