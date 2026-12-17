@@ -112,6 +112,13 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.18 之后（未发布批次）
+
+1. **#28 drain 自死锁修复**（非破坏）：批量发送失败改在 `write_lock` 之外记录。
+   行为变化：单次发送失败日志由 `err` 降为 `warn`（隔离仍有 `warn`、DLQ 与指标）；
+   若有按 `err` 级别抓 `[DistributedEventBus] Failed to send` 的告警，改抓 `warn` 或用
+   `zigmodu_cluster_bus_dropped_send_failed_total`。
+
 ## v0.43.18
 
 0. **#27 `DistributedEventBus.stop()` 有界收尾**（行为收紧，非破坏）：出站写改为分块 +

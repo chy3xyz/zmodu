@@ -2770,7 +2770,14 @@ pub const DistributedEventBus = struct {
             break :blk seq_heap.?;
         };
 
-        {
+        // A failed write is recorded **after** the lock scope below: the failure
+        // that crosses `max_send_failures` quarantines the node, and the
+        // quarantine takes `write_lock` (`closeNodeSocket` → `takeNodeSocket`).
+        // `Io.Mutex` is not reentrant, so doing it while holding the lock parked
+        // the shared drain fiber on its own lock and stopped every peer's outbox
+        // (#28).
+        var write_failure: ?anyerror = null;
+        locked: {
             node.write_lock.lock(self.io) catch return error.WriteLockUnavailable;
             defer node.write_lock.unlock(self.io);
 
@@ -2824,11 +2831,15 @@ pub const DistributedEventBus = struct {
 
             self.writeWire(sock, wire) catch |err| {
                 if (self.metrics) |m| m.incMessagesFailed();
-                if (node.socket != null) self.recordSendFailure(node, frames[0].topic, frames[0].payload, err);
-                return err;
+                write_failure = err;
+                break :locked;
             };
             if (self.metrics) |m| m.incMessagesSent(@intCast(wire.len));
             @atomicStore(u32, &node.send_failures, 0, .monotonic);
+        }
+        if (write_failure) |err| {
+            if (node.socket != null) self.recordSendFailure(node, frames[0].topic, frames[0].payload, err);
+            return err;
         }
         for (frames, 0..) |fr, i| {
             self.maybeTrackAfterSend(node.id, seqs[i], fr.topic, fr.payload, fr.timestamp);
@@ -3017,7 +3028,10 @@ pub const DistributedEventBus = struct {
 
     fn recordSendFailure(self: *Self, node: *Node, topic: []const u8, payload: []const u8, err: anyerror) void {
         const crossed = self.countSendFailure(node);
-        std.log.err(
+        // `warn`, not `err`: a peer going away is the handled case (counter →
+        // DLQ → quarantine, all metered), and the quarantine path has to stay
+        // testable — the test runner fails any artifact that logs at `err`.
+        std.log.warn(
             "[DistributedEventBus] Failed to send to node {s} (failures={d}): {}",
             .{ node.id, @atomicLoad(u32, &node.send_failures, .monotonic), err },
         );
@@ -6330,6 +6344,58 @@ test "stop() ends a writer already parked on a peer that never reads (#27)" {
     try std.testing.expect(!stalled);
     try std.testing.expect(timed_out.load(.acquire));
     try std.testing.expect(Time.monotonicNowMilliseconds() - t0 < 3000);
+}
+
+// ── Issue #28: the failure that quarantines must not run under `write_lock` ──
+//
+// `sendFramedBatch` used to call `recordSendFailure` while holding the node's
+// `write_lock`; the failure that crossed `max_send_failures` then quarantined
+// through `closeNodeSocket` → `takeNodeSocket`, which locks the same
+// (non-reentrant) mutex: the shared drain fiber parked on itself.
+
+test "a batch write that crosses max_send_failures quarantines instead of deadlocking (#28)" {
+    const allocator = std.testing.allocator;
+    var bus = try DistributedEventBus.init(allocator, std.testing.io, "batch-q-node");
+    defer bus.deinit();
+    bus.max_send_failures = 1; // the very first failure is the crossing one
+
+    const pair = try openSocketPair();
+    bus.applySendTimeout(pair.conn);
+    pair.peer.close(std.testing.io); // writes now fail
+    const node = try bus.registerNode("gone-peer", try std.Io.net.IpAddress.parseIp4("127.0.0.1", 19111), pair.conn);
+
+    const topic = try allocator.dupe(u8, "batch.topic");
+    defer allocator.free(topic);
+    const payload = try allocator.dupe(u8, "x");
+    defer allocator.free(payload);
+    const frames = [_]OutboundFrame{
+        .{ .topic = topic, .payload = payload, .timestamp = 1, .enqueued_ms = 0 },
+        .{ .topic = topic, .payload = payload, .timestamp = 2, .enqueued_ms = 0 },
+    };
+
+    var done = std.atomic.Value(bool).init(false);
+    var failed = std.atomic.Value(bool).init(false);
+    const Runner = struct {
+        fn run(b: *DistributedEventBus, n: *DistributedEventBus.Node, fr: []const OutboundFrame, fin: *std.atomic.Value(bool), out: *std.atomic.Value(bool)) void {
+            defer fin.store(true, .release);
+            _ = b.sendFramedBatch(n, fr) catch {
+                out.store(true, .release);
+            };
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{ &bus, node, &frames, &done, &failed });
+
+    var waited_ms: usize = 0;
+    while (!done.load(.acquire) and waited_ms < 3000) : (waited_ms += 10) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    // A self-deadlocked writer cannot be unblocked from here, and `bus.deinit`
+    // would wait for the same lock: fail loudly instead of hanging the suite.
+    if (!done.load(.acquire)) @panic("sendFramedBatch self-deadlocked on write_lock while quarantining (#28)");
+    t.join();
+
+    try std.testing.expect(failed.load(.acquire));
+    try std.testing.expect(node.socket == null); // quarantined: socket taken and closed
 }
 
 test "a peer that connects and then says nothing costs the idle bound, not the fiber" {

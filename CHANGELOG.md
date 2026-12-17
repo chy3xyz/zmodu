@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### 修复：#28 共享 drain fiber 自死锁（**破坏性：否**）
+
+- `sendFramedBatch` 在持有 `node.write_lock` 时调用 `recordSendFailure`；越过 `max_send_failures`
+  的那次失败走 `closeNodeSocket → takeNodeSocket` 再锁同一把（不可重入的）`Io.Mutex`，
+  **唯一的**共享 drain fiber 停在自己的锁上，全集群 outbox 停排，`stop()` 随之挂住。
+  现在失败只在锁作用域**之后**记录（`sendFramed` 路径本来就是这样）。
+- 未采纳 issue 建议的 `takeNodeSocket` 改 `tryLock`：被心跳 fiber 短暂占锁时它会放弃关闭，
+  被隔离的 socket 要等 `deinit` 才释放。
+- 单次发送失败日志 `err` → `warn`（隔离/DLQ/指标是已处理路径；测试 runner 把任何 `err` 日志判为失败，
+  使该路径无法回归测试）。隔离事件本身仍是 `warn`。
+- 回归测试：`a batch write that crosses max_send_failures quarantines instead of deadlocking (#28)`
+  （无修复时 panic 而不是挂住套件）。
+
 ## [0.43.18] - 2026-12-17
 
 ### 修复：#27 `DistributedEventBus.stop()` 可能无限挂起（**破坏性：否**，行为收紧）
