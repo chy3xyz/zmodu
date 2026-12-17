@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.18] - 2026-12-17
 
 ### 修复：#27 `DistributedEventBus.stop()` 可能无限挂起（**破坏性：否**，行为收紧）
 

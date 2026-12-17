@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.17 之后（未发布批次）
+## v0.43.18
 
 0. **#27 `DistributedEventBus.stop()` 有界收尾**（行为收紧，非破坏）：出站写改为分块 +
    自带时钟（`sockread.writeFullDeadline`）；`stop()` 发布共享截止 `stop_write_grace_ms`
