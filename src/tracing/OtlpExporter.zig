@@ -256,7 +256,7 @@ pub const OtlpExporter = struct {
             }
             try list.appendSlice(self.allocator, ",\"name\":");
             try appendJsonString(self.allocator, &list, span.name);
-            try list.print(self.allocator, ",\"kind\":{d},\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\"", .{ @intFromEnum(span.kind), st_ns, et_ns });
+            try list.print(self.allocator, ",\"kind\":{d},\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\"", .{ @backingInt(span.kind), st_ns, et_ns });
 
             try list.appendSlice(self.allocator, ",\"attributes\":");
             try appendOtlpAttributes(self.allocator, &list, span.attributes);
