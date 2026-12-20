@@ -99,6 +99,7 @@ CI、`scripts/ci-*.sh`、本文件都用那个。`cd tools/zmodu && zig build` �
 | OTLP / Vault：`http(s)://`（TLS 走 `std.http.Client` 系统信任库）；x402 **fail-closed** | 默认放行支付 |
 | `http.HttpClient`：`https://` 经 `std.http.Client`（OTLP/Vault/AI 出站共用；`requestStream` HTTPS 真增量） | 自签证书未入系统信任库即报 TLS 失败 |
 | WS：`on_message(session, msg, kind)` — **text+binary**（`WsFrameKind`）；`writeBinary`/`writeData` | 假定只收 0x1；丢弃 0x2（会破坏 OpenIM protobuf） |
+| WS 状态放 session：`on_connect` 里 `ctx.state(T)`，把服务指针存进 session；`on_message`/`on_close` 从 session 取（`ROUTE_TABLE.md` §2.3.1） | 模块级 `var g_service` 给 `on_close` 用——多实例共享、漏赋值就丢连接 |
 | WS 路由：`ws_routes` 每项**显式** `.meta.auth = .public`（`ComptimeRouter.zig:734-758` 强制；非 public 或省掉 `.meta` 都是**编译错**，`permission`/`roles` 也被拒） | 省掉 `.meta`（`.auth` 默认 `.inherit` → 编译不过）；给 WS 路由挂 `permission`/`roles` |
 | CSPRNG：`std.Io.randomSecure(io, buf)`（失败即 `error.EntropyUnavailable`，无回落；细则与审计豁免见 §Security「CSPRNG」） | `std.crypto.random`（本工具链无此声明）；`std.Io.random`（失败回落 pid+墙钟）；播种非加密 PRNG 取 challenge/令牌/盐 |
 | sqlx：`Client.open` 后注意 pool/client 指针；CB 传 `io` | 在 ConnPool 上缓存失效的 `*Client` |

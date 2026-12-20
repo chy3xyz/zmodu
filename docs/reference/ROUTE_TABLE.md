@@ -103,6 +103,43 @@ pub fn OrderApi(comptime Service: type) type {
 }
 ```
 
+### 2.3.1 WebSocket callbacks: state lives on the session
+
+`on_connect` is the only WebSocket callback that receives `*Context`. At that point `ctx.user_data` is the route's state pointer (`WsSpec.user_data` when set, otherwise the pointer passed to `mount`), so `ctx.state(State)` works there, as do `ctx.query` and headers for the handshake. `on_message` and `on_close` receive only the pointer `on_connect` returned.
+
+That is intentional. With `setWsUring`, the connection fiber returns right after `on_connect` and the HTTP `Context` is released; the ring keeps only the session pointer and the two callbacks. A `*Context` handed to `on_message` would dangle on that path.
+
+Put whatever `on_message` / `on_close` need on the session in `on_connect`:
+
+```zig
+const Session = struct {
+    user_id: u64,
+    service: *ImService, // captured while `ctx` is still alive
+};
+
+fn onConnect(ctx: *http.Context, framer: *anyopaque) ?*anyopaque {
+    _ = framer;
+    const self = ctx.state(ImApi) catch return null;
+    const user_id = verifyBearer(ctx) orelse return null; // identity is checked here, not by RouteMeta
+    const session = self.service.allocator.create(Session) catch return null;
+    session.* = .{ .user_id = user_id, .service = self.service };
+    return session;
+}
+
+fn onMessage(session_ptr: ?*anyopaque, msg: []const u8, kind: http.WsFrameKind) void {
+    const session: *Session = @ptrCast(@alignCast(session_ptr orelse return));
+    session.service.onFrame(session.user_id, msg, kind);
+}
+
+fn onClose(session_ptr: ?*anyopaque) void {
+    const session: *Session = @ptrCast(@alignCast(session_ptr orelse return));
+    session.service.unregister(session.user_id);
+    session.service.allocator.destroy(session);
+}
+```
+
+A module-level `var` holding the service is the wrong substitute: it is shared by every `Application` instance in the process, and a forgotten assignment makes `on_close` drop the connection on the floor. The scaffolded IM gateway does this correctly — `WsSession.gateway` is set in `ImGateway.accept`, and `onMessage` / `onClose` read it back from the session.
+
 ### 2.4 Mounting Modules & Compile-Time Duplicate Detection
 
 ```zig

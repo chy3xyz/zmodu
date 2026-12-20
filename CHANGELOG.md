@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### 文档：#29 WebSocket 回调的状态约定（**破坏性：否**）
+
+- `on_message` / `on_close` 只收到 `on_connect` 返回的 session 指针，这是有意的：
+  io_uring 路径上连接 fiber 在 `on_connect` 之后返回，HTTP `Context` 随即释放。
+- `ROUTE_TABLE.md` §2.3.1 写明推荐写法：在 `on_connect` 里用 `ctx.state(T)` 把服务指针存进 session。
+  脚手架 IM 网关本就如此（`WsSession.gateway`），并补了注释。回调签名不变。
+
 ## [0.43.19] - 2026-12-17
 
 ### 修复：#28 共享 drain fiber 自死锁（**破坏性：否**）

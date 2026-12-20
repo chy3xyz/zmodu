@@ -8322,6 +8322,9 @@ fn generateImModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []con
         \\        },
         \\    };
         \\
+        \\    // The only WS callback that sees `ctx`. `accept` stores the gateway on
+        \\    // the session so on_message / on_close can reach it without a global
+        \\    // (docs/reference/ROUTE_TABLE.md §2.3.1).
         \\    fn wsConnect(ctx: *http.Context, framer: *anyopaque) ?*anyopaque {
         \\        const self: *ImApi = ctx.state(ImApi) catch return null;
         \\        return self.gateway.accept(ctx, framer);
@@ -8407,6 +8410,10 @@ fn generateImModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []con
         \\    user_id: u64,
         \\    conn_id: u32,
         \\    framer: WsFramer,
+        \\    /// on_message / on_close receive only this session pointer (the HTTP
+        \\    /// Context is gone by then, and on the io_uring path it is released
+        \\    /// right after on_connect). Anything those callbacks need — the
+        \\    /// gateway included — has to be stored here in `accept`.
         \\    gateway: *ImGateway,
         \\    mutex: std.Io.Mutex,
         \\    last_ping_tick: u64,
