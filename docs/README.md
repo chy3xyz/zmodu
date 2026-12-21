@@ -1,16 +1,18 @@
 # zmodu Documentation
 
-zmodu is a compile-time modular application framework and a bounded,
-replayable runtime for Zig 0.17.
+zmodu is an MIT-licensed Zig 0.17.1 framework for modular monoliths. It checks module dependencies and HTTP routes before serving traffic, and it offers an optional worker runtime whose mailboxes are bounded.
 
 - Website: https://chy3xyz.github.io/zmodu/
 - Repository: https://github.com/chy3xyz/zmodu
-- Releases: https://github.com/chy3xyz/zmodu/releases
+- FAQ: [FAQ.md](./FAQ.md)
+- Agent map: [llms.txt](../llms.txt)
+- Releases: https://github.com/chy3xyz/zmodu/releases — tags are the package pin and can be newer than the latest GitHub Release
 
 ## Start here
 
 | Page | What it covers |
 |------|----------------|
+| [FAQ](./FAQ.md) | Zig version, TLS, sessions, sqlx versus zent, what is stable |
 | [Quick start](./guide/QUICK-START.md) | Install, create an app, run the first route |
 | [Modules](./guide/MODULITH.md) | Module contract, lifecycle, dependency rules |
 | [Routing](./reference/ROUTE_TABLE.md) | Compile-time routes, metadata, auth wiring |

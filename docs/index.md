@@ -4,8 +4,8 @@ title: zmodu documentation
 
 hero:
   name: zmodu
-  text: Modular applications and a bounded runtime for Zig
-  tagline: Routes and dependencies resolve at compile time. Workers, mailboxes and timers stay bounded at run time.
+  text: Modular monoliths for Zig 0.17.1
+  tagline: One binary for HTTP modules, auth, and SQL. Workers stay optional, and a full mailbox returns an error instead of growing.
   actions:
     - theme: brand
       text: Quick start
@@ -43,6 +43,7 @@ features:
 
 # Start
 
+- [FAQ](./FAQ.md) — Zig version, TLS, sessions, and what is stable before 1.0.
 - [Quick start](./guide/QUICK-START.md) — install and run the first route.
 - [Modules](./guide/MODULITH.md) — write a module and compose an application.
 - [Runtime](./reference/RUNTIME.md) — workers, mailboxes, scheduler and replay.

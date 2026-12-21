@@ -26,7 +26,7 @@
 		<footer class="foot">
 			<div class="foot-inner">
 				<span class="foot-brand">zmodu</span>
-				<span class="foot-note">MIT · Zig 0.17 · v0.42</span>
+				<span class="foot-note">MIT · Zig 0.17.1 · v0.43.19</span>
 				<span class="foot-links">
 					<a href="/zmodu/docs/">Docs</a>
 					<a href="https://github.com/chy3xyz/zmodu">GitHub</a>

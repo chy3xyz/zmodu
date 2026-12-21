@@ -1,0 +1,71 @@
+# FAQ
+
+Short answers for people evaluating zmodu, and for tools that quote documentation. Setup steps are in [Quick Start](./guide/QUICK-START.md). Agent rules are in [AGENTS.md](../AGENTS.md).
+
+## What is zmodu?
+
+zmodu is an MIT-licensed framework for Zig 0.17. It builds modular monoliths: compile-time module dependencies, an HTTP server, SQL access, auth, and metrics. An optional runtime adds workers with bounded mailboxes. It is not a hosted platform and not a JavaScript framework.
+
+## Which Zig version?
+
+Zig **0.17.1**, the same `ZIG_VERSION` as CI. The README badge that says 0.17 means this pinned release, not "any 0.17 nightly".
+
+## How do I try it without creating a project?
+
+```bash
+git clone https://github.com/chy3xyz/zmodu.git
+cd zmodu/examples/shopdemo
+zig build run
+curl -s http://127.0.0.1:8080/health/live
+```
+
+[`examples/tenant-mgmt`](../examples/tenant-mgmt/) is the multi-tenant reference. Other examples are listed in [`examples/README.md`](../examples/README.md).
+
+## How do I start my own app?
+
+Clone this repository, build the CLI from the repository root, and scaffold:
+
+```bash
+zig build zmodu
+./zig-out/bin/zmodu scaffold --sql examples/shopdemo/schema.sql --name my_app --out /tmp/my_app --with-auth
+```
+
+`zig build zmodu` must run from the repository root. Building inside `tools/zmodu` installs a different binary.
+
+## How should an app depend on zmodu?
+
+Pin a git tag in `build.zig.zon`. Tags are what Zig packages consume. GitHub Releases are published less often, so `github.com/chy3xyz/zmodu/releases` can show an older version than the newest tag. After `zig fetch`, keep the hash Zig prints. Do not copy a hash from an older README.
+
+Link only the SQL drivers the app uses: `-Ddb=sqlite`, `postgres`, `mysql`, `none`, or the default `all`. See [SQLx drivers](./guide/SQLX_DRIVERS.md).
+
+## Does calling the runtime start threads in every app?
+
+No. `app.runtime()` creates the runtime on first call. An app that never calls it starts zero runtime threads and zero timers. Use workers when one owner should hold the state: fan-out, order books, agent loops. Ordinary CRUD stays on the HTTP handler.
+
+## Is cluster traffic encrypted?
+
+No. Raft and `DistributedEventBus` authenticate each frame with HMAC-SHA256. HMAC is not encryption. Keep cluster ports on a private network, or terminate mTLS in a sidecar. The supported layout is [`examples/production-deploy/cluster-sidecar/`](../examples/production-deploy/cluster-sidecar/). In-process server TLS is blocked on Zig's standard library, which has client TLS and no server TLS.
+
+## Does the HTTP server terminate TLS?
+
+No. Put Nginx or Envoy in front. Manifests and configs are in [`examples/production-deploy/`](../examples/production-deploy/).
+
+## Can a WebSocket `on_close` read the request context?
+
+No. Only `on_connect` receives `*Context`. `on_message` and `on_close` receive the session pointer returned by `on_connect`. Copy the service pointer onto the session during connect. A module-level global is the wrong substitute. See [route table](./reference/ROUTE_TABLE.md) §2.3.1.
+
+## sqlx or zent?
+
+`data.sqlx` and `data.Repository` are part of zmodu. [zent](./reference/ZENT.md) is a separate ORM with its own drivers. Do not mix their connections or transactions in one unit of work.
+
+## What is stable before 1.0?
+
+`Application`, modules, DI, EventBus, and HTTP contracts only grow. `zmodu.runtime` may break during 0.x. Breaking changes are listed in [UPGRADING.md](./reference/UPGRADING.md). The frozen categories are in [API_FREEZE.md](./reference/API_FREEZE.md).
+
+## Is zmodu audited for production security?
+
+There is no independent third-party audit. Report issues as described in [SECURITY.md](../SECURITY.md). Read [operational boundaries](../README.md) before exposing a cluster port.
+
+## Where should a coding agent start?
+
+Read [`llms.txt`](../llms.txt) for the map, then [`AGENTS.md`](../AGENTS.md) before writing code. Do not treat files under `docs/archive/` or `docs/dev/` as the current contract.

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### 文档：README、FAQ 与 llms.txt（**破坏性：否**）
+
+- 中英文 README 改为先说明适用场景、一分钟试用和 git tag 钉扎；更正「公开 API 已功能冻结」的过时说法。
+- 新增 `docs/FAQ.md` 与根目录 `llms.txt`，给读者和编码助手同一组可引用的事实。
+- 文档站首页去掉过期的 v0.42、落后于 tag 的 Homebrew 安装口令，以及编译不过的示例。
+
 ### 文档：#29 WebSocket 回调的状态约定（**破坏性：否**）
 
 - `on_message` / `on_close` 只收到 `on_connect` 返回的 session 指针，这是有意的：

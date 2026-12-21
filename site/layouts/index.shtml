@@ -4,30 +4,30 @@
 <body id="body">
 	<section class="hero">
 		<div class="hero-copy">
-			<p class="eyebrow"><span class="dot"></span> Zig 0.17 · v0.42 · MIT</p>
+			<p class="eyebrow"><span class="dot"></span> Zig 0.17.1 · v0.43.19 · MIT</p>
 			<h1>Modules at compile time.<br>Execution under control.</h1>
 			<p class="lede">
-				zmodu is a framework for Zig: routes and dependencies resolve at compile time,
-				while workers and mailboxes stay bounded at run time. The same codebase grows
-				from a modular monolith into a replayable, observable execution platform.
+				zmodu is a Zig framework for modular monoliths. Routes and dependencies are
+				checked before the process serves traffic. Workers are optional, and a full
+				mailbox returns an error instead of growing.
 			</p>
 			<div class="actions">
 				<a class="btn" href="/zmodu/docs/guide/QUICK-START/">Get started</a>
 				<a class="btn ghost" href="https://github.com/chy3xyz/zmodu">GitHub</a>
 			</div>
 			<div class="install" id="install">
-				<span class="install-label">Install</span>
-				<code>brew install chy3xyz/tap/zmodu</code>
+				<span class="install-label">Try</span>
+				<code>git clone https://github.com/chy3xyz/zmodu.git &amp;&amp; cd zmodu/examples/shopdemo &amp;&amp; zig build run</code>
 			</div>
 		</div>
 		<aside class="hero-card" aria-label="Minimal application">
 			<div class="card-head"><span class="card-dot"></span><span>main.zig</span></div>
 			<pre><code>const zmodu = @import("zmodu");
 
-pub fn main(init: zmodu.Init) !void {
-    var app = try zmodu.builder(init.gpa, init.io)
-        .withName("orders")
-        .build(.{ order.module });
+pub fn main(init: std.process.Init) !void {
+    var b = zmodu.builder(init.gpa, init.io);
+    defer b.deinit();
+    var app = try b.withName("orders").build(.{OrderModule});
     defer app.deinit();
 
     try app.start();
@@ -38,8 +38,8 @@ pub fn main(init: zmodu.Init) !void {
 	</section>
 
 	<section class="strip">
-		<div><strong>0</strong><span>Zig dependencies</span></div>
-		<div><strong>2300+</strong><span>Tests and gates</span></div>
+		<div><strong>0</strong><span>Zig package dependencies</span></div>
+		<div><strong>MIT</strong><span>License</span></div>
 		<div><strong>comptime</strong><span>Routes and module graph</span></div>
 		<div><strong>2 planes</strong><span>Application + runtime</span></div>
 	</section>
@@ -92,9 +92,8 @@ pub fn main(init: zmodu.Init) !void {
 			<p class="eyebrow">Runtime</p>
 			<h2>One thread owns state.<br>One mailbox owns handoff.</h2>
 			<p>No global lock in the actor layer. The ticker owns timers, and cross-thread work goes through command queues.</p>
-			<pre><code>const h = try rt.spawn(.{ .capacity = 1024 });
-try h.post(.{ .kind = .tick, .at = now + 50 });
-// full: error.Full, not memory growth</code></pre>
+			<pre><code>const book = try rt.spawn(OrderBook, .{}, 256);
+// capacity is fixed at spawn; a full mailbox returns error.Full</code></pre>
 		</div>
 	</section>
 

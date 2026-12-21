@@ -1,0 +1,39 @@
+# zmodu
+
+> zmodu is an MIT-licensed Zig 0.17.1 framework for modular monoliths. It checks module dependencies and HTTP routes before serving traffic, and it offers an optional worker runtime whose mailboxes are bounded. Cluster frames are HMAC-authenticated, not encrypted. The current package version is 0.43.19.
+
+Docs site: https://chy3xyz.github.io/zmodu/
+Source: https://github.com/chy3xyz/zmodu
+
+Pin Zig 0.17.1. Prefer a git tag over the GitHub Release badge: tags are published more often than Releases. `docs/archive/` and `docs/dev/` are historical or maintainer notes, not the current contract. Application APIs only grow before 1.0; `zmodu.runtime` may break during 0.x.
+
+## Start
+
+- [README](https://raw.githubusercontent.com/chy3xyz/zmodu/master/README.md): what zmodu is, when to use it, and the first commands
+- [FAQ](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/FAQ.md): Zig version, TLS, WebSocket sessions, sqlx versus zent, stability
+- [Quick start](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/QUICK-START.md): install Zig, scaffold an app, run the first route
+- [Examples](https://raw.githubusercontent.com/chy3xyz/zmodu/master/examples/README.md): shopdemo to try, tenant-mgmt as the multi-tenant reference
+
+## Build an app
+
+- [Agent guide](https://raw.githubusercontent.com/chy3xyz/zmodu/master/AGENTS.md): required patterns for routes, auth, SQL, and runtime
+- [Route table](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/ROUTE_TABLE.md): compile-time routes, JWT, RBAC, WebSocket session state
+- [Modules](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/MODULITH.md): module contract and dependency rules
+- [Module layers](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/MODULE_LAYERS.md): model, persistence, service, api
+- [Best practices](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/BEST_PRACTICES.md): production wiring
+- [SQL drivers](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/SQLX_DRIVERS.md): `-Ddb=` and which client libraries to link
+- [CLI](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/ZMODU_CLI_INTEGRATION.md): scaffold, doctor, and ci
+
+## Runtime and operations
+
+- [Runtime](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/RUNTIME.md): workers, mailboxes, pools, supervision, replay
+- [Distributed](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/DISTRIBUTED.md): cluster membership, Raft, sidecar mTLS
+- [Observability](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/OBSERVABILITY.md): metrics, tracing, health
+- [Upgrading](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/UPGRADING.md): breaking changes by version
+- [API freeze](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/API_FREEZE.md): which contracts only grow before 1.0
+
+## Optional
+
+- [zent ORM](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/ZENT.md): separate ORM; do not share drivers or transactions with sqlx
+- [AI overview](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/ai/AI.md): product AI modules, not the coding-agent guide
+- [Chinese README](https://raw.githubusercontent.com/chy3xyz/zmodu/master/README.zh.md): the same overview in Chinese

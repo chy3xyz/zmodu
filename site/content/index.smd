@@ -1,5 +1,5 @@
 ---
-.title = "zmodu — Modular applications and a bounded runtime for Zig",
+.title = "zmodu — Modular monoliths for Zig 0.17.1",
 .date = .date("2026-10-21T00:00:00"),
 .layout = "index.shtml",
 ---

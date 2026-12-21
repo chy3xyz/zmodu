@@ -1,6 +1,6 @@
 # Quick Start
 
-This guide walks through installing the toolchain, creating a zmodu application, wiring an HTTP endpoint, and preparing the service for production.
+zmodu is a Zig 0.17.1 framework for modular monoliths. This guide installs the toolchain, creates an application, wires an HTTP endpoint, and prepares the service for production. If you only want to see a server respond, run [`examples/shopdemo`](../../examples/shopdemo/) first.
 
 ## 1. Prerequisites
 
@@ -77,7 +77,7 @@ Declare `zmodu` as a dependency. On the first `zig build`, Zig prints the expect
         // Local checkout:
         .zmodu = .{ .path = "../zmodu" },
         // Or fetch a tagged release with `zig fetch --save <url>`:
-        // .zmodu = .{ .url = "git+https://github.com/chy3xyz/zmodu?ref=v0.42.0" },
+        // .zmodu = .{ .url = "git+https://github.com/chy3xyz/zmodu?ref=v0.43.19" },
     },
     .paths = .{
         "build.zig",

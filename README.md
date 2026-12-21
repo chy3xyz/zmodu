@@ -1,238 +1,135 @@
 # zmodu v0.43.19
 
-A compile-time modular application framework and worker execution runtime for Zig 0.17.
+zmodu is a Zig 0.17 framework for modular monoliths: HTTP APIs, modules, and an optional bounded worker runtime in one library. Routes and module dependencies are checked before the process serves traffic. A worker owns its state, and a full mailbox returns `error.Full` instead of growing.
 
-[![Zig](https://img.shields.io/badge/Zig-0.17+-orange?style=flat-square)](https://ziglang.org/)
+[![Zig](https://img.shields.io/badge/Zig-0.17.1-orange?style=flat-square)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/github/v/release/chy3xyz/zmodu?style=flat-square)]()
+[![Version](https://img.shields.io/github/v/release/chy3xyz/zmodu?style=flat-square)](https://github.com/chy3xyz/zmodu/releases)
 [![CI](https://github.com/chy3xyz/zmodu/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/chy3xyz/zmodu/actions/workflows/ci.yml)
 
-[English](README.md) | [Chinese](README.zh.md)
+[English](README.md) | [中文](README.zh.md)
 
-## Overview
+- Docs: https://chy3xyz.github.io/zmodu/
+- FAQ: [docs/FAQ.md](docs/FAQ.md)
+- For coding agents: [llms.txt](llms.txt) and [AGENTS.md](AGENTS.md)
 
-zmodu provides two orthogonal planes in a single library:
+## When to use zmodu
 
-| Plane | Capabilities | Entry Point |
-|-------|--------------|-------------|
-| **Application Plane** (default) | Compile-time module graph validation, lifecycle hooks, DI container, HTTP/1.1 + HTTP/2 + WebSocket + gRPC, SQLx / ORM / migrations, Redis + LRU cache, EventBus + transactional outbox, JWT / RBAC / multi-tenancy, resilience primitives, Prometheus metrics, OpenTelemetry tracing | [Quick Start](docs/guide/QUICK-START.md) · [Modulith Guide](docs/guide/MODULITH.md) |
-| **Execution Plane** (opt-in) | Single-owner state workers, bounded mailboxes, lock-free SPSC/MPSC rings, lock-free `HotBus` fan-out, millisecond `TimerWheel` and microsecond `PrecisionTimer`, supervision trees, deterministic delivery log replay (`ZDL1`) | [Runtime Reference](docs/reference/RUNTIME.md) |
+Use it when the service should stay one Zig binary for a while: several modules, JWT and tenant checks, SQLite or PostgreSQL, metrics, and later a cluster. The module graph is checked at build and startup, so a missing or cyclic dependency fails before deploy.
 
-Applications that do not call `app.runtime()` spawn zero background runtime threads. The execution plane is designed for workloads where one fiber per request is insufficient, such as order books, realtime gateways, AI agent loops, and stateful pipelines.
+Skip it when you want a single-file HTTP toy, or when the team is not on Zig 0.17.1. The public application API only grows before 1.0; `zmodu.runtime` may still break during 0.x. There is no independent third-party security audit yet.
 
-## Quick Start
+## Try it
 
-### 1. Prerequisites
-
-Install Zig `0.17.1` (pinned in `.github/workflows/ci.yml`):
+Requires Zig **0.17.1**, the version pinned in `.github/workflows/ci.yml`.
 
 ```bash
-zigup 0.17.1
-zig version
+git clone https://github.com/chy3xyz/zmodu.git
+cd zmodu/examples/shopdemo
+zig build run
 ```
 
-### 2. Dependency Configuration
+In another terminal:
 
-Add `zmodu` to `build.zig.zon`:
+```bash
+curl -s http://127.0.0.1:8080/health/live
+```
+
+The flagship multi-tenant app is [`examples/tenant-mgmt`](examples/tenant-mgmt/). The full list is in [`examples/README.md`](examples/README.md).
+
+## Start a project
+
+From a clone of this repository:
+
+```bash
+zig build zmodu
+./zig-out/bin/zmodu scaffold \
+  --sql examples/shopdemo/schema.sql \
+  --name my_app \
+  --out /tmp/my_app \
+  --with-auth
+cd /tmp/my_app && zig build run
+```
+
+`scaffold` writes `model`, `persistence`, `service`, and `api` per table. Details: [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) and [Quick Start](docs/guide/QUICK-START.md).
+
+To depend on zmodu from your own `build.zig.zon`, pin a git tag. Tags are the package pin; a GitHub Release is published less often, so the release badge can lag the latest tag.
 
 ```zig
-.{
-    .name = .myapp,
-    .version = "0.1.0",
-    .fingerprint = 0x0, // Replace with the fingerprint suggested by the first `zig build`
-    .minimum_zig_version = "0.17.1",
-    .dependencies = .{
-        .zmodu = .{ .path = "../zmodu" },
+.dependencies = .{
+    .zmodu = .{
+        .url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.19.tar.gz",
+        .hash = "REPLACE_WITH_HASH_FROM_zig_fetch",
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src" },
-}
+},
 ```
 
-In `build.zig`, select the database drivers to link (`sqlite`, `postgres`, `mysql`, `none`, or `all`):
+Run `zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.19.tar.gz` and keep the hash it prints. In `build.zig`, link only the SQL drivers you use (`sqlite`, `postgres`, `mysql`, `none`, or `all`):
 
 ```zig
-const db_opt = b.option([]const u8, "db", "SQL drivers: all|sqlite|postgres|mysql|none") orelse "sqlite";
-
 const zmodu_dep = b.dependency("zmodu", .{
     .target = target,
     .optimize = optimize,
-    .db = db_opt,
+    .db = "sqlite",
 });
 exe_mod.addImport("zmodu", zmodu_dep.module("zmodu"));
 ```
 
-### 3. Domain Imports
+## Two planes
 
-Import only the domains your module needs:
+| Plane | What you get | Start here |
+|-------|--------------|------------|
+| Application (default) | Module graph, lifecycle, DI, HTTP/1.1, HTTP/2, WebSocket, gRPC, SQLx, ORM, migrations, Redis, EventBus, outbox, JWT, RBAC, multi-tenancy, Prometheus, OTLP | [Quick Start](docs/guide/QUICK-START.md) |
+| Runtime (opt-in) | Workers, bounded mailboxes, `HotBus`, timers, supervision, delivery-log replay | [Runtime](docs/reference/RUNTIME.md) |
 
-```zig
-const zmodu = @import("zmodu");
+A process that never calls `app.runtime()` starts no runtime threads. Use a worker for an order book, a realtime gateway, or an agent loop. CRUD stays on the request path.
 
-const http = zmodu.http;              // Server, Router, Context, Middleware, extract*, sse
-const data = zmodu.data;              // SQLx, Repository, MigrationRunner, Cache, Redis
-const sec  = zmodu.security;          // AppSecurity, CatalogPermDb, PasswordEncoder, Secrets
-const obs  = zmodu.observability;     // PrometheusMetrics, DistributedTracer, OtlpExporter
-```
+## FAQ
 
-### 4. Minimal Application & HTTP Server
+**What Zig version?** 0.17.1. Older Zig releases do not build this tree.
 
-```zig
-const std = @import("std");
-const zmodu = @import("zmodu");
-const http = zmodu.http;
+**Is the cluster traffic encrypted?** No. Raft and `DistributedEventBus` frames are HMAC-SHA256 authenticated, not encrypted. Put cluster ports on a private network, or terminate mTLS in a sidecar ([example](examples/production-deploy/cluster-sidecar/)).
 
-pub const panic = zmodu.panicHook;
+**Do WebSocket callbacks receive the HTTP context?** Only `on_connect` does. Store what `on_message` and `on_close` need on the session. See [ROUTE_TABLE.md](docs/reference/ROUTE_TABLE.md) §2.3.1.
 
-pub const UserModule = struct {
-    pub const info = zmodu.api.Module{
-        .name = "user",
-        .description = "User management module",
-        .dependencies = &.{},
-    };
+**sqlx or zent?** `data.sqlx` ships with zmodu. [zent](docs/reference/ZENT.md) is a separate ORM. Do not share a driver or a transaction between them.
 
-    pub fn init() !void {}
-    pub fn deinit() void {}
-};
+**Where do coding agents start?** [llms.txt](llms.txt), then [AGENTS.md](AGENTS.md).
 
-pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
-    const io = init.io;
-
-    // Bind the builder first because builder methods take `*Self`.
-    var b = zmodu.builder(allocator, io);
-    defer b.deinit();
-    var app = try b.withName("myapp").build(.{UserModule});
-    defer app.deinit();
-
-    try app.start();
-    defer app.stop();
-
-    var server = http.Server.init(io, allocator, 8080);
-    defer server.deinit();
-
-    var profile = http.ProductionProfileState.init(allocator);
-    defer profile.deinit(allocator);
-    try http.productionProfile(&server, .{
-        .max_connections = 4096,
-        .header_timeout_ms = 10_000,
-    }, &profile);
-
-    try server.addRoute(.{
-        .method = .GET,
-        .path = "/api/ping",
-        .handler = struct {
-            fn handle(ctx: *http.Context) anyerror!void {
-                try ctx.jsonStruct(200, .{ .ok = true });
-            }
-        }.handle,
-    });
-
-    try server.start();
-}
-```
+More answers: [docs/FAQ.md](docs/FAQ.md).
 
 ## Documentation
 
-| Category | Documents |
-|----------|-----------|
-| **Getting Started** | [Quick Start](docs/guide/QUICK-START.md) · [CLI & Codegen](docs/guide/ZMODU_CLI_INTEGRATION.md) · [Modulith Architecture](docs/guide/MODULITH.md) · [Domain Layers](docs/guide/MODULE_LAYERS.md) |
-| **Core Guides** | [Events & DI](docs/guide/EVENTS_DI.md) · [SQLx Drivers](docs/guide/SQLX_DRIVERS.md) · [Workflow & Saga](docs/guide/WORKFLOW.md) · [Logging](docs/guide/LOGGING.md) · [Best Practices](docs/guide/BEST_PRACTICES.md) |
-| **Reference** | [Architecture](docs/reference/ARCHITECTURE.md) · [Declarative Routing & Auth](docs/reference/ROUTE_TABLE.md) · [Runtime](docs/reference/RUNTIME.md) · [Observability](docs/reference/OBSERVABILITY.md) · [Distributed](docs/reference/DISTRIBUTED.md) · [Zent ORM](docs/reference/ZENT.md) · [Web4](docs/reference/WEB4.md) · [API Reference](docs/reference/API.md) · [Upgrading](docs/reference/UPGRADING.md) |
-| **AI Subsystem** | [AI Overview](docs/ai/README.md) · [AI Developer Guide](docs/ai/AI_DEV_GUIDE.md) · [Agent Runtime](docs/reference/AGENT_RUNTIME.md) · [Built-in Skills](docs/ai/AI_SKILLS.md) · [Orchestration](docs/ai/AI_ORCHESTRATION.md) · [LLM Policies](docs/ai/LLM_POLICIES.md) · [MCP Bridge](docs/ai/MCP.md) |
-| **Contributors & AI Agents** | [AGENTS.md](AGENTS.md) · [API Freeze](docs/reference/API_FREEZE.md) · [Readiness Status](docs/dev/v1.0-readiness-v0.35.md) |
+| Goal | Read |
+|------|------|
+| First app | [Quick Start](docs/guide/QUICK-START.md) · [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
+| Modules and layers | [Modulith](docs/guide/MODULITH.md) · [Module layers](docs/guide/MODULE_LAYERS.md) |
+| Routes and auth | [Route table](docs/reference/ROUTE_TABLE.md) · [Best practices](docs/guide/BEST_PRACTICES.md) |
+| Data | [SQLx drivers](docs/guide/SQLX_DRIVERS.md) · [zent](docs/reference/ZENT.md) |
+| Runtime and cluster | [Runtime](docs/reference/RUNTIME.md) · [Distributed](docs/reference/DISTRIBUTED.md) |
+| Operate | [Observability](docs/reference/OBSERVABILITY.md) · [Upgrading](docs/reference/UPGRADING.md) |
+| AI | [AI overview](docs/ai/README.md) · [Agent runtime](docs/reference/AGENT_RUNTIME.md) |
 
-## Architecture & Features
+## Boundaries
 
-### Application Plane
-- **Module System**: Compile-time dependency graph checks (cycles, missing modules, duplicates) via `ApplicationBuilder.build` and source-level import checks via `zmodu doctor`.
-- **HTTP & API**: Fiber-based HTTP/1.1 and HTTP/2 server, `ComptimeRouter` route tables, typed request extractors, SSE streaming, WebSocket (RFC 6455 text and binary frames), unary/streaming gRPC, and OpenAPI 3.0/3.1 generation.
-- **Security**: `AppSecurity` JWT issuance and verification, `JwksKeyRing` key rotation, catalog-driven RBAC permission gates (`permissionGateWith(.rbac)`), PBKDF2-HMAC-SHA256 password encoding, CSRF double-submit cookies, and `SecretsManager` (env, file, Vault KV v2).
-- **Data Access**: SQLx client for SQLite, PostgreSQL, and MySQL with connection pooling, `Repository(T)`, versioned `MigrationRunner`, LRU `CacheManager`, and Redis client.
-- **Resilience & Observability**: `CircuitBreaker`, token-bucket and sliding-window `RateLimiter`, `AdaptiveShedder`, `Bulkhead`, `SagaOrchestrator`, `PrometheusMetrics`, and `OtlpExporter`.
-
-### Execution Plane (`zmodu.runtime`)
-- **Workers & Pools**: Dedicated thread per worker (`.dedicated`) or M:N scheduling over a worker pool (`.pooled`) while preserving single-thread state ownership per worker.
-- **Blocking Pool**: `.execution_class = .blocking` isolates blocking I/O onto a separate thread pool.
-- **Queues & Fan-Out**: Bounded `Mailbox`, lock-free SPSC `RingBuffer`, Vyukov `MpscRing`, and lock-free `HotBus` fan-out.
-- **Timers & Replay**: O(1) hierarchical `TimerWheel` (ms), min-heap `PrecisionTimer` (us), injectable `Clock`, and `DeliveryLog` (`ZDL1` segment files) for deterministic replay.
-- **Supervision**: `Supervision.group` with `.one_for_one`, `.one_for_all`, `.rest_for_one`, and `.stop_group` restart policies and bounded error budgets.
-
-## Operational Boundaries
-
-Review these boundaries before deploying zmodu in production:
-
-- **Pre-1.0 Status**: The public API surface is feature-frozen ahead of 1.0 (see [API_FREEZE.md](docs/reference/API_FREEZE.md)). There is no independent third-party security audit; see [Readiness Status](docs/dev/v1.0-readiness-v0.35.md) and [SECURITY.md](SECURITY.md).
-- **Cluster Wire Protocol**: Cluster frames (Raft and `DistributedEventBus`) use plaintext TCP with per-frame HMAC-SHA256 authentication (`own_key` / `peer_keys` or `cluster_secret`). HMAC provides integrity and authentication, not confidentiality. Run cluster ports on trusted private networks or terminate mTLS in a sidecar (see [`examples/production-deploy/cluster-sidecar/`](examples/production-deploy/cluster-sidecar/)).
-- **Experimental Modules**: `SagaOrchestrator`, `DistributedEventBus`, `ClusterMembership`, `TwoPhaseCommit`, `PluginManager`, `WebMonitor`, and `HotReloader` are marked experimental.
-
-## Verification Gates
-
-All CI verification gates can be run locally:
-
-```bash
-# Full unit and integration test suite (-Ddb=all by default)
-ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test
-
-# Run a filtered subset of tests
-bash scripts/test-fast.sh --db all --filter "RaftElection" --force-run
-
-# Static and production gates
-zig build fmt-check
-zig build check
-zig build check-api
-bash scripts/check-deadcode.sh
-bash scripts/check-doc-paths.sh
-bash scripts/check-version.sh
-
-# Long-running stress and soak harnesses
-zig build soak
-zig build soak-cluster
-zig build runtime-stress
-
-# CLI project gates
-zig build zmodu
-./zig-out/bin/zmodu ci examples/basic
-./zig-out/bin/zmodu doctor examples/tenant-mgmt
-```
+- **Pre-1.0.** Application contracts (`Application`, modules, DI, EventBus, HTTP) only grow. `runtime.*` may break in 0.x; each break is in [UPGRADING.md](docs/reference/UPGRADING.md). See [API_FREEZE.md](docs/reference/API_FREEZE.md) and [SECURITY.md](SECURITY.md).
+- **TLS.** The HTTP server does not terminate TLS itself. Put Nginx or Envoy in front ([production-deploy](examples/production-deploy/)).
+- **Experimental.** `SagaOrchestrator`, `DistributedEventBus`, `ClusterMembership`, `TwoPhaseCommit`, `PluginManager`, `WebMonitor`, and `HotReloader` are marked experimental.
 
 ## Examples
 
-See [`examples/README.md`](examples/README.md) for the full list of runnable examples:
-
-| Example | Description |
+| Example | Why open it |
 |---------|-------------|
-| [`tenant-mgmt`](examples/tenant-mgmt/) | Multi-tenant SaaS reference with `productionProfile`, catalog RBAC, and SQLite |
-| [`tenant-shop`](examples/tenant-shop/) | E-commerce domain layers (`model`, `persistence.Tx`, `service`, `api`) and outbox |
-| [`zent-modulith`](examples/zent-modulith/) | Schema-as-code `zent` ORM integration |
-| [`runtime-workers`](examples/runtime-workers/) | Workers, mailboxes, `HotBus`, pooled scheduling, and supervision |
-| [`alpha-engine`](examples/alpha-engine/) | Low-latency trading pipeline on the execution plane |
-| [`quant-replay`](examples/quant-replay/) | Deterministic segment log recording and replay |
-| [`ai-ops`](examples/ai-ops/) · [`llm-policies`](examples/llm-policies/) · [`mcp-server`](examples/mcp-server/) | AI agent operations, LLM policy gates, and stdio MCP server |
-| [`production-deploy`](examples/production-deploy/) | Nginx/Envoy TLS sidecars, Kubernetes manifests, systemd units, and smuggling e2e |
+| [`tenant-mgmt`](examples/tenant-mgmt/) | Multi-tenant SaaS, catalog RBAC, `productionProfile` |
+| [`shopdemo`](examples/shopdemo/) | Smallest app that serves HTTP |
+| [`tenant-shop`](examples/tenant-shop/) | `model` / `persistence` / `service` / `api` and outbox |
+| [`runtime-workers`](examples/runtime-workers/) | Workers, mailboxes, pool, supervision |
+| [`production-deploy`](examples/production-deploy/) | Nginx, Envoy, Kubernetes, systemd |
 
-## Project Structure
+## Contributors
 
-```text
-zmodu/
-├── src/
-│   ├── root.zig              # Top-level exports and domain aliases
-│   ├── Application.zig       # Application builder, lifecycle, DI, and runtime owner
-│   ├── http.zig              # HTTP domain barrel (Server, Router, Context, Middleware, Testkit)
-│   ├── data.zig              # Data domain barrel (SQLx, Repository, Cache, Redis)
-│   ├── security.zig          # Security domain barrel (AppSecurity, RBAC, PasswordEncoder, Secrets)
-│   ├── observability.zig     # Observability domain barrel (PrometheusMetrics, Tracer, OtlpExporter)
-│   ├── runtime.zig           # Execution plane barrel (Runtime, Worker, Mailbox, HotBus, Timers)
-│   ├── api/ · http/          # HTTP/1.1, HTTP/2, ComptimeRouter, extractors, middleware, SSE, OpenAPI
-│   ├── core/                 # Module graph, EventBus, Time, Preflight, cluster/ (Raft, Bootstrap)
-│   ├── runtime/              # Scheduler, worker pools, supervision, ring buffers, delivery log
-│   ├── sqlx/ · persistence/  # Database drivers (SQLite, PostgreSQL, MySQL) and ORM backend
-│   ├── ai/                   # Optional AI subsystem (Provider, SkillRegistry, Agent, Guard, Workflow)
-│   └── test/                 # Contract, boundary, and snippet verification gates
-├── tools/zmodu/              # Built-in CLI (scaffold, module, audit, deadcode, doctor, ci)
-├── examples/                 # 18 runnable example projects
-└── docs/                     # Documentation (guide/, reference/, ai/)
-```
+Framework checks, including the full test suite, are listed in [AGENTS.md](AGENTS.md). Start with `ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test`.
 
-## Contributing & License
+## License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines. Licensed under the [MIT License](LICENSE).
+[MIT](LICENSE). Contribution notes: [CONTRIBUTING.md](CONTRIBUTING.md).
