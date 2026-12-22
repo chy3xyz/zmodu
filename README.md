@@ -7,7 +7,7 @@ zmodu is a Zig 0.17 framework for modular monoliths: HTTP APIs, modules, and an 
 [![Version](https://img.shields.io/github/v/release/chy3xyz/zmodu?style=flat-square)](https://github.com/chy3xyz/zmodu/releases)
 [![CI](https://github.com/chy3xyz/zmodu/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/chy3xyz/zmodu/actions/workflows/ci.yml)
 
-[English](README.md) | [中文](README.zh.md)
+[English](README.md) | [Chinese](README.zh.md)
 
 - Docs: https://chy3xyz.github.io/zmodu/
 - FAQ: [docs/FAQ.md](docs/FAQ.md)
