@@ -289,7 +289,11 @@ fn parseListAt(allocator: std.mem.Allocator, src: []const u8, at: usize) ![]cons
     while (i < close) : (i += 1) {
         if (src[i] != '"') continue;
         const end = std.mem.indexOfScalarPos(u8, src, i + 1, '"') orelse break;
-        try items.append(allocator, try allocator.dupe(u8, src[i + 1 .. end]));
+        const owned = try allocator.dupe(u8, src[i + 1 .. end]);
+        items.append(allocator, owned) catch |err| {
+            allocator.free(owned);
+            return err;
+        };
         i = end;
     }
     return items.toOwnedSlice(allocator);

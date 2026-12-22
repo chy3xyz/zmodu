@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### 门禁：check-production 扫到本批新代码（**破坏性：否**）
+
+- WAL 测试目录清理失败时记下 debug 日志，不再用空的 `catch {}`。
+- `ModulithVerify` 与 `zmodu harden` 先把字符串复制到局部再追加，追加失败时释放该副本。
+
 ### 测试：PrecisionTimer 负载重测（**破坏性：否**）
 
 - `what the knobs cost` 与 teeth 测试在中位数越界后，重测之间按 40–320 ms 退避。全量套件并行时，连续五次立刻重测会落在同一段 CPU 争用里；暂停后再测，安静片段仍须守住原来的 10 µs 中位数界。界本身没有放宽。

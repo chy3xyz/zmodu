@@ -508,7 +508,9 @@ fn testWalDir(comptime base: []const u8, buf: *[64]u8) ![]const u8 {
 }
 
 fn scrubTestWalDir(path: []const u8) void {
-    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch |err| {
+        std.log.debug("test wal dir cleanup failed ({s}): {s}", .{ path, @errorName(err) });
+    };
 }
 
 test "SagaOrchestrator register and execute success" {

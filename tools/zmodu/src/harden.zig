@@ -107,7 +107,7 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
         try collectTypeAliases(io, allocator, root, "src", &identity_types);
         try walk(io, allocator, root, "src", &state, &findings, identity_types.items);
     } else {
-        try notes.append(allocator, try allocator.dupe(u8, "n/a: no src/ directory; nothing to scan"));
+        try appendOwnedName(allocator, &notes, "n/a: no src/ directory; nothing to scan");
     }
 
     // Omitted `.auth` inherits the router default, which is `.jwt` unless the
@@ -122,7 +122,7 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
     }
 
     if (!state.http) {
-        try notes.append(allocator, try allocator.dupe(u8, "n/a: project starts no HTTP server; production wiring rules skipped"));
+        try appendOwnedName(allocator, &notes, "n/a: project starts no HTTP server; production wiring rules skipped");
     } else {
         if (!state.profile) {
             try addFinding(allocator, &findings, "production-profile", false, state.http_site.file, state.http_site.line, "HTTP server starts without http.productionProfile");
@@ -141,7 +141,7 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
         }
     }
     if (!state.main_seen and dirExists(io, src)) {
-        try notes.append(allocator, try allocator.dupe(u8, "n/a: src/main.zig was not found; composition-root wiring was read from the files that exist"));
+        try appendOwnedName(allocator, &notes, "n/a: src/main.zig was not found; composition-root wiring was read from the files that exist");
     }
 
     return .{
@@ -386,6 +386,14 @@ fn freeNames(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8)) vo
     names.deinit(allocator);
 }
 
+/// Duplicate `s` into `list`. The helper owns the copy until append succeeds,
+/// so a failed append cannot strand it, and the guard ends when this returns.
+fn appendOwnedName(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), s: []const u8) !void {
+    const owned = try allocator.dupe(u8, s);
+    errdefer allocator.free(owned);
+    try list.append(allocator, owned);
+}
+
 fn collectIdentityTypes(
     io: Io,
     allocator: std.mem.Allocator,
@@ -518,7 +526,7 @@ fn resolveTypeAliases(allocator: std.mem.Allocator, names: *std.ArrayList([]cons
         for (aliases) |alias| {
             if (nameListed(names.items, alias.name)) continue;
             if (!nameListed(names.items, alias.target)) continue;
-            try names.append(allocator, try allocator.dupe(u8, alias.name));
+            try appendOwnedName(allocator, names, alias.name);
             grew = true;
         }
     }
@@ -534,7 +542,7 @@ fn rememberIdentityTypes(allocator: std.mem.Allocator, code: []const u8, names: 
         const open = std.mem.indexOfPos(u8, code, at, "{") orelse break;
         const close = matchingBrace(code, open) orelse break;
         if (bodyHasIdentityField(code[open .. close + 1]) and !nameListed(names.items, name)) {
-            try names.append(allocator, try allocator.dupe(u8, name));
+            try appendOwnedName(allocator, names, name);
         }
         from = close + 1;
     }
