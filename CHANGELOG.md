@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.22] - 2026-12-23
 
 ### 功能：MCP 暴露 `zmodu_doctor` 与 `zmodu_harden`（**破坏性：否**）
 

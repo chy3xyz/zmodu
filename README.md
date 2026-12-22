@@ -1,4 +1,4 @@
-# zmodu v0.43.21
+# zmodu v0.43.22
 
 zmodu is a Zig 0.17 framework for modular monoliths: HTTP APIs, modules, and an optional bounded worker runtime in one library. Routes and module dependencies are checked before the process serves traffic. A worker owns its state, and a full mailbox returns `error.Full` instead of growing.
 
@@ -58,13 +58,13 @@ To depend on zmodu from your own `build.zig.zon`, pin a git tag. Tags are the pa
 ```zig
 .dependencies = .{
     .zmodu = .{
-        .url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.21.tar.gz",
+        .url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.22.tar.gz",
         .hash = "REPLACE_WITH_HASH_FROM_zig_fetch",
     },
 },
 ```
 
-Run `zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.21.tar.gz` and keep the hash it prints. In `build.zig`, link only the SQL drivers you use (`sqlite`, `postgres`, `mysql`, `none`, or `all`):
+Run `zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.22.tar.gz` and keep the hash it prints. In `build.zig`, link only the SQL drivers you use (`sqlite`, `postgres`, `mysql`, `none`, or `all`):
 
 ```zig
 const zmodu_dep = b.dependency("zmodu", .{

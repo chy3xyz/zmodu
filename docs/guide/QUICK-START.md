@@ -77,7 +77,7 @@ Declare `zmodu` as a dependency. On the first `zig build`, Zig prints the expect
         // Local checkout:
         .zmodu = .{ .path = "../zmodu" },
         // Or fetch a tagged release with `zig fetch --save <url>`:
-        // .zmodu = .{ .url = "git+https://github.com/chy3xyz/zmodu?ref=v0.43.21" },
+        // .zmodu = .{ .url = "git+https://github.com/chy3xyz/zmodu?ref=v0.43.22" },
     },
     .paths = .{
         "build.zig",
