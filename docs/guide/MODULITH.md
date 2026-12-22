@@ -89,12 +89,13 @@ pub const info = zmodu.api.Module{
         .{ .name = "catalog", .path = "catalog", .public = &.{ "service.zig", "model.zig", "api.zig" } },
         .{ .name = "trade.order", .path = "trade/order", .public = &.{"service.zig"}, .allowed = &.{"catalog"} },
     },
+    .aggregate = &.{"trade"},
 };
 ```
 
-`Application` startup rejects a repeated name or path, an `allowed` entry that names no subdomain in the same module, a subdomain that allows itself, and a cycle in the `allowed` graph. `allowed_dependencies`, when non-empty, must contain every name in `dependencies`.
+`Application` startup rejects a repeated name or path, an `allowed` entry that names no subdomain in the same module, a subdomain that allows itself, and a cycle in the `allowed` graph. `allowed_dependencies`, when non-empty, must contain every name in `dependencies`. An `aggregate` path must be relative, unique, and different from every subdomain `path`.
 
-`zmodu doctor` then reads those literals from `module.zig` and walks the module directory. A file in one subdomain may import another subdomain only when `allowed` names it and the imported file is on that subdomain's `public` list. A public file in the module root may import any subdomain, and only that subdomain's public files. `module.zig` and `root.zig` may still reach subdomain internals for composition. A `.zig` file under the module that belongs to no declared path is `undeclared-domain-dir`. These findings fail `doctor` (exit 1). Acknowledge one edge with `--allow-domain shop/trade.order->shop/catalog`.
+`zmodu doctor` then reads those literals from `module.zig` and walks the module directory. A file in one subdomain may import another subdomain only when `allowed` names it and the imported file is on that subdomain's `public` list or a named interface. The module root, and each directory listed in `aggregate`, are composition layers. A `.zig` file directly inside one of those directories may import any subdomain, and only that subdomain's public files or named interfaces. `module.zig` and `root.zig` at the module root may still reach subdomain internals. A subdomain file must not import a composition file. A `.zig` file under the module that belongs to no declared path and no aggregate directory is `undeclared-domain-dir`. These findings fail `doctor` (exit 1). Acknowledge one edge with `--allow-domain shop/trade.order->shop/catalog`.
 
 Doctor, `zmodu verify`, `zmodu audit`, `zmodu graph`, and `zmodu.modulith.verify(.{ .root = "." })` discover `module.zig` under `src/modules` and `src/apps`, including nested module directories. A subdomain may list schema names in `owns`. The same name on two subdomains is `schema-owner-conflict`. When any subdomain declares `owns`, a `sql_table_name` or zent `Schema("Name")` under that path must be in the owner's list.
 

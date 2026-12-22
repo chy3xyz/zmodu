@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### 功能：子域聚合目录（**破坏性：否**）
+
+- `Module.aggregate` 列出组合目录。模块根目录仍然是组合层。目录里的 `.zig` 文件可以组合各子域，但只能 import 对方的公开文件或命名接口。
+- 子域文件不能 import 组合层。未写入 `domains` 或 `aggregate` 的目录仍是 `undeclared-domain-dir`。
+- 模块根上除 `module.zig` 和 `root.zig` 以外的文件，也不能再 import 子域的私有文件。
+- 启动校验拒绝空路径、重复路径，以及和子域 `path` 相同的聚合路径。示例见 `examples/modulith-domains`。
+
+### 发布：打 tag 先跑快门禁，失败可续跑（**破坏性：否**）
+
+- `scripts/release.sh` 把 fmt、英文 README、版本一致性和 `zig build check` 等快门禁放到全量测试之前。上次发版里，测试套件大约 5 分钟，而 `check-production` 大约 30 秒；快门禁失败不再先等完整套件。
+- 门禁失败后版本 bump 留在工作区。重跑同一条 `release.sh` 会续跑；若这棵树已经通过全量测试，不再重跑套件。工作区里若还有 bump 以外的改动，仍然直接拒绝。
+- 每道门禁打印耗时。
+
 ## [0.43.20] - 2026-12-22
 
 ### 门禁：check-production 扫到本批新代码（**破坏性：否**）

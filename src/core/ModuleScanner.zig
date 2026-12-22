@@ -53,6 +53,7 @@ pub fn scanModules(allocator: std.mem.Allocator, comptime modules: anytype) !App
             .deinit_fn = deinit_fn,
             .runtime_options = mod.info.runtime,
             .domains = mod.info.domains,
+            .aggregate = mod.info.aggregate,
             .allowed_dependencies = mod.info.allowed_dependencies,
             .is_internal = mod.info.is_internal,
         });

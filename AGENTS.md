@@ -129,7 +129,7 @@ CI、`scripts/ci-*.sh`、本文件都用那个。`cd tools/zmodu && zig build` �
 | `.pooled` 只给消息驱动 worker（`Message` + `handle`）；`run` 型必须 `.dedicated` | 把 `.pooled` 给 `run` 型（编译期报错，`scripts/check-pool-guard.sh` 兜底）；把 `poolStats().ready_push_failures` 当背压读数 |
 | 就绪环的 token 是"一个 worker 的调度权"，不是消息：环满 = 调度器失联（断言 + 计数，不是丢） | 把环满当普通满队列丢掉（丢一个 token = 那个 worker 永久不再被调度，邮箱却继续收） |
 | 模块依赖靠 `build(.{...})` 的编译期图检查拦住（环/缺失/自依赖/重名/`allowed_dependencies`，报错带环路径）。跨模块只 import 对方公开面（默认 `service.zig` / `api.zig` / `model.zig` / `events.zig`），并写入 `dependencies`；跨模块事务走对方 `service.zig` 再导出的 `Tx`（`pub const Tx = persistence.Tx` 或 `.Tx` 字段）。`root.zig` 只给 `main` 和测试 | 跨模块直接 `@import` 对方的 `persistence.zig` 或 `root.zig`；公开文件整模块再导出私有文件，包括先 import 再 `pub const` 别名（`zmodu doctor` 与 `zmodu.modulith.verify` 会失败）。`--allow` 不能用来放行私有文件 |
-| 一个模块里再拆业务域时声明 `Module.domains`（`path` / `public` / `allowed` / `owns` / `interfaces`），跨子域只 import 对方公开文件或命名接口；模块根上的公开文件也只能碰子域公开面，`module.zig` / `root.zig` 可以组合内部文件 | 子域目录没有声明就互相 `@import` 对方的 `persistence.zig`，或让 `service.zig` 直接 import 子域私有文件（`doctor` 对声明了 domains 的模块会失败） |
+| 一个模块里再拆业务域时声明 `Module.domains`（`path` / `public` / `allowed` / `owns` / `interfaces`），跨子域只 import 对方公开文件或命名接口；模块根和 `Module.aggregate` 目录里的组合文件也只能碰子域公开面，`module.zig` / `root.zig` 可以组合内部文件 | 子域目录没有声明就互相 `@import` 对方的 `persistence.zig`，或让聚合文件直接 import 子域私有文件（`doctor` 对声明了 domains 的模块会失败） |
 | 交付前跑 `zmodu doctor` 与 `zmodu harden`（阻断项 exit 1，可直接进 CI）。harden 查组合根接线与上传、query/路径租户、弱熵；同模块里只有 service / persistence / module / root / test 文件可以 import `persistence.zig`。`Module.public` 不能列出 `persistence.zig`、`root.zig`、`module.zig`。`@import` 的名字、`(` 和路径之间可以有空格、换行或注释，检查仍然生效 | 声明无法执行的架构规则（如"domain 不许 import db"却只在文档里写 —— 编译期看不到 import，交 `doctor`）；让 `api.zig` 或 `events.zig` 直接 `@import("persistence.zig")` |
 | 集群读侧：`view.acquire()` → 用 → `release()`；选节点 `view.pick(key)`（rendezvous） | 在 handler 里直接读 `ClusterMembership` 的可变表（那是维护循环的状态），或为读它加锁 |
 | 多节点 Raft：`own_key`/`peer_keys` + `.allow_shared_cluster_secret = false`；`snapshot_threshold_entries` 用 `recommended_snapshot_threshold_entries`（或 `withRecommendedLogCompaction`） | 生产只配一把 `cluster_secret`（持钥可冒充任意节点）；阈值保持默认 0 让日志无界增长 |
@@ -485,8 +485,11 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 - 发布一律走 `bash scripts/release.sh <x.y.z> [--push]`：自动 bump 全部版本引用
   （`build.zig.zon` / `src/ai/mcp.zig` / README* / CLAUDE.md / AGENTS.md /
   AI_METHODOLOGY.md）、promote CHANGELOG `[Unreleased]`、跑门禁
-  （fmt + 全量测试 + deadcode）、commit + annotated tag，收尾断言 tag 与
-  包内 version 一致。同时把 `docs/reference/UPGRADING.md` 的 `## v<旧版> 之后（未发布批次）`
+  （先跑 fmt、英文 README、version、doc-paths、production、check-api、deadcode
+  等快门禁，再跑全量测试、test-collection、comptime-budget）、commit + annotated tag，
+  收尾断言 tag 与包内 version 一致。每道门禁打印耗时。失败后版本 bump 留在工作区，
+  修好后重跑同一条命令即可续跑；若这棵树已经通过全量测试，续跑会跳过重复的测试套件。
+  同时把 `docs/reference/UPGRADING.md` 的 `## v<旧版> 之后（未发布批次）`
   节自动改名为 `## v<新版>`（残留该标题直接判失败），并打印本版的行为变化摘要
   （`破坏性:` / `行为变化` / `行为收紧` 行）供发布者过目。
 - 推 tag 前本地先过 `bash scripts/check-release-tag.sh`；CI 的 `release-verify`

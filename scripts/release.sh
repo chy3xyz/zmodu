@@ -18,8 +18,97 @@
 # Usage:
 #   scripts/release.sh <x.y.z> [--push] [--tag-only]   cut a gated tag (+ release unless --tag-only)
 #   scripts/release.sh --publish-release <x.y.z> [--push]   create the GitHub Release for an existing tag
+#
+# A failed run leaves the version bump in the working tree. Fix the failure and
+# re-run the same command: the bump is resumed, and a suite that already passed
+# on this exact tree is not repeated. Cheap gates run before the suite so a
+# formatting or production-scan failure does not wait on the multi-minute tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Files the version bump and CHANGELOG promote are allowed to dirty. A resume
+# refuses any other modified path, so a half-finished edit cannot ride along.
+RELEASE_BUMP_FILES=(
+    AGENTS.md
+    CHANGELOG.md
+    CLAUDE.md
+    README.md
+    README.zh.md
+    build.zig.zon
+    docs/archive/status/EVALUATION_REPORT.md
+    docs/archive/status/PRODUCTION_ROADMAP.md
+    docs/guide/AI_METHODOLOGY.md
+    docs/guide/BEST_PRACTICES.md
+    docs/guide/QUICK-START.md
+    docs/reference/UPGRADING.md
+    llms.txt
+    site/layouts/index.shtml
+    site/layouts/templates/base.shtml
+    src/ai/mcp.zig
+    tools/zmodu/build.zig.zon
+)
+
+GATE_SUMMARY=()
+RELEASE_STAMP=".zig-cache/zm-release-tests.stamp"
+
+run_gate() {
+    local name="$1"
+    shift
+    local start=$SECONDS
+    echo "-- $name --"
+    "$@"
+    local elapsed=$((SECONDS - start))
+    GATE_SUMMARY+=("$name ${elapsed}s")
+    echo "release: $name took ${elapsed}s"
+}
+
+release_tree_hash() {
+    {
+        git rev-parse HEAD
+        git diff HEAD
+    } | shasum -a 256 | awk '{print $1}'
+}
+
+bump_file_allowed() {
+    local path="$1" allowed
+    for allowed in "${RELEASE_BUMP_FILES[@]}"; do
+        if [ "$path" = "$allowed" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Resume only when every dirty path is a release bump file. Anything else is
+# an unfinished edit and must be committed or restored first.
+release_tree_is_bump_only() {
+    local path
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if ! bump_file_allowed "$path"; then
+            return 1
+        fi
+    done < <(git diff --name-only HEAD)
+    return 0
+}
+
+check_english_readme() {
+    python3 - <<'PY'
+import pathlib, sys
+text = pathlib.Path("README.md").read_text(encoding="utf-8")
+hits = []
+for i, line in enumerate(text.splitlines(), 1):
+    if any("\u4e00" <= ch <= "\u9fff" for ch in line):
+        hits.append(f"README.md:{i} contains Chinese: {line[:100]}")
+if hits:
+    print("\n".join(hits), file=sys.stderr)
+    sys.exit(1)
+zh = pathlib.Path("README.zh.md").read_text(encoding="utf-8")
+if not any("\u4e00" <= ch <= "\u9fff" for ch in zh):
+    print("README.zh.md contains no Chinese", file=sys.stderr)
+    sys.exit(1)
+PY
+}
 
 # Create the GitHub Release for an already-pushed tag from its CHANGELOG
 # section. Not fatal when it cannot happen here: the tag is the source of
@@ -105,10 +194,26 @@ case "$VERSION" in
         ;;
 esac
 
+RELEASE_ACTIVE=0
+release_on_exit() {
+    local status=$?
+    if [ "$status" -ne 0 ] && [ "$RELEASE_ACTIVE" = "1" ]; then
+        echo "release: stopped (exit $status). The version bump stays in the working tree; fix the failure and re-run the same command." >&2
+    fi
+}
+trap release_on_exit EXIT
+
+RESUME=0
 if ! git diff --quiet; then
-    echo "FAIL: working tree has uncommitted changes:"
-    git status --short | head -10
-    exit 1
+    DIRTY_VERSION=$(sed -n 's/.*\.version = "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' build.zig.zon | head -1)
+    if [ "$DIRTY_VERSION" = "$VERSION" ] && release_tree_is_bump_only; then
+        echo "release: resuming $VERSION — the previous run left only the version bump"
+        RESUME=1
+    else
+        echo "FAIL: working tree has uncommitted changes:"
+        git status --short | head -10
+        exit 1
+    fi
 fi
 
 BR=$(git symbolic-ref --short HEAD 2>/dev/null || true)
@@ -116,6 +221,7 @@ if [ "$BR" != "master" ]; then
     echo "FAIL: releases must be cut from master (on $BR)"
     exit 1
 fi
+RELEASE_ACTIVE=1
 
 OLD=$(sed -n 's/.*\.version = "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' build.zig.zon | head -1)
 if [ -z "$OLD" ]; then
@@ -238,25 +344,50 @@ fi
 #        soak-compile and soak-smoke — matrix/Linux-gated CI legs; the suite
 #        above already compiles and tests the framework itself.
 echo "-- gates --"
-zig fmt --check src tools examples
-# 75 = the hang-watchdog fired and the standalone fallback passed (known
-# 0.17.0 macOS build-runner flake); both mean the suite really ran.
-GUARD_STATUS=0
-ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all || GUARD_STATUS=$?
-if [[ "$GUARD_STATUS" -ne 0 && "$GUARD_STATUS" -ne 75 ]]; then
-  echo "release: test suite failed (exit $GUARD_STATUS)" >&2
-  exit "$GUARD_STATUS"
+# Cheap gates first. The suite is the long pole (about 5 minutes on this
+# host); a fmt, README, or production-scan failure used to be reported only
+# after that wait. Same checks as before, earlier exit.
+run_gate fmt zig fmt --check src tools examples
+run_gate english-readme check_english_readme
+run_gate version bash scripts/check-version.sh
+run_gate doc-paths bash scripts/check-doc-paths.sh
+run_gate observability bash scripts/check-observability-assets.sh
+run_gate production zig build check
+run_gate check-api zig build check-api
+run_gate deadcode bash scripts/check-deadcode.sh
+run_gate tenant-scope bash scripts/check-tenant-scope.sh
+run_gate pool-guard bash scripts/check-pool-guard.sh
+
+TREE_HASH="$(release_tree_hash)"
+SUITE_REUSED=0
+if [ -f "$RELEASE_STAMP" ] && [ "$(cat "$RELEASE_STAMP")" = "$TREE_HASH" ]; then
+    echo "release: test suite already passed on this tree — skipping the repeat run"
+    GATE_SUMMARY+=("test-suite reused")
+    SUITE_REUSED=1
+else
+    # 75 = the hang-watchdog fired and the standalone fallback passed (known
+    # 0.17.0 macOS build-runner flake); both mean the suite really ran.
+    GUARD_STATUS=0
+    SUITE_START=$SECONDS
+    ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all || GUARD_STATUS=$?
+    if [[ "$GUARD_STATUS" -ne 0 && "$GUARD_STATUS" -ne 75 ]]; then
+      echo "release: test suite failed (exit $GUARD_STATUS)" >&2
+      echo "release: fix the failure and re-run the same command; the version bump stays in the tree." >&2
+      exit "$GUARD_STATUS"
+    fi
+    mkdir -p .zig-cache
+    printf '%s\n' "$TREE_HASH" > "$RELEASE_STAMP"
+    GATE_SUMMARY+=("test-suite $((SECONDS - SUITE_START))s")
+    echo "release: test-suite took $((SECONDS - SUITE_START))s"
 fi
-bash scripts/check-deadcode.sh
-bash scripts/check-version.sh
-bash scripts/check-doc-paths.sh
-bash scripts/check-observability-assets.sh
-bash scripts/check-tenant-scope.sh
-bash scripts/check-pool-guard.sh
-bash scripts/check-test-collection.sh
-bash scripts/check-comptime-budget.sh
-zig build check-api
-zig build check
+
+run_gate test-collection bash scripts/check-test-collection.sh
+run_gate comptime-budget bash scripts/check-comptime-budget.sh
+
+echo "-- gate times --"
+for line in "${GATE_SUMMARY[@]}"; do
+    echo "  $line"
+done
 
 # 4. Commit + tag.
 git add -A

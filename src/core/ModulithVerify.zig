@@ -59,6 +59,7 @@ pub const Module = struct {
     listens: []const []const u8,
     is_internal: bool,
     domains: []Domain,
+    aggregate: []const []const u8,
 
     pub fn deinit(self: *Module, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -69,6 +70,7 @@ pub const Module = struct {
         freeList(allocator, self.allowed_dependencies);
         freeList(allocator, self.publishes);
         freeList(allocator, self.listens);
+        freeList(allocator, self.aggregate);
         for (self.domains) |*domain| domain.deinit(allocator);
         allocator.free(self.domains);
         self.* = undefined;
@@ -209,6 +211,7 @@ fn parseModule(allocator: std.mem.Allocator, src: []const u8, dir: []const u8, f
         .listens = try topList(allocator, body, ".listens"),
         .is_internal = topTrue(body, ".is_internal"),
         .domains = try parseDomains(allocator, body),
+        .aggregate = try topList(allocator, body, ".aggregate"),
     };
 }
 
@@ -430,6 +433,21 @@ fn checkDeclarations(allocator: std.mem.Allocator, modules: []const Module, out:
         }
         if (domainCycle(module.domains)) {
             try appendFinding(allocator, out, "domain-cycle", module.name, "", "", module.file, "", "subdomain allowed-graph has a cycle", true);
+        }
+        for (module.aggregate, 0..) |path, path_i| {
+            if (!safePath(path)) {
+                try appendFinding(allocator, out, "domain-decl-unreadable", module.name, "", "", module.file, path, "aggregate path must be relative and must not contain '..'", true);
+            }
+            for (module.aggregate[0..path_i]) |earlier| {
+                if (std.mem.eql(u8, earlier, path)) {
+                    try appendFinding(allocator, out, "domain-decl-unreadable", module.name, "", "", module.file, path, "aggregate path is repeated", true);
+                }
+            }
+            for (module.domains) |domain| {
+                if (std.mem.eql(u8, domain.path, path)) {
+                    try appendFinding(allocator, out, "domain-decl-unreadable", module.name, domain.name, "", module.file, path, "aggregate path is also a subdomain path", true);
+                }
+            }
         }
     }
 }
@@ -752,15 +770,15 @@ fn checkDomainFile(
     out: *std.ArrayList(Finding),
 ) !void {
     const owner = ownerOf(module.domains, rel_in_module);
-    if (owner == null and std.mem.indexOfScalar(u8, rel_in_module, '/') != null) {
-        try appendFinding(allocator, out, "undeclared-domain-dir", module.name, "", "", rel_file, "", "zig file is not under any declared subdomain path", true);
-        return;
-    }
-    // Module-root composition files (`module.zig`, `root.zig`) may reach a
-    // subdomain's private files. A public root file is imported by other
-    // modules, so it may use only that subdomain's public surface.
     if (owner == null) {
-        if (!isPublicFile(module, rel_in_module)) return;
+        if (!isCompositionFile(module, rel_in_module)) {
+            try appendFinding(allocator, out, "undeclared-domain-dir", module.name, "", "", rel_file, "", "zig file is not under any declared subdomain path", true);
+            return;
+        }
+        // Module-root `module.zig` and `root.zig` wire the module and may reach
+        // subdomain internals. Every other composition file, including a nested
+        // aggregate directory, may import only a subdomain's public surface.
+        if (isModuleRootBarrel(rel_in_module)) return;
         try checkRootDomainImports(allocator, module, rel_file, content, out);
         return;
     }
@@ -773,7 +791,14 @@ fn checkDomainFile(
         if (!std.mem.startsWith(u8, resolved, module.dir)) continue;
         if (resolved.len <= module.dir.len or resolved[module.dir.len] != '/') continue;
         const rel = resolved[module.dir.len + 1 ..];
-        const dest = ownerOf(module.domains, rel) orelse continue;
+        const dest = ownerOf(module.domains, rel) orelse {
+            if (isCompositionFile(module, rel)) {
+                const msg = try std.fmt.allocPrint(allocator, "subdomain '{s}' must not import composition file '{s}'", .{ module.domains[from].name, rel });
+                defer allocator.free(msg);
+                try appendFinding(allocator, out, "domain-imports-aggregate", module.name, module.domains[from].name, "", rel_file, resolved, msg, true);
+            }
+            continue;
+        };
         if (dest == from) continue;
         const within = rel[module.domains[dest].path.len + 1 ..];
         const edge = try std.fmt.allocPrint(allocator, "{s}/{s}->{s}/{s}", .{ module.name, module.domains[from].name, module.name, module.domains[dest].name });
@@ -809,11 +834,36 @@ fn checkRootDomainImports(
         const rel = resolved[module.dir.len + 1 ..];
         const dest = ownerOf(module.domains, rel) orelse continue;
         const within = rel[module.domains[dest].path.len + 1 ..];
-        if (!staysInsideModule(within) and contains(module.domains[dest].public, within)) continue;
-        const msg = try std.fmt.allocPrint(allocator, "public module file must use the public surface of '{s}', got '{s}'", .{ module.domains[dest].name, within });
+        if (compositionMayImport(module.domains[dest], within)) continue;
+        const msg = try std.fmt.allocPrint(allocator, "composition file must use the public surface of '{s}', got '{s}'", .{ module.domains[dest].name, within });
         defer allocator.free(msg);
         try appendFinding(allocator, out, "domain-private-file", module.name, "", module.domains[dest].name, rel_file, resolved, msg, true);
     }
+}
+
+fn isModuleRootBarrel(rel_in_module: []const u8) bool {
+    return std.mem.eql(u8, rel_in_module, "module.zig") or std.mem.eql(u8, rel_in_module, "root.zig");
+}
+
+fn parentDir(rel: []const u8) []const u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, rel, '/') orelse return "";
+    return rel[0..slash];
+}
+
+fn isCompositionFile(module: *const Module, rel_in_module: []const u8) bool {
+    if (ownerOf(module.domains, rel_in_module) != null) return false;
+    const dir = parentDir(rel_in_module);
+    if (dir.len == 0) return true;
+    return contains(module.aggregate, dir);
+}
+
+fn compositionMayImport(domain: Domain, within: []const u8) bool {
+    if (staysInsideModule(within)) return false;
+    if (contains(domain.public, within)) return true;
+    for (domain.interfaces) |iface| {
+        if (contains(iface.files, within)) return true;
+    }
+    return false;
 }
 
 fn domainAllows(from: Domain, dest: Domain, within: []const u8) bool {
@@ -1930,4 +1980,84 @@ test "verify rejects an undeclared event and a duplicate schema owner" {
     }
     try std.testing.expect(flagged_captured);
     try std.testing.expect(!flagged_created);
+}
+
+test "verify accepts a nested aggregate directory and keeps its imports on the public surface" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/apps/shop/catalog");
+    try tmp.dir.createDirPath(io, "src/apps/shop/trade/order");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "shop",
+        \\    .aggregate = &.{"trade"},
+        \\    .domains = &.{
+        \\        .{ .name = "catalog", .path = "catalog", .public = &.{"service.zig"} },
+        \\        .{ .name = "trade.order", .path = "trade/order", .public = &.{"service.zig"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/catalog/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/catalog/persistence.zig", .data = "pub const n = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/order/service.zig", .data = "pub const n = 3;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/order/persistence.zig", .data = "pub const n = 4;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/service.zig", .data =
+        \\const order = @import("order/service.zig");
+        \\pub const n = order.n;
+        \\
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var ok = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer ok.deinit(allocator);
+    try std.testing.expect(ok.ok());
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/service.zig", .data =
+        \\const order = @import("order/persistence.zig");
+        \\pub const n = order.n;
+        \\
+    });
+    var private = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer private.deinit(allocator);
+    try std.testing.expect(hasKind(private.findings, "domain-private-file"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/service.zig", .data =
+        \\const order = @import("order/service.zig");
+        \\pub const n = order.n;
+        \\
+    });
+    try tmp.dir.createDirPath(io, "src/apps/shop/trade/misc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/misc/x.zig", .data = "pub const n = 5;\n" });
+    var undeclared = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer undeclared.deinit(allocator);
+    try std.testing.expect(hasKind(undeclared.findings, "undeclared-domain-dir"));
+
+    try tmp.dir.deleteFile(io, "src/apps/shop/trade/misc/x.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/order/service.zig", .data =
+        \\const trade = @import("../service.zig");
+        \\pub const n = trade.n;
+        \\
+    });
+    var upward = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer upward.deinit(allocator);
+    try std.testing.expect(hasKind(upward.findings, "domain-imports-aggregate"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "shop",
+        \\    .domains = &.{
+        \\        .{ .name = "catalog", .path = "catalog", .public = &.{"service.zig"} },
+        \\        .{ .name = "trade.order", .path = "trade/order", .public = &.{"service.zig"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/shop/trade/order/service.zig", .data = "pub const n = 3;\n" });
+    var missing = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer missing.deinit(allocator);
+    try std.testing.expect(hasKind(missing.findings, "undeclared-domain-dir"));
 }

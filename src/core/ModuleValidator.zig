@@ -100,6 +100,24 @@ fn validateDomainDeclarations(modules: *ApplicationModules) !void {
             std.log.warn("Module '{s}' subdomain allowed-graph has a cycle", .{module.name});
             return ZmoduError.CircularDependency;
         }
+        for (module.aggregate, 0..) |path, i| {
+            if (!safeDomainPath(path)) {
+                std.log.warn("Module '{s}' has an empty or unsafe aggregate path", .{module.name});
+                return ZmoduError.DependencyViolation;
+            }
+            for (module.aggregate[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier, path)) {
+                    std.log.warn("Module '{s}' repeats aggregate path '{s}'", .{ module.name, path });
+                    return ZmoduError.DependencyViolation;
+                }
+            }
+            for (module.domains) |domain| {
+                if (std.mem.eql(u8, domain.path, path)) {
+                    std.log.warn("Module '{s}' aggregate path '{s}' is also a subdomain path", .{ module.name, path });
+                    return ZmoduError.DependencyViolation;
+                }
+            }
+        }
     }
 }
 
@@ -302,6 +320,19 @@ test "validateModules accepts a subdomain allow-list and rejects a cycle" {
     };
     try cyclic.register(bad);
     try std.testing.expectError(error.CircularDependency, validateModules(&cyclic));
+}
+
+test "validateModules rejects an aggregate path that matches a subdomain" {
+    const allocator = std.testing.allocator;
+    var modules = ApplicationModules.init(allocator);
+    defer modules.deinit();
+    var shop = ModuleInfo.init("shop", "Shop", &.{});
+    shop.domains = &.{
+        .{ .name = "trade.order", .path = "trade/order", .public = &.{"service.zig"} },
+    };
+    shop.aggregate = &.{"trade/order"};
+    try modules.register(shop);
+    try std.testing.expectError(error.DependencyViolation, validateModules(&modules));
 }
 
 test "validateModules rejects a dependency outside allowed_dependencies" {

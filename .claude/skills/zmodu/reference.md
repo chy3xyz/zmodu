@@ -42,7 +42,7 @@ src/modules/<name>/
 
 `Module.public` 不能列出 `persistence.zig`、`root.zig`、`module.zig`。同模块里只有 service / persistence / module / root / test 可以 import `persistence.zig`。
 
-声明了 `Module.domains` 的模块，跨子域只碰对方公开文件或命名接口。
+声明了 `Module.domains` 的模块，跨子域只碰对方公开文件或命名接口。模块根和 `Module.aggregate` 目录是组合层，同样只碰子域公开面；子域文件不要 import 组合层。
 
 ## 鉴权与租户
 

@@ -3,6 +3,7 @@ const zmodu = @import("zmodu");
 pub const info = zmodu.api.Module{
     .name = "shop",
     .description = "Shop with catalog and order subdomains",
+    .aggregate = &.{"trade"},
     .domains = &.{
         .{
             .name = "catalog",

@@ -21,7 +21,7 @@ See [tenant-mgmt/README.md](tenant-mgmt/README.md) for full API reference.
 
 ## Subdomain boundaries (`examples/modulith-domains`)
 
-**`Module.domains` demo** — one `shop` module with `catalog` and `trade.order` subdomains. Cross-subdomain imports must hit the other subdomain's `public` files. See [`docs/guide/MODULITH.md`](../docs/guide/MODULITH.md) §2.4.
+**`Module.domains` demo** — one `shop` module with `catalog` and `trade.order` subdomains. Cross-subdomain imports must hit the other subdomain's `public` files. `trade/service.zig` is an aggregate file and may compose those public files. See [`docs/guide/MODULITH.md`](../docs/guide/MODULITH.md) §2.4.
 
 ```bash
 cd examples/modulith-domains && zig build

@@ -25,6 +25,9 @@ pub const ModuleInfo = struct {
     /// Subdomains declared on `Module.domains`. Empty means this module has no
     /// subdomain boundary, and validation skips it.
     domains: []const Subdomain = &.{},
+    /// Directories whose immediate `.zig` files compose subdomains.
+    /// The module root is always a composition directory. Empty adds none.
+    aggregate: []const []const u8 = &.{},
     /// Optional module-level allow-list. Empty means "do not tighten":
     /// `dependencies` is checked only for missing names and cycles, as before.
     allowed_dependencies: []const []const u8 = &.{},
@@ -161,6 +164,10 @@ pub const Module = struct {
     runtime: RuntimeOptions = .{},
     /// Subdomains inside this module. Empty = no subdomain checks.
     domains: []const Subdomain = &.{},
+    /// Directories whose immediate files may compose subdomains through each
+    /// subdomain's public surface. The module root is always included.
+    /// A path here must not equal a subdomain `path`.
+    aggregate: []const []const u8 = &.{},
     /// When non-empty, every name in `dependencies` must appear here.
     /// Empty leaves `dependencies` unconstrained beyond the existing checks.
     allowed_dependencies: []const []const u8 = &.{},
