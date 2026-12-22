@@ -41,7 +41,7 @@ pub const recorder = @import("runtime/recorder.zig");
 pub const delivery_log = @import("runtime/delivery_log.zig");
 /// Replay driver module: the deterministic (S-level) playback of a delivery
 /// log through a det-mode runtime — tick + settle between steps
-/// (docs/reference/RUNTIME.md §15, dev/deterministic-runtime-design.md §4.2).
+/// (docs/reference/RUNTIME.md §15).
 pub const replay_driver = @import("runtime/replay_driver.zig");
 /// Scheduler module: the pool behind `.mode = .pooled` (docs/reference/RUNTIME.md §12).
 pub const scheduler = @import("runtime/scheduler.zig");

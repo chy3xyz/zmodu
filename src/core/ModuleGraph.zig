@@ -19,6 +19,9 @@
 //! | self dependency | yes | yes |
 //! | circular dependency | yes (full DFS) | yes |
 //! | duplicate module name | yes | yes |
+//! | internal module dependency | yes | yes |
+//! | allowed_dependencies | yes | yes |
+//! | unknown allowed_dependencies name | yes | yes |
 //! | orphan module | reported | reported |
 //! | dependency-count threshold | yes | yes |
 //! | cross-module direct file import | not expressible | yes (see `zmodu doctor`) |
@@ -38,6 +41,9 @@ pub const Node = struct {
     description: []const u8,
     dependencies: []const []const u8,
     is_internal: bool,
+    /// Empty means `dependencies` is not tightened. Non-empty: every
+    /// dependency name must appear here.
+    allowed_dependencies: []const []const u8 = &.{},
 };
 
 pub const Cycle = struct {
@@ -52,6 +58,9 @@ pub const Finding = struct {
         self_dependency,
         duplicate_name,
         cycle,
+        internal_dependency,
+        dependency_not_allowed,
+        unknown_allowed_dependency,
         too_many_dependencies,
         orphan,
     };
@@ -78,7 +87,7 @@ pub const Severity = enum { warn, fatal };
 /// too_many_dependencies/orphan are sizing/advisory (`warn`).
 pub fn severity(kind: Finding.Kind) Severity {
     return switch (kind) {
-        .missing_dependency, .self_dependency, .duplicate_name, .cycle => .fatal,
+        .missing_dependency, .self_dependency, .duplicate_name, .cycle, .internal_dependency, .dependency_not_allowed, .unknown_allowed_dependency => .fatal,
         .too_many_dependencies, .orphan => .warn,
     };
 }
@@ -144,6 +153,28 @@ pub inline fn analyze(comptime modules: []const type, comptime limits: Limits) R
                     .kind = .missing_dependency,
                     .subject = node.name,
                     .detail = dep,
+                }};
+            } else if (nodeInternal(nodes, dep)) {
+                findings = findings ++ &[_]Finding{.{
+                    .kind = .internal_dependency,
+                    .subject = node.name,
+                    .detail = dep,
+                }};
+            }
+            if (node.allowed_dependencies.len > 0 and !nameIn(node.allowed_dependencies, dep)) {
+                findings = findings ++ &[_]Finding{.{
+                    .kind = .dependency_not_allowed,
+                    .subject = node.name,
+                    .detail = dep,
+                }};
+            }
+        }
+        inline for (node.allowed_dependencies) |allowed| {
+            if (!hasNode(nodes, allowed)) {
+                findings = findings ++ &[_]Finding{.{
+                    .kind = .unknown_allowed_dependency,
+                    .subject = node.name,
+                    .detail = allowed,
                 }};
             }
         }
@@ -221,6 +252,9 @@ fn renderErrors(comptime report: Report) []const u8 {
             .missing_dependency => text = text ++ "  - '" ++ f.subject ++ "' depends on unknown module '" ++ f.detail ++ "'\n",
             .self_dependency => text = text ++ "  - '" ++ f.subject ++ "' depends on itself\n",
             .duplicate_name => text = text ++ "  - duplicate module name '" ++ f.subject ++ "'\n",
+            .internal_dependency => text = text ++ "  - '" ++ f.subject ++ "' depends on internal module '" ++ f.detail ++ "'\n",
+            .dependency_not_allowed => text = text ++ "  - '" ++ f.subject ++ "' depends on '" ++ f.detail ++ "', which is not in allowed_dependencies\n",
+            .unknown_allowed_dependency => text = text ++ "  - '" ++ f.subject ++ "' allows unknown module '" ++ f.detail ++ "'\n",
             .cycle => {
                 text = text ++ "  - circular dependency: ";
                 inline for (f.cycle.?, 0..) |name, i| {
@@ -244,14 +278,29 @@ fn collect(comptime modules: []const type) []const Node {
             .description = info.description,
             .dependencies = info.dependencies,
             .is_internal = info.is_internal,
+            .allowed_dependencies = if (@hasField(@TypeOf(info), "allowed_dependencies")) info.allowed_dependencies else &.{},
         }};
     }
     return out;
 }
 
+fn nameIn(names: []const []const u8, needle: []const u8) bool {
+    for (names) |name| {
+        if (std.mem.eql(u8, name, needle)) return true;
+    }
+    return false;
+}
+
 fn hasNode(nodes: []const Node, name: []const u8) bool {
     for (nodes) |n| {
         if (std.mem.eql(u8, n.name, name)) return true;
+    }
+    return false;
+}
+
+fn nodeInternal(nodes: []const Node, name: []const u8) bool {
+    for (nodes) |n| {
+        if (std.mem.eql(u8, n.name, name)) return n.is_internal;
     }
     return false;
 }
@@ -412,6 +461,28 @@ pub fn analyzeRuntime(allocator: std.mem.Allocator, nodes_in: []const Node, limi
                     .kind = .missing_dependency,
                     .subject = try allocator.dupe(u8, node.name),
                     .detail = try allocator.dupe(u8, dep),
+                });
+            } else if (nodeInternal(nodes, dep)) {
+                try findings.append(allocator, .{
+                    .kind = .internal_dependency,
+                    .subject = try allocator.dupe(u8, node.name),
+                    .detail = try allocator.dupe(u8, dep),
+                });
+            }
+            if (node.allowed_dependencies.len > 0 and !nameIn(node.allowed_dependencies, dep)) {
+                try findings.append(allocator, .{
+                    .kind = .dependency_not_allowed,
+                    .subject = try allocator.dupe(u8, node.name),
+                    .detail = try allocator.dupe(u8, dep),
+                });
+            }
+        }
+        for (node.allowed_dependencies) |allowed| {
+            if (!hasNode(nodes, allowed)) {
+                try findings.append(allocator, .{
+                    .kind = .unknown_allowed_dependency,
+                    .subject = try allocator.dupe(u8, node.name),
+                    .detail = try allocator.dupe(u8, allowed),
                 });
             }
         }
@@ -592,6 +663,9 @@ pub fn renderText(report: Report, writer: anytype) !void {
             .missing_dependency => try writer.print("{s} depends on unknown module '{s}'\n", .{ f.subject, f.detail }),
             .self_dependency => try writer.print("{s} depends on itself\n", .{f.subject}),
             .duplicate_name => try writer.print("duplicate module name '{s}'\n", .{f.subject}),
+            .internal_dependency => try writer.print("{s} depends on internal module '{s}'\n", .{ f.subject, f.detail }),
+            .dependency_not_allowed => try writer.print("{s} depends on '{s}', which is not in allowed_dependencies\n", .{ f.subject, f.detail }),
+            .unknown_allowed_dependency => try writer.print("{s} allows unknown module '{s}'\n", .{ f.subject, f.detail }),
             .too_many_dependencies => try writer.print("{s} has {s} dependencies\n", .{ f.subject, f.detail }),
             .orphan => try writer.print("{s} has no dependencies and nothing depends on it\n", .{f.subject}),
         }
@@ -613,6 +687,7 @@ fn makeModule(comptime name: []const u8, comptime deps: []const []const u8) type
             description: []const u8 = "",
             dependencies: []const []const u8 = &.{},
             is_internal: bool = false,
+            allowed_dependencies: []const []const u8 = &.{},
         };
         pub const info = Info{
             .name = name,
@@ -634,6 +709,17 @@ const Typo = makeModule("typo", &.{"no-such-module"});
 const Dupe = makeModule("alpha", &.{});
 const Wide = makeModule("wide", &.{ "alpha", "risk", "exec", "cycle-a", "cycle-b", "self-dep", "typo", "dupe", "extra" });
 const Lonely = makeModule("lonely", &.{});
+const Narrow = struct {
+    pub const info = .{
+        .name = "narrow",
+        .description = "test module",
+        .dependencies = &[_][]const u8{"alpha"},
+        .is_internal = false,
+        .allowed_dependencies = &[_][]const u8{"risk"},
+    };
+    pub fn init() !void {}
+    pub fn deinit() void {}
+};
 
 test "ModuleGraph: a healthy graph has no findings and measures depth" {
     const report = comptime analyze(&.{ Alpha, Risk, Exec }, .{});
@@ -687,6 +773,8 @@ test "ModuleGraph: severity is fatal for blocking kinds, warn for advisory kinds
     try std.testing.expectEqual(Severity.fatal, severity(.missing_dependency));
     try std.testing.expectEqual(Severity.fatal, severity(.self_dependency));
     try std.testing.expectEqual(Severity.fatal, severity(.duplicate_name));
+    try std.testing.expectEqual(Severity.fatal, severity(.internal_dependency));
+    try std.testing.expectEqual(Severity.fatal, severity(.dependency_not_allowed));
     try std.testing.expectEqual(Severity.warn, severity(.too_many_dependencies));
     try std.testing.expectEqual(Severity.warn, severity(.orphan));
 }
@@ -721,6 +809,31 @@ test "ModuleGraph: renderers emit the edges they were given" {
     const bad_text = bad_stream.buffered();
     try std.testing.expect(std.mem.indexOf(u8, bad_text, "[ERROR] cycle") != null);
     try std.testing.expect(std.mem.indexOf(u8, bad_text, "cycle-a → cycle-b → cycle-a") != null);
+}
+
+test "ModuleGraph: a dependency outside allowed_dependencies blocks" {
+    const report = comptime analyze(&.{ Alpha, Risk, Narrow }, .{});
+    try std.testing.expect(!report.ok());
+    try std.testing.expectEqual(@as(usize, 1), report.count(.dependency_not_allowed));
+    try std.testing.expectEqualStrings("alpha", report.findings[0].detail);
+}
+
+const GhostAllow = struct {
+    pub const info = .{
+        .name = "ghost-allow",
+        .description = "lists an unknown allow-list name",
+        .dependencies = &[_][]const u8{},
+        .is_internal = false,
+        .allowed_dependencies = &[_][]const u8{"no-such-module"},
+    };
+    pub fn init() !void {}
+    pub fn deinit() void {}
+};
+
+test "ModuleGraph: an unknown allowed_dependencies name blocks" {
+    const report = comptime analyze(&.{GhostAllow}, .{});
+    try std.testing.expect(!report.ok());
+    try std.testing.expectEqual(@as(usize, 1), report.count(.unknown_allowed_dependency));
 }
 
 test "renderErrors names every blocking finding" {

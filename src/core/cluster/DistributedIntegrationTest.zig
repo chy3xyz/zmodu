@@ -389,7 +389,7 @@ test "3-node cluster with RaftElection quorum and event routing" {
     try Testing.expectEqual(@as(usize, 1), e2.quorumSize());
 
     // Verify quorum: 2 of 3 votes, and the self-vote is one of them, so ONE peer
-    // grant is a majority (docs/dev/cluster-auth-design.md §12).
+    // grant is a majority (docs/reference/DISTRIBUTED.md).
     try Testing.expect(e1.hasQuorum(1));
     try Testing.expect(!e1.hasQuorum(0));
 

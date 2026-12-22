@@ -484,7 +484,7 @@
 #
 # The full convention — which number to quote for a test run, which one is the
 # secondary label, and what the marker obliges you to do — is
-# `docs/dev/READING_NUMBERS.md`.
+# `docs/reference/READING_NUMBERS.md`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

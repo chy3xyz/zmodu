@@ -2,6 +2,8 @@ const std = @import("std");
 const Application = @import("../Application.zig").Application;
 const EventBus = @import("../core/EventBus.zig").EventBus;
 const ModuleInfo = @import("../core/Module.zig").ModuleInfo;
+const ModulithVerify = @import("../core/ModulithVerify.zig");
+const ModuleGraph = @import("../core/ModuleGraph.zig");
 
 /// ModulithTest - Enhanced testing framework for zmodu
 /// Provides module isolation, event capture, and assertions
@@ -162,6 +164,75 @@ fn EventCapture(comptime T: type) type {
             }.handle;
         }
     };
+}
+
+/// Run the same source-level boundary check as `zmodu doctor`.
+/// Returns `error.ModulithViolation` when any blocking finding is present.
+pub fn verifyProject(allocator: std.mem.Allocator, root: []const u8) !void {
+    var report = try ModulithVerify.verify(std.testing.io, allocator, .{ .root = root });
+    defer report.deinit(allocator);
+    if (!report.ok()) return error.ModulithViolation;
+
+    const nodes = try allocator.alloc(ModuleGraph.Node, report.modules.len);
+    defer allocator.free(nodes);
+    for (report.modules, 0..) |module, i| {
+        nodes[i] = .{
+            .name = module.name,
+            .description = "",
+            .dependencies = module.deps,
+            .is_internal = module.is_internal,
+            .allowed_dependencies = module.allowed_dependencies,
+        };
+    }
+    var owned = try ModuleGraph.analyzeRuntime(allocator, nodes, .{});
+    defer owned.deinit();
+    if (!owned.report.ok()) return error.ModulithViolation;
+}
+
+test "verifyProject rejects a duplicate module name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/cart");
+    try tmp.dir.createDirPath(io, "src/apps/cart");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cart/module.zig", .data =
+        \\pub const info = .{ .name = "cart", .dependencies = &.{} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/cart/module.zig", .data =
+        \\pub const info = .{ .name = "cart", .dependencies = &.{} };
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    try std.testing.expectError(error.ModulithViolation, verifyProject(allocator, path_buf[0..dir_len]));
+}
+
+test "verifyProject accepts a public cross-module import" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/cart");
+    try tmp.dir.createDirPath(io, "src/modules/order");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cart/module.zig", .data =
+        \\pub const info = .{ .name = "cart", .dependencies = &.{} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cart/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/order/module.zig", .data =
+        \\pub const info = .{ .name = "order", .dependencies = &.{"cart"} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/order/service.zig", .data =
+        \\const cart = @import("../cart/service.zig");
+        \\pub const n = cart.n;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    try verifyProject(allocator, path_buf[0..dir_len]);
 }
 
 /// Test utilities

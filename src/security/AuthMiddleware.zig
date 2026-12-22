@@ -130,7 +130,7 @@ fn runJwtAuth(
             // `warn`, not `err`: `scripts/test-runner.zig` fails the suite on
             // any err-level log, so a branch a test can drive has to warn (the
             // same call `ClusterBootstrap`'s cluster-auth gate made — see
-            // `docs/dev/cluster-auth-design.md` §"实现期对设计的两处收紧").
+            // `docs/reference/DISTRIBUTED.md`).
             else => {
                 std.log.warn("jwt verification failed inside the server: {s}", .{@errorName(err)});
                 try ctx.sendErrorResponse(500, 500, "Token verification failed");

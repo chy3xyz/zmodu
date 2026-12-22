@@ -1,5 +1,5 @@
-//! Agent as a runtime worker — the `Agent → Worker → Event` edge of
-//! `todo3.md` §八, wired to the runtime that already exists.
+//! Agent as a runtime worker — the `Agent → Worker → Event` edge,
+//! wired to the runtime that already exists.
 //!
 //! Why: `Agent.run` blocks its calling thread for the whole LLM round-trip. Called
 //! inline from a webhook handler or a cron tick (`ai.trigger.Trigger.fire` does

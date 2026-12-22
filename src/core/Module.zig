@@ -22,6 +22,15 @@ pub const ModuleInfo = struct {
     deinit_fn: ?*const fn (?*anyopaque) void = null,
     /// Runtime resource options copied from the module's info at scan time.
     runtime_options: RuntimeOptions = .{},
+    /// Subdomains declared on `Module.domains`. Empty means this module has no
+    /// subdomain boundary, and validation skips it.
+    domains: []const Subdomain = &.{},
+    /// Optional module-level allow-list. Empty means "do not tighten":
+    /// `dependencies` is checked only for missing names and cycles, as before.
+    allowed_dependencies: []const []const u8 = &.{},
+    /// Copied from `Module.is_internal`. Other modules must not depend on an
+    /// internal module.
+    is_internal: bool = false,
 
     /// Create a metadata-only ModuleInfo (ptr defaults to null).
     /// Use scanModules() for full registrations with init/deinit function pointers.
@@ -120,6 +129,28 @@ test "ApplicationModules register and get" {
 //   pub fn init() !void { ... }              // called at startup (dep order)
 //   pub fn deinit() void { ... }             // called at shutdown (reverse order)
 
+/// A business area inside one module. `path` is relative to the module
+/// directory (`trade/order`). `public` lists files other subdomains may import,
+/// relative to that directory. `allowed` names the subdomains this one may
+/// depend on. All three default to empty, and a module that declares no
+/// `domains` keeps the previous checks.
+pub const NamedInterface = struct {
+    name: []const u8,
+    files: []const []const u8 = &.{},
+};
+
+pub const Subdomain = struct {
+    name: []const u8,
+    path: []const u8,
+    public: []const []const u8 = &.{},
+    allowed: []const []const u8 = &.{},
+    /// Schema or table names this subdomain owns. Empty means ownership is not declared.
+    owns: []const []const u8 = &.{},
+    /// Named slices of the public surface. Another subdomain may allow
+    /// `"catalog.api"` instead of the whole subdomain.
+    interfaces: []const NamedInterface = &.{},
+};
+
 /// Module metadata definition.
 /// Annotate your module struct with `pub const info: Module = .{...};`
 pub const Module = struct {
@@ -128,6 +159,22 @@ pub const Module = struct {
     dependencies: []const []const u8 = &.{},
     is_internal: bool = false,
     runtime: RuntimeOptions = .{},
+    /// Subdomains inside this module. Empty = no subdomain checks.
+    domains: []const Subdomain = &.{},
+    /// When non-empty, every name in `dependencies` must appear here.
+    /// Empty leaves `dependencies` unconstrained beyond the existing checks.
+    allowed_dependencies: []const []const u8 = &.{},
+    /// Files other modules may import, relative to this module's directory.
+    /// Empty selects `service.zig`, `api.zig`, `model.zig`, `events.zig`.
+    /// `persistence.zig`, `root.zig`, and `module.zig` stay inside the module
+    /// even when this list names them. `root.zig` is the composition-root barrel
+    /// for `main` and tests.
+    public: []const []const u8 = &.{},
+    /// Event type names this module publishes. Empty, together with an empty
+    /// `listens`, leaves event declarations unchecked.
+    publishes: []const []const u8 = &.{},
+    /// Event type names this module subscribes to.
+    listens: []const []const u8 = &.{},
 };
 
 /// Per-module runtime resource options.

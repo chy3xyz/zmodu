@@ -6,7 +6,7 @@ assignees: ''
 body: |
   ## 这个模板为什么这样设计
 
-  本项目的一切证据都是**读数 + 可复现命令**（`docs/dev/reproducing-evidence.md`）。
+  本项目的一切证据都是**读数 + 可复现命令**（`docs/reference/READING_NUMBERS.md`）。
   门禁判"死代码"靠的是基线 diff，判"分配契约"靠的是会失败的分配器。
   **所以缺陷报告的门槛不是"我相信你"，而是"我能自己跑一遍"。**
 

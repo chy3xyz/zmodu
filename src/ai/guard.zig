@@ -1,6 +1,6 @@
 //! Agent guard — the rule that an agent is **not allowed to act by default**.
 //!
-//! `todo3.md` §八 states the product requirement this file implements:
+//! The product requirement this file implements:
 //!
 //! > Agent → Proposal → Risk → Execution —— **AI Agent 默认不能直接交易**
 //!

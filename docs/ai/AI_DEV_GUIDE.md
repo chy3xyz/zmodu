@@ -2,7 +2,7 @@
 
 Wire `zmodu.ai` into a business system: key supply, provider, Agent, Workflow, custom skills and entry points. Every capability keeps the controlled-execution posture: allowlists, permission codes, quotas, audit and tenant isolation, and the model never runs code or SQL of its own.
 
-Companion docs: `AI_SKILLS.md` (skill catalog), `AI_ORCHESTRATION.md` (orchestration shapes), `LLM_POLICIES.md` (LLM policy wiring), `MCP.md` (skills to MCP bridge), `AI_METHODOLOGY.md` (framework philosophy; read before writing framework code).
+Companion docs: `AI_SKILLS.md` (skill catalog), `AI_ORCHESTRATION.md` (orchestration shapes), `LLM_POLICIES.md` (LLM policy wiring), `MCP.md` (skills to MCP bridge), [`../guide/AI_METHODOLOGY.md`](../guide/AI_METHODOLOGY.md) (framework philosophy; read before writing framework code).
 
 ## 1. Layers
 

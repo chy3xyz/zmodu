@@ -2,7 +2,7 @@
 
 **One recorded trading day, replayed byte-identically.** This is the
 Deterministic Runtime's Phase D demonstration (`docs/RUNTIME.md` §15.1, design
-`docs/dev/deterministic-runtime-design.md` §4.2/§5): the same pipeline code
+`docs/reference/RUNTIME.md` §15): the same pipeline code
 runs a live-recorded day and then replays it from the delivery log, and the
 two runs agree on every fill, reject and timer mark.
 

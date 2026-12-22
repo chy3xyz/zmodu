@@ -6,7 +6,7 @@
 # pins, and the commands whose output is the evidence. Extra FILEs (soak logs,
 # e2e.jsonl, a bench run) are copied in beside them.
 #
-# Why: every "green" in docs/dev/reproducing-evidence.md is currently proven by
+# Why: every "green" in docs/reference/REPRODUCING.md is currently proven by
 # the same batch of automation that produced the change. A pack is not an
 # independent audit, but it is the cheapest step that makes one possible —
 # someone else can run the same commands on the same commit without reading

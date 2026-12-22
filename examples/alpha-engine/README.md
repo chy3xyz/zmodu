@@ -198,7 +198,8 @@ instead of a quiet trade.
 
 ```bash
 zmodu doctor examples/alpha-engine   # module graph + cross-module imports
-zmodu ci examples/alpha-engine       # build + fmt + verify + audit + deadcode + doctor
+zmodu harden examples/alpha-engine   # no HTTP server: production wiring is n/a
+zmodu ci examples/alpha-engine       # build + fmt + verify + audit + deadcode + doctor + harden
 ```
 
 CI builds every example and runs `doctor` on this one, so a cycle or a

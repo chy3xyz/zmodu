@@ -336,7 +336,7 @@ print("  role tags: control reference = the host's own atomic cost (gating it fi
 print("  change); candidate reference = recorded for a reference change no single machine can settle;")
 print("  hand-off pair = judged against each other (docs/reference/RUNTIME.md §12.5), not against a gate.")
 print("  'noise or regression?' — bash scripts/check-bench.sh --explain <this log>; the convention is")
-print("  docs/dev/READING_NUMBERS.md.")
+print("  docs/reference/READING_NUMBERS.md.")
 
 if ratio_detail:
     print("normalized — the two ratios the gate compares (metric ÷ its reference, same run):")

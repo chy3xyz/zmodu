@@ -1,8 +1,9 @@
 //! `zmodu ci` — one-shot quality gate for zmodu projects.
 //!
 //! Runs, in order: `zig build` (compile), `zig fmt --check`, `verify`
-//! (structure/imports), `audit` (best-practice rules), `deadcode` and `doctor`
-//! (architecture health: cycles + source-level entanglement).
+//! (structure/imports), `audit` (best-practice rules), `deadcode`, `doctor`
+//! (architecture health: cycles + source-level entanglement), and `harden`
+//! (performance and security best practices).
 //! Exit: 0 all pass, 1 any step fails, 2 usage error.
 
 const std = @import("std");
@@ -12,12 +13,13 @@ const verify_mod = @import("verify.zig");
 const audit_mod = @import("audit.zig");
 const deadcode_mod = @import("deadcode.zig");
 const doctor_mod = @import("doctor.zig");
+const harden_mod = @import("harden.zig");
 const life_mod = @import("life.zig");
 
 pub const usage =
     \\Usage: zmodu ci [dir] [--life]
     \\
-    \\One-shot quality gate: zig build + zig fmt --check + verify + audit + deadcode + doctor.
+    \\One-shot quality gate: zig build + zig fmt --check + verify + audit + deadcode + doctor + harden.
     \\
     \\Options:
     \\  --life       record failing gates as life issues (.life/issues/, dedup'd by fingerprint)
@@ -216,13 +218,29 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         const doc_code = doctor_mod.run(io, allocator, &.{dir});
         if (doc_code == 0) {
             recordStep(allocator, &results, &owned, "doctor", true, "doctor");
-            stdout.print("[doctor] PASS (no cycles, no unacknowledged entanglement)\n", .{}) catch return 1;
+            stdout.print("[doctor] PASS (no cycles, no boundary violations)\n", .{}) catch return 1;
         } else if (doc_code == 1) {
             failed = true;
             recordStep(allocator, &results, &owned, "doctor", false, "architecture health");
             stdout.print("[doctor] FAIL (architecture health)\n", .{}) catch return 1;
         } else {
             stdout.print("[doctor] SKIP ({d})\n", .{doc_code}) catch return 1;
+        }
+    }
+
+    // 7. harden — static performance and security scan. Advisory findings print
+    // and do not fail the gate; blocking findings exit 1.
+    {
+        const harden_code = harden_mod.run(io, allocator, &.{dir});
+        if (harden_code == 0) {
+            recordStep(allocator, &results, &owned, "harden", true, "harden");
+            stdout.print("[harden] PASS (no blocking performance or security findings)\n", .{}) catch return 1;
+        } else if (harden_code == 1) {
+            failed = true;
+            recordStep(allocator, &results, &owned, "harden", false, "performance or security");
+            stdout.print("[harden] FAIL (performance or security)\n", .{}) catch return 1;
+        } else {
+            stdout.print("[harden] SKIP ({d})\n", .{harden_code}) catch return 1;
         }
     }
 

@@ -1,13 +1,15 @@
 # zmodu — AI Agent Guide
 
 > **面向 AI 的权威入口。** 写代码前先读本节「文档地图」与「近期栈 DO/DON'T」。  
+> 编码 skill：`.agents/skills/zmodu/SKILL.md`（同步到 `.cursor/skills/` 与 `.claude/skills/`）。冲突时以本文为准。  
 > 人类长文：`docs/guide/BEST_PRACTICES.md` · 路由/鉴权细则：`docs/reference/ROUTE_TABLE.md` §7。  
-> 哲学长文（可后读）：`docs/dev/AI_METHODOLOGY.md`（以本文为准若冲突）。
+> 哲学长文（可后读）：`docs/guide/AI_METHODOLOGY.md`（以本文为准若冲突）。
 
 ## 文档地图（按任务选读）
 
 | 任务 | 先读 |
 |------|------|
+| 编码 skill（自动加载的最佳实践） | `.agents/skills/zmodu/SKILL.md` · 细则 `.agents/skills/zmodu/reference.md` |
 | 新模块 / HTTP API | 本文 Critical Rules + `docs/reference/ROUTE_TABLE.md` §1–4、§7 |
 | JWT / 多门户 / RBAC | `docs/reference/ROUTE_TABLE.md` §7.1 + `docs/guide/BEST_PRACTICES.md`「JWT / 多端身份」 |
 | model / Tx / service | `docs/guide/MODULE_LAYERS.md` |
@@ -23,10 +25,11 @@
 | 文件上传 / 内容校验 / 限额顺序 | `docs/guide/BEST_PRACTICES.md`「上传与 multipart」 |
 | Worker / 邮箱 / 定时器 / RingBuffer / **池化（§12）** | `docs/reference/RUNTIME.md`（定位、契约、背压语义、兼容 10 条；§12.10 = WorkerPool Phase 1 落地边界） |
 | 架构检查 / 依赖图 / `zmodu doctor` | `docs/reference/ARCHITECTURE.md`「Architecture engine」+ `src/core/ModuleGraph.zig` |
+| 性能与安全最佳实践扫描 | `zmodu harden`（阻断项 exit 1；建议项不失败；无 HTTP 服务时生产接线为 `n/a`）。`zmodu ci` 在 doctor 之后跑它 |
 | 集群成员读侧（请求路径选节点/健康度） | `docs/reference/DISTRIBUTED.md`「集群读侧」+ `zmodu.ClusterView`（`acquire`/`release`，别读写入侧的哈希表） |
 | 集群传输 / Raft / 密钥轮换 / 混合版本对跑 | `docs/reference/DISTRIBUTED.md`（「传输加密边界」：HMAC=认证不加密，生产走边车 mTLS）· `scripts/ci-mixed-version.sh`（`MIXED_EXPECT=refuse\|interop`） |
-| 集群高并发（**1.0 能力完整性**；原称 1.1 轨道） | `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（高并发项齐；#12 blocked→sidecar + `CLUSTER_ALLOW_PLAINTEXT`；与 APP_CONFIG 同优先级） |
-| v1.0 差距与证据状态（勿重复报告已关项） | `docs/dev/v1.0-readiness-v0.35.md`（A/B/C 组逐条带证据 + 各批跟进注） |
+| 集群高并发（**1.0 能力完整性**；原称 1.1 轨道） | `docs/reference/DISTRIBUTED.md`（高并发项齐；#12 blocked→sidecar + `CLUSTER_ALLOW_PLAINTEXT`；与 APP_CONFIG 同优先级） |
+| v1.0 差距与证据状态（勿重复报告已关项） | `CHANGELOG.md`（A/B/C 组逐条带证据 + 各批跟进注） |
 | 长流程 / 崩溃续跑（Saga、补偿、检查点） | `docs/guide/WORKFLOW.md` + `SagaOrchestrator.resumeInstance`（有副作用的一步必须幂等） |
 | 改 `src/ai/**` 前（它只能依赖领域缝） | `docs/reference/AI_BOUNDARY.md` + `src/test/AiBoundary.zig`（驱动层 import 数只减不增） |
 | Agent 能做什么（默认不能执行） | `docs/reference/AGENT_RUNTIME.md` + `ai.Guard` / `ai.AgentSpec` / `ai.ProposalPipeline` / `ai.AgentWorker`（闸门已接进 `Agent.run`；Agent 可跑成运行时 worker） |
@@ -125,8 +128,9 @@ CI、`scripts/ci-*.sh`、本文件都用那个。`cd tools/zmodu && zig build` �
 | 长尾 worker 用池化：`Runtime.initWithOptions(.{ .scheduler = .{ .max_pooled_workers = N } })` + `spawn(W, .{}, .{ .capacity = c, .mode = .pooled })`；应用里用 `builder.withMaxPooledWorkers(N)`（`Application.Config.max_pooled_workers` 同理）；跑起来的参照是 `examples/runtime-workers` 的 audit 那一环（`[pool] … dispatched>0`） | 不声明就用 `.pooled`（`error.PoolNotConfigured`）或超过声明上界（`error.PoolCapacityExceeded`）—— 上界是硬上限，环容量按它算 |
 | `.pooled` 只给消息驱动 worker（`Message` + `handle`）；`run` 型必须 `.dedicated` | 把 `.pooled` 给 `run` 型（编译期报错，`scripts/check-pool-guard.sh` 兜底）；把 `poolStats().ready_push_failures` 当背压读数 |
 | 就绪环的 token 是"一个 worker 的调度权"，不是消息：环满 = 调度器失联（断言 + 计数，不是丢） | 把环满当普通满队列丢掉（丢一个 token = 那个 worker 永久不再被调度，邮箱却继续收） |
-| 模块依赖靠 `build(.{...})` 的编译期图检查拦住（环/缺失/自依赖/重名，报错带环路径） | 用 `@import` 跨模块直接引用对方内部文件（`zmodu doctor` 会报纠缠 + 文件:行） |
-| 交付前跑 `zmodu doctor`（阻断项 exit 1，可直接进 CI） | 声明无法执行的架构规则（如"domain 不许 import db"却只在文档里写 —— 编译期看不到 import，交 `doctor`） |
+| 模块依赖靠 `build(.{...})` 的编译期图检查拦住（环/缺失/自依赖/重名/`allowed_dependencies`，报错带环路径）。跨模块只 import 对方公开面（默认 `service.zig` / `api.zig` / `model.zig` / `events.zig`），并写入 `dependencies`；跨模块事务走对方 `service.zig` 再导出的 `Tx`（`pub const Tx = persistence.Tx` 或 `.Tx` 字段）。`root.zig` 只给 `main` 和测试 | 跨模块直接 `@import` 对方的 `persistence.zig` 或 `root.zig`；公开文件整模块再导出私有文件，包括先 import 再 `pub const` 别名（`zmodu doctor` 与 `zmodu.modulith.verify` 会失败）。`--allow` 不能用来放行私有文件 |
+| 一个模块里再拆业务域时声明 `Module.domains`（`path` / `public` / `allowed` / `owns` / `interfaces`），跨子域只 import 对方公开文件或命名接口；模块根上的公开文件也只能碰子域公开面，`module.zig` / `root.zig` 可以组合内部文件 | 子域目录没有声明就互相 `@import` 对方的 `persistence.zig`，或让 `service.zig` 直接 import 子域私有文件（`doctor` 对声明了 domains 的模块会失败） |
+| 交付前跑 `zmodu doctor` 与 `zmodu harden`（阻断项 exit 1，可直接进 CI）。harden 查组合根接线与上传、query/路径租户、弱熵；同模块里只有 service / persistence / module / root / test 文件可以 import `persistence.zig`。`Module.public` 不能列出 `persistence.zig`、`root.zig`、`module.zig`。`@import` 的名字、`(` 和路径之间可以有空格、换行或注释，检查仍然生效 | 声明无法执行的架构规则（如"domain 不许 import db"却只在文档里写 —— 编译期看不到 import，交 `doctor`）；让 `api.zig` 或 `events.zig` 直接 `@import("persistence.zig")` |
 | 集群读侧：`view.acquire()` → 用 → `release()`；选节点 `view.pick(key)`（rendezvous） | 在 handler 里直接读 `ClusterMembership` 的可变表（那是维护循环的状态），或为读它加锁 |
 | 多节点 Raft：`own_key`/`peer_keys` + `.allow_shared_cluster_secret = false`；`snapshot_threshold_entries` 用 `recommended_snapshot_threshold_entries`（或 `withRecommendedLogCompaction`） | 生产只配一把 `cluster_secret`（持钥可冒充任意节点）；阈值保持默认 0 让日志无界增长 |
 | `MessageQueue`：只用 `in_memory` / `nats`（**publish 向**；`Consumer` 只记 topic 名，无投递循环；NATS 臂无 consume）——拉取走 `InMemoryBackend.consume` / `NatsClient.subscribe*`；Kafka 走 `KafkaConnector`，Redis 走 `data.redis` | 指望已删除的 `.redis`/`.kafka` stub 臂；把 `createConsumer` 当活订阅 |
@@ -474,7 +478,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 - 其它测试入口：`zig build soak`（N 并发 × M 租户，默认 16×50；CI 夜间 64×200）·
   `zig build test -Dnet-tests=false`（沙箱里跳过全部 socket 用例）·
   `bash scripts/test-fast.sh [--filter …]`（聚焦单测/强制重跑；见 §Testing）
-- 质量现状：以 `CHANGELOG.md` 与 `docs/dev/v1.0-readiness-v0.35.md` 为准（`docs/archive/status/EVALUATION_REPORT.md` 是 2026-09 加固批次之前的旧快照，勿引其分数）
+- 质量现状：以 `CHANGELOG.md` 为准（`docs/archive/status/EVALUATION_REPORT.md` 是 2026-09 加固批次之前的旧快照，勿引其分数）
 - Roadmap: `docs/archive/status/PRODUCTION_ROADMAP.md`（阶段 1–8 ✅；**阶段 9「高阶演进」是滚动项，非一次性完成**——其子项 1–4 已落地，子项 5「协议传输层高阶演进（gRPC Streaming / HTTP/2 深化）」仍在演进中，标题里的「（演进中）」是实时的，不是客套话）
 
 ### Release 流程（强制）
@@ -495,7 +499,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
   已存在的 tag 补发：`bash scripts/release.sh --publish-release <x.y.z>`（只建
   Release、不动树；tag 须已存在且已推 origin）。不带 `--tag-only` 的完整
   release.sh 调用 = tag + Release 一起发，等同于 `--tag-only` 后再 publish。
-- 业务项目发布前置门禁：`zmodu ci`（build + fmt + verify + audit + deadcode + **doctor**，共 **6 步**）。
+- 业务项目发布前置门禁：`zmodu ci`（build + fmt + verify + audit + deadcode + **doctor** + **harden**，共 **7 步**）。
 
 ### 发布节奏（第 158 批起；**自用优先修订**）
 
@@ -541,7 +545,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
 - x402 fail-closed；OTLP/Vault 已支持 HTTPS（系统 CA）。
 - zent **v0.99.1**（示例按此验证；**0.99.1** `Options.with` + APP_CONFIG 池/副本键互操作文档；0.97 起包图重构为 DAG——`zent.base`/`zent.services`/`zent.migrate` 为新叫法、导出路径不变、消费方零动作，comptime 预算收敛到 `base/budget.zig`；0.96 起迁移逐语句 savepoint + `MigrationStatementRejected`，占位符翻译/图规模配额/跨图边不猜外键随此版发布；**0.97.4** 补 `OnlyIn(arena)`、池释放路径不再持锁跨 `ROLLBACK`/`ping`/`close`、`Only`+`joinEdge` 不再丢 eager、`PreparedCache` 冷 miss 真正入库；**0.97.5** 加 `Query.Modify`/`Scan`/`GroupBy`+`Aggregate`、`Update.Modify`，SQLite `strict_numeric_text` 默认开；**0.97.6** 宽 `Scan` DTO 的 `sql/scan` comptime 配额；**0.98.0** `ConnPool.Options.productionRecommended` + `sql_pool_metrics.Bridge`、`StringShardRouter`/`PoolSet`、`ReadWritePool`，PG 丢失连接在 ping/exec 上标 dead；**0.99.0** `ReadWritePool`/`PoolSet` 副本·分片熔断，`read()`/`readIndex()` 可失败 `ReplicaUnavailable`，`Bridge.writePrometheusLabeled`）与 `data.sqlx` 正交，勿混驱动/共享事务；版本行为差（`getOwned`/`insertMany` 双参/裁剪构建/`zent.scope`/junction 撞名/`ShardSet` 借用契约/`VarChar(n)`/`joinEdge` 受控 JOIN v1（FK 在本表的 From 边单语句内联，示例见 zent-modulith `feed3`；互指边须 base+wrapper 破环）/pgvector/`zent.walltime` 公共墙钟（存库时间戳用它，时长用 `sql_logger.nowUs()`）/`ownedCopy` 公开导出/`migrateSchemaInTx` 调用方持有事务/PG 扩展预检 `MissingPostgresExtension` 等）全在 `docs/reference/ZENT.md`「版本口径」与 §14。两条实测陷阱：① `deinitRow(s)` 只用于**驱动扫描出来**的行——`getOwned` 这类带 allocator 返回的要用 `deinitRowWith(allocator, &e)`，配错 = 跨分配器 free 打死进程（`zmodu audit` b23 拦）；② 改依赖 pin 后先 `rm -rf .zig-cache`——增量缓存会沿用旧 fetch 模块（实测"编译通过"却跑旧版本）。
 - SQLx 选择性链接：`-Ddb=` / `.db=`，默认 `all`；框架测试勿收窄；见 `docs/guide/SQLX_DRIVERS.md`。
-- `zmodu life` issue/release：`.life/` markdown 存储（`LI-%04d.md` frontmatter）；core 状态机在 `src/life/`（14 迁移、必填字段强制、终态无出边），CLI 经 `life_core` 模块 import 共享；`zmodu ci --life` 把失败门禁按 fingerprint 去重自动开单；spec：`docs/dev/superpowers/specs/2026-10-16-life-issue-release-design.md`（P1 已落地）。
+- `zmodu life` issue/release：`.life/` markdown 存储（`LI-%04d.md` frontmatter）；core 状态机在 `src/life/`（14 迁移、必填字段强制、终态无出边），CLI 经 `life_core` 模块 import 共享；`zmodu ci --life` 把失败门禁按 fingerprint 去重自动开单；spec：`docs/reference/LIFE.md`（P1 已落地）。
 - WS：`WsMessageFn` 含 `WsFrameKind`；fiber/io_uring 分发 text+binary（OpenIM protobuf OK）。
 - CI：`bash scripts/ci-integration.sh`（tenant-mgmt + stress + shopdemo，`-Ddb=sqlite`）。
 - Runtime 监督树（v0.31，`docs/reference/RUNTIME.md` §14）：`rt.spawnGroup(policy)` + `Supervision.group`；重建是**原地** `deinit`+`init`（同线程同循环，handle 不换、邮箱不关）。声明 `run` 的 worker 进会重建的组 = spawn 报 `NotRestartable`。**多了一个"接收者可以回来"的理由**：`Mailbox.wake` / `recvWakeable` —— 成员必须在**读 `restart_requested` 之前**取 epoch，落在这两步之间的 `wake()` 否则会丢（`stop()` 靠关邮箱唤醒，重启不能关邮箱）。

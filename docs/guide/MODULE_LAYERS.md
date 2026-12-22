@@ -85,20 +85,27 @@ pub const Tx = struct {
 };
 ```
 
-The orchestrating service imports the sibling module's `persistence.Tx` and runs all steps on the same `Transaction`:
+The sibling module re-exports those helpers from `service.zig` (`pub const Tx = persistence.Tx`). The orchestrating service imports that public file and runs all steps on the same `Transaction`:
 
 ```zig
+// inventory/service.zig
+pub const Tx = @import("persistence.zig").Tx;
+
 // order/service.zig
-try inventory_persist.Tx.reserve(&tx, cmd.tenant_id, cmd.product_id, cmd.qty, now);
+const inventory = @import("../inventory/service.zig");
+const cart = @import("../cart/service.zig");
+try inventory.Tx.reserve(&tx, cmd.tenant_id, cmd.product_id, cmd.qty, now);
 const order_id = try order_persist.Tx.insertOrder(&tx, cmd, now);
 try outbox_write.insertPending(&tx, cmd.tenant_id, "order.created", payload, now);
-try cart_persist.Tx.clearItems(&tx, cmd.tenant_id, cmd.user_id);
+try cart.Tx.clearItems(&tx, cmd.tenant_id, cmd.user_id);
 try tx.commit();
 ```
 
 Rules for `Tx`:
 - `Tx` functions execute parameterized SQL and check affected rows; business validation stays in `service.zig`.
 - Never import another module's non-`Tx` persistence methods to bypass its service layer.
+- Cross-module imports use `service.zig`, `api.zig`, `model.zig`, or `events.zig`. `root.zig` is for `main` and tests.
+- A public file may re-export one declaration (`pub const Tx = persistence.Tx`). It must not re-export the private file itself, including through a local alias.
 
 ## 4. Service Layer (`service.zig`)
 
@@ -148,7 +155,7 @@ Write operations on `CrudService` automatically publish `CrudEvent{ .created, .u
 
 ## 5. API / BFF Layer (`api.zig`)
 
-- Depend only on `service.zig`, never on `persistence.zig`.
+- Depend only on `service.zig`, never on `persistence.zig`. `zmodu doctor` fails when any file other than `service.zig`, `persistence.zig`, `module.zig`, `root.zig`, `test.zig`, or `tests.zig` imports `persistence.zig`.
 - Map internal models to response DTOs via `http.Extract.toDto` / `respondDto` to avoid leaking internal columns.
 - BFF modules (`shop_bff`, `admin_bff`) aggregate multiple domain services and own no database tables.
 
@@ -162,3 +169,4 @@ Allocate module state per `Application` instance via `ctx.state(T)` in `initWith
 - [ ] Multi-table workflows use `persistence.Tx` helpers inside `service.zig`.
 - [ ] All tenant-scoped models declare `pub const sql_tenant_column` and filter by `tenant_id`.
 - [ ] Outbox records are inserted inside the same database transaction as the business write.
+- [ ] `zmodu doctor` and `zmodu harden` report no blocking findings.

@@ -69,7 +69,7 @@
 # counts: `--force-run` is what gives you a run whose names you can quote.
 #
 # The convention — what to quote, what each label obliges you to do, and how this
-# relates to the benchmark reading convention — is `docs/dev/READING_NUMBERS.md`.
+# relates to the benchmark reading convention — is `docs/reference/READING_NUMBERS.md`.
 #
 # Exit codes: 0 ran and passed · 1 tests failed (zig build's code) ·
 #             2 filter matched no test · 3 result could not be read · 64 usage error
@@ -312,7 +312,7 @@ while IFS= read -r row; do
     echo "zm-test-count: binary $detail"
   fi
 done < <(printf '%s\n' ${BINARY_ROWS[@]+"${BINARY_ROWS[@]}"} | sort -rn -k1,1)
-echo "test-fast: quote the aggregate line; the convention is docs/dev/READING_NUMBERS.md"
+echo "test-fast: quote the aggregate line; the convention is docs/reference/READING_NUMBERS.md"
 if [[ -n "$RUNNER_LINES" ]]; then
   # Runner chatter, translated. The skipped names are deduplicated: the same name
   # can legitimately appear twice (a binary restarted after a crash repeats its

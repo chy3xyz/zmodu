@@ -107,7 +107,7 @@ pub fn Wheel(comptime Payload: type) type {
         /// walked head-first on fire, and the contract is that timers sharing a
         /// deadline fire **in arm order** (FIFO) — the same order their arm
         /// commands arrived on the timer command ring (deterministic-runtime
-        /// D4, docs/dev/deterministic-runtime-design.md). The wheel used to
+        /// D4, docs/reference/RUNTIME.md §15). The wheel used to
         /// prepend, which made same-slot firing LIFO: deterministic too, but the
         /// exact reverse of the causal order a replay (or a reader) expects.
         tails: [levels][spokes]?*Node = @splat(@splat(null)),

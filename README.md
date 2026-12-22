@@ -51,7 +51,7 @@ zig build zmodu
 cd /tmp/my_app && zig build run
 ```
 
-`scaffold` writes `model`, `persistence`, `service`, and `api` per table. Details: [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) and [Quick Start](docs/guide/QUICK-START.md).
+`scaffold` writes `model`, `persistence`, `service`, and `api` per table, plus `AGENTS.md` and coding skills under `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. Before shipping, run `zmodu doctor` for module boundaries and `zmodu harden` for production wiring. Details: [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) and [Quick Start](docs/guide/QUICK-START.md).
 
 To depend on zmodu from your own `build.zig.zon`, pin a git tag. Tags are the package pin; a GitHub Release is published less often, so the release badge can lag the latest tag.
 
@@ -94,7 +94,7 @@ A process that never calls `app.runtime()` starts no runtime threads. Use a work
 
 **sqlx or zent?** `data.sqlx` ships with zmodu. [zent](docs/reference/ZENT.md) is a separate ORM. Do not share a driver or a transaction between them.
 
-**Where do coding agents start?** [llms.txt](llms.txt), then [AGENTS.md](AGENTS.md).
+**Where do coding agents start?** [llms.txt](llms.txt), then [AGENTS.md](AGENTS.md). The auto-loaded coding skill is [`.agents/skills/zmodu/SKILL.md`](.agents/skills/zmodu/SKILL.md). If the skill and `AGENTS.md` disagree, follow `AGENTS.md`.
 
 More answers: [docs/FAQ.md](docs/FAQ.md).
 
@@ -105,6 +105,7 @@ More answers: [docs/FAQ.md](docs/FAQ.md).
 | First app | [Quick Start](docs/guide/QUICK-START.md) · [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
 | Modules and layers | [Modulith](docs/guide/MODULITH.md) · [Module layers](docs/guide/MODULE_LAYERS.md) |
 | Routes and auth | [Route table](docs/reference/ROUTE_TABLE.md) · [Best practices](docs/guide/BEST_PRACTICES.md) |
+| App gates | `zmodu doctor` · `zmodu harden` · `zmodu ci` — [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
 | Data | [SQLx drivers](docs/guide/SQLX_DRIVERS.md) · [zent](docs/reference/ZENT.md) |
 | Runtime and cluster | [Runtime](docs/reference/RUNTIME.md) · [Distributed](docs/reference/DISTRIBUTED.md) |
 | Operate | [Observability](docs/reference/OBSERVABILITY.md) · [Upgrading](docs/reference/UPGRADING.md) |
@@ -123,6 +124,7 @@ More answers: [docs/FAQ.md](docs/FAQ.md).
 | [`tenant-mgmt`](examples/tenant-mgmt/) | Multi-tenant SaaS, catalog RBAC, `productionProfile` |
 | [`shopdemo`](examples/shopdemo/) | Smallest app that serves HTTP |
 | [`tenant-shop`](examples/tenant-shop/) | `model` / `persistence` / `service` / `api` and outbox |
+| [`modulith-domains`](examples/modulith-domains/) | `Module.domains` and subdomain public files |
 | [`runtime-workers`](examples/runtime-workers/) | Workers, mailboxes, pool, supervision |
 | [`production-deploy`](examples/production-deploy/) | Nginx, Envoy, Kubernetes, systemd |
 

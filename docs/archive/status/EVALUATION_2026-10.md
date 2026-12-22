@@ -109,7 +109,7 @@
 > Every "done" here was produced by the same maintainers and their AI agents;
 > **there has been no independent audit.**
 
-第 150 批做到的是**可复现**（`docs/dev/reproducing-evidence.md` + artifact），
+第 150 批做到的是**可复现**（`docs/reference/READING_NUMBERS.md` + artifact），
 但"可复现"与"被验证"之间隔着一个人。这条不是靠继续写代码能关的。
 
 ### 3.2 外部信任（合并轴，读数 80）
@@ -240,7 +240,7 @@
 | runtime gauge 数 | 25（13+6+6） | **31**（13+9+9） | 唯一 gauge 名计数；`CHANGELOG.md:8361` 早已记「从 25 条变 31 条」 |
 
 同源衍生项一并修正：`6 条 pool_*` → 9 条、`5 个 test artifact` → 8、
-`1450 用例 / 5 个二进制` → `2382 / 8`（含 `docs/dev/READING_NUMBERS.md` 这个"数字怎么读"的权威口径）。
+`1450 用例 / 5 个二进制` → `2382 / 8`（含 `docs/reference/READING_NUMBERS.md` 这个"数字怎么读"的权威口径）。
 
 **刻意未改**：`CHANGELOG.md` 历史条目、`dev/v1.0-readiness-v0.35.md:127`——
 后者是v0.35 时期的审计快照，记录的是**当时**的实测值，改它反而破坏"当时这么写"的事实。

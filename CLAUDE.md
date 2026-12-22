@@ -1,9 +1,10 @@
 # CLAUDE.md — zmodu Framework for Claude Code
 
 ## Project
-zmodu **v0.43.19** — modular app framework for Zig **0.17.1**. ~98/100 (`docs/archive/status/EVALUATION_REPORT.md`).
+zmodu **v0.43.19** — modular app framework for Zig **0.17.1**.
 
-**AI 权威指南：[`AGENTS.md`](AGENTS.md)**（文档地图 + 近期栈 DO/DON'T）。冲突时以 AGENTS 为准。
+**AI 权威指南：[`AGENTS.md`](AGENTS.md)**（文档地图 + 近期栈 DO/DON'T）。冲突时以 AGENTS 为准。  
+编码 skill：`.agents/skills/zmodu/SKILL.md`。
 
 ## Build & Test
 ```bash
@@ -14,6 +15,7 @@ zig build check-api                                    # examples API gate
 bash scripts/ci-integration.sh                         # tenant-mgmt + stress + shopdemo（-Ddb=sqlite）
 zig build docs
 zig build zmodu && zig-out/bin/zmodu scaffold --sql schema.sql --name my_app --with-auth
+zig-out/bin/zmodu doctor && zig-out/bin/zmodu harden
 ```
 
 ## Architecture (5 domain files)

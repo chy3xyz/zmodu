@@ -5,8 +5,8 @@
 //! tells the app that a watched file changed and leaves the response (rebuild,
 //! restart, hot-swap via `ModuleSnapshot`) to it.
 //!
-//! Positioning: user-facing primitive; no in-tree consumer. `docs/dev/todo.md`
-//! rates it ⚠️ 有条件 — "仅文件变更检测".
+//! Positioning: user-facing primitive; no in-tree consumer. It detects file
+//! changes only — it does not hot-swap linked code.
 
 const std = @import("std");
 const Time = @import("../core/Time.zig");

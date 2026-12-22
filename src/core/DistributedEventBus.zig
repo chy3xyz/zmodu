@@ -33,7 +33,7 @@ const ClusterMetrics = @import("cluster/ClusterMetrics.zig").ClusterMetrics;
 // second one silently dropped. A MAC over an unframed message cannot be
 // verified for the same reason (a split read gives a partial body, so a
 // legitimate event would be dropped), which is why framing came first
-// (`docs/dev/cluster-auth-design.md` §3).
+// (`docs/reference/DISTRIBUTED.md`).
 //
 // The MAC covers the **json bytes only**. Unlike the Raft port there is no tag
 // byte on this surface — the JSON carries its own `"topic"` — so `json` is the
@@ -46,7 +46,7 @@ const ClusterMetrics = @import("cluster/ClusterMetrics.zig").ClusterMetrics;
 // cluster-wide secret proves only "some holder of the secret" — anyone with it
 // can mint a frame for any id. So the identity is established **once per
 // connection**, before any event frame, by the exchange below
-// (`docs/dev/cluster-identity-design.md`):
+// (`docs/reference/DISTRIBUTED.md`):
 //
 //     ① receiver → dialer   [len][rc: 16]                    rc = fresh, from
 //     ② dialer   → receiver [len][dc: 16][claim_id][mac: 32]    `randomSecure`,
@@ -70,7 +70,7 @@ const ClusterMetrics = @import("cluster/ClusterMetrics.zig").ClusterMetrics;
 // receives with **the sender's**, which is exactly the credential the handshake
 // proved. (Signing outbound with the peer's key instead would make the two
 // directions disagree unless every node's key were the same, i.e. a shared
-// secret again — see `docs/dev/cluster-identity-design.md` §0.)
+// secret again — see `docs/reference/DISTRIBUTED.md`).
 //
 // `"source"` therefore stops being a claim and becomes a fact about the
 // connection, checked on every frame. A signed frame still carries a strictly
@@ -158,7 +158,7 @@ const max_frame_size = NetworkTransport.MAX_MESSAGE_SIZE;
 /// A-3: a peer's credential as a rotation window. `current` is the only key
 /// ever signed with; while `previous` is set, inbound material signed with
 /// **either** verifies — that is what makes rotating a live peer's key a
-/// no-partition sequence (`docs/reference/DISTRIBUTED.md` §"密钥轮换与撤销"). The window
+/// no-partition sequence (`docs/reference/DISTRIBUTED.md`「密钥轮换与撤销」). The window
 /// is explicit: `rotatePeerKey` opens it, `setPeerKey` / `dropPreviousPeerKey`
 /// close it, `removePeerKey` drops the entry altogether.
 pub const PeerKeyWindow = struct {
@@ -1702,7 +1702,7 @@ pub const DistributedEventBus = struct {
     /// path rendered into a fixed `[4096]u8` scratch array and wrote whatever
     /// came out; `serializeEvent` reports overflow by returning an empty slice,
     /// so an event bigger than the array was written as `""` — nothing on the
-    /// wire, no failure recorded (`docs/dev/cluster-auth-design.md` §14).
+    /// wire, no failure recorded (`docs/reference/DISTRIBUTED.md`).
     fn sendEventFrame(self: *Self, sock: std.Io.net.Stream, json: []const u8) !void {
         const mac_len: usize = if (self.authEnabled()) auth_mac_bytes else 0;
         const body_len = mac_len + json.len;
@@ -1855,7 +1855,7 @@ pub const DistributedEventBus = struct {
     /// a peer that speaks another wire version — in every one of those cases the
     /// connection has no usable identity, which is the only thing that matters
     /// here. The old peer's event frame lands in this shape too (its json is not
-    /// a handshake), which is the hard cut-over `docs/dev/cluster-identity-design.md`
+    /// a handshake), which is the hard cut-over `docs/reference/DISTRIBUTED.md`
     /// §6 describes: it fails, rather than looking fine and going unauthenticated.
     fn readHandshake(conn: std.Io.net.Stream, allocator: std.mem.Allocator) ?[]u8 {
         var len_buf: [4]u8 = undefined;
@@ -2048,7 +2048,7 @@ pub const DistributedEventBus = struct {
         const proof = parseHandshakeReply(reply) orelse return error.HandshakeRejected;
         const receiver_id = proof.id;
         // An answer from a node other than the one we dialled is not an answer to
-        // this dial (the peer-id discipline of `docs/dev/cluster-auth-design.md` §10).
+        // this dial (the peer-id discipline of `docs/reference/DISTRIBUTED.md`).
         if (!std.mem.eql(u8, receiver_id, peer_id)) {
             std.log.debug("[DEB] handshake refused: dialled '{s}', answered by '{s}'", .{ peer_id, receiver_id });
             return error.HandshakeRejected;
@@ -2087,7 +2087,7 @@ pub const DistributedEventBus = struct {
 
         // Settle the identity **before** the first event frame. The claim only
         // exists on a connection that proved it; there is no event path that runs
-        // before this one (`docs/dev/cluster-identity-design.md` §3.2).
+        // before this one (`docs/reference/DISTRIBUTED.md`).
         var binding: ?Binding = null;
         defer {
             if (binding) |b| self.allocator.free(b.id);
@@ -2308,7 +2308,7 @@ pub const DistributedEventBus = struct {
     /// The high-water mark is **not** reset when a peer reconnects: a connection
     /// is not a unit of freshness (an observer can open its own connection and
     /// replay whatever it captured), so a claim's history outlives its sockets.
-    /// The residual is written down in `docs/dev/cluster-auth-design.md` §14:
+    /// The residual is written down in `docs/reference/DISTRIBUTED.md`:
     /// a captured frame the receiver has *not* accepted yet — sent on a
     /// connection that had already gone away — is still replayable once.
     ///
@@ -3300,7 +3300,7 @@ pub const DistributedEventBus = struct {
     /// larger than any fixed scratch array is sent in full: the old send path
     /// rendered into a `[4096]u8` local, and `serializeEvent` reports overflow by
     /// returning an empty slice, so a bigger event left the node as nothing at
-    /// all and no failure was recorded (`docs/dev/cluster-auth-design.md` §14).
+    /// all and no failure was recorded (`docs/reference/DISTRIBUTED.md`).
     fn serializeEventAlloc(allocator: std.mem.Allocator, event: NetworkEvent) ![]u8 {
         const buf = try allocator.alloc(u8, eventJsonSize(event));
         errdefer allocator.free(buf);
@@ -3378,7 +3378,7 @@ pub const DistributedEventBus = struct {
     /// handshake signed after the swap uses `new_key`; peers whose window for
     /// this node still covers the old key (`PeerKeyWindow.previous`, opened by
     /// their `rotatePeerKey`) keep verifying the in-flight old-signed material.
-    /// The full no-partition sequence is in `docs/reference/DISTRIBUTED.md` §"密钥轮换与撤销".
+    /// The full no-partition sequence is in `docs/reference/DISTRIBUTED.md`「密钥轮换与撤销」.
     pub fn rotateOwnKey(self: *Self, new_key: [32]u8) void {
         self.setOwnKey(new_key);
     }
@@ -3387,7 +3387,7 @@ pub const DistributedEventBus = struct {
     /// peer — a cluster member we have no key for cannot be talked to at all
     /// (`connectToNode` returns `error.PeerKeyMissing`) and cannot connect to us
     /// (its claim is closed at the handshake), which is the fail-closed shape
-    /// `docs/dev/cluster-identity-design.md` §5 asks for.
+    /// `docs/reference/DISTRIBUTED.md
     ///
     /// An overwrite **closes** the rotation window (`previous` cleared) — this
     /// is phase ③ of the rotation sequence. To keep the old key acceptable
@@ -3705,7 +3705,7 @@ pub const DistributedEventBus = struct {
         // Fail-closed **before** the dial: with credentials configured, a peer we
         // hold no key for is a peer we cannot talk to, and finding that out after
         // connecting — or, worse, falling back to bare frames — is exactly the
-        // downgrade `docs/dev/cluster-identity-design.md` §5 forbids.
+        // downgrade `docs/reference/DISTRIBUTED.md
         if (self.authEnabled() and self.peerKey(node_id) == null) return error.PeerKeyMissing;
 
         // Claim the id **before** the dial. This is the whole duplicate fix: the
@@ -3965,6 +3965,10 @@ fn testWalDir(comptime base: []const u8, buf: *[64]u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}_{d}", .{ base, std.c.getpid() });
 }
 
+fn scrubTestWalDir(path: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+}
+
 test "DistributedEventBus init subscribe publish" {
     const allocator = std.testing.allocator;
     var bus = try DistributedEventBus.init(allocator, std.testing.io, "test-node");
@@ -4091,11 +4095,13 @@ test "DistributedEventBus parseEvent reports an allocation failure as an error, 
 
 test "DistributedEventBus with WAL persistence" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
     var deb_dir_buf1: [64]u8 = undefined;
-    const wal_config = WALConfig{ .dir_path = try testWalDir("wal_test_deb", &deb_dir_buf1), .max_segment_size = 1024 * 1024 };
+    const wal_dir = try testWalDir("wal_test_deb", &deb_dir_buf1);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    const wal_config = WALConfig{ .dir_path = wal_dir, .max_segment_size = 1024 * 1024 };
     var wal = try WAL.init(allocator, std.testing.io, wal_config);
     defer wal.deinit();
 
@@ -4212,7 +4218,11 @@ test "DistributedEventBus WAL replay triggers local subscribers" {
     const allocator = std.testing.allocator;
 
     var deb_dir_buf2: [64]u8 = undefined;
-    const wal_config = WALConfig{ .dir_path = try testWalDir("wal_test_deb", &deb_dir_buf2), .max_segment_size = 1024 * 1024 };
+    const wal_dir = try testWalDir("wal_test_deb", &deb_dir_buf2);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    const wal_config = WALConfig{ .dir_path = wal_dir, .max_segment_size = 1024 * 1024 };
     var wal = try WAL.init(allocator, std.testing.io, wal_config);
     defer wal.deinit();
 
@@ -4330,7 +4340,7 @@ test "DistributedEventBus duplicate connect reconciles partitioner" {
     try std.testing.expectEqual(@as(usize, 2), partitioner.nodeCount());
 }
 
-// ── Framing + L1 (`docs/dev/cluster-auth-design.md` §3, §14) ────────────────
+// ── Framing + L1 (`docs/reference/DISTRIBUTED.md`) ────────────────
 //
 // These tests drive `handleConnection` directly over a socketpair: it is the
 // bare two-ended stream the framing exists for, and it keeps them off the
@@ -4990,7 +5000,7 @@ test "without a secret the frame is length-prefixed with no MAC, and accepted" {
 // ── Closing the five §14 leftovers ──────────────────────────────────────────
 //
 // Each of these is red under the behaviour it replaced; the mutation that proves
-// it is named in `docs/dev/cluster-auth-design.md` §14.
+// it is named in `docs/reference/DISTRIBUTED.md
 
 test "a payload containing quoted field names cannot steer the parse" {
     const allocator = std.testing.allocator;
@@ -5049,7 +5059,7 @@ test "a payload that injects a duplicate field is not delivered as somebody else
 
 // ── Identity binding: the §7 red-evidence list ──────────────────────────────
 //
-// `docs/dev/cluster-identity-design.md` §7. These are the cases the handshake
+// `docs/reference/DISTRIBUTED.md
 // exists for; #3 is the criterion for the whole design — the previous scheme
 // (`identityKey`, a key derived from the value the frame itself claims) **passes**
 // it whenever the attacker holds the cluster secret.
@@ -7005,7 +7015,7 @@ test "a snapshot that runs out of memory leaves nothing behind" {
 //
 // The reason it is an oversight rather than a policy:
 //   * `connectToNode` itself refuses a missing peer key **only when
-//     `authEnabled()`** (`docs/dev/cluster-identity-design.md` §5's table is
+//     `authEnabled()`** (`docs/reference/DISTRIBUTED.md
 //     conditioned the same way: "配了 `own_key`"，"完全没配任何 key" → 裸帧路径) —
 //     so the two halves of one function disagreed about the credential-less case;
 //   * `sendEventFrame` writes bare frames exactly when `authEnabled()` is false,

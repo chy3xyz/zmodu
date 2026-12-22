@@ -67,6 +67,7 @@ test "compile all source files" {
     _ = @import("core/ModuleListener.zig");
     _ = @import("core/ModuleScanner.zig");
     _ = @import("core/ModuleValidator.zig");
+    _ = @import("core/ModulithVerify.zig");
     _ = @import("core/ModuleRuntime.zig");
     _ = @import("core/ModuleRegistry.zig");
     _ = @import("core/Transactional.zig");

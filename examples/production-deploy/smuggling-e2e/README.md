@@ -1,6 +1,6 @@
 # smuggling-e2e — CL/TE 走私的真实拓扑用例
 
-`docs/dev/security-audit-v0.31.0.md` 的发现②（请求边界只认 `Content-Length`）此前
+`CHANGELOG.md` 的发现②（请求边界只认 `Content-Length`）此前
 是**读代码推出来的**；修复同时落了进程内测试（`src/api/Server.zig:4649+`、`:4971+`）。
 但解析器只是一半 —— 走私 bug 的另一半在**前置代理的定界行为**里，进程内测试看不见
 那一半。这个用例把 nginx 放到前面（就是本仓库 `nginx.conf` 的那套拓扑），在**线缆上**

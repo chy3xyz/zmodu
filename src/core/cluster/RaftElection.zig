@@ -248,7 +248,7 @@ pub const ElectionConfig = struct {
     /// being waited for. 0 disables the bound (the pre-fix behaviour).
     rpc_timeout_ms: u32 = 100,
 
-    /// Pre-shared key for the cluster port (docs/dev/cluster-auth-design.md).
+    /// Pre-shared key for the cluster port (docs/reference/DISTRIBUTED.md).
     /// When set, every inbound Raft frame must carry a valid HMAC-SHA256 tag and
     /// every outbound one is signed. When null the frames are bare — which is why
     /// `ClusterBootstrap.start()` refuses a multi-node cluster without one.
@@ -260,8 +260,8 @@ pub const ElectionConfig = struct {
     /// impersonation hole per-node mode exists to close).
     cluster_secret: ?[32]u8 = null,
 
-    /// A-1 (docs/dev/cluster-auth-design.md, the Raft half of
-    /// docs/dev/cluster-identity-design.md's bus-side identity binding):
+    /// A-1 (docs/reference/DISTRIBUTED.md, the Raft half of
+    /// docs/reference/DISTRIBUTED.md's bus-side identity binding):
     /// **this node's own
     /// credential** — the key every outbound frame is signed with, and the key
     /// peers must have on record as `peer_keys[this node_id]` to verify them.
@@ -916,7 +916,7 @@ pub const RaftElection = struct {
 
         // Only configured cluster members get a vote. `handleVoteResponse` has always
         // checked this; this handler did not, so an arbitrary TCP peer could name any
-        // `candidate_id` and be granted a ballot (docs/dev/cluster-auth-design.md §1).
+        // `candidate_id` and be granted a ballot (docs/reference/DISTRIBUTED.md).
         // Deny rather than error: an unknown candidate is a peer's mistake, not ours.
         // Placed before every state mutation — including the term update below, which
         // would otherwise let an impostor move our term and reset the election clock.
@@ -990,7 +990,7 @@ pub const RaftElection = struct {
         // to our own `local_id`). Placed before every mutation including the term
         // update: an impostor should not be able to move our term, reset our election
         // deadline, or reach the log. `success = false` tells the sender nothing about
-        // whether we know them (docs/dev/cluster-auth-design.md §1/#2, §4.1).
+        // whether we know them (docs/reference/DISTRIBUTED.md).
         if (!std.mem.eql(u8, req.leader_id, self.local_id) and self.peerId(req.leader_id) == null) {
             return AppendEntriesResponse{
                 .term = self.current_term,
@@ -1861,7 +1861,7 @@ pub const RaftElection = struct {
     // rotation window lives entirely in *which key verifies*.
     //
     // The three-phase, no-partition rotation sequence for node B's key
-    // (K1 → K2), spelled out in `docs/reference/DISTRIBUTED.md` §"密钥轮换与撤销":
+    // (K1 → K2), spelled out in `docs/reference/DISTRIBUTED.md`「密钥轮换与撤销」:
     //   1. every peer: `rotatePeerKey(B, K2)` — K2 is current, K1 still verifies;
     //   2. B: `rotateOwnKey(K2)` — B's frames now sign with K2 and verify
     //      everywhere as current; in-flight K1 frames verify as previous;
@@ -2639,7 +2639,7 @@ test "RaftElection heartbeat resets leader info" {
 
     // The leader whose heartbeat is replayed below has to be a configured member:
     // `handleAppendEntries` now refuses a `leader_id` that is neither a peer nor
-    // this node (docs/dev/cluster-auth-design.md §4.1).
+    // this node (docs/reference/DISTRIBUTED.md).
     var peers = [_]Peer{.{ .id = "leader1", .address = "" }};
     var election = try RaftElection.init(
         allocator,
@@ -2697,7 +2697,7 @@ test "an AppendEntries entry with index 0 is refused before the log is touched" 
 
     // `leader1` is a configured member: the seeded request below is a real leader's
     // AppendEntries, which the membership check must let through before the
-    // malformed entry in it is reached (docs/dev/cluster-auth-design.md §4.1).
+    // malformed entry in it is reached (docs/reference/DISTRIBUTED.md).
     var peers = [_]Peer{.{ .id = "leader1", .address = "" }};
     var election = try RaftElection.init(allocator, "node1", &peers, .{}, &transport);
     defer election.deinit();
@@ -2766,7 +2766,7 @@ test "a failed voted_for re-allocation leaves the old vote intact" {
 
     // The candidate is a configured member, so the grant path below (the re-dupe of
     // `voted_for`) is reached at all — an unlisted id gets no ballot
-    // (docs/dev/cluster-auth-design.md §4.1).
+    // (docs/reference/DISTRIBUTED.md).
     var peers = [_]Peer{.{ .id = "c1", .address = "" }};
     var election = try RaftElection.init(allocator, "node1", &peers, .{}, &transport);
     defer election.deinit();
@@ -2864,7 +2864,7 @@ test "RaftElection vote request validation" {
     const transport: RaftElection.ElectionTransport = @ptrCast(@alignCast(@constCast(&transport_impl)));
 
     // A vote is granted only to a configured member, so the candidate under test
-    // (a fresh, up-to-date log) has to be one — docs/dev/cluster-auth-design.md §4.1.
+    // (a fresh, up-to-date log) has to be one — docs/reference/DISTRIBUTED.md
     var peers = [_]Peer{.{ .id = "candidate1", .address = "" }};
     var election = try RaftElection.init(
         allocator,
@@ -2910,7 +2910,7 @@ test "RaftElection rejects stale term vote" {
 
     // Both candidates are configured members, so the second request below is
     // refused for its **term** — not merely for being unknown, which would make this
-    // pass for the wrong reason (docs/dev/cluster-auth-design.md §4.1).
+    // pass for the wrong reason (docs/reference/DISTRIBUTED.md).
     var peers = [_]Peer{
         .{ .id = "c1", .address = "" },
         .{ .id = "c2", .address = "" },
@@ -2960,7 +2960,7 @@ test "RaftElection split vote across three candidates" {
     defer e1.deinit();
     // `n1` is one of `n2`'s peers: a vote request from a node that is not a
     // configured member is denied before the ballot is even considered
-    // (docs/dev/cluster-auth-design.md §4.1).
+    // (docs/reference/DISTRIBUTED.md).
     var e2_peers = [_]Peer{.{ .id = "n1", .address = "" }};
     var e2 = try RaftElection.init(allocator, "n2", &e2_peers, .{}, &transport);
     defer e2.deinit();
@@ -3021,7 +3021,7 @@ test "RaftElection quorum calculation" {
     // `votes_received` counts **peers**, and the candidate's own vote is added on
     // top of it, so 1 peer grant is already a majority of 3. This assertion used to
     // be `!hasQuorum(1)` — the off-by-one that made N=2 unreachable and cost every
-    // larger cluster a node of fault tolerance (docs/dev/cluster-auth-design.md §12).
+    // larger cluster a node of fault tolerance (docs/reference/DISTRIBUTED.md).
     try testing.expect(e.hasQuorum(1));
     try testing.expect(!e.hasQuorum(0));
 
@@ -3104,7 +3104,7 @@ test "a 2-node cluster elects a leader with its single peer's grant" {
 // does — `addPeer(p.id)` with the name the peer answers votes under. A peer added
 // under its *address* instead (`addPeer("127.0.0.1")`) has every ballot dropped by
 // `peerId()`, so the node below would stay a candidate forever
-// (docs/dev/cluster-auth-design.md §10).
+// (docs/reference/DISTRIBUTED.md).
 test "a raft whose peers were added by id elects a leader (the ClusterBootstrap wiring)" {
     const allocator = testing.allocator;
 
@@ -3146,7 +3146,7 @@ test "RaftElection vote counting: leader only at quorum, duplicate and stale vot
     // a candidate needs **two** peer grants. That leaves room to observe a duplicate
     // and a non-member landing in the tally *before* quorum — with three nodes the
     // first grant already wins, which is exactly why this test had been written
-    // against the old off-by-one (docs/dev/cluster-auth-design.md §12).
+    // against the old off-by-one (docs/reference/DISTRIBUTED.md).
     var cluster = try TestCluster.init(allocator, 5);
     defer cluster.deinit();
 
@@ -3240,7 +3240,7 @@ test "RaftElection log compaction and InstallSnapshot" {
 
     // Follower handle InstallSnapshot. `node-1` is a configured member — the
     // snapshot fires on the log **both** nodes hold, and an unknown sender is now
-    // refused before that path is entered (docs/dev/cluster-auth-design.md §4.1).
+    // refused before that path is entered (docs/reference/DISTRIBUTED.md).
     var follower_peers = [_]Peer{.{ .id = "node-1", .address = "" }};
     var follower = try RaftElection.init(allocator, "node-2", &follower_peers, .{}, &transport);
     defer follower.deinit();
@@ -4221,7 +4221,7 @@ test "a three-node candidate wins with its self-vote plus ONE peer grant" {
     // so ONE peer grant is already a majority. This test used to assert the
     // opposite (`needs two peer grants, not its self-vote`), which is 3 of 3: the
     // off-by-one in `handleVoteResponse` that made N=2 unreachable and cost every
-    // larger cluster a node of fault tolerance (docs/dev/cluster-auth-design.md §12).
+    // larger cluster a node of fault tolerance (docs/reference/DISTRIBUTED.md).
     try cand.startElection();
     try testing.expectEqual(RaftState.candidate, cand.getState());
     try testing.expect(!cand.isLeader());
@@ -4703,7 +4703,7 @@ test "RaftElection: a tick and an inbound RPC cannot both free voted_for" {
     // the two names the windows free and replace, and both have to be configured
     // members: a vote from an unlisted candidate is denied, which would leave the
     // seeded `voted_for` in place and the rendezvous unreachable
-    // (docs/dev/cluster-auth-design.md §4.1). The transport stays a no-op — what is
+    // (docs/reference/DISTRIBUTED.md). The transport stays a no-op — what is
     // under test is the two threads writing `voted_for`, not the wire, and
     // `startElection` still reaches its read-then-free window on every round.
     var raft_peers = [_]Peer{
@@ -4946,7 +4946,7 @@ test "RaftLock: excludes, and isHeld tracks the holder" {
     try testing.expect(!shared.lock.isHeld());
 }
 
-// ── L2: the inbound membership check (docs/dev/cluster-auth-design.md §4.1) ───
+// ── L2: the inbound membership check (docs/reference/DISTRIBUTED.md) ───
 //
 // The negative fixtures here hand `init` a peer list that does **not** contain the
 // sender — the state a node is in when a TCP-reachable stranger talks to it, since

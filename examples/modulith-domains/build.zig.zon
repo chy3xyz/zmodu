@@ -1,0 +1,16 @@
+.{
+    .name = .modulith_domains,
+    .version = "0.1.0",
+    .fingerprint = 0x7b65c3b37a772915,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zmodu = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

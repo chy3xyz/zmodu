@@ -12,13 +12,13 @@
 //! reconnects, a leader that flaps every other second, a connection counter
 //! that walks up one heartbeat at a time, logs that silently diverge after a
 //! re-election. A unit test cannot reach those by construction (see
-//! `docs/dev/v1.0-readiness-v0.35.md` B-10).
+//! `docs/reference/DISTRIBUTED.md`).
 //!
 //! **Scope: this is a concurrency/correctness soak, and it now has a 24h data
 //! point** (2026-10-06, 345600 iterations × 250 ms × 6 writers, `reason=drained`
 //! at t=87450s: 18/18 delivery pairs 345600/345600 with zero holes, logs
-//! byte-convergent, fd/RSS/thread flat — see the B-10 follow-up in
-//! `docs/dev/v1.0-readiness-v0.35.md`); mixed-version (rolling-upgrade) pairs
+//! byte-convergent, fd/RSS/thread flat — see `docs/reference/REPRODUCING.md`);
+//! mixed-version (rolling-upgrade) pairs
 //! are still out of scope here — the bus
 //! wire format cuts over hard on purpose, so an old/new pair is a refused
 //! handshake by design, not a soak finding. That pair has its own harness:

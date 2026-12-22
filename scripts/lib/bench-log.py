@@ -33,7 +33,7 @@ file decides anything about the code — `--ratios` in particular prints spreads
 and no conclusion, because a conclusion about which reference is better needs
 host classes this file cannot invent.
 
-See `docs/dev/READING_NUMBERS.md` for the procedure these modes implement.
+See `docs/reference/READING_NUMBERS.md` for the procedure these modes implement.
 """
 
 import json
@@ -436,7 +436,7 @@ def cmd_ratios(argv, refs, normalized):
     if not argv:
         print("usage: check-bench.sh --ratios <log|baseline.json> [<...> ...]", file=sys.stderr)
         print("       one input per measured run (or per recorded baseline file); >=2 per host is what")
-        print("       makes a spread readable. See docs/dev/READING_NUMBERS.md.", file=sys.stderr)
+        print("       makes a spread readable. See docs/reference/READING_NUMBERS.md.", file=sys.stderr)
         return 64
 
     metrics = set(normalized)

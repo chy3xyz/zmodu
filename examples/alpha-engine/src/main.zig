@@ -59,10 +59,10 @@
 //!    `execute_not_permitted`. It then leaves the agent's side as an envelope to
 //!    `exec`'s desk, and *that* — a worker with no handle to the agent — is what
 //!    builds an order. The agent never had a channel to the exchange, which is
-//!    the whole point (`docs/AGENT_RUNTIME.md`).
+//!    the whole point (`docs/reference/AGENT_RUNTIME.md`).
 //!
 //! The six `[assert]` lines at the end are the acceptance gate
-//! (`docs/dev/alpha-engine-spec.md` §4): each prints PASS/FAIL and any FAIL exits
+//! (`examples/alpha-engine/README.md`): each prints PASS/FAIL and any FAIL exits
 //! the process non-zero.
 //!
 //! Run: `zig build run`.
@@ -230,7 +230,7 @@ pub fn main(init: std.process.Init) !void {
     });
 
     // The P1 acceptance gate, kept as the P2 regression contract
-    // (`docs/dev/alpha-engine-spec.md` §4): these are assertions, not vibes —
+    // (`examples/alpha-engine/README.md`): these are assertions, not vibes —
     // each prints its verdict and any FAIL exits non-zero.
     const ok_bus = bus_stats.dropped > 0;
     const ok_book = bs.dropped_full > 0;

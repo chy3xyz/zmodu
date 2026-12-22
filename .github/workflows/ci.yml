@@ -302,7 +302,7 @@ jobs:
           #   _shared           helper lib imported by path; its only step
           #                     (`test`) needs a sibling ../zent checkout
           #   zmsaas/frontend   SolidStart app — needs the node toolchain
-          for ex in ai-ops llm-policies mcp-server web4 basic distributed event-driven runtime-workers alpha-engine quant-replay http-stress-test shopdemo tenant-mgmt tenant-shop zent-modulith metaverse-creative; do
+          for ex in ai-ops llm-policies mcp-server web4 basic distributed event-driven runtime-workers alpha-engine quant-replay http-stress-test shopdemo tenant-mgmt tenant-shop zent-modulith metaverse-creative modulith-domains; do
             echo "== building examples/$ex =="
             (cd "examples/$ex" && zig build)
           done
@@ -317,9 +317,9 @@ jobs:
           set -euo pipefail
           # Subset by construction: doctor needs a module graph, so only module-layout examples are listed.
           # Note `basic` is NOT here: its modules are single `src/modules/<name>.zig` files, while
-          # `audit.collectModules` only discovers directory-layout modules (`src/modules/<name>/module.zig`).
+          # `audit.collectModules` discovers `module.zig` under `src/modules` and `src/apps`, including nested directories.
           # Listing it would report `modules: 0` and pass without checking anything.
-          for app in tenant-mgmt tenant-shop shopdemo zent-modulith alpha-engine metaverse-creative; do
+          for app in tenant-mgmt tenant-shop shopdemo zent-modulith alpha-engine metaverse-creative modulith-domains; do
             echo "== doctor examples/$app =="
             ./zig-out/bin/zmodu doctor "examples/$app"
           done
@@ -390,6 +390,9 @@ jobs:
           ./zig-out/bin/zmodu audit /tmp/rc_fixture -j | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['pass']"
           # one-shot ci gate passes on a clean example
           ./zig-out/bin/zmodu ci examples/basic | grep -q "summary: PASS"
+          ./zig-out/bin/zmodu harden examples/basic --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['pass'], d"
+          ./zig-out/bin/zmodu harden examples/tenant-mgmt --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['pass'] and d['http'], d"
+          ./zig-out/bin/zmodu harden examples/alpha-engine --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['pass'] and (not d['http']), d"
           # legacy example must be baselinable: --update then pass
           ./zig-out/bin/zmodu audit examples/shopdemo --update >/dev/null
           ./zig-out/bin/zmodu audit examples/shopdemo -j | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['pass'] and d['baseline']['suppressed']>0"
@@ -569,7 +572,7 @@ jobs:
           #   _shared           helper lib imported by path; its only step
           #                     (`test`) needs a sibling ../zent checkout
           #   zmsaas/frontend   SolidStart app — needs the node toolchain
-          for ex in ai-ops llm-policies mcp-server web4 basic distributed event-driven runtime-workers alpha-engine quant-replay http-stress-test shopdemo tenant-mgmt tenant-shop zent-modulith metaverse-creative; do
+          for ex in ai-ops llm-policies mcp-server web4 basic distributed event-driven runtime-workers alpha-engine quant-replay http-stress-test shopdemo tenant-mgmt tenant-shop zent-modulith metaverse-creative modulith-domains; do
             echo "== building examples/$ex =="
             (cd "examples/$ex" && zig build)
           done
@@ -1030,7 +1033,7 @@ jobs:
         # `soak` above covers HTTP + tenant isolation only; `soak-cluster` is the
         # one harness that exercises ClusterServer's lifecycle, the per-connection
         # handshake and in-flight AppendEntries truncation. It had never run in
-        # CI at all (docs/dev/v1.0-readiness-v0.32.md B-10 tracked the gap).
+        # CI at all (CHANGELOG.md tracked the gap).
         #
         # The RSS budget is stated here rather than left at the default: the
         # spread this asserts is dominated by allocator page retention (the
@@ -1079,7 +1082,7 @@ jobs:
         run: zig build runtime-stress -Druntime-stress-duration-ms=60000 2>&1 | tee "$RUNNER_TEMP/nightly-logs/runtime-stress.log"
 
       - name: Mixed-version cluster gate (v0.32.0 node vs master nodes)
-        # B-11 (docs/dev/v1.0-readiness-v0.35.md): the cluster stack's only
+        # B-11 (CHANGELOG.md): the cluster stack's only
         # cross-process, cross-version exercise. Builds zig-out/bin/cluster-node
         # from master, runs a 3-node same-version cluster (one leader, one
         # membership, replicated log, clean SIGTERM), then builds the SAME
@@ -1303,7 +1306,7 @@ jobs:
   bench-x86_64:
     name: Bench x86_64 (cross-host gate, 3.0x)
     runs-on: ubuntu-latest
-    # Same trigger as the nightly `soak` job. What A2 (docs/dev/v1.0-gap.md)
+    # Same trigger as the nightly `soak` job. What A2 (CHANGELOG.md)
     # asks for is a *series* — the same commit's numbers on two host classes —
     # so it runs on the schedule, not per push (per-push x86_64 gating is the
     # `benchmark` job below, against the runner-recorded

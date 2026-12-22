@@ -69,7 +69,40 @@ pub fn deinit() void {}
 | Cross-domain side effect | `app.eventBus(T)` or transactional outbox | [EVENTS_DI.md](./EVENTS_DI.md) |
 | Cross-instance messaging | Kafka / RobustMQ (`zmodu.KafkaProducer`) | [DISTRIBUTED.md](../reference/DISTRIBUTED.md) |
 
-Do not import another module's internal files directly; `zmodu doctor` flags cross-module file imports.
+Cross-module imports may land only on the other module's public surface. When `Module.public` is empty, that surface is `service.zig`, `api.zig`, `model.zig`, and `events.zig`. `root.zig` is the barrel `main` and tests use to construct a module; another module must not import it, because the barrel may re-export `persistence.zig`. A public file must not re-export a private file as a whole module, including through a local alias (`const persistence = @import("persistence.zig"); pub const store = persistence;`). Re-exporting one declaration is allowed (`pub const Tx = persistence.Tx`). `persistence.zig`, `root.zig`, and `module.zig` stay inside the module, even when `Module.public` or a subdomain `public` list names them. Inside one module, only `service.zig`, `persistence.zig`, `module.zig`, `root.zig`, `test.zig`, and `tests.zig` may import `persistence.zig`; every other file goes through `service.zig`. `@import` may put spaces, a newline, or a comment between the name, `(`, and the path. A cross-module transaction re-exports `Tx` from `service.zig`, and the orchestrating service imports that file.
+
+The importing module must list the target in `dependencies`. `zmodu doctor` and `zmodu.modulith.verify` fail on a private file or an undeclared import. `--allow from->to` acknowledges a missing `dependencies` entry. It does not allow a private file. `main`, other `src/*.zig` files, and `src/tests/` are composition roots and may construct persistence directly. A shared directory such as `src/foundation` or `src/business` may import a module only through that module's public surface.
+
+`allowed_dependencies`, when non-empty, is checked by the comptime module graph, startup validation, and `zmodu doctor`.
+
+`is_internal = true` means no other module may list that module in `dependencies`.
+
+### 2.4 Subdomains inside one module
+
+A large module can declare subdomains. The declaration lives on `Module`, next to `dependencies`. A module that leaves `domains` empty is checked exactly as before.
+
+```zig
+pub const info = zmodu.api.Module{
+    .name = "shop",
+    .description = "Shop",
+    .domains = &.{
+        .{ .name = "catalog", .path = "catalog", .public = &.{ "service.zig", "model.zig", "api.zig" } },
+        .{ .name = "trade.order", .path = "trade/order", .public = &.{"service.zig"}, .allowed = &.{"catalog"} },
+    },
+};
+```
+
+`Application` startup rejects a repeated name or path, an `allowed` entry that names no subdomain in the same module, a subdomain that allows itself, and a cycle in the `allowed` graph. `allowed_dependencies`, when non-empty, must contain every name in `dependencies`.
+
+`zmodu doctor` then reads those literals from `module.zig` and walks the module directory. A file in one subdomain may import another subdomain only when `allowed` names it and the imported file is on that subdomain's `public` list. A public file in the module root may import any subdomain, and only that subdomain's public files. `module.zig` and `root.zig` may still reach subdomain internals for composition. A `.zig` file under the module that belongs to no declared path is `undeclared-domain-dir`. These findings fail `doctor` (exit 1). Acknowledge one edge with `--allow-domain shop/trade.order->shop/catalog`.
+
+Doctor, `zmodu verify`, `zmodu audit`, `zmodu graph`, and `zmodu.modulith.verify(.{ .root = "." })` discover `module.zig` under `src/modules` and `src/apps`, including nested module directories. A subdomain may list schema names in `owns`. The same name on two subdomains is `schema-owner-conflict`. When any subdomain declares `owns`, a `sql_table_name` or zent `Schema("Name")` under that path must be in the owner's list.
+
+A declaration example lives in [`examples/modulith-domains`](../../examples/modulith-domains/). Tests can call `ModulithTest.verifyProject(allocator, ".")`.
+
+`allowed` may name a subdomain or a named interface (`"catalog.api"`). An interface lists the files that edge may import. `--allow-domain` acknowledges a missing `allowed` entry and still rejects a private file.
+
+When `publishes` or `listens` is non-empty, each `eventBus` type is checked against the `.publish(` or `.subscribe(` calls that follow that `eventBus(` and precede the next one. A publish of one event does not mark every other bus in the same file.
 
 ## 3. High-Concurrency Practices
 

@@ -325,6 +325,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     zmodu_cli_mod.addImport("module_graph", cli_graph_mod);
+    const cli_modulith_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/ModulithVerify.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    zmodu_cli_mod.addImport("modulith", cli_modulith_mod);
     // Life governance core — same shared-module pattern as module_graph above.
     const cli_life_core_mod = b.createModule(.{
         .root_source_file = b.path("src/life.zig"),

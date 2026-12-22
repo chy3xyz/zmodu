@@ -114,19 +114,44 @@ pub const OrdersApi = zmodu.http.CrudApi(model.Orders, service.OrdersService, .{
 
 ### `zmodu ci` — One-Command Project Gate
 
-Runs `zig build` → `zig fmt --check` → `verify` → `audit` → `deadcode` → `doctor`:
+Runs `zig build` → `zig fmt --check` → `verify` → `audit` → `deadcode` → `doctor` → `harden`:
 
 ```bash
 ./zig-out/bin/zmodu ci [dir]
 ```
 
+### `zmodu harden` — Performance & Security Best-Practice Scan
+
+Static scan of application `src/`. Blocking findings exit 1. Advisory findings print and do not fail. When the project starts no HTTP server, production-wiring rules are `n/a`. Comments do not count as auth, profile, or upload-guard wiring. A finding belongs to the statement that contains it, including a call split across lines.
+
+```bash
+./zig-out/bin/zmodu harden [dir]
+./zig-out/bin/zmodu harden --json
+```
+
+| Rule | Severity | Fails when |
+|------|----------|------------|
+| `auth-missing` | blocking | A route needs JWT (declared, or the default unless `default_auth = .public`) and no catalog auth install is found |
+| `upload-unguarded` | blocking | Multipart is parsed without `UploadGuard` or `extractMultipartGuarded` |
+| `profile-after-route` | blocking | `productionProfile` runs after `addRoute`, `mount`, `mountAll`, or `scope(...).get` |
+| `timeout-disabled` | blocking | header, body, request, write, or WebSocket timeout is set to `0`, including `@as(u32, 0)` |
+| `weak-entropy` | blocking | Token, salt, or challenge material comes from `std.Io.random` or a seeded non-CSPRNG |
+| `tenant-from-query` | blocking | `tenant_id` or `user_id` is read from query or form helpers, including aliases, constants, nested keys, and default `tenantResolver` |
+| `tenant-from-body` | blocking | The same keys are bound from JSON or multipart body, including a parsed `ctx.body` object |
+| `tenant-from-path` | blocking | The same keys are read from the route path and the same file does not also read the verified tenant or user |
+| `x402-allow-all` | blocking | `verifyPaymentAllowAll` is present |
+| `production-profile` / `preflight` / `allocator` / `panic-hook` / `conn-cap` | advisory | The composition root is missing that production wiring |
+
+`tenantResolver(.{ .query_keys = &.{} })` is not a query-tenant finding. A tenant id read from a request header is not blocking. Ignore a single finding with `// harden: ignore <rule>` on that line. `tenant-from-query` and `weak-entropy` also honour `// audit: ignore b22` and `// audit: ignore b24`.
+
 ### `zmodu doctor` — Module Graph & Import Entanglement Check
 
-Scans module declarations and source imports without compiling the project. Fails (exit 1) on circular, missing, self, or duplicate dependencies, and warns when a module imports another module's internal files directly:
+Scans module declarations and source imports without compiling the project. Fails (exit 1) on circular, missing, self, or duplicate dependencies, a dependency on an `is_internal` module, a name outside a non-empty `allowed_dependencies` list, and when a module imports another module's private files. Default public files are `service.zig`, `api.zig`, `model.zig`, and `events.zig`. `root.zig` is for `main` and tests. `--allow from->to` acknowledges a missing dependency declaration and still rejects a private file. Modules that declare `domains` are also checked for subdomain `allowed` edges; acknowledge one missing edge with `--allow-domain mod/a->mod/b`. `--json` reports boundary results in `boundaries`.
 
 ```bash
 ./zig-out/bin/zmodu doctor [dir]
 ./zig-out/bin/zmodu doctor --json
+./zig-out/bin/zmodu doctor --allow-domain shop/trade.order->shop/catalog
 ./zig-out/bin/zmodu graph --out docs/modules.md
 ```
 
@@ -165,7 +190,13 @@ Reports all `spawn` sites, mailbox capacities, worker pool settings (`max_pooled
 ./zig-out/bin/zmodu runtime --json
 ```
 
-## 6. AI Skill Export & Marketplace
+## 6. Coding-agent skills
+
+`zmodu new` and `zmodu scaffold` write the same coding skills to `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. The master skill is `zmodu`. Generated `AGENTS.md` is the authority when a skill disagrees. Framework contributors use `.agents/skills/zmodu/SKILL.md` in this repository.
+
+The `zmodu ai export-skills` command below exports **product** runtime skills (`db.query`, `entity.create`, …), not the coding-agent skill.
+
+## 7. AI Skill Export & Marketplace
 
 ```bash
 # Export built-in AI skills catalog and OpenAPI 3.0 specification

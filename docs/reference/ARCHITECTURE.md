@@ -77,18 +77,21 @@ Module dependencies are enforced at two levels:
 | Check | Input | When it Runs | What it Enforces |
 |-------|-------|--------------|------------------|
 | `src/core/ModuleGraph.zig` (`ApplicationBuilder.build`) | Module types | Compile time | Rejects missing dependencies, self-dependencies, duplicate module names, and dependency cycles (with cycle path in `@compileError`) |
-| `zmodu doctor` | Source directory | CLI / CI | Runs the same graph checks plus source-level `@import` scanning to catch cross-module internal file imports (`file:line`) |
+| `zmodu doctor` / `zmodu.modulith.verify` | Source directory | CLI / CI / test | Runs the same graph checks plus source-level `@import` scanning. A cross-module import must hit the target's public surface (`service.zig`, `api.zig`, `model.zig`, `events.zig` unless `Module.public` says otherwise) and be listed in `dependencies`. `root.zig` stays a composition-root barrel. A public file must not re-export a private file as a whole module, including through a local alias. Only `service.zig`, `persistence.zig`, `module.zig`, `root.zig`, `test.zig`, and `tests.zig` may import `persistence.zig`. `Module.public` cannot expose `persistence.zig`, `root.zig`, or `module.zig`. `--allow from->to` waives only a missing dependency. Shared directories such as `src/foundation` follow the same public surface. Modules that declare `domains` are checked for subdomain `allowed` edges and public files. |
+| `zmodu harden` | Application `src/` | CLI / CI | Static production and security scan. Blocking: missing catalog auth on a protected route, unguarded multipart parse, `productionProfile` after routes, a timeout set to 0, non-CSPRNG entropy, tenant or user id taken from query, body, or an unreconciled path, `verifyPaymentAllowAll`. Advisory: missing `productionProfile`, `Preflight`, `smp_allocator`, `panicHook`, or a visible connection cap. No HTTP server → production wiring is `n/a`. |
 
 ```bash
-zmodu doctor                 # Exit 1 on blocking graph/entanglement errors
+zmodu doctor                 # Exit 1 on blocking graph or boundary errors
 zmodu doctor --json          # Machine-readable report for CI
 zmodu doctor --max-deps 6    # Warn when a module exceeds N dependencies
-zmodu doctor --allow a->b    # Allow a specific cross-module import edge
+zmodu doctor --allow a->b    # Acknowledge a missing dependency; private files still fail
 zmodu graph --out graph.mmd  # Export Mermaid dependency diagram
+zmodu harden                 # Exit 1 on blocking production or security findings
+zmodu ci                     # build + fmt + verify + audit + deadcode + doctor + harden
 ```
 
 Severity rules:
-- **Blocking (exit 1 / compile error)**: Dependency cycles, missing dependencies, self-dependencies, duplicate module names, and undeclared cross-module file imports.
+- **Blocking (exit 1 / compile error)**: Dependency cycles, missing dependencies, self-dependencies, duplicate module names, dependencies on an internal module, a dependency outside a non-empty `allowed_dependencies` list, an unknown name inside `allowed_dependencies`, cross-module imports that miss the public surface or the declared dependency list, a public file that re-exports a private file, a public list that names `persistence.zig`, `root.zig`, or `module.zig`, and any file other than the service, composition, and test files importing `persistence.zig`.
 - **Warning**: Dependency count exceeding threshold or isolated leaf modules (`shared` / `util`).
 
 ## 5. Lifecycle & Memory Management

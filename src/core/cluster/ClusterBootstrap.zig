@@ -366,7 +366,7 @@ pub const ClusterBootstrap = struct {
         self.server.setStreamFactory(self.config.stream_factory);
         try bus.setOutboundConfig(self.config.outbound);
         // The bus is its own inbound surface — its own listener, its own wire
-        // format (`docs/dev/cluster-auth-design.md` §3.3, threat #5) — so the
+        // format (`docs/reference/DISTRIBUTED.md`) — so the
         // same key has to reach it: an authenticated Raft port next to an
         // unauthenticated event port would leave the audit item open. There is
         // **one** secret source here (`config.cluster_secret`, the one the gate
@@ -410,7 +410,7 @@ pub const ClusterBootstrap = struct {
         // The other half of the same honesty, one level up: a multi-node cluster
         // with a real transport but no pre-shared key runs the cluster port
         // **unauthenticated** — TCP-reachable means cluster member
-        // (`docs/dev/cluster-auth-design.md` §1: anyone who can connect can win a
+        // (`docs/reference/DISTRIBUTED.md`: anyone who can connect can win a
         // vote, forge a leader, or clear the log). Refuse unless the app either
         // supplies a key or says so out loud. `raft_cluster_size <= 1` needs no
         // key: there is no peer to talk to. A-1 per-node credentials
@@ -460,7 +460,7 @@ pub const ClusterBootstrap = struct {
         // null, the vote is dropped, `quorumSize()` is never reached and the
         // cluster runs forever without a leader — the address book keyed by host
         // drops the relayed vote response for the same reason
-        // (`docs/dev/cluster-auth-design.md` §10). Such a cluster is **already** a
+        // (`docs/reference/DISTRIBUTED.md`). Such a cluster is **already** a
         // dead one, so refusing it is not a regression: it turns a silent
         // no-leader-ever into a startup error. `PeerDiscovery.resolve` reports
         // "no `@id` was given" as `id == host`; a single node
@@ -685,7 +685,7 @@ pub const ClusterBootstrap = struct {
     // exist (node not started, or no raft) is skipped. `SecretsManager` stays
     // the source of truth — these are the operational hooks a secrets watcher
     // calls when a key changes; the three-phase rotation sequence is in
-    // `docs/reference/DISTRIBUTED.md` §"密钥轮换与撤销". None of them changes the wire
+    // `docs/reference/DISTRIBUTED.md`「密钥轮换与撤销」. None of them changes the wire
     // format.
 
     /// Swap this node's own signing key on both planes. Frames signed after
@@ -1274,7 +1274,7 @@ test "ClusterBootstrap refuses a multi-node cluster whose peers carry no id" {
     // only thing wrong is the peer grammar: `"127.0.0.1:19031"` parses with the
     // host as the id (`PeerDiscovery`), which is the shape that could never
     // credit that peer's vote. Refusing it is not a regression: that cluster
-    // already had no leader and never would (`docs/dev/cluster-auth-design.md` §10).
+    // already had no leader and never would (`docs/reference/DISTRIBUTED.md`).
     var refusing = try ClusterBootstrap.init(allocator, std.testing.io, .{
         .node_id = "idless-node",
         .port = 19030,
@@ -1466,7 +1466,7 @@ test "ClusterBootstrap drives raft.tick and serves inbound Raft RPCs" {
     // `peer-node` is a configured member, so it gets the ballot. The `@id` in the
     // config above is what makes that true: peers are named by id, and a bare
     // `host:port` would fall back to the host string, leaving even this candidate
-    // unlisted (docs/dev/cluster-auth-design.md §10).
+    // unlisted (docs/reference/DISTRIBUTED.md).
     try std.testing.expect(decoded.resp.vote_granted);
     try std.testing.expectEqualStrings("raft-node", decoded.responder_id);
     try std.testing.expectEqual(term_before + 5, decoded.resp.term);
@@ -1474,7 +1474,7 @@ test "ClusterBootstrap drives raft.tick and serves inbound Raft RPCs" {
 
     // 2b. The other direction: a candidate that is **not** in `self.peers` gets no
     //     ballot, and is refused before any state moves — its higher term is not
-    //     adopted either (docs/dev/cluster-auth-design.md §4.1). Answering rather
+    //     adopted either (docs/reference/DISTRIBUTED.md). Answering rather
     //     than dropping is deliberate: the sender learns only that it lost a vote.
     const term_after_member = raft.getTerm();
     {
@@ -1509,7 +1509,7 @@ test "ClusterBootstrap drives raft.tick and serves inbound Raft RPCs" {
 }
 
 // A `ClusterBootstrap`-configured cluster elects a leader — the defect this test
-// exists for (`docs/dev/cluster-auth-design.md` §10). The config below is the
+// exists for (`docs/reference/DISTRIBUTED.md`). The config below is the
 // real shape (`peers` as `"<id>@<host>:<port>"`), and `start()` hands the **id**
 // to `raft.addPeer`. With `addPeer(p.host)` the peer would be named `127.0.0.1`,
 // `handleVoteResponse(…, "node-b")` would find nothing in `raft.peers[].id`, drop

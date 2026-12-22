@@ -1,5 +1,5 @@
 //! `cluster-node` — a single-node cluster process: the multi-process harness for
-//! the cluster stack (item B-11 of `docs/dev/v1.0-readiness-v0.35.md`).
+//! the cluster stack (mixed-version harness in `docs/reference/DISTRIBUTED.md`).
 //!
 //! ## Why this file exists
 //!

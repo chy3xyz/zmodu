@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
+const modulith = @import("modulith");
 
 pub const VerifyStatus = enum { pass, fail, warn, skip };
 
@@ -38,13 +39,17 @@ pub const usage =
     \\  -j, --json   print the summary as JSON only (no per-check detail)
     \\  -h, --help   show this help
     \\
-    \\Module layout rule (src/modules/<module>/):
+    \\Module layout rule (src/modules/ and src/apps/, including nested module.zig):
     \\  Strict: model.zig, persistence.zig, service.zig, api.zig, module.zig, root.zig.
     \\  Loose rule: a module WITHOUT persistence.zig — the table-less / BFF convention
     \\  in docs/guide/MODULITH_TENANT_SHOP.md (no persistence, no own tables) — is accepted
     \\  when its module.zig declares `pub const info`; then only api.zig, module.zig and
     \\  root.zig are required, and model.zig / service.zig may be omitted. Without
     \\  `pub const info` the strict list applies and persistence.zig is reported missing.
+    \\  A directory that only groups nested modules is not itself a module.
+    \\  A module whose module.zig declares `.domains` keeps its files under those
+    \\  subdomain paths; the flat six-file list is not required at the module root.
+    \\  Each declared domain path must exist.
     \\  The check output always says when the loose rule was applied, and to which modules.
     \\
     \\Exit codes: 0 checks completed (read the summary), 2 invalid arguments
@@ -127,7 +132,8 @@ fn moduleDeclaresInfo(allocator: std.mem.Allocator, io: Io, mod_dir: Dir) bool {
     return std.mem.indexOf(u8, src, "pub const info") != null;
 }
 
-/// Check every subdirectory in `src/modules/`:
+/// Check every `module.zig` under `src/modules/` and `src/apps/`, including
+/// nested directories:
 ///   * strict — the 6 files model.zig, persistence.zig, service.zig, api.zig,
 ///     module.zig, root.zig;
 ///   * loose rule — a module without `persistence.zig` whose `module.zig` declares
@@ -135,22 +141,8 @@ fn moduleDeclaresInfo(allocator: std.mem.Allocator, io: Io, mod_dir: Dir) bool {
 ///     §「BFF 约定」), so only api.zig, module.zig and root.zig are required.
 ///     Without `pub const info` the strict list applies, so a stray directory still
 ///     reports persistence.zig as missing.
+/// A directory that only groups nested modules is not checked as a module.
 fn checkModuleIntegrity(allocator: std.mem.Allocator, io: Io, project_dir: []const u8) !CheckResult {
-    const required_files = [_][]const u8{ "model.zig", "persistence.zig", "service.zig", "api.zig", "module.zig", "root.zig" };
-    const tableless_required_files = [_][]const u8{ "api.zig", "module.zig", "root.zig" };
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const modules_path = std.fmt.bufPrint(&path_buf, "{s}/src/modules", .{project_dir}) catch
-        return CheckResult{ .name = "module_integrity", .status = .fail, .details = try allocator.dupe(u8, "path too long") };
-
-    const dir = Dir.cwd().openDir(io, modules_path, .{ .iterate = true }) catch |err| {
-        if (err == error.FileNotFound) {
-            return CheckResult{ .name = "module_integrity", .status = .warn, .details = try allocator.dupe(u8, "src/modules/ directory not found (new project?)") };
-        }
-        return CheckResult{ .name = "module_integrity", .status = .fail, .details = try allocator.dupe(u8, "cannot open src/modules/") };
-    };
-    defer dir.close(io);
-
     var module_count: usize = 0;
     var tableless_count: usize = 0;
     var tableless_names = std.ArrayList(u8).empty;
@@ -158,34 +150,13 @@ fn checkModuleIntegrity(allocator: std.mem.Allocator, io: Io, project_dir: []con
     var missing_list = std.ArrayList(u8).empty;
     defer missing_list.deinit(allocator);
 
-    var iter = dir.iterate();
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        module_count += 1;
+    var saw_modules = false;
+    var saw_apps = false;
+    try scanIntegrityRoot(allocator, io, project_dir, "src/modules", "", &saw_modules, &module_count, &tableless_count, &tableless_names, &missing_list);
+    try scanIntegrityRoot(allocator, io, project_dir, "src/apps", "apps/", &saw_apps, &module_count, &tableless_count, &tableless_names, &missing_list);
 
-        const mod_dir = dir.openDir(io, entry.name, .{}) catch continue;
-        defer mod_dir.close(io);
-
-        const owns_tables = blk: {
-            mod_dir.access(io, "persistence.zig", .{}) catch break :blk false;
-            break :blk true;
-        };
-        const tableless = !owns_tables and moduleDeclaresInfo(allocator, io, mod_dir);
-        if (tableless) {
-            tableless_count += 1;
-            if (tableless_names.items.len > 0) try tableless_names.appendSlice(allocator, ", ");
-            try tableless_names.appendSlice(allocator, entry.name);
-        }
-
-        const req_files: []const []const u8 = if (tableless) &tableless_required_files else &required_files;
-        for (req_files) |req| {
-            mod_dir.access(io, req, .{}) catch {
-                try missing_list.appendSlice(allocator, entry.name);
-                try missing_list.appendSlice(allocator, "/");
-                try missing_list.appendSlice(allocator, req);
-                try missing_list.appendSlice(allocator, "\n");
-            };
-        }
+    if (!saw_modules and !saw_apps) {
+        return CheckResult{ .name = "module_integrity", .status = .warn, .details = try allocator.dupe(u8, "src/modules/ directory not found (new project?)") };
     }
 
     if (missing_list.items.len > 0) {
@@ -205,6 +176,153 @@ fn checkModuleIntegrity(allocator: std.mem.Allocator, io: Io, project_dir: []con
         .status = .pass,
         .details = details,
     };
+}
+
+fn scanIntegrityRoot(
+    allocator: std.mem.Allocator,
+    io: Io,
+    project_dir: []const u8,
+    rel_root: []const u8,
+    label_prefix: []const u8,
+    saw_root: *bool,
+    module_count: *usize,
+    tableless_count: *usize,
+    tableless_names: *std.ArrayList(u8),
+    missing_list: *std.ArrayList(u8),
+) !void {
+    const abs_root = std.fs.path.join(allocator, &.{ project_dir, rel_root }) catch return error.OutOfMemory;
+    defer allocator.free(abs_root);
+    var dir = Dir.cwd().openDir(io, abs_root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    saw_root.* = true;
+
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.eql(u8, std.fs.path.basename(entry.path), "module.zig")) continue;
+        const mod_rel = std.fs.path.dirname(entry.path) orelse ".";
+        const label = try integrityLabel(allocator, label_prefix, mod_rel);
+        defer allocator.free(label);
+        const mod_dir = dir.openDir(io, mod_rel, .{}) catch continue;
+        defer mod_dir.close(io);
+        module_count.* += 1;
+        try checkOneModule(allocator, io, mod_dir, label, tableless_count, tableless_names, missing_list);
+    }
+
+    var iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const child = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+        defer child.close(io);
+        child.access(io, "module.zig", .{}) catch {
+            if (try dirHasModule(allocator, io, child)) continue;
+            const label = try integrityLabel(allocator, label_prefix, entry.name);
+            defer allocator.free(label);
+            module_count.* += 1;
+            try checkOneModule(allocator, io, child, label, tableless_count, tableless_names, missing_list);
+            continue;
+        };
+    }
+}
+
+fn integrityLabel(allocator: std.mem.Allocator, prefix: []const u8, rel: []const u8) ![]u8 {
+    const raw = if (std.mem.eql(u8, rel, ".")) "root" else rel;
+    const joined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, raw });
+    for (joined) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return joined;
+}
+
+fn dirHasModule(allocator: std.mem.Allocator, io: Io, dir: Dir) !bool {
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.eql(u8, std.fs.path.basename(entry.path), "module.zig")) return true;
+    }
+    return false;
+}
+
+/// Returns true when `module.zig` declares `.domains`. Those modules keep
+/// sources under the declared paths, so the flat file list does not apply.
+fn checkDomainLayout(
+    allocator: std.mem.Allocator,
+    io: Io,
+    mod_dir: Dir,
+    label: []const u8,
+    missing_list: *std.ArrayList(u8),
+) !bool {
+    const src = mod_dir.readFileAlloc(io, "module.zig", allocator, Io.Limit.limited(256 * 1024)) catch return false;
+    defer allocator.free(src);
+    if (std.mem.indexOf(u8, src, ".domains") == null) return false;
+
+    var found_path = false;
+    var search: usize = 0;
+    while (std.mem.indexOfPos(u8, src, search, ".path")) |at| {
+        search = at + ".path".len;
+        const rest = std.mem.trimStart(u8, src[search..], " \t\r\n");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        const quoted = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (quoted.len < 2 or quoted[0] != '"') continue;
+        const end = std.mem.indexOfScalar(u8, quoted[1..], '"') orelse break;
+        const path = quoted[1 .. 1 + end];
+        found_path = true;
+        if (path.len == 0 or std.mem.indexOf(u8, path, "..") != null) {
+            try missing_list.appendSlice(allocator, label);
+            try missing_list.appendSlice(allocator, "/");
+            try missing_list.appendSlice(allocator, path);
+            try missing_list.appendSlice(allocator, "\n");
+            continue;
+        }
+        mod_dir.access(io, path, .{}) catch {
+            try missing_list.appendSlice(allocator, label);
+            try missing_list.appendSlice(allocator, "/");
+            try missing_list.appendSlice(allocator, path);
+            try missing_list.appendSlice(allocator, "\n");
+        };
+    }
+    if (!found_path) {
+        try missing_list.appendSlice(allocator, label);
+        try missing_list.appendSlice(allocator, "/.domains path\n");
+    }
+    return true;
+}
+
+fn checkOneModule(
+    allocator: std.mem.Allocator,
+    io: Io,
+    mod_dir: Dir,
+    label: []const u8,
+    tableless_count: *usize,
+    tableless_names: *std.ArrayList(u8),
+    missing_list: *std.ArrayList(u8),
+) !void {
+    const required_files = [_][]const u8{ "model.zig", "persistence.zig", "service.zig", "api.zig", "module.zig", "root.zig" };
+    const tableless_required_files = [_][]const u8{ "api.zig", "module.zig", "root.zig" };
+    if (try checkDomainLayout(allocator, io, mod_dir, label, missing_list)) return;
+    const owns_tables = blk: {
+        mod_dir.access(io, "persistence.zig", .{}) catch break :blk false;
+        break :blk true;
+    };
+    const tableless = !owns_tables and moduleDeclaresInfo(allocator, io, mod_dir);
+    if (tableless) {
+        tableless_count.* += 1;
+        if (tableless_names.items.len > 0) try tableless_names.appendSlice(allocator, ", ");
+        try tableless_names.appendSlice(allocator, label);
+    }
+    const req_files: []const []const u8 = if (tableless) &tableless_required_files else &required_files;
+    for (req_files) |req| {
+        mod_dir.access(io, req, .{}) catch {
+            try missing_list.appendSlice(allocator, label);
+            try missing_list.appendSlice(allocator, "/");
+            try missing_list.appendSlice(allocator, req);
+            try missing_list.appendSlice(allocator, "\n");
+        };
+    }
 }
 
 /// Walk all `.zig` files in `src/` and verify that every `@import("...")`
@@ -273,41 +391,36 @@ fn checkFileImports(
     const content = dir.readFileAlloc(io, file_name, allocator, Io.Limit.limited(1024 * 1024)) catch return;
     defer allocator.free(content);
 
-    // Scan for both @import("...") and @embedFile("...")
-    const import_prefix = "@import(\"";
-    const embedfile_prefix = "@embedFile(\"";
+    // Scan for both @import("...") and @embedFile("..."), including spaces,
+    // newlines, and comments between the builtin name, `(`, and the path.
     var pos: usize = 0;
     while (pos < content.len) {
-        const import_start = std.mem.indexOfPos(u8, content, pos, import_prefix);
-        const embed_start = std.mem.indexOfPos(u8, content, pos, embedfile_prefix);
-        const start = blk: {
-            if (import_start == null and embed_start == null) break;
-            if (import_start == null) break :blk embed_start.?;
-            if (embed_start == null) break :blk import_start.?;
-            break :blk @min(import_start.?, embed_start.?);
+        var import_pos = pos;
+        var embed_pos = pos;
+        const import_hit = modulith.nextImportLiteral(content, &import_pos);
+        const embed_hit = modulith.nextEmbedLiteral(content, &embed_pos);
+        const hit = blk: {
+            if (import_hit == null and embed_hit == null) break;
+            if (import_hit == null) break :blk embed_hit.?;
+            if (embed_hit == null) break :blk import_hit.?;
+            break :blk if (import_hit.?.at <= embed_hit.?.at) import_hit.? else embed_hit.?;
         };
-        const is_embed = embed_start != null and start == embed_start.?;
-        const prefix_len = if (is_embed) embedfile_prefix.len else import_prefix.len;
-        const val_start = start + prefix_len;
-        const val_end = std.mem.indexOfScalarPos(u8, content, val_start, '"') orelse break;
-        const import_path = content[val_start..val_end];
+        const is_embed = embed_hit != null and hit.at == embed_hit.?.at;
+        const import_path = hit.path;
+        pos = hit.after;
 
         // Skip std, builtin, and third-party package imports
         if (!is_embed and (std.mem.eql(u8, import_path, "std") or
             std.mem.eql(u8, import_path, "builtin") or
             std.mem.startsWith(u8, import_path, "zmodu")))
         {
-            pos = val_end + 1;
             continue;
         }
 
         // Resolve relative to the file's directory
         const file_dir = std.fs.path.dirname(file_abs_path) orelse ".";
         var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const resolved = std.fmt.bufPrint(&resolved_buf, "{s}/{s}", .{ file_dir, import_path }) catch {
-            pos = val_end + 1;
-            continue;
-        };
+        const resolved = std.fmt.bufPrint(&resolved_buf, "{s}/{s}", .{ file_dir, import_path }) catch continue;
 
         // Check if the resolved file exists
         Dir.cwd().access(io, resolved, .{}) catch {
@@ -316,8 +429,6 @@ fn checkFileImports(
             try missing.appendSlice(allocator, import_path);
             try missing.appendSlice(allocator, "\n");
         };
-
-        pos = val_end + 1;
     }
 }
 
@@ -456,6 +567,24 @@ test "checkImportConsistency finds missing import" {
     try std.testing.expect(result.status == .warn);
     try std.testing.expect(result.details != null);
     try std.testing.expect(std.mem.indexOf(u8, result.details.?, "nonexistent.zig") != null);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/main.zig",
+        .data = "const foo = @import( \"spaced-missing.zig\" );\n",
+    });
+    const spaced = try checkImportConsistency(allocator, io, path);
+    defer if (spaced.details) |d| allocator.free(d);
+    try std.testing.expect(spaced.status == .warn);
+    try std.testing.expect(std.mem.indexOf(u8, spaced.details.?, "spaced-missing.zig") != null);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/main.zig",
+        .data = "const foo = @import\n(\"newline-missing.zig\");\n",
+    });
+    const newline = try checkImportConsistency(allocator, io, path);
+    defer if (newline.details) |d| allocator.free(d);
+    try std.testing.expect(newline.status == .warn);
+    try std.testing.expect(std.mem.indexOf(u8, newline.details.?, "newline-missing.zig") != null);
 }
 
 fn writeModuleFile(tmp: anytype, sub_path: []const u8, data: []const u8) !void {
@@ -482,6 +611,74 @@ test "checkModuleIntegrity accepts table-less (BFF) module without persistence.z
     try std.testing.expect(result.status == .pass);
     try std.testing.expect(std.mem.indexOf(u8, result.details.?, "loose rule") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.details.?, "shop_bff") != null);
+}
+
+test "checkModuleIntegrity checks nested modules and src/apps" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/modules/ai/agent");
+    const required = [_][]const u8{ "model.zig", "persistence.zig", "service.zig", "api.zig", "module.zig" };
+    for (required) |name| {
+        var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sub = try std.fmt.bufPrint(&sub_buf, "src/modules/ai/agent/{s}", .{name});
+        try writeModuleFile(&tmp, sub, "// placeholder");
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const nested = try checkModuleIntegrity(allocator, io, path_buf[0..path_len]);
+    defer if (nested.details) |d| allocator.free(d);
+    try std.testing.expect(nested.status == .fail);
+    try std.testing.expect(std.mem.indexOf(u8, nested.details.?, "ai/agent/root.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nested.details.?, "ai/model.zig") == null);
+
+    try writeModuleFile(&tmp, "src/modules/ai/agent/root.zig", "// placeholder");
+    try tmp.dir.createDirPath(io, "src/apps/billing");
+    const app_files = [_][]const u8{ "model.zig", "persistence.zig", "service.zig", "api.zig", "module.zig", "root.zig" };
+    for (app_files) |name| {
+        var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sub = try std.fmt.bufPrint(&sub_buf, "src/apps/billing/{s}", .{name});
+        try writeModuleFile(&tmp, sub, "// placeholder");
+    }
+    const complete = try checkModuleIntegrity(allocator, io, path_buf[0..path_len]);
+    defer if (complete.details) |d| allocator.free(d);
+    try std.testing.expect(complete.status == .pass);
+    try std.testing.expect(std.mem.indexOf(u8, complete.details.?, "2 modules found") != null);
+}
+
+test "checkModuleIntegrity accepts a domains module without the flat file list" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/shop/catalog");
+    try tmp.dir.createDirPath(io, "src/modules/shop/trade/order");
+    try writeModuleFile(&tmp, "src/modules/shop/module.zig",
+        \\pub const info = .{ .name = "shop", .domains = &.{
+        \\    .{ .name = "catalog", .path = "catalog" },
+        \\    .{ .name = "trade.order", .path = "trade/order" },
+        \\} };
+        \\
+    );
+    try writeModuleFile(&tmp, "src/modules/shop/catalog/service.zig", "// placeholder");
+    try writeModuleFile(&tmp, "src/modules/shop/trade/order/service.zig", "// placeholder");
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const ok = try checkModuleIntegrity(allocator, io, path_buf[0..path_len]);
+    defer if (ok.details) |d| allocator.free(d);
+    try std.testing.expect(ok.status == .pass);
+
+    try tmp.dir.deleteTree(io, "src/modules/shop/trade");
+    const missing = try checkModuleIntegrity(allocator, io, path_buf[0..path_len]);
+    defer if (missing.details) |d| allocator.free(d);
+    try std.testing.expect(missing.status == .fail);
+    try std.testing.expect(std.mem.indexOf(u8, missing.details.?, "shop/trade/order") != null);
 }
 
 test "checkModuleIntegrity rejects table-less-looking dir without pub const info" {

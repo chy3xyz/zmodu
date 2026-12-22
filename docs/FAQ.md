@@ -68,4 +68,18 @@ There is no independent third-party audit. Report issues as described in [SECURI
 
 ## Where should a coding agent start?
 
-Read [`llms.txt`](../llms.txt) for the map, then [`AGENTS.md`](../AGENTS.md) before writing code. Do not treat files under `docs/archive/` or `docs/dev/` as the current contract.
+Read [`llms.txt`](../llms.txt) for the map, then [`AGENTS.md`](../AGENTS.md) before writing code. The coding skill at [`.agents/skills/zmodu/SKILL.md`](../.agents/skills/zmodu/SKILL.md) is loaded for day-to-day edits. If the skill and `AGENTS.md` disagree, follow `AGENTS.md`. Product skills in [`docs/ai/AI_SKILLS.md`](./ai/AI_SKILLS.md) are runtime tools (`db.query`, `entity.create`), not the coding guide. Do not treat files under `docs/archive/` as the current contract.
+
+## How do I check module boundaries and production wiring?
+
+```bash
+zmodu doctor    # module graph, public-surface imports, declared domains
+zmodu harden    # auth install, tenant source, uploads, entropy, productionProfile order
+zmodu ci        # build, fmt, verify, audit, deadcode, doctor, harden
+```
+
+`doctor` and `harden` exit 1 on blocking findings. `harden` advisory findings print and do not fail. A project with no HTTP server reports production-wiring rules as `n/a`. `zmodu audit` still owns SQL, Bearer, and the older `b` rules.
+
+## What does scaffold write for coding agents?
+
+`zmodu new` and `zmodu scaffold` write `AGENTS.md` and the same coding skills to `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. Existing apps keep whatever files they already have until you regenerate or replace them.

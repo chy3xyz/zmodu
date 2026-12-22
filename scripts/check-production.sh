@@ -159,7 +159,7 @@ if [[ "$entropy_fail" -ne 0 ]]; then
   exit 1
 fi
 
-# Deterministic-runtime D1 gate (docs/dev/deterministic-runtime-design.md):
+# Deterministic-runtime D1 gate (docs/reference/RUNTIME.md):
 # production code under src/runtime/ reads time through the injected Clock
 # (src/runtime/clock.zig), never core/Time.zig directly — a direct read is
 # outside any replay. Per-usage exemptions (the Clock union's real branch, the
@@ -179,7 +179,7 @@ while IFS= read -r f; do
 done < <(find src/runtime -name '*.zig' ! -name '*_test.zig' | sort)
 
 if [[ "$dettime_fail" -ne 0 ]]; then
-  echo "check-production: runtime production code must read time via the injected Clock (src/runtime/clock.zig) — deterministic-runtime D1, docs/dev/deterministic-runtime-design.md" >&2
+  echo "check-production: runtime production code must read time via the injected Clock (src/runtime/clock.zig) — deterministic-runtime D1, docs/reference/RUNTIME.md" >&2
   exit 1
 fi
 

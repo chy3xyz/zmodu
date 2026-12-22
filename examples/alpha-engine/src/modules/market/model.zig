@@ -1,7 +1,7 @@
 //! The market module's domain: the replay series itself.
 //!
-//! Deterministic and embedded — no file, no network, no RNG (`docs/dev/alpha-engine-spec.md`
-//! §5: CI must run offline and the same series must come out every time).
+//! Deterministic and embedded — no file, no network, no RNG (`examples/alpha-engine/README.md`:
+//! CI must run offline and the same series must come out every time).
 
 const c = @import("../../contracts.zig");
 

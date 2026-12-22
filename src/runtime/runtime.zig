@@ -1249,7 +1249,7 @@ pub const Runtime = struct {
     /// outlives `shutdown` on purpose: a replay normally happens *after* the run,
     /// with the handles gone and a fresh graph in their place.
     delivery_log: ?*DeliveryLog = null,
-    /// Deterministic execution mode (docs/dev/deterministic-runtime-design.md),
+    /// Deterministic execution mode (docs/reference/RUNTIME.md §15),
     /// non-null only when `InitOptions.deterministic` was set. Its presence is
     /// the switch `spawn` checks to refuse a second scheduling domain
     /// (`.dedicated` / `.blocking`).
@@ -1297,7 +1297,7 @@ pub const Runtime = struct {
         /// is a configuration error at `spawn` rather than a thread appearing
         /// behind the caller's back.
         scheduler: SchedulerConfig = .{},
-        /// Deterministic execution mode (docs/dev/deterministic-runtime-design.md
+        /// Deterministic execution mode (docs/reference/RUNTIME.md
         /// §4.1): `null` (the default) is production, unchanged. Non-null switches
         /// the runtime onto controlled sources, and that is *validated*, not
         /// approximated: `scheduler.pool_threads` must be 1 (the default — a

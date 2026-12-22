@@ -45,7 +45,7 @@ Generate a complete modulith project from a SQL schema:
   --with-metrics
 ```
 
-The generated project includes `build.zig`, `build.zig.zon`, `src/main.zig`, and domain modules under `src/modules/<name>/` (`model.zig`, `persistence.zig`, `service.zig`, `api.zig`, `module.zig`). See [CLI & Code Generation](./ZMODU_CLI_INTEGRATION.md) for all subcommands.
+The generated project includes `build.zig`, `build.zig.zon`, `src/main.zig`, domain modules under `src/modules/<name>/` (`model.zig`, `persistence.zig`, `service.zig`, `api.zig`, `module.zig`), `AGENTS.md`, and coding skills under `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. See [CLI & Code Generation](./ZMODU_CLI_INTEGRATION.md) for all subcommands.
 
 ## 3. Option B: Create a Project Manually
 
@@ -249,12 +249,13 @@ curl -s http://127.0.0.1:8080/metrics | head -n 5
 
 ## 4. Production Checklist
 
-Before deploying a service, verify these four items:
+Before deploying a service, verify these items:
 
-1. **Mount `productionProfile` before registering routes**: `Server.addRoute` snapshots global middleware at registration time. Calling `http.productionProfile` first enables connection limits (`max_connections`), slowloris protection (`header_timeout_ms`), `/metrics`, and `/health/*`.
+1. **Mount `productionProfile` before registering routes**: `Server.addRoute` snapshots global middleware at registration time. Calling `http.productionProfile` first enables connection limits (`max_connections`), slowloris protection (`header_timeout_ms`), `/metrics`, and `/health/*`. `zmodu harden` fails when the profile is installed after routes.
 2. **Install `panicHook`**: Export `pub const panic = zmodu.panicHook;` in `src/main.zig` so panic stack traces include the active `METHOD /path`.
 3. **Run startup preflight checks**: Call `zmodu.Preflight.run(...)` at boot to reject missing environment variables, placeholder JWT secrets, unreachable databases, pending migrations, or clock skew.
 4. **Terminate TLS at a gateway or sidecar**: Place Nginx or Envoy in front of the service. Reference configurations are in [`examples/production-deploy/`](../../examples/production-deploy/).
+5. **Run the app gates**: `zmodu doctor` checks the module graph and public-surface imports. `zmodu harden` checks auth install, tenant source, uploads, entropy, and production wiring. `zmodu ci` runs both after build, fmt, verify, audit, and deadcode.
 
 ## 5. Common Commands
 
@@ -265,11 +266,15 @@ zig build test                     # Run unit tests
 zig build -Ddb=sqlite              # Link only SQLite
 zig build -Doptimize=ReleaseSafe   # Production build with safety checks
 zig fmt src/                       # Format source files
+zmodu doctor                       # Module graph and import boundaries
+zmodu harden                       # Production wiring and module security scan
+zmodu ci                           # build + fmt + verify + audit + deadcode + doctor + harden
 ```
 
 ## Next Steps
 
-- [Modulith Architecture](./MODULITH.md): Module boundaries and communication rules.
+- [Modulith Architecture](./MODULITH.md): Module boundaries, public files, and subdomains.
+- [CLI gates](./ZMODU_CLI_INTEGRATION.md): `doctor`, `harden`, and `ci`.
 - [Domain Layers](./MODULE_LAYERS.md): Structuring `model`, `persistence`, `service`, and `api`.
 - [Declarative Routing & Auth](../reference/ROUTE_TABLE.md): JWT authentication and RBAC permission gates.
 - [SQLx Drivers](./SQLX_DRIVERS.md): Selective driver linking and cross-compilation.

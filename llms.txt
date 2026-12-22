@@ -5,24 +5,26 @@
 Docs site: https://chy3xyz.github.io/zmodu/
 Source: https://github.com/chy3xyz/zmodu
 
-Pin Zig 0.17.1. Prefer a git tag over the GitHub Release badge: tags are published more often than Releases. `docs/archive/` and `docs/dev/` are historical or maintainer notes, not the current contract. Application APIs only grow before 1.0; `zmodu.runtime` may break during 0.x.
+Pin Zig 0.17.1. Prefer a git tag over the GitHub Release badge: tags are published more often than Releases. `docs/archive/` holds historical notes, not the current contract. Application APIs only grow before 1.0; `zmodu.runtime` may break during 0.x.
 
 ## Start
 
 - [README](https://raw.githubusercontent.com/chy3xyz/zmodu/master/README.md): what zmodu is, when to use it, and the first commands
-- [FAQ](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/FAQ.md): Zig version, TLS, WebSocket sessions, sqlx versus zent, stability
+- [FAQ](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/FAQ.md): Zig version, TLS, WebSocket sessions, sqlx versus zent, doctor/harden gates, stability
 - [Quick start](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/QUICK-START.md): install Zig, scaffold an app, run the first route
 - [Examples](https://raw.githubusercontent.com/chy3xyz/zmodu/master/examples/README.md): shopdemo to try, tenant-mgmt as the multi-tenant reference
 
 ## Build an app
 
 - [Agent guide](https://raw.githubusercontent.com/chy3xyz/zmodu/master/AGENTS.md): required patterns for routes, auth, SQL, and runtime
+- [Coding skill](https://raw.githubusercontent.com/chy3xyz/zmodu/master/.agents/skills/zmodu/SKILL.md): auto-loaded best practices; AGENTS.md wins on conflict
 - [Route table](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/ROUTE_TABLE.md): compile-time routes, JWT, RBAC, WebSocket session state
 - [Modules](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/MODULITH.md): module contract and dependency rules
 - [Module layers](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/MODULE_LAYERS.md): model, persistence, service, api
 - [Best practices](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/BEST_PRACTICES.md): production wiring
 - [SQL drivers](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/SQLX_DRIVERS.md): `-Ddb=` and which client libraries to link
-- [CLI](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/ZMODU_CLI_INTEGRATION.md): scaffold, doctor, and ci
+- [CLI](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/guide/ZMODU_CLI_INTEGRATION.md): scaffold, doctor, harden, and ci
+- [Architecture](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/ARCHITECTURE.md): module graph, public-surface imports, and harden rules
 
 ## Runtime and operations
 

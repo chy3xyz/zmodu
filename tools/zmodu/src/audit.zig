@@ -25,6 +25,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
+const modulith = @import("modulith");
 
 // ==== §1  CLI entry, args & rule config ====
 
@@ -93,6 +94,7 @@ pub const ModuleRec = struct {
     deps: []const []const u8, // owned slice; each entry owned
     file: []const u8, // owned relative path
     info_line: usize,
+    is_internal: bool = false,
 
     pub fn deinit(self: *ModuleRec, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -399,32 +401,49 @@ fn collectArchitecture(
     }
 }
 
-/// Walk `src/modules/*/module.zig` and statically extract `Module` info.
+/// Walk `module.zig` under `src/modules` and `src/apps`, including nested
+/// module directories, and statically extract `Module` info.
 /// Caller owns the appended records (free each via `ModuleRec.deinit`).
 pub fn collectModules(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, out: *std.ArrayList(ModuleRec)) !void {
-    const modules_path = std.fs.path.join(allocator, &.{ project_dir, "src", "modules" }) catch return error.PathTooLong;
-    defer allocator.free(modules_path);
+    try collectModuleTree(io, allocator, project_dir, "src/modules", out);
+    try collectModuleTree(io, allocator, project_dir, "src/apps", out);
+}
 
-    const dir = Dir.cwd().openDir(io, modules_path, .{ .iterate = true }) catch |err| {
+fn collectModuleTree(
+    io: Io,
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    rel_root: []const u8,
+    out: *std.ArrayList(ModuleRec),
+) !void {
+    const abs_root = std.fs.path.join(allocator, &.{ project_dir, rel_root }) catch return error.PathTooLong;
+    defer allocator.free(abs_root);
+
+    var dir = Dir.cwd().openDir(io, abs_root, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
         return err;
     };
     defer dir.close(io);
 
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const rel = std.fs.path.join(allocator, &.{ modules_path, entry.name, "module.zig" }) catch continue;
-        defer allocator.free(rel);
-        const content = Dir.cwd().readFileAlloc(io, rel, allocator, Io.Limit.limited(1024 * 1024)) catch |err| {
-            if (err == error.FileNotFound) continue;
-            return err;
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.eql(u8, std.fs.path.basename(entry.path), "module.zig")) continue;
+
+        const rel_display = std.fs.path.join(allocator, &.{ rel_root, entry.path }) catch continue;
+        defer allocator.free(rel_display);
+        const abs_file = std.fs.path.join(allocator, &.{ project_dir, rel_display }) catch continue;
+        defer allocator.free(abs_file);
+        const content = Dir.cwd().readFileAlloc(io, abs_file, allocator, Io.Limit.limited(1024 * 1024)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
         };
         defer allocator.free(content);
 
-        const rel_display = std.fs.path.join(allocator, &.{ "src", "modules", entry.name, "module.zig" }) catch continue;
-        defer allocator.free(rel_display);
-        var rec_maybe = extractModuleInfo(allocator, entry.name, content, rel_display);
+        const dir_rel = std.fs.path.dirname(rel_display) orelse rel_root;
+        const dir_name = std.fs.path.basename(dir_rel);
+        var rec_maybe = extractModuleInfo(allocator, dir_name, content, rel_display);
         if (rec_maybe) |*rec| {
             out.append(allocator, rec.*) catch |err| {
                 rec.deinit(allocator);
@@ -432,9 +451,8 @@ pub fn collectModules(io: Io, allocator: std.mem.Allocator, project_dir: []const
             };
         } else |err| {
             if (err == error.OutOfMemory) return err;
-            // Not parseable: report missing info via empty record.
             var rec = ModuleRec{
-                .name = try allocator.dupe(u8, entry.name),
+                .name = try allocator.dupe(u8, dir_name),
                 .description = "",
                 .deps = &.{},
                 .file = try allocator.dupe(u8, rel_display),
@@ -457,6 +475,7 @@ fn extractModuleInfo(
     var name: ?[]const u8 = null;
     var description: []const u8 = "";
     var info_line: usize = 0;
+    var is_internal = false;
     var deps = std.ArrayList([]const u8).empty;
     errdefer {
         for (deps.items) |d| allocator.free(d);
@@ -474,6 +493,9 @@ fn extractModuleInfo(
         }
         if (std.mem.indexOf(u8, line, ".description = \"")) |pos| {
             description = readQuoted(line, pos + ".description = \"".len) orelse "";
+        }
+        if (std.mem.indexOf(u8, line, ".is_internal") != null and std.mem.indexOf(u8, line, "true") != null) {
+            is_internal = true;
         }
         if (std.mem.indexOf(u8, line, ".dependencies = &.{")) |dep_pos| {
             // Collect quoted names on this line and following lines until '}'.
@@ -507,6 +529,7 @@ fn extractModuleInfo(
         .deps = try deps.toOwnedSlice(allocator),
         .file = try allocator.dupe(u8, file),
         .info_line = info_line,
+        .is_internal = is_internal,
     };
 }
 
@@ -596,6 +619,14 @@ fn cycleVisit(ctx: *CycleCtx, i: usize) !void {
 /// Modules are not always flat: `zmodu scaffold --with-agent` emits
 /// `src/modules/ai/agent/`, so a one-level walk leaves the nested files out of
 /// the struct symbol table and b17 cannot classify their types.
+fn nestedModuleDir(io: Io, allocator: std.mem.Allocator, parent: []const u8, name: []const u8) bool {
+    const marker = std.fs.path.join(allocator, &.{ parent, name, "module.zig" }) catch return false;
+    defer allocator.free(marker);
+    const file = Dir.cwd().openFile(io, marker, .{}) catch return false;
+    file.close(io);
+    return true;
+}
+
 fn collectModelStructsTree(
     io: Io,
     allocator: std.mem.Allocator,
@@ -607,15 +638,24 @@ fn collectModelStructsTree(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory) {
+            const parent = if (rel_sub.len == 0) modules_path else std.fs.path.join(allocator, &.{ modules_path, rel_sub }) catch continue;
+            defer if (rel_sub.len != 0) allocator.free(parent);
+            if (nestedModuleDir(io, allocator, parent, entry.name)) continue;
             var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
             defer sub.close(io);
-            const next_sub = std.fs.path.join(allocator, &.{ rel_sub, entry.name }) catch continue;
+            const next_sub = if (rel_sub.len == 0)
+                allocator.dupe(u8, entry.name) catch continue
+            else
+                std.fs.path.join(allocator, &.{ rel_sub, entry.name }) catch continue;
             defer allocator.free(next_sub);
             try collectModelStructsTree(io, allocator, modules_path, next_sub, sub, out);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
-        const rel = std.fs.path.join(allocator, &.{ modules_path, rel_sub, entry.name }) catch continue;
+        const rel = if (rel_sub.len == 0)
+            std.fs.path.join(allocator, &.{ modules_path, entry.name }) catch continue
+        else
+            std.fs.path.join(allocator, &.{ modules_path, rel_sub, entry.name }) catch continue;
         defer allocator.free(rel);
         const content = Dir.cwd().readFileAlloc(io, rel, allocator, Io.Limit.limited(4 * 1024 * 1024)) catch continue;
         defer allocator.free(content);
@@ -634,6 +674,7 @@ fn lintModuleTree(
     io: Io,
     allocator: std.mem.Allocator,
     modules_path: []const u8,
+    module_rel: []const u8,
     rel_sub: []const u8,
     dir: Dir,
     config: *const RuleConfig,
@@ -644,21 +685,33 @@ fn lintModuleTree(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory) {
+            const parent = if (rel_sub.len == 0) modules_path else std.fs.path.join(allocator, &.{ modules_path, rel_sub }) catch continue;
+            defer if (rel_sub.len != 0) allocator.free(parent);
+            if (nestedModuleDir(io, allocator, parent, entry.name)) continue;
             var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
             defer sub.close(io);
-            const next_sub = std.fs.path.join(allocator, &.{ rel_sub, entry.name }) catch continue;
+            const next_sub = if (rel_sub.len == 0)
+                allocator.dupe(u8, entry.name) catch continue
+            else
+                std.fs.path.join(allocator, &.{ rel_sub, entry.name }) catch continue;
             defer allocator.free(next_sub);
-            try lintModuleTree(io, allocator, modules_path, next_sub, sub, config, violations, saw_test, saw_autocrud);
+            try lintModuleTree(io, allocator, modules_path, module_rel, next_sub, sub, config, violations, saw_test, saw_autocrud);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
 
-        const rel = std.fs.path.join(allocator, &.{ modules_path, rel_sub, entry.name }) catch continue;
+        const rel = if (rel_sub.len == 0)
+            std.fs.path.join(allocator, &.{ modules_path, entry.name }) catch continue
+        else
+            std.fs.path.join(allocator, &.{ modules_path, rel_sub, entry.name }) catch continue;
         defer allocator.free(rel);
         const content = Dir.cwd().readFileAlloc(io, rel, allocator, Io.Limit.limited(4 * 1024 * 1024)) catch continue;
         defer allocator.free(content);
 
-        const rel_display = std.fs.path.join(allocator, &.{ "src", "modules", rel_sub, entry.name }) catch continue;
+        const rel_display = if (rel_sub.len == 0)
+            std.fs.path.join(allocator, &.{ module_rel, entry.name }) catch continue
+        else
+            std.fs.path.join(allocator, &.{ module_rel, rel_sub, entry.name }) catch continue;
         defer allocator.free(rel_display);
 
         if (std.mem.indexOf(u8, content, "test \"") != null or std.mem.indexOf(u8, content, "test {") != null) {
@@ -678,14 +731,12 @@ fn collectBusiness(
     config: *const RuleConfig,
     violations: *std.ArrayList(Violation),
 ) !void {
-    const modules_path = std.fs.path.join(allocator, &.{ project_dir, "src", "modules" }) catch return error.PathTooLong;
-    defer allocator.free(modules_path);
-
-    const dir = Dir.cwd().openDir(io, modules_path, .{ .iterate = true }) catch |err| {
-        if (err == error.FileNotFound) return;
-        return err;
-    };
-    defer dir.close(io);
+    var modules = std.ArrayList(ModuleRec).empty;
+    defer {
+        for (modules.items) |*rec| rec.deinit(allocator);
+        modules.deinit(allocator);
+    }
+    try collectModules(io, allocator, project_dir, &modules);
 
     // Build the struct symbol table first: top-level `const X = struct { … }`
     // in every module source file (model.zig, persistence.zig, service.zig,
@@ -697,21 +748,23 @@ fn collectBusiness(
         while (kit.next()) |e| allocator.free(e.key_ptr.*);
         model_symbols.deinit();
     }
-    var scan_it = dir.iterate();
-    while (try scan_it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const scan_dir = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+    for (modules.items) |rec| {
+        const module_rel = std.fs.path.dirname(rec.file) orelse continue;
+        const abs_dir = std.fs.path.join(allocator, &.{ project_dir, module_rel }) catch continue;
+        defer allocator.free(abs_dir);
+        var scan_dir = Dir.cwd().openDir(io, abs_dir, .{ .iterate = true }) catch continue;
         defer scan_dir.close(io);
-        try collectModelStructsTree(io, allocator, modules_path, entry.name, scan_dir, &model_symbols);
+        try collectModelStructsTree(io, allocator, abs_dir, "", scan_dir, &model_symbols);
     }
     var effective_cfg = config.*;
     effective_cfg.model_symbols = &model_symbols;
     const lint_cfg = &effective_cfg;
 
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const mod_dir = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+    for (modules.items) |rec| {
+        const module_rel = std.fs.path.dirname(rec.file) orelse continue;
+        const abs_dir = std.fs.path.join(allocator, &.{ project_dir, module_rel }) catch continue;
+        defer allocator.free(abs_dir);
+        var mod_dir = Dir.cwd().openDir(io, abs_dir, .{ .iterate = true }) catch continue;
         defer mod_dir.close(io);
 
         // b14 — autoCrud modules must ship tests (generated `tests.zig` or
@@ -720,11 +773,9 @@ fn collectBusiness(
         // (tenant-mgmt/tenant-shop style) aren't gated before migration.
         var module_has_test = false;
         var module_uses_autocrud = false;
-        try lintModuleTree(io, allocator, modules_path, entry.name, mod_dir, lint_cfg, violations, &module_has_test, &module_uses_autocrud);
+        try lintModuleTree(io, allocator, abs_dir, module_rel, "", mod_dir, lint_cfg, violations, &module_has_test, &module_uses_autocrud);
         if (module_uses_autocrud and !module_has_test and !config.disabled.contains("b14")) {
-            const mod_rel = try std.fs.path.join(allocator, &.{ "src", "modules", entry.name });
-            defer allocator.free(mod_rel);
-            try pushViolation(violations, allocator, "b14", mod_rel, 1, "autoCrud module has no tests — add a smoke test (generated projects ship tests.zig; run via zig build test)", .{});
+            try pushViolation(violations, allocator, "b14", module_rel, 1, "autoCrud module has no tests — add a smoke test (generated projects ship tests.zig; run via zig build test)", .{});
         }
     }
 }
@@ -737,6 +788,10 @@ fn lintFile(
     config: *const RuleConfig,
     violations: *std.ArrayList(Violation),
 ) !void {
+    if (!config.disabled.contains("b8")) {
+        try lintCrossModuleImports(allocator, rel_path, content, violations);
+    }
+
     var lines = std.mem.splitScalar(u8, content, '\n');
     var idx: usize = 1;
     // Row count before this call — line-level exemption filtering below only
@@ -1234,15 +1289,6 @@ fn lintFile(
             "std.hash.crc.Crc32Iscsi",
         }) and !config.disabled.contains("b7")) {
             try pushViolation(violations, allocator, "b7", rel_path, idx, "removed Zig 0.17 API — see AGENTS.md replacement table", .{});
-        }
-
-        // b8 — cross-module direct file imports.
-        if (std.mem.indexOf(u8, line, "@import(") != null and
-            std.mem.indexOf(u8, line, "/modules/") != null and
-            std.mem.indexOf(u8, line, ".zig\"") != null and
-            !config.disabled.contains("b8"))
-        {
-            try pushViolation(violations, allocator, "b8", rel_path, idx, "cross-module direct file import — import the module barrel (root.zig) instead", .{});
         }
 
         // b9 — handler-level manual auth (Bearer parsing in api.zig).
@@ -2066,6 +2112,86 @@ fn catchBodyKind(trimmed: []const u8) CatchBody {
     return .other;
 }
 
+fn lintCrossModuleImports(
+    allocator: std.mem.Allocator,
+    rel_path: []const u8,
+    content: []const u8,
+    violations: *std.ArrayList(Violation),
+) !void {
+    var pos: usize = 0;
+    while (modulith.nextImportLiteral(content, &pos)) |hit| {
+        if (!crossModulePrivateTarget(rel_path, hit.path)) continue;
+        const line = 1 + std.mem.count(u8, content[0..hit.at], "\n");
+        try pushViolation(violations, allocator, "b8", rel_path, line, "cross-module import must use the public surface (service.zig, api.zig, model.zig, events.zig)", .{});
+    }
+}
+
+/// Cross-module import of a file outside the default public surface.
+/// Matches both `../../modules/order/persistence.zig` and `../order/persistence.zig`.
+/// Shared files such as `../../business/enums.zig` stay outside module roots.
+fn crossModulePrivateTarget(rel_path: []const u8, target: []const u8) bool {
+    if (!std.mem.endsWith(u8, target, ".zig")) return false;
+    const base = std.fs.path.basename(target);
+    if (std.mem.eql(u8, base, "service.zig") or std.mem.eql(u8, base, "api.zig") or
+        std.mem.eql(u8, base, "model.zig") or std.mem.eql(u8, base, "events.zig")) return false;
+
+    var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = resolveAuditImport(rel_path, target, &resolved_buf) orelse return false;
+    const from_root = auditModuleRoot(rel_path) orelse return false;
+    const dest_root = auditModuleRoot(resolved) orelse return false;
+    return !std.mem.eql(u8, from_root, dest_root);
+}
+
+fn auditModuleRoot(path: []const u8) ?[]const u8 {
+    const prefixes = [_][]const u8{ "src/modules/", "src/apps/" };
+    for (prefixes) |prefix| {
+        if (!std.mem.startsWith(u8, path, prefix)) continue;
+        const rest = path[prefix.len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        if (slash == 0) return null;
+        return path[0 .. prefix.len + slash];
+    }
+    return null;
+}
+
+fn resolveAuditImport(from_file: []const u8, target: []const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (target.len == 0 or target[0] == '/') return null;
+    const from_dir = std.fs.path.dirname(from_file) orelse return null;
+    var parts: [64][]const u8 = undefined;
+    var n: usize = 0;
+    var dir_it = std.mem.splitScalar(u8, from_dir, '/');
+    while (dir_it.next()) |part| {
+        if (part.len == 0) continue;
+        if (n >= parts.len) return null;
+        parts[n] = part;
+        n += 1;
+    }
+    var tar_it = std.mem.splitScalar(u8, target, '/');
+    while (tar_it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (n == 0) return null;
+            n -= 1;
+            continue;
+        }
+        if (n >= parts.len) return null;
+        parts[n] = part;
+        n += 1;
+    }
+    var len: usize = 0;
+    for (parts[0..n], 0..) |part, i| {
+        if (i > 0) {
+            if (len >= buf.len) return null;
+            buf[len] = '/';
+            len += 1;
+        }
+        if (len + part.len > buf.len) return null;
+        @memcpy(buf[len .. len + part.len], part);
+        len += part.len;
+    }
+    return buf[0..len];
+}
+
 fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     for (needles) |n| {
         if (std.mem.indexOf(u8, haystack, n) != null) return true;
@@ -2557,6 +2683,13 @@ test "audit business lint flags anti-patterns" {
     try lintFile(allocator, "root.zig", "const z = @import(\"zmodu.http_server\");\n", "src/modules/x/root.zig", &cfg, &violations);
     try lintFile(allocator, "service.zig", "var mu: std.Thread.Mutex = .init;\n", "src/modules/x/service.zig", &cfg, &violations);
     try lintFile(allocator, "service.zig", "const p = @import(\"../../modules/order/persistence.zig\");\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const p = @import(\"../order/persistence.zig\");\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const p = @import( \"../order/persistence.zig\" );\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const p = @import(\n    \"../order/persistence.zig\",\n);\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const p = @import (\"../order/persistence.zig\");\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const p = @import\n(\"../order/persistence.zig\");\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const p = @import( // keep\n    \"../order/persistence.zig\");\n", "src/modules/x/service.zig", &cfg, &violations);
+    try lintFile(allocator, "service.zig", "const e = @import(\"../../business/enums.zig\");\n", "src/modules/x/service.zig", &cfg, &violations);
     try lintFile(allocator, "api.zig", "const auth = ctx.getHeader(\"Authorization\");\n", "src/modules/x/api.zig", &cfg, &violations);
     try lintFile(allocator, "service.zig", "client.exec(sql, &.{}) " ++ empty_catch_needle ++ ";\n", "src/modules/x/service.zig", &cfg, &violations);
     try lintFile(allocator, "service.zig", "client.exec(sql, &.{}) catch |err| {};\n", "src/modules/x/service.zig", &cfg, &violations);
@@ -2719,7 +2852,7 @@ test "audit business lint flags anti-patterns" {
     try std.testing.expectEqual(@as(usize, 1), rules.get("b5").?);
     try std.testing.expectEqual(@as(usize, 1), rules.get("b6").?);
     try std.testing.expectEqual(@as(usize, 1), rules.get("b7").?);
-    try std.testing.expectEqual(@as(usize, 1), rules.get("b8").?);
+    try std.testing.expectEqual(@as(usize, 7), rules.get("b8").?);
     try std.testing.expectEqual(@as(usize, 1), rules.get("b9").?);
     try std.testing.expectEqual(@as(usize, 2), rules.get("b10").?);
     try std.testing.expectEqual(@as(usize, 1), rules.get("b11").?);

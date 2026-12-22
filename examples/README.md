@@ -19,6 +19,14 @@ curl http://127.0.0.1:18080/health/live
 
 See [tenant-mgmt/README.md](tenant-mgmt/README.md) for full API reference.
 
+## Subdomain boundaries (`examples/modulith-domains`)
+
+**`Module.domains` demo** — one `shop` module with `catalog` and `trade.order` subdomains. Cross-subdomain imports must hit the other subdomain's `public` files. See [`docs/guide/MODULITH.md`](../docs/guide/MODULITH.md) §2.4.
+
+```bash
+cd examples/modulith-domains && zig build
+```
+
 ## Multi-Tenant Shop scaffold (`examples/tenant-shop`)
 
 **Modulith blueprint demo** — storefront domain graph from [`docs/guide/MODULITH_TENANT_SHOP.md`](../docs/guide/MODULITH_TENANT_SHOP.md). Week 1–4 scaffold: `tenant` / `user` / `product` / `inventory` plus `cart` → `order` → `payment` with the `shop_bff` / `admin_bff` edge modules (outbox retry + DLQ included).
@@ -139,6 +147,7 @@ step is stated per row — that is the command CI runs for it.
 | [`llm-policies`](llm-policies/) | `AiProvider` wired to the built-in LLM policies (fake `json_fn`, no network) | `zig build test` · `zig build run` |
 | [`mcp-server`](mcp-server/) | AI skills exposed over MCP stdio | `zig build run` |
 | [`metaverse-creative`](metaverse-creative/) | Creative domain demo (zent + DID) | `zig build run` |
+| [`modulith-domains`](modulith-domains/) | `Module.domains` with catalog and order subdomains | `zig build` |
 | [`production-deploy`](production-deploy/) | Deploy topology reference: nginx/Envoy TLS sidecar, k8s, systemd — no app | `docker compose up --build` |
 | [`quant-replay`](quant-replay/) | Deterministic Runtime Phase D: one recorded trading day replayed byte-identically (six assertions) | `zig build run` |
 | [`runtime-workers`](runtime-workers/) | Runtime workers: mailbox, backpressure, supervisor, HotBus | `zig build run` |

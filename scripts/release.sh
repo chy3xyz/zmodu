@@ -139,7 +139,7 @@ perl -0pi -e "s/# zmodu v$OLD/# zmodu v$VERSION/" README.md README.zh.md
 perl -0pi -e "s/v$OLD/v$VERSION/g" README.md README.zh.md docs/guide/QUICK-START.md site/layouts/index.shtml site/layouts/templates/base.shtml
 perl -0pi -e "s/version is $OLD/version is $VERSION/" llms.txt
 perl -0pi -e "s/$OLD/$VERSION/g" llms.txt
-perl -0pi -e "s/zmodu \*\*v$OLD\*\*/zmodu **v$VERSION**/" CLAUDE.md docs/dev/AI_METHODOLOGY.md
+perl -0pi -e "s/zmodu \*\*v$OLD\*\*/zmodu **v$VERSION**/" CLAUDE.md docs/guide/AI_METHODOLOGY.md
 perl -0pi -e "s/\*\*v$OLD\*\*/**v$VERSION**/g" AGENTS.md
 perl -0pi -e "s/\*\*框架版本\*\*: v$OLD/**框架版本**: v$VERSION/" docs/archive/status/EVALUATION_REPORT.md
 perl -0pi -e "s/zmodu \*\*v$OLD\*\*/zmodu **v$VERSION**/" docs/archive/status/EVALUATION_REPORT.md

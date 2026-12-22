@@ -513,7 +513,7 @@ Actions recurse through group members. When a child group exhausts its intensity
 
 ## 15. Deterministic mode
 
-Deterministic mode makes the whole execution reproducible: same input + same seed + same topology ⇒ same event sequence. It is a configured execution mode, not a second runtime; default production behavior is unchanged. Design and grading (D/S/P, six invariants) live in [`dev/deterministic-runtime-design.md`](../dev/deterministic-runtime-design.md); this page records the usage contract. The core has no RNG seed; randomness lives in the cluster layer. Determinism comes from an injectable clock, a monotonic `Sequencer`, and one source of delivery order; cross-thread interleaving, claim order with `pool_threads > 1`, and wall time break it.
+Deterministic mode makes the whole execution reproducible: same input + same seed + same topology ⇒ same event sequence. It is a configured execution mode, not a second runtime; default production behavior is unchanged. This page records the usage contract, including grading (D/S/P) and the six invariants. The core has no RNG seed; randomness lives in the cluster layer. Determinism comes from an injectable clock, a monotonic `Sequencer`, and one source of delivery order; cross-thread interleaving, claim order with `pool_threads > 1`, and wall time break it.
 
 ```zig
 var rt = try Runtime.initWithOptions(allocator, io, .{

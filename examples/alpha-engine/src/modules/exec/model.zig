@@ -8,7 +8,7 @@ const c = @import("../../contracts.zig");
 
 /// The adapter for Replay/Paper mode: fills instantly at the price the order
 /// carried (the mid the book quoted), no slippage, no fees. It is an adapter,
-/// not a backtester (`docs/dev/alpha-engine-spec.md` §5) — a real venue would
+/// not a backtester (`examples/alpha-engine/README.md`) — a real venue would
 /// replace `submit` and nothing else in this example.
 pub const PaperExchange = struct {
     fills: u64 = 0,

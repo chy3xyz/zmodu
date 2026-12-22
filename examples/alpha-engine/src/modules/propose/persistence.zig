@@ -12,7 +12,7 @@
 //! proposals it produced and where each one ended. A real deployment would put
 //! those in an audit table and the staged row in the same transaction as the
 //! order; this example keeps them in memory, because the spec's "no new
-//! dependencies, must run offline" (`docs/dev/alpha-engine-spec.md` §5) rules
+//! dependencies, must run offline" (`examples/alpha-engine/README.md`) rules
 //! out a durable database here.
 //!
 //! The file exists because the framework's `zmodu verify` gate expects every

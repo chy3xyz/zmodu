@@ -74,7 +74,7 @@ const scoped_orm = orm.withContext(ctx.sqlContext());
 
 Declare `pub const sql_tenant_column: ?[]const u8 = "tenant_id"` on tenant-scoped models. Calling unscoped repository methods on a tenant model fails at compile time; use `*ForTenant` methods for normal queries and `*Unscoped` (`findByIdUnscoped`, etc.) only when cross-tenant access is intentional.
 
-Never read `tenant_id` from unverified query parameters (`.tenant_source = .query` is rejected by `zmodu audit` rule `b22`). Derive the tenant from verified JWT `aud` attributes (`.tenant_source = .attr`).
+Never read `tenant_id` or `user_id` from query, form, body, or path as the caller's identity. Derive them from verified JWT `aud` / subject attributes (`.tenant_source = .attr`). `zmodu audit` rule `b22` and `zmodu harden` (`tenant-from-query`, `tenant-from-body`, `tenant-from-path`) both fail those reads. A path id is allowed only when the same file also compares it with `tenantId()` / `requireUserId()` or the matching helpers. A tenant id taken from a request header is not a harden blocking finding.
 
 ## 3. HTTP Routing, Authentication & Security
 
@@ -174,13 +174,25 @@ bash scripts/test-fast.sh --db all --filter "RaftElection"
 bash scripts/test-fast.sh --force-run
 ```
 
+### Application gates
+
+| Command | What it checks | Fail |
+|---------|----------------|------|
+| `zmodu doctor` | Module graph, public-surface imports, `Module.domains` | exit 1 |
+| `zmodu audit` | SQL, Bearer, layering, and the older `b` rules | new findings |
+| `zmodu harden` | Auth install, tenant source, uploads, entropy, timeouts, `productionProfile` order, x402 fail-closed | blocking findings, exit 1 |
+| `zmodu ci` | `build` → `fmt` → `verify` → `audit` → `deadcode` → `doctor` → `harden` | any blocking step |
+
+`harden` advisory findings (`production-profile`, `preflight`, `allocator`, `panic-hook`, `conn-cap`) print and do not fail. A project with no HTTP server reports production-wiring rules as `n/a`. Comments do not count as installed auth, `productionProfile`, or `UploadGuard`.
+
 ### Pre-Release Checklist
 
 - [ ] `ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test` passes with `-Ddb=all`.
 - [ ] `zig build fmt-check && zig build check && zig build check-api` pass.
 - [ ] `bash scripts/check-deadcode.sh && bash scripts/check-doc-paths.sh && bash scripts/check-version.sh` pass.
+- [ ] `zmodu doctor` passes on the target application repository.
 - [ ] `zmodu ci` passes on the target application repository.
-- [ ] `http.productionProfile`, `zmodu.panicHook`, and `zmodu.Preflight` are wired in `src/main.zig`.
+- [ ] `zmodu harden` reports no blocking findings. Missing `productionProfile`, `panicHook`, or `Preflight` is advisory today; the checklist still expects those three in `src/main.zig`.
 
 ---
 Version: zmodu **v0.43.19**

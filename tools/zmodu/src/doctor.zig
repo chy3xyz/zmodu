@@ -9,9 +9,14 @@
 //!     `infra/persistence.zig` directly, which no module declaration records.
 //!
 //! So `doctor` re-runs the *same* graph analysis on source it scanned, and adds the
-//! import-level check: a file inside module A importing a file inside module B is
-//! reported, because that is how a modulith rots — not by declaring a cycle, but by
-//! reaching around the declared boundary one import at a time.
+//! import-level check via `ModulithVerify`: a cross-module import must land on the
+//! other module's public surface (`service.zig`, `api.zig`, `model.zig`,
+//! `events.zig`) and the target must be listed in `dependencies`. `root.zig` is the
+//! barrel `main` uses; another module importing it is a private-file finding,
+//! because the barrel may re-export `persistence.zig`. A public file that
+//! re-exports a private file as a whole module is the same failure. These
+//! findings fail the command (exit 1). `--allow from->to` acknowledges a
+//! missing dependency declaration. It does not allow a private file.
 //!
 //! A third, **advisory** pass reads the DI/event wiring a Zig compiler would resolve
 //! and this tool cannot: `ctx.service(T, "name")` sites cross-checked against
@@ -26,7 +31,8 @@
 //! zmodu doctor --json           # machine-readable (CI, dashboards)
 //! zmodu doctor --max-deps 6     # tightening the advisory threshold
 //! zmodu doctor --max-consumers 4  # service consumer threshold (advisory)
-//! zmodu doctor --allow a->b     # acknowledge one entanglement (repeatable)
+//! zmodu doctor --allow a->b     # acknowledge a missing dependency (repeatable)
+//! zmodu doctor --allow-domain shop/order->shop/catalog
 //! ```
 
 const std = @import("std");
@@ -34,6 +40,7 @@ const Io = std.Io;
 const Dir = std.Io.Dir;
 const audit = @import("audit.zig");
 const graph_mod = @import("module_graph");
+const modulith = @import("modulith");
 
 pub const Error = error{CliUsage};
 
@@ -49,6 +56,8 @@ const Options = struct {
     max_consumers: usize = 8,
     /// Entanglements the project has decided to live with, as `"from->to"`.
     allowed: std.ArrayList([]const u8) = .empty,
+    /// Subdomain edges acknowledged as `"shop/order->shop/catalog"`.
+    allowed_domains: std.ArrayList([]const u8) = .empty,
     /// Skip the source scans (graph analysis only).
     skip_imports: bool = false,
 };
@@ -66,56 +75,45 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     defer {
         for (opts.allowed.items) |a| allocator.free(a);
         opts.allowed.deinit(allocator);
+        for (opts.allowed_domains.items) |a| allocator.free(a);
+        opts.allowed_domains.deinit(allocator);
     }
     parseArgs(allocator, args, &opts) catch {
         std.debug.print(
             \\usage: zmodu doctor [dir] [--json] [--max-deps N] [--max-consumers N]
-            \\                    [--allow from->to] [--skip-imports]
+            \\                    [--allow from->to] [--allow-domain mod/a->mod/b] [--skip-imports]
             \\
         , .{});
         return 2;
     };
 
-    var modules = std.ArrayList(audit.ModuleRec).empty;
-    defer {
-        for (modules.items) |*rec| rec.deinit(allocator);
-        modules.deinit(allocator);
-    }
-    audit.collectModules(io, allocator, opts.dir, &modules) catch |err| {
+    var boundary = modulith.verify(io, allocator, .{
+        .root = opts.dir,
+        .allow = opts.allowed.items,
+        .allow_domain = opts.allowed_domains.items,
+    }) catch |err| {
         std.debug.print("doctor: cannot scan modules under '{s}': {s}\n", .{ opts.dir, @errorName(err) });
         return 2;
     };
+    defer boundary.deinit(allocator);
 
     // Build the node list the shared analyser takes.
-    const nodes = allocator.alloc(graph_mod.Node, modules.items.len) catch return 2;
+    const nodes = allocator.alloc(graph_mod.Node, boundary.modules.len) catch return 2;
     defer allocator.free(nodes);
-    for (modules.items, 0..) |rec, i| {
+    for (boundary.modules, 0..) |rec, i| {
         nodes[i] = .{
             .name = rec.name,
-            .description = rec.description,
+            .description = "",
             .dependencies = rec.deps,
-            .is_internal = false,
+            .is_internal = rec.is_internal,
+            .allowed_dependencies = rec.allowed_dependencies,
         };
     }
 
     var owned = graph_mod.analyzeRuntime(allocator, nodes, .{ .max_dependencies = opts.max_deps }) catch return 2;
     defer owned.deinit();
 
-    // Source-level pass: who reaches into whom.
-    var entanglements = std.ArrayList(Entanglement).empty;
-    defer {
-        for (entanglements.items) |e| {
-            allocator.free(e.from_module);
-            allocator.free(e.to_module);
-            allocator.free(e.file);
-        }
-        entanglements.deinit(allocator);
-    }
-    if (!opts.skip_imports) {
-        scanEntanglements(io, allocator, opts.dir, modules.items, &entanglements, opts.allowed.items) catch |err| {
-            std.debug.print("doctor: import scan failed: {s}\n", .{@errorName(err)});
-        };
-    }
+    const boundary_findings: []const modulith.Finding = if (opts.skip_imports) &.{} else boundary.findings;
 
     // Advisory pass: DI/event wiring. Text heuristics only — never a blocking
     // finding, and honest about what it cannot see (see `renderWiring`).
@@ -132,7 +130,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         var out_file = std.Io.File.stdout();
         var out_writer = out_file.writer(io, &out_buf);
         const w = &out_writer.interface;
-        renderJson(owned.report, entanglements.items, wiring, w) catch return 2;
+        renderJson(owned.report, boundary_findings, wiring, w) catch return 2;
         w.flush() catch return 2;
     } else {
         var out_buf: [8192]u8 = undefined;
@@ -140,19 +138,23 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         var out_writer = out_file.writer(io, &out_buf);
         const w = &out_writer.interface;
         graph_mod.renderText(owned.report, w) catch return 2;
-        if (entanglements.items.len > 0) {
-            w.print("\nentangled imports ({d}):\n", .{entanglements.items.len}) catch return 2;
-            for (entanglements.items) |e| {
-                w.print("  [warn] {s} -> {s}  ({s}:{d})\n", .{ e.from_module, e.to_module, e.file, e.line }) catch return 2;
+        if (boundary_findings.len > 0) {
+            w.print("\nboundary findings ({d}):\n", .{boundary_findings.len}) catch return 2;
+            for (boundary_findings) |f| {
+                const sev = if (f.blocking) "error" else "warn";
+                w.print("  [{s}] {s} {s} ({s})\n", .{ sev, f.kind, f.message, f.file }) catch return 2;
             }
-            w.writeAll("  (declare the dependency, import the module barrel, or `--allow from->to`)\n") catch return 2;
+            w.writeAll("  (import a public file, declare the dependency, or `--allow from->to` for a missing dependency; `--allow-domain mod/a->mod/b` for a missing subdomain edge. Neither flag allows a private file.)\n") catch return 2;
         }
         renderWiring(wiring, opts.max_consumers, w) catch return 2;
         w.flush() catch return 2;
     }
 
-    // Blocking findings fail; entanglement is a warning (it is a design smell, not
-    // a broken graph) — the same severity split the framework uses at compile time.
+    // A private cross-module import, an undeclared dependency, a public
+    // re-export of a private file, and a subdomain violation all fail the gate.
+    for (boundary_findings) |f| {
+        if (f.blocking) return 1;
+    }
     return if (owned.report.ok()) 0 else 1;
 }
 
@@ -178,6 +180,12 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, opts: *Opti
             const copy = try allocator.dupe(u8, args[i]);
             errdefer allocator.free(copy);
             try opts.allowed.append(allocator, copy);
+        } else if (std.mem.eql(u8, a, "--allow-domain")) {
+            if (i + 1 >= args.len) return Error.CliUsage;
+            i += 1;
+            const copy = try allocator.dupe(u8, args[i]);
+            errdefer allocator.free(copy);
+            try opts.allowed_domains.append(allocator, copy);
         } else if (a.len > 0 and a[0] == '-') {
             return Error.CliUsage;
         } else {
@@ -186,10 +194,9 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, opts: *Opti
     }
 }
 
-/// Walk `<dir>/src/modules/<mod>/**/*.zig` and report imports that cross a module
-/// boundary by **file path** (`@import("../../other/service.zig")`). Importing the
-/// other module's `root.zig` barrel is the sanctioned direction; reaching a leaf
-/// file is what this flags.
+/// Legacy entanglement walk kept for the allocation test. Production `doctor`
+/// uses `ModulithVerify`, which treats `root.zig` as a composition-root barrel
+/// rather than a cross-module public file.
 fn scanEntanglements(
     io: Io,
     allocator: std.mem.Allocator,
@@ -409,7 +416,7 @@ fn scanWiring(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, out
                     defer allocator.free(rel);
                     const content = entry.dir.readFileAlloc(io, entry.basename, allocator, Io.Limit.limited(1 << 20)) catch continue;
                     defer allocator.free(content);
-                    try scanWiringSource(allocator, rel, content, out);
+                    try scanWiringSource(io, allocator, project_dir, rel, content, out);
                 },
                 else => {},
             }
@@ -430,7 +437,7 @@ fn scanWiring(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, out
             defer allocator.free(full);
             const content = Dir.cwd().readFileAlloc(io, full, allocator, Io.Limit.limited(1 << 20)) catch continue;
             defer allocator.free(content);
-            try scanWiringSource(allocator, entry.name, content, out);
+            try scanWiringSource(io, allocator, project_dir, entry.name, content, out);
         }
     } else |err| {
         if (err != error.FileNotFound) return err;
@@ -446,9 +453,9 @@ fn isSkippedDir(name: []const u8) bool {
 }
 
 /// Read one file's wiring. `rel_file` is project-relative (`src/modules/x/api.zig`).
-fn scanWiringSource(allocator: std.mem.Allocator, rel_file: []const u8, content: []const u8, out: *Wiring) !void {
+fn scanWiringSource(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, rel_file: []const u8, content: []const u8, out: *Wiring) !void {
     out.files_scanned += 1;
-    const module = try moduleDirOfPath(allocator, rel_file);
+    const module = try moduleNameForWiring(io, allocator, project_dir, rel_file);
     defer allocator.free(module);
 
     const publishes = std.mem.indexOf(u8, content, ".publish(") != null;
@@ -522,9 +529,45 @@ fn scanWiringSource(allocator: std.mem.Allocator, rel_file: []const u8, content:
     }
 }
 
+/// Nearest ancestor `module.zig` under `src/modules` or `src/apps`, named by
+/// its path relative to that root (`ai/agent`). Files outside those trees are
+/// app-level wiring. When the tree is not on disk, fall back to the first
+/// segment after `modules`.
+fn moduleNameForWiring(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, rel_file: []const u8) ![]const u8 {
+    var dir = std.fs.path.dirname(rel_file);
+    while (dir) |current| {
+        const under_modules = std.mem.eql(u8, current, "src/modules") or std.mem.startsWith(u8, current, "src/modules/");
+        const under_apps = std.mem.eql(u8, current, "src/apps") or std.mem.startsWith(u8, current, "src/apps/");
+        if (under_modules or under_apps) {
+            const marker = try std.fs.path.join(allocator, &.{ project_dir, current, "module.zig" });
+            defer allocator.free(marker);
+            if (Dir.cwd().access(io, marker, .{})) |_| {
+                const root = if (under_modules) "src/modules/" else "src/apps/";
+                if (current.len > root.len) return allocator.dupe(u8, current[root.len..]);
+            } else |_| {}
+        } else if (!std.mem.eql(u8, current, "src") and !std.mem.startsWith(u8, current, "src/")) {
+            break;
+        }
+        dir = std.fs.path.dirname(current);
+    }
+    return moduleDirOfPath(allocator, rel_file);
+}
+
 /// `src/modules/<module>/…` → `<module>`; anything else is app-level wiring.
 fn moduleDirOfPath(allocator: std.mem.Allocator, rel_file: []const u8) ![]const u8 {
-    var it = std.mem.splitScalar(u8, rel_file, '/');
+    var normalized_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (rel_file.len >= normalized_buf.len) return allocator.dupe(u8, "(app)");
+    @memcpy(normalized_buf[0..rel_file.len], rel_file);
+    for (normalized_buf[0..rel_file.len]) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    const path = normalized_buf[0..rel_file.len];
+    if (std.mem.startsWith(u8, path, "src/apps/")) {
+        const rest = path["src/apps/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (slash > 0) return allocator.dupe(u8, rest[0..slash]);
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
     var prev: ?[]const u8 = null;
     while (it.next()) |seg| {
         if (prev) |p| {
@@ -730,7 +773,7 @@ fn renderWiring(wiring: Wiring, max_consumers: usize, w: anytype) !void {
 
 fn renderJson(
     report: graph_mod.Report,
-    entanglements: []const Entanglement,
+    boundary_findings: []const modulith.Finding,
     wiring: Wiring,
     w: anytype,
 ) !void {
@@ -758,10 +801,12 @@ fn renderJson(
         }
         try w.writeAll("}");
     }
-    try w.writeAll("],\"entanglements\":[");
-    for (entanglements, 0..) |e, i| {
+    try w.writeAll("],\"boundaries\":[");
+    for (boundary_findings, 0..) |f, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"from\":\"{s}\",\"to\":\"{s}\",\"file\":\"{s}\",\"line\":{d}}}", .{ e.from_module, e.to_module, e.file, e.line });
+        try w.print("{{\"kind\":\"{s}\",\"module\":\"{s}\",\"from_domain\":\"{s}\",\"to_domain\":\"{s}\",\"file\":\"{s}\",\"target\":\"{s}\",\"message\":\"{s}\",\"blocking\":{}}}", .{
+            f.kind, f.module, f.from_domain, f.to_domain, f.file, f.target, f.message, f.blocking,
+        });
     }
     try w.writeAll("],\"wiring\":{\"services\":{\"referenced\":[");
     for (wiring.services.items, 0..) |ref, i| {
@@ -816,7 +861,7 @@ test "scanWiringSource hands every record to its Wiring at every allocation poin
         fn run(a: std.mem.Allocator, rel: []const u8, content: []const u8) !void {
             var wiring = Wiring{};
             defer wiring.deinit(a);
-            try scanWiringSource(a, rel, content, &wiring);
+            try scanWiringSource(std.testing.io, a, ".", rel, content, &wiring);
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ "src/modules/order/module.zig", src });

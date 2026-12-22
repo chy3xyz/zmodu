@@ -2,6 +2,66 @@
 
 ## [Unreleased]
 
+### 仓库卫生：删除 `docs/dev`（**破坏性：否**）
+
+- 删除维护者草稿目录 `docs/dev/`。仍在用的约定改放到现行文档：`docs/guide/AI_METHODOLOGY.md`、`docs/reference/READING_NUMBERS.md`、`docs/reference/LIFE.md`、`docs/reference/REPRODUCING.md`。源码与脚本里的旧路径改指向 `docs/reference/RUNTIME.md`、`docs/reference/DISTRIBUTED.md`、`CHANGELOG.md` 或对应示例 README。历史条目继续保留当时的 `docs/dev/...` 路径。
+
+### 功能：编码 agent skill（**破坏性：否**）
+
+- 仓库增加 `.agents/skills/zmodu/`，并同步到 `.cursor/skills/` 与 `.claude/skills/`。skill 要求按当前路由、Path A 鉴权、模块分层、租户和 `doctor`/`harden` 写代码；与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准。
+- `zmodu new` / `zmodu scaffold` 生成的 `AGENTS.md`、prompts 和 skills 改为 `pub const routes`、`mountAll`、`self: *State`，并写到上述三个 skill 目录。旧稿里的 `registerRoutes`、`resolve(ctx)`、`@ptrCast` 不再出现在这些 AI 文件中。
+- 编码短稿以 `.agents/skills/zmodu/SKILL.md` 为准，并同步到 `.cursor/skills/` 与 `.claude/skills/`。
+
+### 功能：性能与安全最佳实践扫描（**破坏性：否**）
+
+- 新增 `zmodu harden [dir] [--json]`：静态扫描应用的 `src/`。阻断项退出码 1，建议项只打印。项目没有 HTTP 服务时，生产接线规则记为 `n/a`。
+- 阻断项：受保护路由没有 catalog 鉴权安装；multipart 解析没有 `UploadGuard`；`productionProfile` 写在路由注册之后；显式把 header/body/write/WS 超时设为 0（含 `@as(u32, 0)`）；非 CSPRNG 熵源（含播种非加密 PRNG，以及先声明别名再 `.init`）；从 query、form 回退参数读取租户或用户 id；`verifyPaymentAllowAll`。注释里的接线不算已安装。`queryParam (`、跨行参数和 `Server` 换行后的 `.init` 同样会被看到。检测只看到当前语句，下一行的 `tenant_id`、`random` 或 `.init` 不会记到上一句。`extractMultipartGuarded` 视为已做内容校验。
+- 路由表省略 `.auth` 时按框架默认 `.jwt` 处理；项目写了 `default_auth = .public` 则省略的路由仍算公开。`formValue`、`queryValues`、`queryArray` 和 `extractQuery` 读到带 `tenant_id` / `user_id` 字段的结构体，同样算从 query 取身份。`router.scope(...).get` 这类运行时注册也算已经注册路由，之后再挂 `productionProfile` 会失败。
+- `bindJson` / `extractJson` 解到带 `tenant_id` 或 `user_id` 的结构体，记为 `tenant-from-body`。`Multipart.parse` 没有 `UploadGuard` 算未校验上传。`router.mount` 算已经注册路由。`request_timeout_ms = 0` 与其它超时一样是阻断项。
+- 身份键先放进常量再交给 `queryStr` / `queryParam`，以及 `query.get`、`bindQuery`、`bindForm`，同样算从 query 或 form 取身份。`std.json.parseFromSlice` 解析 `ctx.body` 且目标结构带 `tenant_id` 或 `user_id` 时，记为 `tenant-from-body`。
+- `nestedParam` / `paramPath` 的点号或方括号路径，只要末段是 `tenant_id` 或 `user_id`，也算从 query 取身份。解析 `ctx.body` 成 JSON 对象后再 `get("tenant_id")`，记为 `tenant-from-body`。从路由路径读取租户或用户 id（`param` / `paramInt` / `extractPath`）记为 `tenant-from-path`；同一文件里若已用 `requireTenantId`、`tenantId` 或对应的用户读取做核对，则不记。请求头里的租户 id 仍不阻断。
+- `extractQuery` / `bindJson` 等会剥掉 `[]`、`?`、`*` 再认身份结构体，类型别名和调用处的匿名结构体同样算。点号身份键放进常量、`ctx.form.?.get("tenant_id")`、`ctx.params.get("tenant_id")`，以及先把 `ctx.body` 存进局部变量再解析带身份字段的结构体，也会失败。
+- 身份字段名和 `:` 之间有空格时，仍算身份结构体。`query.contains` / `form.contains`、`extractQueryToken` / `extractFormToken`，以及先把 `ctx.query`、`ctx.form`、`ctx.params` 存进局部变量再读取身份键，也会失败。`tenantResolver` 默认会从 query 取租户，记为 `tenant-from-query`；把 `query_keys` 设成空列表则不记。
+- 建议项：缺少 `productionProfile`、`Preflight`、`smp_allocator`、`panicHook`，以及看不到连接上限。
+- `zmodu ci` 在 doctor 之后运行 harden。`zmodu audit` 继续负责模块里的 SQL、Bearer 和既有 b 规则。
+
+### 功能：模块内子域边界（**破坏性：否**）
+
+- `Module.domains` / `Subdomain`（`name`、`path`、`public`、`allowed`）与可选的 `allowed_dependencies`。默认空，旧项目不用改。
+- 启动校验：子域重名、未知 `allowed`、自依赖、`allowed` 环；`dependencies` 必须落在非空的 `allowed_dependencies` 里。
+- `zmodu doctor` 扫描声明了 `domains` 的模块：跨子域 import 必须在 `allowed` 里，且目标文件在对方 `public` 里。违规退出码 1。`--allow-domain mod/a->mod/b` 承认一条缺失的 `allowed` 边，私有文件仍然失败。
+- `Subdomain.owns` 与 `Subdomain.interfaces`。`Module.publishes` / `listens` 在非空时核对 `eventBus` 的发布和订阅。
+- 模块发现覆盖 `src/modules` 与 `src/apps`，含嵌套的 `module.zig`。
+
+### 行为收紧：跨模块公开面（**破坏性：否**）
+
+- 默认公开面是 `service.zig`、`api.zig`、`model.zig`、`events.zig`。`root.zig` 留给 `main` 和测试；其他模块 import 它按私有文件失败。跨模块 import 打到其他文件，或目标模块未写入 `dependencies` 时，`zmodu doctor` 退出码 1。
+- `zmodu audit` 与 `zmodu graph` 发现 `src/modules` 与 `src/apps` 下的嵌套 `module.zig`。共享目录 import 模块私有文件会失败；`src/*.zig` 与 `src/tests/` 仍是组合根。
+- 子域 `owns` 同时识别 `sql_table_name` 与 zent `Schema("Name")`。事件核对按每个 `eventBus(` 之后、下一个 `eventBus(` 之前的 `.publish(` / `.subscribe(` 归属。
+- 非空的 `allowed_dependencies` 进入编译期 `ModuleGraph`。测试入口增加 `ModulithTest.verifyProject`。参照示例：`examples/modulith-domains`。
+- 跨模块事务从对方 `service.zig` 再导出的 `Tx` 调用。`examples/tenant-shop` 与 `examples/metaverse-creative` 已按此改。公开文件把私有文件整模块再导出时，doctor 退出码 1；只再导出 `Tx` 这类声明仍然允许。
+- `zmodu verify` 与 doctor 的模块发现一致：`src/modules`、`src/apps` 和嵌套 `module.zig`。只用来分组的目录不按模块缺文件检查。声明了 `.domains` 的模块按子域路径检查，不要求模块根上的六文件布局。
+- `is_internal = true` 的模块不能出现在其他模块的 `dependencies` 里。编译期图、启动校验和 doctor 都会拒绝。
+- 测试入口：`try zmodu.modulith.verify(io, allocator, .{ .root = "." })`。`doctor --json` 用 `boundaries` 报告边界结果。
+- `@import` 与路径之间的空格和换行不再让跨模块私有 import 漏检。`api.zig` 与 `model.zig` 不得 import 同模块的 `persistence.zig`。`zmodu.modulith.verify` 报告重名模块。编译期图检查拒绝 `allowed_dependencies` 里的未知模块名。
+- `@import` 与 `(` 之间的空格、换行和注释，以及跨行的公开面再导出，同样会被 doctor、`zmodu.modulith.verify` 和 audit b8 看到。`zmodu verify` 的 import 检查也识别这些写法。
+- 同模块里，除 `service.zig`、`persistence.zig`、`module.zig`、`root.zig`、`test.zig`、`tests.zig` 以外的文件不得 import `persistence.zig`。`Module.public` 与子域 `public` 不能把 `persistence.zig`、`root.zig`、`module.zig` 暴露给其他模块。
+- `--allow from->to` 只承认缺失的依赖声明，私有文件仍然失败。公开文件经局部别名再导出私有文件，以及模块根公开文件 import 子域私有文件，doctor 退出码 1。`allowed_dependencies` 与子域 `allowed` 里的未知名字，doctor 与启动校验一样拒绝。`zmodu audit` 的 b8 同时识别 `../cart/persistence.zig`。`ModulithTest.verifyProject` 同时跑模块图检查。
+
+
+### 仓库卫生：清掉本机残留并补 ignore（**破坏性：否**）
+
+- 删除根目录探针输出 `cart`、空壳 `.sisyphus/` 与根 `zsaas/`、`.gstack/`、根 `.zdoc-theme/` 主题副本、`node_modules/`、`codedb.snapshot`，以及测试留下的 `wal_test*` 目录。这些都不进版本库。
+- `.gitignore` 增加 `.sisyphus/`、`.gstack/`、`codedb.snapshot`，避免空壳和本地索引再被误提交。zdoc 注释改为指向 `docs/.zdoc-theme/site.yaml`。
+- WAL / DistributedEventBus / Saga 测试在结束时删除 `wal_test*` 目录，避免仓库根再次堆积。
+- 根目录 `PR3_REVIEW.md` 归档到 `docs/archive/PR3_REVIEW.md`，`GOVERNANCE.md` 改指向新路径。
+
+### 文档：门禁、子域与编码 skill（**破坏性：否**）
+
+- README、FAQ、Quick Start、CLI、Architecture、Best practices 写明 `zmodu doctor` / `harden` / 七步 `ci`，以及 scaffold 写出的编码 skill。
+- 脚手架与编码入口以 `AGENTS.md` 和 `.agents/skills/zmodu/SKILL.md` 为准。
+- 新增 `examples/modulith-domains/README.md`。
+
 ### 文档：README、FAQ 与 llms.txt（**破坏性：否**）
 
 - 中英文 README 改为先说明适用场景、一分钟试用和 git tag 钉扎；更正「公开 API 已功能冻结」的过时说法。
@@ -2259,7 +2319,7 @@ wake-up, so an exhausted pool … budget that had never elapsed"*）。同一个
 
 ### 第 161 批：第一个外部 PR 的评审意见（PR #3 修复正确 / 测试无效）（**破坏性：否；纯文档**）
 
-对 `@knot3bot` 的 PR #3 做完整评审，结论落成 [`PR3_REVIEW.md`](PR3_REVIEW.md)。
+对 `@knot3bot` 的 PR #3 做完整评审，结论落成 [`docs/archive/PR3_REVIEW.md`](docs/archive/PR3_REVIEW.md)。
 **本批未合并任何 PR，未改动任何代码。**
 
 **修复本身正确，建议合并**：`acquire` 从切片计数改成真实 deadline，与

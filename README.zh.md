@@ -51,7 +51,7 @@ zig build zmodu
 cd /tmp/my_app && zig build run
 ```
 
-`scaffold` 按表生成 `model`、`persistence`、`service`、`api`。详见 [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) 和 [Quick Start](docs/guide/QUICK-START.md)。
+`scaffold` 按表生成 `model`、`persistence`、`service`、`api`，并写入 `AGENTS.md`，以及 `.agents/skills/`、`.cursor/skills/`、`.claude/skills/` 下的编码 skill。上线前跑 `zmodu doctor` 查模块边界，跑 `zmodu harden` 查生产接线。详见 [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) 和 [Quick Start](docs/guide/QUICK-START.md)。
 
 自己的项目用 git tag 做依赖钉扎。tag 是包的钉扎物；GitHub Release 发得更少，所以版本徽章可能落后于最新 tag。
 
@@ -94,7 +94,7 @@ exe_mod.addImport("zmodu", zmodu_dep.module("zmodu"));
 
 **sqlx 还是 zent？** `data.sqlx` 随框架提供。[zent](docs/reference/ZENT.md) 是另一套 ORM。两者不要共用驱动，也不要共用事务。
 
-**编码助手从哪读？** 先 [llms.txt](llms.txt)，再 [AGENTS.md](AGENTS.md)。
+**编码助手从哪读？** 先 [llms.txt](llms.txt)，再 [AGENTS.md](AGENTS.md)。自动加载的编码 skill 是 [`.agents/skills/zmodu/SKILL.md`](.agents/skills/zmodu/SKILL.md)。skill 与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准。
 
 更多见 [docs/FAQ.md](docs/FAQ.md)。
 
@@ -105,6 +105,7 @@ exe_mod.addImport("zmodu", zmodu_dep.module("zmodu"));
 | 第一个应用 | [Quick Start](docs/guide/QUICK-START.md) · [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
 | 模块与分层 | [Modulith](docs/guide/MODULITH.md) · [模块分层](docs/guide/MODULE_LAYERS.md) |
 | 路由与鉴权 | [路由表](docs/reference/ROUTE_TABLE.md) · [最佳实践](docs/guide/BEST_PRACTICES.md) |
+| 应用门禁 | `zmodu doctor` · `zmodu harden` · `zmodu ci` — [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
 | 数据 | [SQLx 驱动](docs/guide/SQLX_DRIVERS.md) · [zent](docs/reference/ZENT.md) |
 | 运行时与集群 | [Runtime](docs/reference/RUNTIME.md) · [分布式](docs/reference/DISTRIBUTED.md) |
 | 上线 | [可观测性](docs/reference/OBSERVABILITY.md) · [升级](docs/reference/UPGRADING.md) |
@@ -123,6 +124,7 @@ exe_mod.addImport("zmodu", zmodu_dep.module("zmodu"));
 | [`tenant-mgmt`](examples/tenant-mgmt/) | 多租户 SaaS、目录 RBAC、`productionProfile` |
 | [`shopdemo`](examples/shopdemo/) | 能对外提供 HTTP 的最小应用 |
 | [`tenant-shop`](examples/tenant-shop/) | model / persistence / service / api 与 outbox |
+| [`modulith-domains`](examples/modulith-domains/) | `Module.domains` 与子域公开文件 |
 | [`runtime-workers`](examples/runtime-workers/) | Worker、邮箱、线程池、监督 |
 | [`production-deploy`](examples/production-deploy/) | Nginx、Envoy、Kubernetes、systemd |
 

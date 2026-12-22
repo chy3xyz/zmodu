@@ -33,7 +33,7 @@ const api = @import("api.zig");
 const model = @import("model.zig");
 
 /// The injected executor — the `AgentWorker.executor` seam
-/// (`docs/AGENT_RUNTIME.md` §六). It is the whole of the module's "AI": offline,
+/// (`docs/reference/AGENT_RUNTIME.md` §六). It is the whole of the module's "AI": offline,
 /// deterministic, and a pure function of the message that woke it.
 ///
 /// Note what it does *not* do: it never touches the `agent` it is handed (there
@@ -134,7 +134,7 @@ pub const State = struct {
         self.pipeline = ai.ProposalPipeline.init(&self.guard, effect);
         self.pipeline.risk = self.review.toPort();
         // No approval chain: an escalated proposal stays `needs_human`, and an
-        // agent never approves itself (`docs/AGENT_RUNTIME.md` §四).
+        // agent never approves itself (`docs/reference/AGENT_RUNTIME.md` §四).
         self.pipeline.approval = null;
         self.report = .{};
         return self;

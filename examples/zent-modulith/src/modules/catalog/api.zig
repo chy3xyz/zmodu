@@ -3,7 +3,6 @@ const zmodu = @import("zmodu");
 const http = zmodu.http;
 const zmodu_zent = @import("zmodu_zent");
 const service = @import("service.zig");
-const persist = @import("persistence.zig");
 
 /// Catalog HTTP API — ComptimeRouter (`docs/ROUTE_TABLE.md`).
 /// The generic product CRUD surface (list/create/get/update/delete) is
@@ -57,7 +56,7 @@ pub fn CatalogApi(comptime Service: type) type {
             try ctx.json(201, resp);
         }
 
-        fn writeProductsJson(ctx: *http.Context, rows: []const persist.CatalogStore.ProductRow) !void {
+        fn writeProductsJson(ctx: *http.Context, rows: []const service.ProductRow) !void {
             var buf = std.ArrayList(u8).empty;
             defer buf.deinit(ctx.allocator);
             try buf.appendSlice(ctx.allocator, "{\"products\":[");
@@ -76,7 +75,7 @@ pub fn CatalogApi(comptime Service: type) type {
         fn countProducts(ctx: *http.Context, self: *State) !void {
             // zent ≥0.97.5: GroupBy + Aggregate + ScanStrict → Managed DTO page.
             var rows = self.svc.countProductsByTenant() catch |err| return http.respondErr(ctx, err);
-            defer zmodu_zent.deinitScanRows(persist.CatalogStore.CountRow, &rows);
+            defer zmodu_zent.deinitScanRows(service.CountRow, &rows);
             try ctx.jsonStruct(200, .{ .counts = rows.items });
         }
 
@@ -89,7 +88,7 @@ pub fn CatalogApi(comptime Service: type) type {
 
         fn upsertProducts(ctx: *http.Context, self: *State) !void {
             const items = ctx.bindJson([]BulkProduct) catch return ctx.json(400, "{\"error\":\"invalid body\"}");
-            var rows = std.ArrayList(persist.CatalogStore.ProductRow).empty;
+            var rows = std.ArrayList(service.ProductRow).empty;
             defer rows.deinit(ctx.allocator);
             for (items) |it| {
                 try rows.append(ctx.allocator, .{

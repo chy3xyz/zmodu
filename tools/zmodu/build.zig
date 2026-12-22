@@ -39,6 +39,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     zmodu_mod.addImport("module_graph", graph_mod);
+    const modulith_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/core/ModulithVerify.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    zmodu_mod.addImport("modulith", modulith_mod);
 
     // Life governance core (../../src/life.zig) — the issue state machine and
     // validators, one implementation shared between the framework and the CLI

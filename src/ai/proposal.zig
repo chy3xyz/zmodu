@@ -1,8 +1,8 @@
 //! Proposal → Risk → Execution, in that order and no other.
 //!
 //! `guard.zig` answers "may this agent act at all"; this file answers "and only
-//! through which stages". `todo3.md` §八 requires that an agent *proposes*, that
-//! risk decides, and only then that something happens.
+//! through which stages". An agent *proposes*, risk decides,
+//! and only then something happens.
 //!
 //! The engines already exist in this directory — `risk.RiskReview` scores SQL
 //! rules and maps the score to approve/reject/escalate, `approval.ApprovalFlow`

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ci-mixed-version.sh — the multi-process cluster gate (B-11 of
-# docs/dev/v1.0-readiness-v0.35.md).
+# ci-mixed-version.sh — the multi-process cluster gate
+# (`docs/reference/DISTRIBUTED.md`).
 #
 # `src/soak_cluster.zig` proves the cluster stack under sustained load with all
 # three nodes in ONE process; this script proves it across processes and across

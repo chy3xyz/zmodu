@@ -1,6 +1,6 @@
 //! quant-replay — Deterministic Runtime Phase D: one recorded trading day,
 //! replayed byte-identically (`docs/RUNTIME.md` §15.1, design
-//! `docs/dev/deterministic-runtime-design.md` §4.2/§5).
+//! `docs/reference/RUNTIME.md` §15).
 //!
 //! The pipeline is the shape of a real trading stack, five pooled workers deep:
 //!

@@ -36,9 +36,9 @@
 //! Both rules judge the markdown corpus too, and the pre-0.16 snippets they
 //! found there are fixed. The corpus is: the top-level guides (`AGENTS.md`,
 //! `README.md`, `README.zh.md`), `docs/*.md`, and every `*.md` under `docs/`
-//! recursively — `docs/dev/**` included since the follow-up pass, minus
-//! `docs/superpowers/**` (a plugin's own plans/specs tree, not this project's
-//! docs). Fences are what is judged; prose and table cells are shorthand.
+//! recursively — `docs/archive/**` excluded, since those snippets were written
+//! against the tree as it stood when they ran. Fences are what is judged;
+//! prose and table cells are shorthand.
 //!
 //! The 2026-09-18 pass added the two `Context`-accessor shapes that had been
 //! shipping in `AGENTS.md`'s core code patterns — the most-copied snippet in
@@ -529,11 +529,10 @@ test "doc snippets: the markdown corpus carries none of the known-uncompilable s
     // Top-level guides.
     for ([_][]const u8{ "AGENTS.md", "README.md", "README.zh.md" }) |path| scan(allocator, path, .{ .init_first_arg = true }, &violations);
 
-    // Every markdown file under docs/, recursively. `docs/dev/**` carries the
-    // pre-implementation design notes the follow-up pass cleaned, and
-    // `docs/archive/**` holds finished implementation plans whose snippets were
-    // written against the tree as it stood when they ran — neither is a contract
-    // a reader is expected to compile.
+    // Every markdown file under docs/, recursively. `docs/archive/**` holds
+    // finished implementation plans whose snippets were written against the
+    // tree as it stood when they ran — not a contract a reader is expected to
+    // compile.
     scanMarkdownTree(allocator, "docs", &.{ "archive", "superpowers" }, .{ .init_first_arg = true }, &violations);
 
     if (violations > 0) {

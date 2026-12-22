@@ -60,7 +60,7 @@ const log = std.log.scoped(.raft_transport);
 // side of `recv` needs no change. Verification happens **before** decoding and
 // the MAC is stripped there, so `tagOf` / `payloadOf` / the six `decode*` read
 // exactly the bytes they read when the feature is off
-// (`docs/dev/cluster-auth-design.md` §3.1).
+// (`docs/reference/DISTRIBUTED.md`).
 //
 // A-1 (`ElectionConfig.own_key` / `peer_keys`): the frame shape is unchanged —
 // what changes is **which key** the MAC is checked against. Instead of one
@@ -68,7 +68,7 @@ const log = std.log.scoped(.raft_transport);
 // (requests carry `candidate_id` / `leader_id`; a vote response carries
 // `responder_id`; the synchronous RPC replies are verified against the peer the
 // caller dialled). Raft needs no handshake for this — unlike the bus
-// (`docs/dev/cluster-identity-design.md`): its RPCs are one short
+// (`docs/reference/DISTRIBUTED.md`): its RPCs are one short
 // request/response connection each, so a challenge/response would cost an RTT
 // per RPC, while the claimed id already travels inside the MAC's coverage.
 // Pinning the identity **per frame** costs nothing extra: only the holder of
@@ -358,7 +358,7 @@ fn writeFrame(stream: std.Io.net.Stream, frame: []const u8) !void {
 
 // ── Frame authentication (L1) ───────────────────────────────────────────────
 //
-// `docs/dev/cluster-auth-design.md` §3: an HMAC-SHA256 tag over `[tag][payload]`
+// `docs/reference/DISTRIBUTED.md`: an HMAC-SHA256 tag over `[tag][payload]`
 // appended to the frame. The three helpers below are the whole mechanism — the
 // call sites are one line each, and the encoders/decoders are untouched.
 
@@ -425,7 +425,7 @@ fn verifiedRecvWindowed(keys: NodeKeys, conn: *NetworkTransport.ClusterConnectio
 
 // ── A-1: per-node identity (which key a frame is keyed with) ────────────────
 //
-// `docs/dev/cluster-identity-design.md`'s threat model applied to the Raft
+// `docs/reference/DISTRIBUTED.md`'s threat model applied to the Raft
 // port: attacker B holds **one** node's key (a cluster member, or someone who
 // obtained that node's credential) and must be unable to appear as any other
 // node. With one shared `cluster_secret` B appears as anyone; with per-node
@@ -439,7 +439,7 @@ fn verifiedRecvWindowed(keys: NodeKeys, conn: *NetworkTransport.ClusterConnectio
 // coverage, so verifying `HMAC(peer_keys[claimed], frame)` binds the two
 // together with no extra round trip. Replay needs no sequence numbers here:
 // term/index monotonicity plus the idempotent AppendEntries/InstallSnapshot
-// handlers already refuse staleness (`cluster-auth-design.md` §3.6) — the bus
+// handlers already refuse staleness (`docs/reference/DISTRIBUTED.md`) — the bus
 // needed `seq` because it has no equivalent of term.
 
 /// How the frames on the cluster port are keyed, derived from the config.
@@ -1055,7 +1055,7 @@ pub const ElectionTransportImpl = TransportImpl(0);
 /// (`connectTimeout`, `sockread.setRecvTimeout`, `rpc_timeout_ms`) therefore run
 /// **outside** the spin lock. Obligations (self-contained staged requests,
 /// stale-response guard) and guards live in
-/// `docs/reference/DISTRIBUTED.md` §7.3「出站 IO 与锁」.
+/// `docs/reference/DISTRIBUTED.md`「出站 IO 与锁」。
 pub fn handleConnection(raft: *RaftElection, addresses: ?*const AddressBook, conn: *NetworkTransport.ClusterConnection) void {
     // **Bound the inbound read** — the mirror of what the outbound side already
     // does (`TransportImpl.sendAppendEntries`). The accept loop serves one
@@ -2019,7 +2019,7 @@ test "real loopback election: tick sends real vote requests and the candidate wi
     // not in `peers` is now denied before the ballot is considered, so the fixture
     // (not the assertion) has to name node-a — the same id-versus-address fact the
     // `ClusterBootstrap` id gate enforces at boot
-    // (docs/dev/cluster-auth-design.md §4.1, §10).
+    // (docs/reference/DISTRIBUTED.md).
     var b_peers = [_]Peer{.{ .id = "node-a", .address = "" }};
     var c_peers = [_]Peer{.{ .id = "node-a", .address = "" }};
     b_raft = try RaftElection.init(allocator, "node-b", &b_peers, .{}, &b_impl.transport());
@@ -2049,7 +2049,7 @@ test "real loopback election: tick sends real vote requests and the candidate wi
     // Two of three nodes voted for node-a over the wire → quorum. `hasQuorum` takes
     // **peer** grants and adds the candidate's own vote, so one peer grant is a
     // majority of three (this assertion said `hasQuorum(2)` while the off-by-one was
-    // in place — docs/dev/cluster-auth-design.md §12).
+    // in place — `docs/reference/DISTRIBUTED.md`).
     try testing.expect(waitForTerm(io, &b_raft, 1, 2000));
     try testing.expect(waitForTerm(io, &c_raft, 1, 2000));
     try testing.expectEqualStrings("node-a", b_raft.voted_for.?);
@@ -2099,7 +2099,7 @@ test "real loopback replication: sync AppendEntries and same-connection replies"
     // step 2) and node-z (the fire-and-forget vote in step 3). Both are configured
     // members now, because an unlisted sender gets neither a ballot nor the log — the
     // fixture names who is on the wire, which is what the assertions about them meant
-    // all along (docs/dev/cluster-auth-design.md §4.1).
+    // all along (docs/reference/DISTRIBUTED.md).
     var b_peers = [_]Peer{
         .{ .id = "node-a", .address = "" },
         .{ .id = "node-z", .address = "" },
@@ -2219,7 +2219,7 @@ test "real loopback catch-up: empty-log follower converges via per-peer nextInde
 
     // node-b has to recognise the leader whose AppendEntries carries the backlog, or
     // the catch-up below is refused at the door
-    // (docs/dev/cluster-auth-design.md §4.1).
+    // (docs/reference/DISTRIBUTED.md).
     var b_peers = [_]Peer{.{ .id = "node-a", .address = "" }};
     b_raft = try RaftElection.init(allocator, "node-b", &b_peers, .{}, &b_impl.transport());
     rafts_up = 1;
@@ -2323,7 +2323,7 @@ test "real loopback snapshot catch-up: a follower that fell into the snapshot co
     impls_up = 3;
 
     // Every node names every member: the follower-side check refuses RPCs from
-    // unknown senders (docs/dev/cluster-auth-design.md §4.1).
+    // unknown senders (docs/reference/DISTRIBUTED.md).
     var b_peers = [_]Peer{ .{ .id = "node-a", .address = "" }, .{ .id = "node-c", .address = "" } };
     b_raft = try RaftElection.init(allocator, "node-b", &b_peers, .{}, &b_impl.transport());
     rafts_up = 1;
@@ -2626,7 +2626,7 @@ test "two stalled peers do not stop a third connection from being answered" {
     impl.init(allocator, io, &raft);
     defer impl.deinit();
     // `node-b` is a declared member, so the vote below passes the membership
-    // check (docs/dev/cluster-auth-design.md §4.1) and the reply is a *granted*
+    // check (docs/reference/DISTRIBUTED.md) and the reply is a *granted*
     // one: the frame reached the raft, not merely the socket.
     var peers = [_]Peer{.{ .id = "node-b", .address = "" }};
     raft = try RaftElection.init(allocator, "node-a", &peers, .{ .rpc_timeout_ms = timeout_ms }, &impl.transport());
@@ -2727,7 +2727,7 @@ test "with a cluster_secret, a loopback AppendEntries round-trip is signed end t
 
     const cfg = ElectionConfig{ .cluster_secret = secret };
     // The follower recognises node-a by id, so the signed AppendEntries below reaches
-    // the log (docs/dev/cluster-auth-design.md §4.1) — an L2 refusal would look like a
+    // the log (docs/reference/DISTRIBUTED.md) — an L2 refusal would look like a
     // `success = false` reply and fail this test for the wrong reason.
     var b_peers = [_]Peer{.{ .id = "node-a", .address = "" }};
     b_raft = try RaftElection.init(allocator, "node-b", &b_peers, cfg, &b_impl.transport());

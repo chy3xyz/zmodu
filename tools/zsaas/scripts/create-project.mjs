@@ -4,7 +4,7 @@
 //   2. SolidStart frontend      (saas-solidjs template copy + gen-business pages)
 //
 // Usage:
-//   node zsaas/scripts/create-project.mjs <model.json> [options]
+//   node tools/zsaas/scripts/create-project.mjs <model.json> [options]
 //
 // Options:
 //   --name <app>               backend project name (default: saas-app)
@@ -53,7 +53,7 @@ function run(bin, argv, cwd) {
 function main() {
   const o = args(process.argv.slice(2));
   if (o.help || !o.model) {
-    console.log(`usage: node zsaas/scripts/create-project.mjs <model.json> [options]
+    console.log(`usage: node tools/zsaas/scripts/create-project.mjs <model.json> [options]
 
 One-click SaaS project creator — generates BOTH:
   1. a zigmodu backend project (zmodu new + zmodu saas business modules)

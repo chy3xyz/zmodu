@@ -4,8 +4,8 @@ const data = zmodu.data;
 const model = @import("model.zig");
 const enums = @import("../../business/enums.zig");
 const payment_persist = @import("persistence.zig");
-const order_persist = @import("../order/persistence.zig");
-const inventory_persist = @import("../inventory/persistence.zig");
+const order_mod = @import("../order/service.zig");
+const inventory_mod = @import("../inventory/service.zig");
 const outbox_write = @import("../../foundation/outbox_write.zig");
 
 pub const ChargeCmd = struct {
@@ -49,7 +49,7 @@ pub const PaymentService = struct {
             return existing;
         }
 
-        const order = order_persist.Tx.get(&tx, self.allocator, cmd.tenant_id, cmd.order_id) catch
+        const order = order_mod.Tx.get(&tx, self.allocator, cmd.tenant_id, cmd.order_id) catch
             return error.NotFound;
         defer self.allocator.free(order.status);
 
@@ -57,7 +57,7 @@ pub const PaymentService = struct {
             return error.InvalidInput;
         }
 
-        var items_qr = try order_persist.Tx.listItems(&tx, self.allocator, cmd.tenant_id, cmd.order_id);
+        var items_qr = try order_mod.Tx.listItems(&tx, self.allocator, cmd.tenant_id, cmd.order_id);
         defer items_qr.deinit(self.allocator);
         const items = items_qr.items;
 
@@ -88,7 +88,7 @@ pub const PaymentService = struct {
             else => return err,
         };
 
-        try order_persist.Tx.updateStatusIf(
+        try order_mod.Tx.updateStatusIf(
             &tx,
             cmd.tenant_id,
             cmd.order_id,
@@ -99,9 +99,9 @@ pub const PaymentService = struct {
 
         for (items) |it| {
             if (cmd.success) {
-                try inventory_persist.Tx.commitSale(&tx, cmd.tenant_id, it.product_id, it.qty, now);
+                try inventory_mod.Tx.commitSale(&tx, cmd.tenant_id, it.product_id, it.qty, now);
             } else {
-                try inventory_persist.Tx.release(&tx, cmd.tenant_id, it.product_id, it.qty, now);
+                try inventory_mod.Tx.release(&tx, cmd.tenant_id, it.product_id, it.qty, now);
             }
         }
 

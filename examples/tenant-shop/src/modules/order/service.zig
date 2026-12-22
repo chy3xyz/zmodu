@@ -4,10 +4,13 @@ const data = zmodu.data;
 const model = @import("model.zig");
 const enums = @import("../../business/enums.zig");
 const order_persist = @import("persistence.zig");
-const cart_persist = @import("../cart/persistence.zig");
-const product_persist = @import("../product/persistence.zig");
-const inventory_persist = @import("../inventory/persistence.zig");
+const cart_mod = @import("../cart/service.zig");
+const product_mod = @import("../product/service.zig");
+const inventory_mod = @import("../inventory/service.zig");
 const outbox_write = @import("../../foundation/outbox_write.zig");
+
+/// Cross-module transaction helpers. Other modules import this file, not persistence.zig.
+pub const Tx = order_persist.Tx;
 
 pub const CheckoutCmd = struct {
     tenant_id: i64,
@@ -41,8 +44,8 @@ pub const OrderService = struct {
         var tx = try self.db.beginTx();
         errdefer tx.rollback() catch |err| std.log.err("[order] rollback failed: {}", .{err});
 
-        const cart = try cart_persist.Tx.findCart(&tx, self.allocator, cmd.tenant_id, cmd.user_id);
-        var items_qr = try cart_persist.Tx.listItems(&tx, self.allocator, cmd.tenant_id, cart.id);
+        const cart = try cart_mod.Tx.findCart(&tx, self.allocator, cmd.tenant_id, cmd.user_id);
+        var items_qr = try cart_mod.Tx.listItems(&tx, self.allocator, cmd.tenant_id, cart.id);
         defer items_qr.deinit(self.allocator);
         const items = items_qr.items;
         if (items.len == 0) return error.InvalidInput;
@@ -54,14 +57,14 @@ pub const OrderService = struct {
         defer self.allocator.free(priced);
 
         for (items, 0..) |it, i| {
-            const price = product_persist.Tx.priceCents(&tx, self.allocator, cmd.tenant_id, it.product_id) catch
+            const price = product_mod.Tx.priceCents(&tx, self.allocator, cmd.tenant_id, it.product_id) catch
                 return error.NotFound;
 
-            const inv = inventory_persist.Tx.findByProduct(&tx, self.allocator, cmd.tenant_id, it.product_id) catch
+            const inv = inventory_mod.Tx.findByProduct(&tx, self.allocator, cmd.tenant_id, it.product_id) catch
                 return error.InvalidInput;
             if (inv.qty - inv.reserved < it.qty) return error.ConstraintViolation;
 
-            try inventory_persist.Tx.reserve(&tx, cmd.tenant_id, it.product_id, it.qty, now);
+            try inventory_mod.Tx.reserve(&tx, cmd.tenant_id, it.product_id, it.qty, now);
 
             priced[i] = .{ .product_id = it.product_id, .qty = it.qty, .price_cents = price };
             total += price * it.qty;
@@ -86,7 +89,7 @@ pub const OrderService = struct {
         defer self.allocator.free(payload);
         try outbox_write.insertPending(&tx, cmd.tenant_id, "order.created", payload, now);
 
-        try cart_persist.Tx.clearItems(&tx, cmd.tenant_id, cart.id);
+        try cart_mod.Tx.clearItems(&tx, cmd.tenant_id, cart.id);
         try tx.commit();
         return .{ .order_id = order_id };
     }

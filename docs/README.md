@@ -20,7 +20,7 @@ zmodu is an MIT-licensed Zig 0.17.1 framework for modular monoliths. It checks m
 | [Data](./guide/SQLX_DRIVERS.md) | SQLx drivers, repositories, migrations |
 | [Observability](./reference/OBSERVABILITY.md) | Logs, metrics, tracing, health checks |
 | [Deployment](./guide/BEST_PRACTICES.md) | Production defaults and operating notes |
-| [CLI](./guide/ZMODU_CLI_INTEGRATION.md) | `zmodu` generator and maintenance commands |
+| [CLI](./guide/ZMODU_CLI_INTEGRATION.md) | `zmodu` generator, `doctor`, `harden`, and `ci` |
 | [Upgrading](./reference/UPGRADING.md) | Breaking changes and migration steps |
 
 ## Guides
@@ -38,6 +38,7 @@ Task-oriented pages live in [`guide/`](./guide/):
 - [Cluster quick start](./guide/CLUSTER-QUICKSTART.md)
 - [CLI integration](./guide/ZMODU_CLI_INTEGRATION.md)
 - [Tenant shop example](./guide/MODULITH_TENANT_SHOP.md)
+- [AI methodology](./guide/AI_METHODOLOGY.md)
 
 ## Reference
 
@@ -57,17 +58,21 @@ Contracts and internals live in `reference/`:
 - [API freeze](./reference/API_FREEZE.md)
 - [Zent ORM](./reference/ZENT.md)
 - [Upgrading](./reference/UPGRADING.md)
+- [Life spec](./reference/LIFE.md)
+- [Reading numbers](./reference/READING_NUMBERS.md)
+- [Reproducing evidence](./reference/REPRODUCING.md)
 
 ## AI
+
+Coding agents start at [`llms.txt`](../llms.txt), [`AGENTS.md`](../AGENTS.md), and [`.agents/skills/zmodu/SKILL.md`](../.agents/skills/zmodu/SKILL.md). The pages below are product AI modules, not the coding-agent guide.
 
 - [AI overview](./ai/AI.md)
 - [AI development guide](./ai/AI_DEV_GUIDE.md)
 - [Orchestration](./ai/AI_ORCHESTRATION.md)
-- [Skills](./ai/AI_SKILLS.md)
+- [Product skills](./ai/AI_SKILLS.md)
 - [LLM policies](./ai/LLM_POLICIES.md)
 - [MCP](./ai/MCP.md)
 
 ## Other
 
-- `dev/` — maintainer notes; not published.
 - `archive/` — historical snapshots; not published.

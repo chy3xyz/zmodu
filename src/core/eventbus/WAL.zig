@@ -282,13 +282,19 @@ fn testWalDir(comptime base: []const u8, buf: *[64]u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}_{d}", .{ base, std.c.getpid() });
 }
 
+fn scrubTestWalDir(path: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+}
+
 test "WAL init and basic append" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
     var dir_buf: [64]u8 = undefined;
-    const config = WALConfig{ .dir_path = try testWalDir("wal_test", &dir_buf), .max_segment_size = 1024 * 1024 };
+    const wal_dir = try testWalDir("wal_test", &dir_buf);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    const config = WALConfig{ .dir_path = wal_dir, .max_segment_size = 1024 * 1024 };
     var wal = try WAL.init(allocator, std.testing.io, config);
     defer wal.deinit();
 
@@ -300,11 +306,13 @@ test "WAL init and basic append" {
 
 test "WAL multi-append and commit tracking" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
     var dir_buf: [64]u8 = undefined;
-    const config = WALConfig{ .dir_path = try testWalDir("wal_test2", &dir_buf), .max_segment_size = 1024 * 1024 };
+    const wal_dir = try testWalDir("wal_test2", &dir_buf);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    const config = WALConfig{ .dir_path = wal_dir, .max_segment_size = 1024 * 1024 };
     var wal = try WAL.init(allocator, std.testing.io, config);
     defer wal.deinit();
 
@@ -324,7 +332,11 @@ test "WAL readFrom replays entries from start sequence" {
     const allocator = std.testing.allocator;
 
     var dir_buf: [64]u8 = undefined;
-    const config = WALConfig{ .dir_path = try testWalDir("wal_test_replay", &dir_buf), .max_segment_size = 1024 * 1024 };
+    const wal_dir = try testWalDir("wal_test_replay", &dir_buf);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    const config = WALConfig{ .dir_path = wal_dir, .max_segment_size = 1024 * 1024 };
     var wal = try WAL.init(allocator, std.testing.io, config);
     defer wal.deinit();
 

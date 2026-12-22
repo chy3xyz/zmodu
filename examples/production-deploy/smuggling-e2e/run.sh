@@ -4,7 +4,7 @@
 #   cd examples/production-deploy/smuggling-e2e && ./run.sh          # skip w/o docker
 #   ./run.sh --require                                              # docker required
 #
-# Why this exists: docs/dev/security-audit-v0.31.0.md §2 (the request boundary
+# Why this exists: CHANGELOG.md (the request boundary
 # honoured only `Content-Length`) was derived by reading the parser, and the fix
 # landed with in-process tests (src/api/Server.zig:4649+, :4971+). But a parser
 # is only half of a smuggling bug — the other half is the front-end's framing,

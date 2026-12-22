@@ -1,12 +1,12 @@
 const model = @import("model.zig");
 const persist = @import("persistence.zig");
-const creative_persist = @import("../creative/persistence.zig");
+const creative = @import("../creative/service.zig");
 
 pub const SettlementService = struct {
     store: *persist.SettlementStore,
-    creatives: *creative_persist.CreativeStore,
+    creatives: *creative.Store,
 
-    pub fn init(store: *persist.SettlementStore, creatives: *creative_persist.CreativeStore) SettlementService {
+    pub fn init(store: *persist.SettlementStore, creatives: *creative.Store) SettlementService {
         return .{ .store = store, .creatives = creatives };
     }
 

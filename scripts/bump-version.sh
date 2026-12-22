@@ -32,7 +32,7 @@ sed -i '' "s/\.version = \"$OLD\"/.version = \"$NEW\"/" build.zig.zon
 # docs/guide/BEST_PRACTICES.md is here because it carries a self-declared
 # version footer, and check-version.sh fails the build when that drifts. A gate
 # with no corresponding bump step is a gate that goes red on every release.
-for f in README.md README.zh.md AGENTS.md CLAUDE.md docs/dev/AI_METHODOLOGY.md docs/archive/status/ZMODU_NOTES.md docs/guide/BEST_PRACTICES.md; do
+for f in README.md README.zh.md AGENTS.md CLAUDE.md docs/guide/AI_METHODOLOGY.md docs/archive/status/ZMODU_NOTES.md docs/guide/BEST_PRACTICES.md; do
   sed -i '' "s/$OLD/$NEW/g" "$f"
 done
 

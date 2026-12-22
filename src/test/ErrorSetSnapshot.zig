@@ -32,7 +32,7 @@ test "public API error sets stay narrow and stable" {
     try checkSnapshot(Server.start, "Server.start", &.{}, 19);
 
     // The Raft inbound handler. `InvalidLogIndex` arrived in v0.32.0 — the
-    // `entry.index == 0` guard (`docs/dev/security-audit-cluster.md` §5), a
+    // `entry.index == 0` guard: a
     // rejection path that had to exist but still widens a public error set, which
     // is why it is acknowledged here and in CHANGELOG.md. Not `anyerror`, so the
     // set stays switchable.

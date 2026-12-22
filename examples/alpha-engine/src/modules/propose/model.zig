@@ -3,7 +3,7 @@
 //!
 //! Everything here is a pure function of its input — no socket, no clock, no
 //! RNG — which is what lets the example assert on agent-shaped behaviour while
-//! staying offline and deterministic (`docs/dev/alpha-engine-spec.md` §5).
+//! staying offline and deterministic (`examples/alpha-engine/README.md`).
 //!
 //! The two halves are deliberately split the way a real run is: `goalText` is
 //! what goes into the mailbox, `cannedAgent` is what an `AiProvider` would

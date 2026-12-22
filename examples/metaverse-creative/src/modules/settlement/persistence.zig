@@ -2,7 +2,7 @@ const std = @import("std");
 const zent = @import("zent");
 const schema = @import("../../schema.zig");
 const model = @import("model.zig");
-const creative_persist = @import("../creative/persistence.zig");
+const creative = @import("../creative/service.zig");
 
 pub const SettlementStore = struct {
     db: *schema.Client,
@@ -91,7 +91,7 @@ pub const SettlementStore = struct {
 
     pub fn purchase(
         self: *SettlementStore,
-        creatives: *creative_persist.CreativeStore,
+        creatives: *creative.Store,
         cmd: model.PurchaseCmd,
     ) !model.PurchaseResult {
         if (self.findPaymentId(cmd.idempotency_key)) |pid| {

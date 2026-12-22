@@ -54,6 +54,8 @@ pub const ApplicationModules = @import("core/Module.zig").ApplicationModules;
 pub const scanModules = @import("core/ModuleScanner.zig").scanModules;
 /// Fails with a dependency error: missing dep, self-dependency, or a cycle.
 pub const validateModules = @import("core/ModuleValidator.zig").validateModules;
+/// Source-level modulith check: public surface, declared dependencies, subdomains.
+pub const modulith = @import("core/ModulithVerify.zig");
 /// Per-module resources: bulkhead, rate limiter, circuit breaker, worker pool.
 pub const ModuleRuntime = @import("core/ModuleRuntime.zig").ModuleRuntime;
 /// Runtimes by module name; checks per-module quotas against system capacity.

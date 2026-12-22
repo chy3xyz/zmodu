@@ -233,8 +233,8 @@ pub const OutboxConsumer = struct {
 
     /// Pending-batch SELECT. The topic is **bound** (`?`), never interpolated:
     /// the filter comes from configuration, and a quote in it used to end the
-    /// string literal and change the statement (recorded as low severity in
-    /// `docs/dev/security-audit-v0.31.0.md` and left unfixed until now). The
+    /// string literal and change the statement. The v0.31.0 audit recorded that
+    /// as low severity, and it stayed unfixed until now. The
     /// caller supplies the argument — see `pendingArgs`.
     fn buildSelectPending(self: *Self) ![]const u8 {
         if (self.config.topic_filter != null) {

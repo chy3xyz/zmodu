@@ -1,5 +1,9 @@
 const zmodu = @import("zmodu");
 const model = @import("model.zig");
+const persistence = @import("persistence.zig");
+
+/// Cross-module transaction helpers. Other modules import this file, not persistence.zig.
+pub const Tx = persistence.Tx;
 
 pub fn InventoryService(comptime Persistence: type) type {
     return struct {

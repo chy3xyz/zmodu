@@ -264,7 +264,7 @@ function entropy_exempt(file, s,   i, key, sep, f, anchor) {
   return 0
 }
 
-# mode=dettime (deterministic-runtime D1, docs/dev/deterministic-runtime-design.md):
+# mode=dettime (deterministic-runtime D1, docs/reference/RUNTIME.md):
 # production code under src/runtime/ must read time through the injected Clock
 # (src/runtime/clock.zig), never core/Time.zig directly. The two import aliases
 # in the tree are `Time` and `time_mod` (verified by greping the @import sites).

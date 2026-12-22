@@ -641,9 +641,8 @@ pub fn builder(allocator: std.mem.Allocator, io: std.Io) ApplicationBuilder {
 
 /// Map the scanned runtime module set to `ModuleGraph.Node`s for
 /// `ModuleGraph.analyzeRuntime` — the startup twin of the comptime
-/// `validateOrFail`. `ModuleInfo` carries no `is_internal` (scanModules drops
-/// it) and no finding consults it, so it maps to `false`; names, descriptions
-/// and dependencies are borrowed — `analyzeRuntime` copies what it keeps.
+/// `validateOrFail`. Names, descriptions and dependencies are borrowed —
+/// `analyzeRuntime` copies what it keeps.
 fn moduleGraphNodes(allocator: std.mem.Allocator, modules: *const ApplicationModules) ![]ModuleGraph.Node {
     var nodes = try allocator.alloc(ModuleGraph.Node, modules.modules.count());
     errdefer allocator.free(nodes);
@@ -655,7 +654,8 @@ fn moduleGraphNodes(allocator: std.mem.Allocator, modules: *const ApplicationMod
             .name = m.name,
             .description = m.desc,
             .dependencies = m.deps,
-            .is_internal = false,
+            .is_internal = m.is_internal,
+            .allowed_dependencies = m.allowed_dependencies,
         };
     }
     return nodes;

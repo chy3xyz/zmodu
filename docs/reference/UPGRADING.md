@@ -19,7 +19,7 @@ The full change history is in [CHANGELOG.md](../../CHANGELOG.md); this file reco
 ```bash
 zig build test                          # framework self-test; keep the default -Ddb=all
 bash scripts/check-production.sh        # layering gate (bare catches, envelope leaks)
-zmodu ci                                # app: build + fmt + verify + audit + deadcode
+zmodu ci                                # app: build + fmt + verify + audit + deadcode + doctor + harden
 ```
 
 ## Deprecated aliases and the removal plan
@@ -111,6 +111,13 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 | `file.reader()` / `buf.writer(allocator)` | `allocPrint` + `appendSlice`, or `std.Io.Writer` |
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
+
+## v0.43.19 之后（未发布批次）
+
+1. **编码 skill（非破坏）**：框架仓库提供 `.agents/skills/zmodu/`。`zmodu new` 与 `zmodu scaffold` 会把现行编码 skill 写到 `.agents/skills/`、`.cursor/skills/`、`.claude/skills/`，并更新生成的 `AGENTS.md`。已有项目不会自动改写这些文件；需要时重新 scaffold 或手工替换旧的 `registerRoutes` 提示。
+2. **性能与安全扫描（非破坏）**：新增 `zmodu harden`。它静态检查应用 `src/` 的生产接线与模块安全写法。阻断项让命令和 `zmodu ci` 以退出码 1 失败；建议项只出现在报告里。没有启动 HTTP 服务的项目，生产接线规则记为 `n/a`。`zmodu ci` 从 6 步变为 7 步。注释不能冒充鉴权安装、`productionProfile` 或 `UploadGuard`。跨行和空格写法的 query 租户、弱熵、超时清零、`Server.init` 仍会失败。超时写成 `@as(u32, 0)` 也会失败。先 `const Rng = std.Random.Xoshiro256` 再 `Rng.init` 同样算弱熵。检测按当前语句看，下一句的租户键或弱熵调用不会记到上一句。`extractMultipartGuarded` 算已校验。`verifyPaymentAllowAll` 是阻断项。路由省略 `.auth` 时默认按 jwt 检查，除非项目设置了 `default_auth = .public`。`extractQuery` 到含 `tenant_id` 或 `user_id` 的结构体，以及 `formValue` / `queryValues` / `queryArray`，按 query 身份读取失败。运行时 `scope.get` 或 `mount` 之后再调用 `productionProfile` 也会失败。`bindJson` / `extractJson` 读到含 `tenant_id` 或 `user_id` 的结构体，记为阻断项 `tenant-from-body`。`Multipart.parse` 没有内容校验、以及把 `request_timeout_ms` 设为 0，同样失败。身份键写成常量再传入 query 读取、`query.get("tenant_id")`、`bindQuery` / `bindForm`，以及用 `parseFromSlice` 解析带身份字段的 `ctx.body`，也会失败。`nestedParam("user.tenant_id")` 和 `paramPath("filter[user_id]")` 同样失败。把 `ctx.body` 解析成 JSON 对象后再读取 `tenant_id`，记为 `tenant-from-body`。从路径读取 `tenant_id` 或 `user_id` 且同一文件没有用已验证身份核对时，记为 `tenant-from-path`。`extractQuery(ctx, []SearchQ)`、`bindJson(*BodyQ)`、类型别名和匿名身份结构体同样失败。点号身份键常量、`form.?.get("tenant_id")`、`params.get("tenant_id")`，以及用 `ctx.body` 的局部变量解析身份结构体，也会失败。身份字段写成 `tenant_id : i64`、`query.contains("tenant_id")`、`extractQueryToken(ctx, "tenant_id")`、query/form/params 局部别名再取身份键，以及默认的 `tenantResolver(.{})`，同样失败。`tenantResolver(.{ .query_keys = &.{} })` 不按 query 租户失败。
+3. **子域边界（非破坏）**：`Module` 新增可选字段 `domains`、`allowed_dependencies`、`public`、`publishes`、`listens`。`Subdomain` 增加 `owns` 与 `interfaces`。默认空，旧模块的声明不用改。声明了 `domains` 的模块，启动时校验名称、路径、`allowed` 目标和环；同一 schema 名不能有两个 owner。
+4. **跨模块公开面（行为收紧）**：`zmodu doctor` 把打到其他模块非公开文件、或未写入 `dependencies` 的 import 当作失败（退出码 1）。默认公开面是 `service.zig`、`api.zig`、`model.zig`、`events.zig`。`root.zig` 只给 `main` 和测试用；其他模块不要 import 对方的 barrel。跨模块事务从对方 `service.zig` 引用 `Tx`，不要 import `persistence.zig`。`--allow from->to` 只承认缺失的 `dependencies`，私有文件仍然失败。公开文件经局部别名再导出私有文件也会失败。模块根上的公开文件只能 import 子域的公开文件。同模块里只有 `service.zig`、`persistence.zig`、`module.zig`、`root.zig`、`test.zig`、`tests.zig` 可以 import `persistence.zig`。`Module.public` 和子域 `public` 不能列出 `persistence.zig`、`root.zig`、`module.zig`。`@import` 的名字、`(` 和路径之间可以有空格、换行或注释，检查仍然生效。跨行的公开面再导出也会失败。`is_internal = true` 的模块不能被其他模块依赖。库内入口是 `zmodu.modulith.verify`，测试可用 `ModulithTest.verifyProject`。doctor、verify、audit、graph 发现 `src/modules` 与 `src/apps` 下的嵌套 `module.zig`。声明了 `.domains` 的模块按子域路径检查，不要求模块根上的六文件布局。公开文件不能把私有文件整模块再导出；`pub const Tx = @import("persistence.zig").Tx` 这种只再导出一个声明的写法仍然允许。`src/foundation` 这类共享目录只能 import 模块公开面。`--json` 用 `boundaries` 数组报告这些结果。非空 `allowed_dependencies` 在编译期图检查里也会失败。
 
 ## v0.43.19
 
@@ -270,8 +277,8 @@ The full removed list for framework contributors, including POSIX signals and `c
     `allow_plaintext_cluster`（默认 true）。生产禁明文时设
     `allow_plaintext_cluster=false`（非 loopback peer →
     `PlaintextClusterForbidden`）；机密性仍靠 sidecar，不是 StreamFactory 本身。
-12. **集群高并发（纳入 1.0 能力面）**：计划见
-    `docs/dev/cluster-high-concurrency-1.1-plan.md` v5（A–G/#15/#17 ✅；#16 P1 ✅；
+12. **集群高并发（纳入 1.0 能力面）**：见
+    `docs/reference/DISTRIBUTED.md`（A–G/#15/#17 ✅；#16 P1 ✅；
     #14 Linux 数字缺口；内置 TLS 仍等 std → sidecar #17）。历史文件名/标签仍可能写「1.1」。
 
 ## v0.43.12

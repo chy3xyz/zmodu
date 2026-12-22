@@ -30,7 +30,7 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 fail=0
-for f in README.md README.zh.md AGENTS.md CLAUDE.md docs/dev/AI_METHODOLOGY.md llms.txt site/layouts/index.shtml site/layouts/templates/base.shtml; do
+for f in README.md README.zh.md AGENTS.md CLAUDE.md docs/guide/AI_METHODOLOGY.md llms.txt site/layouts/index.shtml site/layouts/templates/base.shtml; do
   if ! grep -q "$VERSION" "$f"; then
     echo "check-version: $f does not reference version $VERSION" >&2
     fail=1
@@ -59,7 +59,7 @@ done
 #     RUNTIME.md §2 and UPGRADING.md are full of accurate historical versions.
 #   - Only in a trailing footer — the last 10 lines. A version quoted in the
 #     body is describing something, not claiming currency.
-#   - docs/archive/ and docs/dev/ are excluded. A stale version there is the
+#   - docs/archive/ is excluded. A stale version there is the
 #     point of the file: it is a snapshot of the tree at that release.
 footer_re='zmodu \*?\*?v[0-9]+\.[0-9]+\.[0-9]+'
 while IFS= read -r doc; do
@@ -75,7 +75,7 @@ while IFS= read -r doc; do
     done
   done <<<"$(tail -10 "$doc" | grep -nE "$footer_re" | sed 's/^/  /')"
 done <<EOF
-$(find docs -name '*.md' -not -path 'docs/archive/*' -not -path 'docs/dev/*' 2>/dev/null | sort)
+$(find docs -name '*.md' -not -path 'docs/archive/*' 2>/dev/null | sort)
 EOF
 
 # ── tools/ (the released `zmodu` CLI) ────────────────────────────────────────

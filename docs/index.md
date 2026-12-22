@@ -20,7 +20,7 @@ features:
     link: ./reference/ROUTE_TABLE
     linkText: Route table
   - title: Module boundaries
-    details: Dependencies are declared and checked at startup. Missing, self and cyclic edges stop the application.
+    details: Dependencies, public files, and declared subdomains are checked before traffic. doctor and harden fail the app gate.
     link: /docs/guide/MODULITH
     linkText: Modules
   - title: Bounded runtime
@@ -45,7 +45,8 @@ features:
 
 - [FAQ](./FAQ.md) — Zig version, TLS, sessions, and what is stable before 1.0.
 - [Quick start](./guide/QUICK-START.md) — install and run the first route.
-- [Modules](./guide/MODULITH.md) — write a module and compose an application.
+- [Modules](./guide/MODULITH.md) — write a module, public files, and subdomains.
+- [CLI](./guide/ZMODU_CLI_INTEGRATION.md) — scaffold, `doctor`, `harden`, and `ci`.
 - [Runtime](./reference/RUNTIME.md) — workers, mailboxes, scheduler and replay.
 - [API](./reference/API.md) — the public surface.
 - [Upgrading](./reference/UPGRADING.md) — breaking changes and migrations.

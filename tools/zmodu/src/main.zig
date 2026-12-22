@@ -35,6 +35,7 @@ const deadcode = @import("deadcode.zig");
 const audit_mod = @import("audit.zig");
 const graph_mod = @import("module_graph");
 const doctor_mod = @import("doctor.zig");
+const harden_mod = @import("harden.zig");
 const runtime_mod = @import("runtime.zig");
 const ci_mod = @import("ci.zig");
 const saas_mod = @import("saas.zig");
@@ -67,6 +68,7 @@ const Command = enum {
     audit,
     graph,
     doctor,
+    harden,
     ci,
     saas,
     market,
@@ -398,6 +400,7 @@ fn runCommand(io: std.Io, allocator: std.mem.Allocator, command: Command, cmd_ar
         .audit => cmdAudit(io, allocator, cmd_args),
         .graph => try cmdGraph(io, allocator, cmd_args),
         .doctor => cmdDoctor(io, allocator, cmd_args),
+        .harden => cmdHarden(io, allocator, cmd_args),
         .ci => cmdCi(io, allocator, cmd_args),
         .saas => try cmdSaas(io, allocator, cmd_args),
         .market => cmdMarket(io, allocator, cmd_args),
@@ -516,6 +519,7 @@ fn parseCommand(cmd: []const u8) ?Command {
     if (std.mem.eql(u8, cmd, "audit")) return .audit;
     if (std.mem.eql(u8, cmd, "graph")) return .graph;
     if (std.mem.eql(u8, cmd, "doctor")) return .doctor;
+    if (std.mem.eql(u8, cmd, "harden")) return .harden;
     if (std.mem.eql(u8, cmd, "ci")) return .ci;
     if (std.mem.eql(u8, cmd, "saas")) return .saas;
     if (std.mem.eql(u8, cmd, "market")) return .market;
@@ -559,7 +563,8 @@ fn printUsage() void {
         \\  audit [dir]       Best-practice audit: architecture rules + business lint
         \\  graph [dir]       Render module dependency graph (Mermaid; --dot, --out <file>)
         \\  doctor [dir]      Architecture health: graph + imports + wiring (exit 1 on errors)
-        \\  ci [dir]          One-shot gate: build + fmt + verify + audit + deadcode
+        \\  harden [dir]      Performance and security best-practice scan (exit 1 on blocking findings)
+        \\  ci [dir]          One-shot gate: build + fmt + verify + audit + deadcode + doctor + harden
         \\  saas <model.json>  SaaS backend module from a business model (org-scoped)
         \\  market             Curated module catalog: list | search <q> | info <id>
         \\  deadcode          Scan for unused declarations (dead code)
@@ -843,7 +848,7 @@ fn dotFromModules(allocator: std.mem.Allocator, modules: []const audit_mod.Modul
             .name = m.name,
             .description = m.description,
             .dependencies = try allocator.dupe([]const u8, edges.items),
-            .is_internal = false,
+            .is_internal = m.is_internal,
         };
         filled += 1;
     }
@@ -858,6 +863,11 @@ fn dotFromModules(allocator: std.mem.Allocator, modules: []const audit_mod.Modul
 
 fn cmdDoctor(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) void {
     const code = doctor_mod.run(io, allocator, args);
+    if (code != 0) std.process.exit(code);
+}
+
+fn cmdHarden(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) void {
+    const code = harden_mod.run(io, allocator, args);
     if (code != 0) std.process.exit(code);
 }
 
@@ -974,6 +984,7 @@ test "cli submodule coverage gates (saas + market + audit + doctor + verify)" {
     _ = @import("market.zig");
     _ = @import("audit.zig");
     _ = @import("doctor.zig");
+    _ = @import("harden.zig");
     _ = @import("runtime.zig");
     // Without this, verify.zig's tests are not part of the test graph at all
     // (nothing else in it is referenced from a test) and silently never run.
@@ -1322,30 +1333,31 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
         \\- Persistence: var <name>_p = <name>.persistence.XPersistence.init(backend);
         \\- Service: var <name>_svc = <name>.service.XService.init(&<name>_p);
         \\- API: var <name>_api = <name>.api.XApi.init(&<name>_svc);
-        \\- Routes: try <name>_api.registerRoutes(&root);
+        \\- Routes: try admin.mount(<name>.api.XApi, &<name>_api);  // inside mountAll
         \\- Lifecycle: .build(.{ ..., <name>, ... })
+        \\- Then: zmodu doctor && zmodu harden
         \\
         },
         .{ .file = "add_endpoint.md", .content =
         \\# Add a REST endpoint
         \\
-        \\## In api.zig registerRoutes()
+        \\## In api.zig `pub const routes`
         \\```zig
-        \\try group.get("/resource", listHandler, @ptrCast(@alignCast(self)));
-        \\try group.get("/resource/{id}", getHandler, @ptrCast(@alignCast(self)));
-        \\try group.post("/resource", createHandler, @ptrCast(@alignCast(self)));
+        \\.{ .method = .GET, .path = "", .handler = listHandler, .meta = .{ .auth = .jwt } },
+        \\.{ .method = .GET, .path = "{id}", .handler = getHandler, .meta = .{ .auth = .jwt } },
+        \\.{ .method = .POST, .path = "", .handler = createHandler, .meta = .{ .permission = "thing:write" } },
         \\```
         \\
         \\## Handler pattern
         \\```zig
-        \\fn listHandler(ctx: *http.Context) !void {
-        \\    const s = resolve(ctx);
+        \\fn listHandler(ctx: *http.Context, self: *State) !void {
         \\    const page = std.fmt.parseInt(usize, ctx.query.get("page") orelse "0", 10) catch 0;
         \\    const size = std.fmt.parseInt(usize, ctx.query.get("size") orelse "10", 10) catch 10;
-        \\    const result = try s.service.listThings(page, size);
+        \\    const result = try self.service.listThings(page, size);
         \\    try ctx.jsonStruct(200, result);
         \\}
         \\```
+        \\Paths have no leading `/`. Do not read tenant_id or user_id from query, form, body, or path.
         \\
         },
         .{ .file = "add_business_logic.md", .content =
@@ -1380,7 +1392,7 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
             \\- Module lifecycle: init() at startup → deinit() at shutdown (reverse order)
             \\- Dependencies: declared in module.zig info.dependencies
             \\- Health: registerHealthChecks() per module + HealthEndpoint in main.zig
-            \\- API: RESTful via Router.scope / ComptimeRouter routes, handlers use resolve(ctx) helper
+            \\- API: `pub const routes` + `Router.mountAll`; handlers take `self: *State`
             \\- ORM: data.Repository(T) returned by persistence Repo accessors
             \\- Events: typed EventBus(T) in service, publish() method
             \\
@@ -1396,7 +1408,7 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
     // Generate .life/ — project digital life system
     try generateLifeDir(io, allocator, project_name, project_name, 0, 0, .{ .dry_run = false, .force = true });
 
-    // Generate .claude/skills/ — Claude Code agent skills
+    // Generate agent skills for Claude, Cursor, and other agentskills hosts
     try generateClaudeSkills(io, allocator, project_name, .{ .dry_run = false, .force = true });
 
     std.log.info("Project {s} created successfully!", .{project_name});
@@ -1745,7 +1757,7 @@ fn finalizeBuildZigZonFingerprint(io: std.Io, allocator: std.mem.Allocator, proj
 
 fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    try buf.print(allocator, "# AGENTS.md — AI Development Guide\n\n## Project: {s}\n## Framework: zmodu v{s} (Zig 0.17)\n\n", .{ project_name, ZMODU_VERSION });
+    try buf.print(allocator, "# AGENTS.md — AI Development Guide\n\n## Project: {s}\n## Framework: zmodu v{s} (Zig 0.17.1)\n\n", .{ project_name, ZMODU_VERSION });
     try buf.appendSlice(allocator,
         \\## Quick Commands
         \\```
@@ -1799,22 +1811,32 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\3. Add persistence: `var <name>_p = <name>.persistence.XPersistence.init(backend);`
         \\4. Add service: `var <name>_svc = <name>.service.XService.init(&<name>_p);`
         \\5. Add API: `var <name>_api = <name>.api.XApi.init(&<name>_svc);`
-        \\6. Register routes: `try <name>_api.registerRoutes(&root);`
+        \\6. Mount routes: `try admin.mount(<name>.api.XApi, &<name>_api);` inside `mountAll`
         \\7. Add to Application: `.build(.{ ..., <name>, ... })`
+        \\8. Cross-module imports only the public files `service.zig` / `api.zig` / `model.zig` / `events.zig`, and list the dependency in `info.dependencies`
         \\
         \\## Adding an API Endpoint
         \\```zig
-        \\// In api.zig registerRoutes():
-        \\try group.get("/resource", listHandler, @ptrCast(@alignCast(self)));
-        \\try group.post("/resource", createHandler, @ptrCast(@alignCast(self)));
+        \\pub const routes = [_]http.RouteSpec(State){
+        \\    .{ .method = .GET, .path = "", .handler = listThings, .meta = .{ .auth = .jwt } },
+        \\    .{ .method = .POST, .path = "", .handler = createThing, .meta = .{ .permission = "thing:write" } },
+        \\};
         \\
-        \\// Handler pattern:
-        \\fn listHandler(ctx: *http.Context) !void {
-        \\    const s = resolve(ctx);
-        \\    const result = try s.service.listThings(page, size);
+        \\fn listThings(ctx: *http.Context, self: *State) !void {
+        \\    const result = try self.service.listThings(0, 20);
         \\    try ctx.jsonStruct(200, result);
         \\}
         \\```
+        \\Paths have no leading `/`. Handlers take `self: *State`. Read identity from attrs, not query/body/path. Respond with `ctx.json` / `http.respondErr`.
+        \\
+        \\## Best-practice gates
+        \\```
+        \\zmodu doctor    # module graph + public-surface imports
+        \\zmodu harden    # auth, tenant, upload, entropy, production wiring
+        \\zmodu ci        # build + fmt + verify + audit + deadcode + doctor + harden
+        \\```
+        \\Auth: `jwtAuthFromCatalogWithPermissions` + `permissionGateWith(.rbac)`. Tenant comes from JWT `aud` attr. Entropy: `std.Io.randomSecure`. Call `productionProfile` before routes.
+        \\Skills: `.agents/skills/`, `.cursor/skills/`, `.claude/skills/`. If a skill and this file disagree, follow this file.
         \\
         \\## Environment Variables
         \\Standard keys: see zmodu `docs/guide/APP_CONFIG.md` (sqlx and zent share the same names).
@@ -1903,7 +1925,7 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\├── model.zig        # data structs (sql_table_name + fields)
         \\├── persistence.zig  # ORM Repository(T) + custom queries
         \\├── service.zig      # CRUD + validation + EventBus + tenant filtering
-        \\└── api.zig          # REST routes + resolve() + BizCode responses
+        \\└── api.zig          # pub const routes + typed handlers
         \\```
         \\
         \\Imports for subsystem modules use underscore var names:
@@ -1923,7 +1945,11 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\ main.zig wires one `ThreadSafeEventBus` per module.)
         \\
         \\## Verify after every change:
-        \\```zig build && zig build test```
+        \\```
+        \\zig build && zig build test
+        \\zmodu doctor
+        \\zmodu harden
+        \\```
         \\
         \\## Digital Life (.life/)
         \\
@@ -2027,19 +2053,18 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\
         \\### Multi-Tenant Isolation
         \\- Tables with the tenant column (default `tenant_id`, or `--tenant-column app_id`) auto-generate `listByTenant()` / `getByTenant()`
-        \\- Always filter by that column in cross-tenant queries
+        \\- Always filter by that column. Take tenant id from the JWT `aud` attr (`ctx.tenantId()` / `ctx.getAttr("tenant_id")`), never from query, form, body, or path
         \\- At runtime: `zmodu.setTenantColumn("app_id")` so TenantInterceptor matches
         \\```zig
+        \\const tenant_id = ctx.tenantId() orelse return http.respondErr(ctx, error.Unauthorized);
         \\const results = try svc.listUsers(page, size, tenant_id);
         \\const user = try svc.getUsersByTenant(id, tenant_id);
         \\```
         \\
         \\### Error Codes
-        \\Use typed BizCode instead of magic numbers:
+        \\Use `http.respondErr` (optional RFC 7807 via `setErrorMap` / `useRfc7807Errors`):
         \\```zig
-        \\try R.wrapErr(ctx, .not_found, "user not found");      // code=404
-        \\try R.wrapErr(ctx, .validation_failed, "bad input");    // code=422
-        \\try R.wrapErr(ctx, .unauthorized, "login required");    // code=401
+        \\return http.respondErr(ctx, error.NotFound);
         \\```
         \\
         \\## Performance Patterns
@@ -6715,15 +6740,16 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         \\2. model.zig — pub const X = struct { pub const sql_table_name, fields };
         \\3. persistence.zig — XRepo() accessors returning data.Repository(T)
         \\4. service.zig — XService with CRUD + EventBus(T)
-        \\5. api.zig — XApi with registerRoutes() + resolve()
+        \\5. api.zig — XApi with `pub const routes` and handlers `fn (ctx, self: *State)`
         \\
         \\## Wiring (src/main.zig)
         \\- Import: const <name> = @import("modules/<name>/module.zig");
         \\- Persistence: var <name>_p = <name>.persistence.XPersistence.init(backend);
         \\- Service: var <name>_svc = <name>.service.XService.init(&<name>_p);
         \\- API: var <name>_api = <name>.api.XApi.init(&<name>_svc);
-        \\- Routes: try <name>_api.registerRoutes(&root);
+        \\- Routes: try admin.mount(<name>.api.XApi, &<name>_api);
         \\- Lifecycle: .build(.{ ..., <name>, ... })
+        \\- Check: zmodu doctor && zmodu harden
         \\
     ;
     const amp_path = try allocator.print("{s}/add_module.md", .{ai_dir});
@@ -6741,7 +6767,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         \\## Conventions
         \\- Domain imports: const http = zmodu.http; const data = zmodu.data;
         \\- Module lifecycle: init() → deinit() (reverse dependency order)
-        \\- API: RESTful via Router.scope / ComptimeRouter routes, handlers use resolve(ctx)
+        \\- API: `pub const routes` + `Router.mountAll`; handlers take `self: *State`. Identity from JWT attrs.
         \\- ORM: data.Repository(T) returned by persistence Repo accessors
         \\- Health: registerHealthChecks() + HealthEndpoint in main.zig
         \\
@@ -6791,7 +6817,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         try generateWeb4Module(io, allocator, project_dir, gen_opts);
     }
 
-    // 13. Generate .claude/skills/ — Claude Code agent skills
+    // 13. Generate agent skills (.claude/.cursor/.agents)
     try generateClaudeSkills(io, allocator, project_dir, gen_opts);
 
     if (!sopts.dry_run) {
@@ -8897,17 +8923,90 @@ fn generateLifeDir(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
     try safeWrite(io, allocator, fp, "genesis-v0.1.0\n", gen_opts);
 }
 
+fn mirrorAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
+    const names = [_][]const u8{ "zmodu", "zmodu-build", "zmodu-life", "zmodu-project", "zmodu-module", "zmodu-api", "zmodu-orm", "zmodu-analyze", "zmodu-translate", "zmodu-harness", "zmodu-plugin" };
+    const dests = [_][]const u8{ ".cursor/skills", ".agents/skills" };
+    for (dests) |dest_rel| {
+        const dest_root = try allocator.print("{s}/{s}", .{ out_dir, dest_rel });
+        defer allocator.free(dest_root);
+        try ensureDirGen(io, dest_root, gen_opts);
+        for (names) |name| {
+            const src = try allocator.print("{s}/.claude/skills/{s}/SKILL.md", .{ out_dir, name });
+            defer allocator.free(src);
+            const dest_dir = try allocator.print("{s}/{s}", .{ dest_root, name });
+            defer allocator.free(dest_dir);
+            try ensureDirGen(io, dest_dir, gen_opts);
+            if (gen_opts.dry_run) continue;
+            const body = try std.Io.Dir.cwd().readFileAlloc(io, src, allocator, std.Io.Limit.limited(256 * 1024));
+            defer allocator.free(body);
+            const dest = try allocator.print("{s}/SKILL.md", .{dest_dir});
+            defer allocator.free(dest);
+            try safeWrite(io, allocator, dest, body, gen_opts);
+        }
+    }
+}
+
 fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
     const skills_dir = try allocator.print("{s}/.claude/skills", .{out_dir});
     defer allocator.free(skills_dir);
     try ensureDirGen(io, skills_dir, gen_opts);
 
-    const skill_dirs = [_][]const u8{ "zmodu-build", "zmodu-life", "zmodu-project", "zmodu-module", "zmodu-api", "zmodu-orm", "zmodu-analyze", "zmodu-translate", "zmodu-harness", "zmodu-plugin" };
+    const skill_dirs = [_][]const u8{ "zmodu", "zmodu-build", "zmodu-life", "zmodu-project", "zmodu-module", "zmodu-api", "zmodu-orm", "zmodu-analyze", "zmodu-translate", "zmodu-harness", "zmodu-plugin" };
     for (skill_dirs) |sd| {
         const d = try allocator.print("{s}/{s}", .{ skills_dir, sd });
         defer allocator.free(d);
         try ensureDirGen(io, d, gen_opts);
     }
+
+    // zmodu (master coding skill — current best practices)
+    const sz = try allocator.print("{s}/zmodu/SKILL.md", .{skills_dir});
+    defer allocator.free(sz);
+    try safeWrite(io, allocator, sz,
+        \\---
+        \\name: zmodu
+        \\description: Encodes current zmodu coding rules for ComptimeRouter routes, Path A JWT, module layers, tenant isolation, Zig 0.17, and doctor/harden gates. Use when writing, reviewing, scaffolding, or fixing a zmodu application, including modules, HTTP APIs, auth, and SQL.
+        \\---
+        \\
+        \\# zmodu coding
+        \\
+        \\Read `AGENTS.md` first. If a skill and `AGENTS.md` disagree, follow `AGENTS.md`.
+        \\`docs/ai/AI_SKILLS.md` (when present) is a product runtime catalog, not this guide.
+        \\
+        \\## Required
+        \\- Routes: `pub const routes` + `Router(State).mountAll`. Paths have no leading `/`.
+        \\- Auth Path A: `jwtAuthFromCatalogWithPermissions` + `permissionGateWith(.rbac)`. Handlers read attrs only.
+        \\- `user_data` is ComptimeRouter `*State`. Use `ctx.state(T)`.
+        \\- Respond with `ctx.json` / `http.respondErr` / extractors.
+        \\- Five files: model / persistence / service / api / module. SQL stays in persistence.zig.
+        \\- Cross-module imports: `service.zig` / `api.zig` / `model.zig` / `events.zig`, listed in `dependencies`.
+        \\- Tenant id comes from JWT `aud` attr. Never take tenant_id or user_id from query, form, body, or path.
+        \\- Entropy: `std.Io.randomSecure(io, buf)`.
+        \\- Call `productionProfile` before routes. Uploads go through `UploadGuard`.
+        \\- Deliver with `zig build test`, `zmodu doctor`, and `zmodu harden`.
+        \\
+        \\## Forbidden
+        \\- `registerRoutes`, `resolve(ctx)`, `group.get("/path")`, `@ptrCast(ctx.user_data)`
+        \\- Re-checking Bearer in handlers; `sendSuccess` / `sendFail`; string-built SQL
+        \\- `scanModules` / `startAll`
+        \\- Importing another module's `persistence.zig` or `root.zig`
+        \\- `std.Io.random` or a seeded non-CSPRNG for tokens, salts, or challenges
+        \\- `verifyPaymentAllowAll` outside development
+        \\
+        \\## Handler shape
+        \\```zig
+        \\pub const routes = [_]http.RouteSpec(State){
+        \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .auth = .jwt } },
+        \\};
+        \\
+        \\fn getOne(ctx: *http.Context, self: *State) !void {
+        \\    const id = try ctx.paramInt(i64, "id");
+        \\    _ = self;
+        \\    _ = id;
+        \\    try ctx.jsonStruct(200, .{ .ok = true });
+        \\}
+        \\```
+        \\
+    , gen_opts);
 
     // zmodu-build (master skill — always start here)
     const sb = try allocator.print("{s}/zmodu-build/SKILL.md", .{skills_dir});
@@ -8953,7 +9052,7 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\# 2. zmodu generates from extracted SQL
         \\zmodu scaffold --sql schema.sql --name <project>
         \\# 3. AI translates: service logic diff, custom endpoints
-        \\# 4. Verify: zmodu verify --old :8080 --new :8081
+        \\# 4. Verify: zig build test && zmodu doctor && zmodu harden
         \\```
         \\
         \\## AI Edit Rules
@@ -8965,7 +9064,10 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\## Verify after every change
         \\```bash
         \\zig build && zig build test
+        \\zmodu doctor
+        \\zmodu harden
         \\```
+        \\Follow the `zmodu` skill and `AGENTS.md` for routes, auth, and tenant rules.
         \\
     , gen_opts);
 
@@ -9022,7 +9124,7 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\├── model.zig       # data structs (sql_table_name + fields)
         \\├── persistence.zig # ORM repositories → data.Repository(T)
         \\├── service.zig     # business logic + EventBus(T) + CRUD
-        \\└── api.zig         # REST routes + resolve(ctx) helper
+        \\└── api.zig         # pub const routes + typed handlers
         \\```
         \\
         \\## Module Contract
@@ -9071,7 +9173,7 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\3. Wire into `src/main.zig`:
         \\   - Import: `const <name> = @import("modules/<name>/module.zig");`
         \\   - Init: `var x_p = <name>.persistence.XPersistence.init(backend);`
-        \\   - Routes: `try <name>_api.registerRoutes(&root);`
+        \\   - Routes: `try admin.mount(<name>.api.XApi, &<name>_api);`
         \\   - Lifecycle: `.build(.{ ..., <name>, ... })`
         \\
         \\## Model Rules
@@ -9105,35 +9207,40 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\
         \\# Add REST API Endpoints
         \\
-        \\## Route Registration
+        \\Read `AGENTS.md` and the `zmodu` skill first.
+        \\
+        \\## Route table
         \\```zig
-        \\// In api.zig registerRoutes():
-        \\try group.get("/things/custom", handler, @ptrCast(@alignCast(self)));
-        \\try group.post("/things", createHandler, @ptrCast(@alignCast(self)));
+        \\pub const module_name = "things";
+        \\pub const nest = .{"things"};
+        \\pub const State = @This();
+        \\
+        \\pub const routes = [_]http.RouteSpec(State){
+        \\    .{ .method = .GET, .path = "", .handler = listThings, .meta = .{ .auth = .jwt } },
+        \\    .{ .method = .GET, .path = "{id}", .handler = getThing, .meta = .{ .auth = .jwt } },
+        \\    .{ .method = .POST, .path = "", .handler = createThing, .meta = .{ .permission = "thing:write" } },
+        \\};
         \\```
+        \\Mount in main with `Router.mountAll`. Paths have no leading `/`.
         \\
         \\## Handler Pattern
         \\```zig
-        \\fn handler(ctx: *http.Context) !void {
-        \\    const s = resolve(ctx);
-        \\    // read: ctx.params.get("id"), ctx.query.get("key"), ctx.bindJson(T)
-        \\    // write: ctx.json(code, str), ctx.jsonStruct(code, value)
+        \\fn getThing(ctx: *http.Context, self: *State) !void {
+        \\    const id = try ctx.paramInt(i64, "id");
+        \\    const row = try self.service.getThing(id);
+        \\    try ctx.jsonStruct(200, row);
         \\}
         \\```
+        \\Read identity from attrs (`ctx.userId()`, `ctx.tenantId()`). Use `http.extractJson` / `http.respondErr`.
         \\
         \\## Standard REST Routes
         \\| Method | Path | Handler |
         \\|--------|------|---------|
-        \\| GET | /things | list (paginated) |
-        \\| GET | /things/{id} | get by id |
-        \\| POST | /things | create |
-        \\| PUT | /things/{id} | update |
-        \\| DELETE | /things/{id} | delete |
-        \\
-        \\## Error Handling
-        \\- bindJson errors → `ctx.json(400, "{\\"error\\":\\"invalid body\\"}")`
-        \\- Not found → `ctx.json(404, "{\\"error\\":\\"not found\\"}")`
-        \\- Path param parse failure → `return error.BadRequest`
+        \\| GET | `` | list (paginated) |
+        \\| GET | `{id}` | get by id |
+        \\| POST | `` | create |
+        \\| PUT | `{id}` | update |
+        \\| DELETE | `{id}` | delete |
         \\
     , gen_opts);
 
@@ -9278,8 +9385,12 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\
         \\## Quick Start
         \\```bash
-        \\zmodu verify --old http://localhost:8080 --new http://localhost:8081
+        \\zig build test
+        \\zmodu doctor
+        \\zmodu harden
+        \\zmodu verify
         \\```
+        \\`zmodu verify` checks the current project. Compare old and new HTTP backends with your own diff proxy if you still run both during a cutover.
         \\
         \\## Verification Steps
         \\1. Start both backends
@@ -9339,6 +9450,8 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\
     , gen_opts);
 
+    try mirrorAgentSkills(io, allocator, out_dir, gen_opts);
+
     // 14. Generate .opencode/ — OpenCode AI compatibility
     const opencode_dir = try allocator.print("{s}/.opencode", .{out_dir});
     defer allocator.free(opencode_dir);
@@ -9347,11 +9460,12 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
     const opencode_readme = try allocator.print(
         \\# OpenCode AI Support
         \\
-        \\This project uses the Claude Code agent skills format (agentskills.io spec).
-        \\Skills and prompts are shared from .claude/ directory.
+        \\This project uses the agent skills format (agentskills.io spec).
+        \\The same skills are written to .agents/skills/, .cursor/skills/, and .claude/skills/.
+        \\Prompts live in .claude/prompts/. Follow AGENTS.md when a skill disagrees.
         \\
         \\To use with OpenCode, configure your OpenCode workspace to read from:
-        \\  skills: .claude/skills/
+        \\  skills: .agents/skills/
         \\  prompts: .claude/prompts/
         \\
     , .{});
@@ -11680,4 +11794,60 @@ test "detectSubsystems: OOM at any point leaves nothing behind" {
             }
         }
     }.check, .{});
+}
+
+test "generateAgentsMd teaches current routes and delivery gates" {
+    const md = try generateAgentsMd(std.testing.allocator, "demo");
+    defer std.testing.allocator.free(md);
+    try std.testing.expect(std.mem.indexOf(u8, md, "pub const routes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "mountAll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "zmodu doctor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "zmodu harden") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "jwtAuthFromCatalogWithPermissions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "registerRoutes") == null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "resolve(ctx)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "@ptrCast") == null);
+}
+
+test "generateClaudeSkills writes current coding skills to agent roots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    try generateClaudeSkills(io, allocator, root, .{ .force = true });
+
+    const skill_paths = [_][]const u8{
+        ".claude/skills/zmodu/SKILL.md",
+        ".cursor/skills/zmodu/SKILL.md",
+        ".agents/skills/zmodu/SKILL.md",
+        ".claude/skills/zmodu-api/SKILL.md",
+        ".agents/skills/zmodu-api/SKILL.md",
+        ".cursor/skills/zmodu-module/SKILL.md",
+    };
+    for (skill_paths) |rel| {
+        const file = try tmp.dir.openFile(io, rel, .{});
+        defer file.close(io);
+        const size: usize = @intCast(try file.length(io));
+        const body = try allocator.alloc(u8, size);
+        defer allocator.free(body);
+        _ = try file.readPositionalAll(io, body, 0);
+        try std.testing.expect(std.mem.indexOf(u8, body, "registerRoutes(&") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "const s = resolve(ctx)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "try group.get") == null);
+        if (std.mem.indexOf(u8, rel, "/zmodu/SKILL.md") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "pub const routes") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "zmodu harden") != null);
+        }
+        if (std.mem.indexOf(u8, rel, "zmodu-api") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "pub const routes") != null);
+        }
+        if (std.mem.indexOf(u8, rel, "zmodu-module") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "admin.mount") != null);
+        }
+    }
 }

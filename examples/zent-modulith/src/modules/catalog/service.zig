@@ -1,6 +1,10 @@
 const std = @import("std");
 const persist = @import("persistence.zig");
 
+/// Row types the HTTP layer may name. `api.zig` imports this file, not persistence.
+pub const ProductRow = persist.CatalogStore.ProductRow;
+pub const CountRow = persist.CatalogStore.CountRow;
+
 pub const CatalogService = struct {
     store: *persist.CatalogStore,
 

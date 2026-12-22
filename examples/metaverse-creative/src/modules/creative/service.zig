@@ -1,6 +1,9 @@
 const persist = @import("persistence.zig");
 const model = @import("model.zig");
 
+/// Store type other modules may hold. The persistence file itself stays private.
+pub const Store = persist.CreativeStore;
+
 const max_field: usize = 1024;
 
 pub const CreativeService = struct {
