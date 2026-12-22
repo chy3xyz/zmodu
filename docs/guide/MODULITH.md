@@ -105,6 +105,22 @@ A declaration example lives in [`examples/modulith-domains`](../../examples/modu
 
 When `publishes` or `listens` is non-empty, each `eventBus` type is checked against the `.publish(` or `.subscribe(` calls that follow that `eventBus(` and precede the next one. A publish of one event does not mark every other bus in the same file.
 
+### 2.5 Designing Subdomain Boundaries
+
+Split by business capability and table ownership, not by technical layer. Keep a module as the flat five-file layout until it grows multiple table groups or change cadences.
+
+| Situation | Practice |
+|-----------|----------|
+| One table group that always changes together | Keep a flat module; leave `domains` empty |
+| Multiple business areas inside one module, each owning tables | Declare `domains` with `owns`; each table has one owner |
+| A grouping folder such as `trade/` that only wires child subdomains | List it in `aggregate`; declare `trade.order`, `trade.cart`, etc. as subdomains |
+| Subdomain A needs a synchronous read from B | List `B` (or a named interface such as `B.api`) in `A.allowed` |
+| Side effects after a write (notifications, cache invalidation) | Publish on `eventBus` or transactional outbox; declare `publishes`/`listens` |
+| Multi-subdomain write that must share one DB transaction | Orchestrate from a composition-layer service via public surfaces and re-exported `Tx` |
+| Capability reused by several top-level modules | Promote it to a top-level module and list it in `dependencies` |
+
+Keep `public` small (`service.zig`, `api.zig`, `model.zig`); leave `persistence.zig` private. Unlike Spring Modulith nested modules, zmodu subdomains may not import parent composition files (`domain-imports-aggregate`), and composition files may import only subdomain public surfaces — keeping parent `persistence.zig` from leaking through a subdomain.
+
 ## 3. High-Concurrency Practices
 
 The HTTP server uses an asynchronous M:N fiber model (kqueue on macOS/BSD, epoll/io_uring on Linux).

@@ -2,7 +2,7 @@
 //!
 //! ORM persistence for module: <<MODULE_NAME>>
 
-const data = @import("zigmodu").data;
+const data = @import("zmodu").data;
 const model = @import("model.zig");
 
 pub const <<PASCAL_MODULE>>Persistence = struct {

@@ -5,9 +5,9 @@
 //! ✅ Cross-module logic in: src/business/
 
 const std = @import("std");
-const zigmodu = @import("zigmodu");
+const zmodu = @import("zmodu");
 
-pub const info = zigmodu.api.Module{
+pub const info = zmodu.api.Module{
     .name = "<<MODULE_NAME>>",
     .description = "<<MODULE_NAME>> module",
     .dependencies = <<DEPS>>,
@@ -22,8 +22,8 @@ pub fn deinit() void {
     std.log.info("[{s}] shutting down", .{info.name});
 }
 
-pub fn registerHealthChecks(endpoint: *zigmodu.HealthEndpoint) !void {
-    try endpoint.registerCheck("<<MODULE_NAME>>", "<<MODULE_NAME>> module health", zigmodu.HealthEndpoint.alwaysUp);
+pub fn registerHealthChecks(endpoint: *zmodu.HealthEndpoint) !void {
+    try endpoint.registerCheck("<<MODULE_NAME>>", "<<MODULE_NAME>> module health", zmodu.HealthEndpoint.alwaysUp);
 }
 
 // Barrel re-exports — import from module.zig

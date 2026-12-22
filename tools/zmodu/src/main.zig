@@ -9194,6 +9194,14 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\## Zig Keywords → _mod suffix
         \\return → return_mod, error → error_mod, test → test_mod, app → app_mod
         \\
+        \\## Subdomains (large modules)
+        \\- Stay flat (5 files) until one module owns multiple table groups or change cadences.
+        \\- Declare `Module.domains` with `public`, `allowed` (acyclic), `owns` (one owner per table), and optional `interfaces`.
+        \\- Grouping folders that only compose subdomains (e.g. `trade/`) go in `Module.aggregate`; they may import only subdomain public surfaces, and subdomains must not import them.
+        \\- Prefer `eventBus`/outbox for side effects; use a composition-layer service + re-exported `Tx` when one DB transaction spans subdomains.
+        \\- Promote a capability to a top-level module when multiple top-level modules depend on it.
+        \\- Verify boundaries with `zmodu doctor` or `zmodu.modulith.verify`.
+        \\
     , gen_opts);
 
     // zmodu-api
@@ -9630,8 +9638,9 @@ fn cmdAdd(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
             \\const ext_svc = @import("service.zig");
             \\pub const {s}ApiExt = struct {{
             \\    ext: *ext_svc.{s}ServiceExt;
+            \\    pub const State = @This();
+            \\    pub const routes = [_]zmodu.http.RouteSpec(State){{}};
             \\    pub fn init(e: *ext_svc.{s}ServiceExt) @This() {{ return .{{ .ext = e }}; }}
-            \\    pub fn registerRoutes(self: *@This(), group: anytype) !void {{ _ = self; _ = group; }}
             \\}};
         , .{ mod_name, pascal_mod, pascal_mod, pascal_mod });
         defer allocator.free(ext_api);

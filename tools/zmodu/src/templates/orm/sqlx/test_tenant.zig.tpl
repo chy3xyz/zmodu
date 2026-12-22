@@ -19,7 +19,7 @@ test "<<MODULE_NAME>>: one tenant cannot read or write another tenant's rows" {
     var client = try openTestDb(allocator, io, Row);
     defer client.deinit();
 
-    const backend = zigmodu.data.SqlxBackend{ .allocator = allocator, .client = &client };
+    const backend = zmodu.data.SqlxBackend{ .allocator = allocator, .client = &client };
     var store = persistence.<<PASCAL_MODULE>>Persistence.init(backend);
     var svc = Service.init(&store);
     var state = Api.init(&svc);
@@ -143,7 +143,7 @@ test "<<MODULE_NAME>>: one tenant cannot read or write another tenant's rows" {
     // A 404 is only honest if the row really survived untouched: tenant 2 still
     // owns it, and none of the sentinel values were written into it.
     const untouched = (try svc.get<<MODEL_NAME>>ByTenant(b_id, 2)) orelse return error.RowMissing;
-    defer zigmodu.data.sqlx.freeScanned(allocator, Row, untouched);
+    defer zmodu.data.sqlx.freeScanned(allocator, Row, untouched);
     inline for (@typeInfo(Row).@"struct".field_names, @typeInfo(Row).@"struct".field_types) |name, FieldType| {
         if (FieldType == []const u8) {
             try std.testing.expectEqualStrings(@field(theirs, name), @field(untouched, name));

@@ -70,6 +70,38 @@ const Entanglement = struct {
     line: usize,
 };
 
+/// Run the doctor scan and return the JSON report as an owned slice (used by `zmodu mcp`).
+pub fn doctorJsonFor(io: Io, allocator: std.mem.Allocator, project_dir: []const u8) ![]u8 {
+    var boundary = try modulith.verify(io, allocator, .{ .root = project_dir });
+    defer boundary.deinit(allocator);
+
+    const nodes = try allocator.alloc(graph_mod.Node, boundary.modules.len);
+    defer allocator.free(nodes);
+    for (boundary.modules, 0..) |rec, i| {
+        nodes[i] = .{
+            .name = rec.name,
+            .description = "",
+            .dependencies = rec.deps,
+            .is_internal = rec.is_internal,
+            .allowed_dependencies = rec.allowed_dependencies,
+        };
+    }
+
+    var owned = try graph_mod.analyzeRuntime(allocator, nodes, .{});
+    defer owned.deinit();
+
+    var wiring = Wiring{};
+    defer wiring.deinit(allocator);
+    scanWiring(io, allocator, project_dir, &wiring) catch |err| {
+        std.log.debug("doctor: wiring scan skipped for '{s}': {s}", .{ project_dir, @errorName(err) });
+    };
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try renderJson(owned.report, boundary.findings, wiring, &out.writer);
+    return out.toOwnedSlice();
+}
+
 pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var opts = Options{};
     defer {
@@ -771,31 +803,66 @@ fn renderWiring(wiring: Wiring, max_consumers: usize, w: anytype) !void {
     }
 }
 
+fn writeJsonStr(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20) {
+                try w.print("\\u{x:0>4}", .{c});
+            } else {
+                try w.writeByte(c);
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
 fn renderJson(
     report: graph_mod.Report,
     boundary_findings: []const modulith.Finding,
     wiring: Wiring,
     w: anytype,
 ) !void {
+    var boundary_ok = true;
+    for (boundary_findings) |f| {
+        if (f.blocking) {
+            boundary_ok = false;
+            break;
+        }
+    }
+    const overall_ok = report.ok() and boundary_ok;
+
     try w.writeAll("{\"modules\":[");
     for (report.nodes, 0..) |node, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"name\":\"{s}\",\"dependencies\":[", .{node.name});
+        try w.writeAll("{\"name\":");
+        try writeJsonStr(w, node.name);
+        try w.writeAll(",\"dependencies\":[");
         for (node.dependencies, 0..) |d, k| {
             if (k > 0) try w.writeAll(",");
-            try w.print("\"{s}\"", .{d});
+            try writeJsonStr(w, d);
         }
         try w.writeAll("]}");
     }
-    try w.print("],\"max_depth\":{d},\"ok\":{},\"findings\":[", .{ report.max_depth, report.ok() });
+    try w.print("],\"max_depth\":{d},\"ok\":{},\"findings\":[", .{ report.max_depth, overall_ok });
     for (report.findings, 0..) |f, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"kind\":\"{s}\",\"subject\":\"{s}\",\"detail\":\"{s}\"", .{ @tagName(f.kind), f.subject, f.detail });
+        try w.writeAll("{\"kind\":");
+        try writeJsonStr(w, @tagName(f.kind));
+        try w.writeAll(",\"subject\":");
+        try writeJsonStr(w, f.subject);
+        try w.writeAll(",\"detail\":");
+        try writeJsonStr(w, f.detail);
         if (f.cycle) |path| {
             try w.writeAll(",\"cycle\":[");
             for (path, 0..) |name, k| {
                 if (k > 0) try w.writeAll(",");
-                try w.print("\"{s}\"", .{name});
+                try writeJsonStr(w, name);
             }
             try w.writeAll("]");
         }
@@ -804,21 +871,41 @@ fn renderJson(
     try w.writeAll("],\"boundaries\":[");
     for (boundary_findings, 0..) |f, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"kind\":\"{s}\",\"module\":\"{s}\",\"from_domain\":\"{s}\",\"to_domain\":\"{s}\",\"file\":\"{s}\",\"target\":\"{s}\",\"message\":\"{s}\",\"blocking\":{}}}", .{
-            f.kind, f.module, f.from_domain, f.to_domain, f.file, f.target, f.message, f.blocking,
-        });
+        try w.writeAll("{\"kind\":");
+        try writeJsonStr(w, f.kind);
+        try w.writeAll(",\"module\":");
+        try writeJsonStr(w, f.module);
+        try w.writeAll(",\"from_domain\":");
+        try writeJsonStr(w, f.from_domain);
+        try w.writeAll(",\"to_domain\":");
+        try writeJsonStr(w, f.to_domain);
+        try w.writeAll(",\"file\":");
+        try writeJsonStr(w, f.file);
+        try w.writeAll(",\"target\":");
+        try writeJsonStr(w, f.target);
+        try w.writeAll(",\"message\":");
+        try writeJsonStr(w, f.message);
+        try w.print(",\"blocking\":{}}}", .{f.blocking});
     }
     try w.writeAll("],\"wiring\":{\"services\":{\"referenced\":[");
     for (wiring.services.items, 0..) |ref, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"name\":\"{s}\",\"module\":\"{s}\",\"file\":\"{s}\",\"line\":{d},\"resolved\":{}}}", .{
-            ref.name, ref.module, ref.file, ref.line, wiring.isRegistered(ref.name),
-        });
+        try w.writeAll("{\"name\":");
+        try writeJsonStr(w, ref.name);
+        try w.writeAll(",\"module\":");
+        try writeJsonStr(w, ref.module);
+        try w.writeAll(",\"file\":");
+        try writeJsonStr(w, ref.file);
+        try w.print(",\"line\":{d},\"resolved\":{}}}", .{ ref.line, wiring.isRegistered(ref.name) });
     }
     try w.writeAll("],\"registered\":[");
     for (wiring.declarations.items, 0..) |d, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"name\":\"{s}\",\"file\":\"{s}\",\"line\":{d}}}", .{ d.name, d.file, d.line });
+        try w.writeAll("{\"name\":");
+        try writeJsonStr(w, d.name);
+        try w.writeAll(",\"file\":");
+        try writeJsonStr(w, d.file);
+        try w.print(",\"line\":{d}}}", .{d.line});
     }
     try w.writeAll("],\"consumers\":[");
     var emitted: usize = 0;
@@ -830,13 +917,21 @@ fn renderJson(
         if (seen) continue;
         if (emitted > 0) try w.writeAll(",");
         emitted += 1;
-        try w.print("{{\"name\":\"{s}\",\"consumers\":{d}}}", .{ ref.name, consumersOf(wiring, ref.name) });
+        try w.writeAll("{\"name\":");
+        try writeJsonStr(w, ref.name);
+        try w.print(",\"consumers\":{d}}}", .{consumersOf(wiring, ref.name)});
     }
     try w.print("],\"dynamic\":{d}}},\"events\":[", .{wiring.dynamic_services});
     for (wiring.events.items, 0..) |ref, i| {
         if (i > 0) try w.writeAll(",");
-        try w.print("{{\"event\":\"{s}\",\"module\":\"{s}\",\"file\":\"{s}\",\"line\":{d},\"publishes\":{},\"subscribes\":{}}}", .{
-            ref.event, ref.module, ref.file, ref.line, ref.publishes, ref.subscribes,
+        try w.writeAll("{\"event\":");
+        try writeJsonStr(w, ref.event);
+        try w.writeAll(",\"module\":");
+        try writeJsonStr(w, ref.module);
+        try w.writeAll(",\"file\":");
+        try writeJsonStr(w, ref.file);
+        try w.print(",\"line\":{d},\"publishes\":{},\"subscribes\":{}}}", .{
+            ref.line, ref.publishes, ref.subscribes,
         });
     }
     try w.print("],\"blind_bus_calls\":{d}", .{wiring.blind_bus_calls});
@@ -1077,4 +1172,43 @@ test "doctor says n/a instead of inventing wiring it cannot see" {
     try std.testing.expect(std.mem.indexOf(u8, text, "services: n/a (静态分析不可得)") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "events: n/a (静态分析不可得)") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "non-literal name — n/a (静态分析不可得)") != null);
+}
+
+test "doctorJsonFor sets ok=false on blocking boundary findings and emits valid JSON" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/modules/orders");
+    try tmp.dir.createDirPath(io, "src/modules/users");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/users/module.zig",
+        .data = "pub const info = .{ .name = \"users\", .dependencies = &.{} };\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/users/persistence.zig",
+        .data = "pub const Repo = struct {};\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/orders/module.zig",
+        .data = "pub const info = .{ .name = \"orders\", .dependencies = &.{\"users\"} };\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/orders/service.zig",
+        .data = "const up = @import(\"../users/persistence.zig\");\npub fn f() void { _ = up; }\n",
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+
+    const json = try doctorJsonFor(io, allocator, path_buf[0..path_len]);
+    defer allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(false, parsed.value.object.get("ok").?.bool);
+    const boundaries = parsed.value.object.get("boundaries").?.array;
+    try std.testing.expect(boundaries.items.len >= 1);
+    try std.testing.expectEqualStrings("module-private-file", boundaries.items[0].object.get("kind").?.string);
 }

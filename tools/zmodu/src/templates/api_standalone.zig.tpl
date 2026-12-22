@@ -3,7 +3,7 @@
 //! Prefer `http.extractPath` / `extractQuery` / `respondErr` / `sse_routes` (docs/archive/status/FRAMEWORK_BACKLOG.md).
 
 const std = @import("std");
-const http = @import("zigmodu").http;
+const http = @import("zmodu").http;
 
 pub const {{PASCAL_NAME}}Api = struct {
     pub const module_name = "{{API_NAME}}";

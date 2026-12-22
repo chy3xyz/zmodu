@@ -2,8 +2,8 @@
 //!
 //! Service layer for module: <<MODULE_NAME>>
 
-<<STD_IMPORT>>const zigmodu = @import("zigmodu");
-const data = zigmodu.data;
+<<STD_IMPORT>>const zmodu = @import("zmodu");
+const data = zmodu.data;
 const model = @import("model.zig");
 const persistence = @import("persistence.zig");
 

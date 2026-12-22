@@ -495,13 +495,19 @@ fn scanImports(
                 const pair = try std.fmt.allocPrint(allocator, "{s}->{s}", .{ module.name, dest.name });
                 defer allocator.free(pair);
                 if (!contains(module.deps, dest.name) and !contains(options.allow, pair)) {
-                    const msg = try std.fmt.allocPrint(allocator, "module '{s}' imports '{s}' but dependencies does not list it", .{ module.name, dest.name });
+                    const msg = try allocator.print(
+                        "module '{s}' imports '{s}' but dependencies does not list it; add '{s}' to Module.dependencies in module.zig",
+                        .{ module.name, dest.name, dest.name },
+                    );
                     defer allocator.free(msg);
                     try appendFinding(allocator, out, "undeclared-module-import", module.name, "", dest.name, rel_file, resolved, msg, true);
                 }
                 const within = resolved[dest.dir.len + 1 ..];
                 if (!isPublicFile(dest, within)) {
-                    const msg = try std.fmt.allocPrint(allocator, "cross-module import must use the public surface of '{s}', got '{s}'", .{ dest.name, within });
+                    const msg = try allocator.print(
+                        "cross-module import must use the public surface of '{s}', got '{s}'; import service.zig/model.zig/events.zig (or re-exported Tx) instead",
+                        .{ dest.name, within },
+                    );
                     defer allocator.free(msg);
                     try appendFinding(allocator, out, "module-private-file", module.name, "", dest.name, rel_file, resolved, msg, true);
                 }
@@ -619,13 +625,19 @@ fn flagPrivateReexport(
         if (within.len <= domain.path.len or !std.mem.startsWith(u8, within, domain.path) or within[domain.path.len] != '/') return;
         const in_domain = within[domain.path.len + 1 ..];
         if (contains(domain.public, in_domain)) return;
-        const msg = try std.fmt.allocPrint(allocator, "public domain file '{s}' re-exports private file '{s}'", .{ rel_file, in_domain });
+        const msg = try allocator.print(
+            "public domain file '{s}' re-exports private file '{s}'; expose a thin wrapper or public DTO instead",
+            .{ rel_file, in_domain },
+        );
         defer allocator.free(msg);
         try appendFinding(allocator, out, "public-reexport-private", module.name, domain.name, "", rel_file, in_domain, msg, true);
         return;
     }
     if (isPublicFile(module, within)) return;
-    const msg = try std.fmt.allocPrint(allocator, "public file '{s}' re-exports private file '{s}'", .{ rel_file, target });
+    const msg = try allocator.print(
+        "public file '{s}' re-exports private file '{s}'; expose a thin wrapper or public DTO instead",
+        .{ rel_file, target },
+    );
     defer allocator.free(msg);
     try appendFinding(allocator, out, "public-reexport-private", module.name, "", "", rel_file, within, msg, true);
 }
@@ -772,7 +784,18 @@ fn checkDomainFile(
     const owner = ownerOf(module.domains, rel_in_module);
     if (owner == null) {
         if (!isCompositionFile(module, rel_in_module)) {
-            try appendFinding(allocator, out, "undeclared-domain-dir", module.name, "", "", rel_file, "", "zig file is not under any declared subdomain path", true);
+            try appendFinding(
+                allocator,
+                out,
+                "undeclared-domain-dir",
+                module.name,
+                "",
+                "",
+                rel_file,
+                "",
+                "zig file is not under any declared subdomain path; place it under a subdomain, add it to Module.domains, or declare its directory in Module.aggregate",
+                true,
+            );
             return;
         }
         // Module-root `module.zig` and `root.zig` wire the module and may reach
@@ -793,7 +816,10 @@ fn checkDomainFile(
         const rel = resolved[module.dir.len + 1 ..];
         const dest = ownerOf(module.domains, rel) orelse {
             if (isCompositionFile(module, rel)) {
-                const msg = try std.fmt.allocPrint(allocator, "subdomain '{s}' must not import composition file '{s}'", .{ module.domains[from].name, rel });
+                const msg = try allocator.print(
+                    "subdomain '{s}' must not import composition file '{s}'; move shared types into a subdomain public surface or coordinate via composition/eventBus",
+                    .{ module.domains[from].name, rel },
+                );
                 defer allocator.free(msg);
                 try appendFinding(allocator, out, "domain-imports-aggregate", module.name, module.domains[from].name, "", rel_file, resolved, msg, true);
             }
@@ -805,13 +831,19 @@ fn checkDomainFile(
         defer allocator.free(edge);
         const acknowledged = contains(options.allow_domain, edge);
         if (!domainAllows(module.domains[from], module.domains[dest], within) and !acknowledged) {
-            const msg = try std.fmt.allocPrint(allocator, "subdomain '{s}' imports '{s}' but allowed does not list it", .{ module.domains[from].name, module.domains[dest].name });
+            const msg = try allocator.print(
+                "subdomain '{s}' imports '{s}' but allowed does not list it; add '{s}' to subdomain allowed or coordinate via composition/eventBus",
+                .{ module.domains[from].name, module.domains[dest].name, module.domains[dest].name },
+            );
             defer allocator.free(msg);
             try appendFinding(allocator, out, "domain-import-not-allowed", module.name, module.domains[from].name, module.domains[dest].name, rel_file, resolved, msg, true);
             continue;
         }
         if (staysInsideModule(within) or !domainFilePublic(module.domains[from], module.domains[dest], within)) {
-            const msg = try std.fmt.allocPrint(allocator, "cross-domain import must use the public surface of '{s}', got '{s}'", .{ module.domains[dest].name, within });
+            const msg = try allocator.print(
+                "cross-domain import must use the public surface of '{s}', got '{s}'; import a file listed in public/interfaces instead",
+                .{ module.domains[dest].name, within },
+            );
             defer allocator.free(msg);
             try appendFinding(allocator, out, "domain-private-file", module.name, module.domains[from].name, module.domains[dest].name, rel_file, resolved, msg, true);
         }
@@ -835,7 +867,10 @@ fn checkRootDomainImports(
         const dest = ownerOf(module.domains, rel) orelse continue;
         const within = rel[module.domains[dest].path.len + 1 ..];
         if (compositionMayImport(module.domains[dest], within)) continue;
-        const msg = try std.fmt.allocPrint(allocator, "composition file must use the public surface of '{s}', got '{s}'", .{ module.domains[dest].name, within });
+        const msg = try allocator.print(
+            "composition file must use the public surface of '{s}', got '{s}'; import a file listed in public/interfaces instead",
+            .{ module.domains[dest].name, within },
+        );
         defer allocator.free(msg);
         try appendFinding(allocator, out, "domain-private-file", module.name, "", module.domains[dest].name, rel_file, resolved, msg, true);
     }
@@ -1109,7 +1144,10 @@ fn checkOwnedNames(
         search = at + marker.len;
         const table = literalAfter(content, search) orelse continue;
         if (contains(module.domains[owner].owns, table)) continue;
-        const msg = try std.fmt.allocPrint(allocator, "schema '{s}' is not owned by subdomain '{s}'", .{ table, module.domains[owner].name });
+        const msg = try allocator.print(
+            "schema '{s}' is not owned by subdomain '{s}'; add '{s}' to subdomain owns or move the query into the owning subdomain",
+            .{ table, module.domains[owner].name, table },
+        );
         defer allocator.free(msg);
         try appendFinding(allocator, out, "schema-unowned", module.name, module.domains[owner].name, "", rel_file, table, msg, true);
     }

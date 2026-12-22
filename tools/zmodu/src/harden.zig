@@ -1540,11 +1540,46 @@ fn renderText(io: Io, report: Report) !void {
     try w.flush();
 }
 
+/// Run the harden scan and return the JSON report as an owned slice (used by `zmodu mcp`).
+pub fn hardenJsonFor(io: Io, allocator: std.mem.Allocator, project_dir: []const u8) ![]u8 {
+    var report = try scan(io, allocator, project_dir);
+    defer report.deinit(allocator);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeJson(report, &out.writer);
+    return out.toOwnedSlice();
+}
+
 fn renderJson(io: Io, report: Report) !void {
     var buf: [8192]u8 = undefined;
     var file = Io.File.stdout();
     var writer = file.writer(io, &buf);
     const w = &writer.interface;
+    try writeJson(report, w);
+    try w.flush();
+}
+
+fn writeJsonStr(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20) {
+                try w.print("\\u{x:0>4}", .{c});
+            } else {
+                try w.writeByte(c);
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn writeJson(report: Report, w: anytype) !void {
     try w.print("{{\"pass\":{s},\"http\":{s},\"blocking\":{d},\"findings\":[", .{
         if (report.blockingCount() == 0) "true" else "false",
         if (report.http) "true" else "false",
@@ -1552,21 +1587,20 @@ fn renderJson(io: Io, report: Report) !void {
     });
     for (report.findings, 0..) |f, i| {
         if (i != 0) try w.writeAll(",");
-        try w.print("{{\"rule\":\"{s}\",\"blocking\":{s},\"file\":\"{s}\",\"line\":{d},\"message\":\"{s}\"}}", .{
-            f.rule,
-            if (f.blocking) "true" else "false",
-            f.file,
-            f.line,
-            f.message,
-        });
+        try w.writeAll("{\"rule\":");
+        try writeJsonStr(w, f.rule);
+        try w.print(",\"blocking\":{s},\"file\":", .{if (f.blocking) "true" else "false"});
+        try writeJsonStr(w, f.file);
+        try w.print(",\"line\":{d},\"message\":", .{f.line});
+        try writeJsonStr(w, f.message);
+        try w.writeAll("}");
     }
     try w.writeAll("],\"notes\":[");
     for (report.notes, 0..) |n, i| {
         if (i != 0) try w.writeAll(",");
-        try w.print("\"{s}\"", .{n});
+        try writeJsonStr(w, n);
     }
     try w.writeAll("]}\n");
-    try w.flush();
 }
 
 fn writeOut(io: Io, text: []const u8) !void {
@@ -2795,4 +2829,35 @@ test "harden skips HTTP wiring rules when the project starts no server" {
         if (std.mem.indexOf(u8, n, "n/a") != null) saw_na = true;
     }
     try std.testing.expect(saw_na);
+}
+
+test "harden writeJson escapes quotes and backslashes into valid JSON" {
+    const allocator = std.testing.allocator;
+    var findings = [_]Finding{
+        .{
+            .rule = "weak-entropy",
+            .blocking = true,
+            .file = "src\\auth\\\"login\".zig",
+            .line = 12,
+            .message = "use \"std.Io.randomSecure\"\ninstead",
+        },
+    };
+    var notes = [_][]const u8{"note with \"quotes\" and \\slash"};
+    const report = Report{
+        .http = true,
+        .findings = &findings,
+        .notes = &notes,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try writeJson(report, &out.writer);
+    const json = try out.toOwnedSlice();
+    defer allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(false, parsed.value.object.get("pass").?.bool);
+    const got_file = parsed.value.object.get("findings").?.array.items[0].object.get("file").?.string;
+    try std.testing.expectEqualStrings("src\\auth\\\"login\".zig", got_file);
 }

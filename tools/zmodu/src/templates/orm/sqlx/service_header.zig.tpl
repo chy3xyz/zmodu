@@ -2,8 +2,8 @@
 //!
 //! Service layer for module: <<MODULE_NAME>>
 
-<<STD_IMPORT>>const zigmodu = @import("zigmodu");
-const data = zigmodu.data;
+<<STD_IMPORT>>const zmodu = @import("zmodu");
+const data = zmodu.data;
 const model = @import("model.zig");
 const persistence = @import("persistence.zig");
 
@@ -14,13 +14,13 @@ pub const <<PASCAL_MODULE>>Event = union(enum) {
 
 pub const <<PASCAL_MODULE>>Service = struct {
     persistence: *persistence.<<PASCAL_MODULE>>Persistence,
-    event_bus: ?*zigmodu.ThreadSafeEventBus(<<PASCAL_MODULE>>Event) = null,
+    event_bus: ?*zmodu.ThreadSafeEventBus(<<PASCAL_MODULE>>Event) = null,
 
     pub fn init(p: *persistence.<<PASCAL_MODULE>>Persistence) <<PASCAL_MODULE>>Service {
         return .{ .persistence = p };
     }
 
-    pub fn withEvents(self: *<<PASCAL_MODULE>>Service, bus: *zigmodu.ThreadSafeEventBus(<<PASCAL_MODULE>>Event)) void {
+    pub fn withEvents(self: *<<PASCAL_MODULE>>Service, bus: *zmodu.ThreadSafeEventBus(<<PASCAL_MODULE>>Event)) void {
         self.event_bus = bus;
     }
 

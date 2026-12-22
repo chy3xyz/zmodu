@@ -1,5 +1,38 @@
 # Changelog
 
+## [Unreleased]
+
+### 功能：MCP 暴露 `zmodu_doctor` 与 `zmodu_harden`（**破坏性：否**）
+
+- `zmodu mcp` 的 `tools/list` 新增 `zmodu_doctor`（架构健康：模块图、公开面/子域/聚合边界、DI 接线）与 `zmodu_harden`（性能与安全最佳实践扫描）。`tools/call` 同步分发，返回与 CLI `--json` 同形的 JSON。
+- 新增 `doctor.doctorJsonFor` 与 `harden.hardenJsonFor`，供 MCP 复用同一套扫描逻辑。
+
+### 行为变化：`doctor --json` 的 `ok` 与 CLI 退出码对齐（**破坏性：否**）
+
+- 之前 `ok` 只看模块图；有边界阻断项（私有文件导入、未声明依赖、子域越界等）时 CLI 已退出 1，但 `--json` 与 `zmodu_doctor` 仍返回 `"ok":true`。现在 `ok` = 模块图通过 **且** 无阻断边界项。依赖 `ok` 做门禁的脚本会看到 `false`，这是修正而非新增失败。
+
+### 修复：JSON 输出转义（**破坏性：否**）
+
+- `zmodu doctor --json` 与 `zmodu harden --json`（含 MCP 同形输出）对字符串字段做标准 JSON 转义（`"`、`\`、换行、控制字符）。路径或报错文案含引号、反斜杠时，之前输出的 JSON 无法解析。
+
+### 行为变化：增量生成的 `ext/api.zig` 不再生成 `registerRoutes`（**破坏性：否**）
+
+- `zmodu module` / 增量 `add` 生成的 `ext/api.zig` 改为声明式 `pub const State` + `pub const routes`，与 ComptimeRouter 的 `mountAll` 接线一致。旧的 `registerRoutes(self, group)` 形状不再生成。
+
+### 模板：遗留模板迁移到 `zmodu` 导入名（**破坏性：否**）
+
+- `tools/zmodu/src/templates/` 下 10 个模板（`api_standalone`、`orm/sqlx/*`、`orm/zent/module`）从 `@import("zigmodu")` / `zigmodu.` 迁到 `@import("zmodu")` / `zmodu.`，与 `AGENTS.md` 的规范导入名一致。
+- `orm/sqlx/arch_test.zig.tpl` 新增 `test "<模块>: architecture: modulith boundaries"`，生成的模块测试直接调用 `zmodu.modulith.verify`。
+
+### 诊断：边界违规给出可执行修复提示（**破坏性：否**）
+
+- `module-private-file`、`domain-private-file`、`domain-imports-aggregate`、`domain-import-not-allowed`、`public-reexport-private`、`undeclared-module-import`、`undeclared-domain-dir`、`schema-unowned` 的 message 补充修改动作（声明依赖、加入 `allowed`/`owns`、改走 `public`/`interfaces`/再导出 `Tx`、放入 `aggregate`）。规则名与错误前缀不变。
+
+### 文档：子域划分最佳实践（**破坏性：否**）
+
+- `docs/guide/MODULITH.md` 新增 §2.5「子域边界设计」：平铺 / `domains`+`owns` / `aggregate` / 同步 `allowed` 与接口 / `eventBus` 与 outbox / 组合层 `Tx` / 提升为顶层模块 的决策表。
+- `.agents/`、`.cursor/`、`.claude/` 的 `skills/zmodu/reference.md` 同步「子域划分速查」；`zmodu-module/SKILL.md` 生成器补充「Subdomains (large modules)」一节。
+
 ## [0.43.21] - 2026-12-22
 
 ### 功能：子域聚合目录（**破坏性：否**）

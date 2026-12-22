@@ -2,10 +2,10 @@
 //! Verifies module contracts, dependency integrity, and naming conventions.
 
 const std = @import("std");
-const zigmodu = @import("zigmodu");
+const zmodu = @import("zmodu");
 
 test "<<MODULE_NAME>> - architecture: no self dependency" {
-    const info = zigmodu.ModuleInfo.init("<<MODULE_NAME>>", "<<MODULE_NAME>> module", <<DEPS>>);
+    const info = zmodu.ModuleInfo.init("<<MODULE_NAME>>", "<<MODULE_NAME>> module", <<DEPS>>);
     for (info.deps) |dep| {
         if (std.mem.eql(u8, dep, info.name)) {
             std.log.err("Module '{s}' depends on itself", .{info.name});
@@ -15,7 +15,7 @@ test "<<MODULE_NAME>> - architecture: no self dependency" {
 }
 
 test "<<MODULE_NAME>> - architecture: naming convention" {
-    const info = zigmodu.ModuleInfo.init("<<MODULE_NAME>>", "<<MODULE_NAME>> module", <<DEPS>>);
+    const info = zmodu.ModuleInfo.init("<<MODULE_NAME>>", "<<MODULE_NAME>> module", <<DEPS>>);
     // Module names should be lowercase ASCII with optional underscores
     for (info.name) |c| {
         try std.testing.expect(std.ascii.isLower(c) or c == '_' or std.ascii.isDigit(c));
@@ -23,6 +23,12 @@ test "<<MODULE_NAME>> - architecture: naming convention" {
 }
 
 test "<<MODULE_NAME>> - architecture: dependency limit" {
-    const info = zigmodu.ModuleInfo.init("<<MODULE_NAME>>", "<<MODULE_NAME>> module", <<DEPS>>);
+    const info = zmodu.ModuleInfo.init("<<MODULE_NAME>>", "<<MODULE_NAME>> module", <<DEPS>>);
     try std.testing.expect(info.deps.len <= 10);
+}
+
+test "<<MODULE_NAME>> - architecture: modulith boundaries" {
+    var report = try zmodu.modulith.verify(std.testing.io, std.testing.allocator, .{ .root = "." });
+    defer report.deinit(std.testing.allocator);
+    try std.testing.expect(report.ok());
 }

@@ -6,6 +6,8 @@ const verify_mod = @import("verify.zig");
 const main_mod = @import("main.zig");
 const sql_diff = @import("sql_diff.zig");
 const audit_mod = @import("audit.zig");
+const doctor_mod = @import("doctor.zig");
+const harden_mod = @import("harden.zig");
 
 /// Start the MCP server loop on stdin/stdout.
 /// Blocks until stdin is closed.
@@ -129,6 +131,12 @@ fn buildToolsList(allocator: std.mem.Allocator, id: ?i64) !std.json.Value {
     try tools.append(try makeToolSchema(allocator, "zmodu_graph", "Render the module dependency graph as Mermaid", &.{
         .{ .name = "project_dir", .type = "string", .desc = "Path to the project directory" },
     }));
+    try tools.append(try makeToolSchema(allocator, "zmodu_doctor", "Run architecture health check: module graph, public-surface/subdomain/aggregate boundaries, and wiring", &.{
+        .{ .name = "project_dir", .type = "string", .desc = "Path to the project directory" },
+    }));
+    try tools.append(try makeToolSchema(allocator, "zmodu_harden", "Run performance and security best-practice scan (auth, uploads, timeouts, entropy, tenant isolation)", &.{
+        .{ .name = "project_dir", .type = "string", .desc = "Path to the project directory" },
+    }));
 
     var result: std.json.ObjectMap = .{};
     try result.put(allocator, "tools", .{ .array = tools });
@@ -158,6 +166,10 @@ fn buildToolsCallResponse(io: Io, allocator: std.mem.Allocator, id: ?i64, params
         try callAudit(io, allocator, arguments)
     else if (std.mem.eql(u8, tool_name, "zmodu_graph"))
         try callGraph(io, allocator, arguments)
+    else if (std.mem.eql(u8, tool_name, "zmodu_doctor"))
+        try callDoctor(io, allocator, arguments)
+    else if (std.mem.eql(u8, tool_name, "zmodu_harden"))
+        try callHarden(io, allocator, arguments)
     else
         return buildErrorResponseValue(allocator, id, -32602, "Unknown tool");
 
@@ -338,6 +350,30 @@ fn callGraph(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) !
     const esc = try jsonEscape(allocator, mermaid);
     defer allocator.free(esc);
     return allocator.print("{{\"mermaid\":\"{s}\"}}", .{esc});
+}
+
+fn callDoctor(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
+    var project_dir: []const u8 = ".";
+    if (arguments) |a| {
+        if (a.object.get("project_dir")) |v| {
+            project_dir = v.string;
+        }
+    }
+    return doctor_mod.doctorJsonFor(io, allocator, project_dir) catch |err| {
+        return allocator.print("{{\"error\":\"doctor failed: {}\"}}", .{err});
+    };
+}
+
+fn callHarden(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
+    var project_dir: []const u8 = ".";
+    if (arguments) |a| {
+        if (a.object.get("project_dir")) |v| {
+            project_dir = v.string;
+        }
+    }
+    return harden_mod.hardenJsonFor(io, allocator, project_dir) catch |err| {
+        return allocator.print("{{\"error\":\"harden failed: {}\"}}", .{err});
+    };
 }
 
 fn callDiff(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
@@ -546,6 +582,42 @@ test "handleMessage dispatches tools/list" {
     try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_version") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_verify") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_diff") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_doctor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_harden") != null);
+}
+
+test "handleMessage dispatches tools/call for doctor and harden" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/orders");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/orders/module.zig", .data =
+        \\pub const info = .{ .name = "orders", .dependencies = &.{} };
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    const doc_req = try allocator.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"zmodu_doctor\",\"arguments\":{{\"project_dir\":\"{s}\"}}}}}}",
+        .{dir_path},
+    );
+    defer allocator.free(doc_req);
+    const doc_resp = try handleMessage(io, allocator, doc_req);
+    defer allocator.free(doc_resp);
+    try std.testing.expect(std.mem.indexOf(u8, doc_resp, "orders") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_resp, "\\\"ok\\\":true") != null);
+
+    const harden_req = try allocator.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{\"name\":\"zmodu_harden\",\"arguments\":{{\"project_dir\":\"{s}\"}}}}}}",
+        .{dir_path},
+    );
+    defer allocator.free(harden_req);
+    const harden_resp = try handleMessage(io, allocator, harden_req);
+    defer allocator.free(harden_resp);
+    try std.testing.expect(std.mem.indexOf(u8, harden_resp, "\\\"pass\\\":true") != null);
 }
 
 test "handleMessage returns error for unknown method" {

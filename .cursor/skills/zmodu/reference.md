@@ -44,6 +44,13 @@ src/modules/<name>/
 
 声明了 `Module.domains` 的模块，跨子域只碰对方公开文件或命名接口。模块根和 `Module.aggregate` 目录是组合层，同样只碰子域公开面；子域文件不要 import 组合层。
 
+### 子域划分速查
+
+- **何时拆**：表少、改动总在一起 → 保持五文件平铺，不写 `domains`；一个模块内出现多组表/多组业务 → 声明 `domains` + `owns`（每表唯一 owner）。
+- **分组目录**：如 `trade/` 只是拼装 `trade/order`、`trade/cart` → 把 `trade` 写进 `Module.aggregate`，不要做成子域。
+- **跨子域协作**：同步读 → `allowed` 写目标子域或命名接口（如 `"catalog.api"`）；副作用 → `eventBus` / outbox；必须同事务 → 组合层 `service.zig` 调公开面和 `Tx`。
+- **何时提成顶层模块**：多个顶层模块反复依赖同一能力 → 提成独立模块进 `dependencies`，不要留在某模块子域里。
+
 ## 鉴权与租户
 
 - 签发：`generateTokenWithTenant(sub, roles, aud)`。JWT `roles` 是门户，不是菜单树。不要往核心 JwtPayload 加 `type`。

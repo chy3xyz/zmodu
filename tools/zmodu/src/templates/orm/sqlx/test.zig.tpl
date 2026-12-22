@@ -11,8 +11,8 @@
 //! or point a `zig build test` step at it directly.
 
 const std = @import("std");
-const zigmodu = @import("zigmodu");
-const http = zigmodu.http;
+const zmodu = @import("zmodu");
+const http = zmodu.http;
 
 const model = @import("model.zig");
 const persistence = @import("persistence.zig");
@@ -70,7 +70,7 @@ fn sampleRow() Row {
 
 /// `:memory:` is per-connection, so pin the pool to the connection that holds
 /// the schema — a second pooled connection would see an empty database.
-fn openTestDb(allocator: std.mem.Allocator, io: std.Io, comptime T: type) !zigmodu.data.sqlx.Client {
+fn openTestDb(allocator: std.mem.Allocator, io: std.Io, comptime T: type) !zmodu.data.sqlx.Client {
     var client = try http.Testkit.openMemorySqlite(allocator, io);
     errdefer client.deinit();
     client.config.max_open_conns = 1;
@@ -108,7 +108,7 @@ test "<<MODULE_NAME>>: repository insert / findById round-trip" {
     var client = try openTestDb(allocator, std.testing.io, Row);
     defer client.deinit();
 
-    const backend = zigmodu.data.SqlxBackend{ .allocator = allocator, .client = &client };
+    const backend = zmodu.data.SqlxBackend{ .allocator = allocator, .client = &client };
     var store = persistence.<<PASCAL_MODULE>>Persistence.init(backend);
     var svc = Service.init(&store);
 
@@ -119,7 +119,7 @@ test "<<MODULE_NAME>>: repository insert / findById round-trip" {
     const fetched = (try svc.get<<MODEL_NAME>>(id)) orelse return error.RowNotFound;
     // `findById` hands back an owned row (strings included) — release it with
     // the framework helper, exactly like a production handler must.
-    defer zigmodu.data.sqlx.freeScanned(allocator, Row, fetched);
+    defer zmodu.data.sqlx.freeScanned(allocator, Row, fetched);
     inline for (@typeInfo(Row).@"struct".field_names, @typeInfo(Row).@"struct".field_types) |name, FieldType| {
         if (FieldType == []const u8) {
             try std.testing.expectEqualStrings(@field(created, name), @field(fetched, name));
@@ -137,7 +137,7 @@ test "<<MODULE_NAME>>: the POST create route answers through http.Testkit.dispat
     var client = try openTestDb(allocator, io, Row);
     defer client.deinit();
 
-    const backend = zigmodu.data.SqlxBackend{ .allocator = allocator, .client = &client };
+    const backend = zmodu.data.SqlxBackend{ .allocator = allocator, .client = &client };
     var store = persistence.<<PASCAL_MODULE>>Persistence.init(backend);
     var svc = Service.init(&store);
 
@@ -176,7 +176,7 @@ test "<<MODULE_NAME>>: the POST create route answers through http.Testkit.dispat
 
     // The row really landed: a second request over the same database sees it.
     const stored = (try svc.get<<MODEL_NAME>>(1)) orelse return error.RowNotFound;
-    defer zigmodu.data.sqlx.freeScanned(allocator, Row, stored);
+    defer zmodu.data.sqlx.freeScanned(allocator, Row, stored);
 
     // A path outside the route table still 404s — the assertions above are
     // reading a real match, not a catch-all.
