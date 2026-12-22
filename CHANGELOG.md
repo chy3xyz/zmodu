@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 测试：PrecisionTimer 负载重测（**破坏性：否**）
+
+- `what the knobs cost` 与 teeth 测试在中位数越界后，重测之间按 40–320 ms 退避。全量套件并行时，连续五次立刻重测会落在同一段 CPU 争用里；暂停后再测，安静片段仍须守住原来的 10 µs 中位数界。界本身没有放宽。
+
 ### 仓库卫生：删除 `docs/dev`（**破坏性：否**）
 
 - 删除维护者草稿目录 `docs/dev/`。仍在用的约定改放到现行文档：`docs/guide/AI_METHODOLOGY.md`、`docs/reference/READING_NUMBERS.md`、`docs/reference/LIFE.md`、`docs/reference/REPRODUCING.md`。源码与脚本里的旧路径改指向 `docs/reference/RUNTIME.md`、`docs/reference/DISTRIBUTED.md`、`CHANGELOG.md` 或对应示例 README。历史条目继续保留当时的 `docs/dev/...` 路径。
