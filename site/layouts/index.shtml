@@ -4,7 +4,7 @@
 <body id="body">
 	<section class="hero">
 		<div class="hero-copy">
-			<p class="eyebrow"><span class="dot"></span> Zig 0.17.1 · v0.43.19 · MIT</p>
+			<p class="eyebrow"><span class="dot"></span> Zig 0.17.1 · v0.43.20 · MIT</p>
 			<h1>Modules at compile time.<br>Execution under control.</h1>
 			<p class="lede">
 				zmodu is a Zig framework for modular monoliths. Routes and dependencies are

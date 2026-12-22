@@ -1,4 +1,4 @@
-# zmodu v0.43.19
+# zmodu v0.43.20
 
 zmodu 是面向 Zig 0.17 的模块化单体框架：一个库里包含 HTTP API、模块生命周期，以及可选的有界 Worker 运行时。路由和模块依赖在开始接流量之前就会被检查。Worker 独占自己的状态；邮箱满了返回 `error.Full`，队列不会自行膨胀。
 
@@ -58,7 +58,7 @@ cd /tmp/my_app && zig build run
 ```zig
 .dependencies = .{
     .zmodu = .{
-        .url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.19.tar.gz",
+        .url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.20.tar.gz",
         .hash = "REPLACE_WITH_HASH_FROM_zig_fetch",
     },
 },

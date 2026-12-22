@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.43.20] - 2026-12-22
 
 ### 门禁：check-production 扫到本批新代码（**破坏性：否**）
 
