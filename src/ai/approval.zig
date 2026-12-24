@@ -16,6 +16,7 @@ const OutboxPublisher = @import("../messaging/OutboxPublisher.zig").OutboxPublis
 const sqlx = @import("../data.zig").sqlx;
 const skill = @import("skill.zig");
 const freeValue = @import("skill.zig").freeValue;
+const reporter_mod = @import("reporter.zig");
 
 /// What happened at one approval step.
 pub const ApprovalDecision = ports.ApprovalDecision;
@@ -94,7 +95,7 @@ pub const ApprovalFlow = struct {
     outbox: ?*OutboxPublisher = null,
     outbox_topic: []const u8 = "ai.approval",
     /// Optional reporter queries rendered as context for the policy callback.
-    context_queries: []const @import("reporter.zig").ReportQuery = &.{},
+    context_queries: []const reporter_mod.ReportQuery = &.{},
 
     pub fn init(allocator: std.mem.Allocator, backend: *SqlxBackend, policy: DecidePolicyFn) ApprovalFlow {
         return .{ .allocator = allocator, .backend = backend, .policy = policy };
@@ -115,7 +116,7 @@ pub const ApprovalFlow = struct {
 
         var context_block: []const u8 = "";
         if (self.context_queries.len > 0) {
-            var rep = @import("reporter.zig").BusinessReporter.init(allocator, self.backend, "Approval context", self.context_queries);
+            var rep = reporter_mod.BusinessReporter.init(allocator, self.backend, "Approval context", self.context_queries);
             const block = try rep.generate(allocator);
             context_block = block;
         }
@@ -309,6 +310,7 @@ pub fn registerApprovalSkills(registry: *SkillRegistry) !void {
             fn h(sctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try sctx.checkDeadline();
                 const ac: *ApprovalCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.ApprovalNotConfigured));
+                if (args != .object) return error.InvalidArguments;
                 const obj = args.object;
                 const subj_v = obj.get("subject") orelse return error.InvalidArguments;
                 const amt_v = obj.get("amount") orelse return error.InvalidArguments;

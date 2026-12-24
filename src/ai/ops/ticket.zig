@@ -74,14 +74,10 @@ pub const TicketFlow = struct {
         };
         errdefer out.deinit(allocator);
 
-        var context_block: []const u8 = "";
         if (self.context_queries.len > 0) {
             var rep = reporter.BusinessReporter.init(allocator, self.backend, "Context", self.context_queries);
-            const block = try rep.generate(allocator);
-            context_block = block;
+            out.context = try rep.generate(allocator);
         }
-        out.context = try allocator.dupe(u8, context_block);
-        if (context_block.len > 0) allocator.free(@constCast(context_block));
 
         if (self.classify) |f| try f(allocator, ctx, ticket_text, &out.category);
         if (self.draft) |f| try f(allocator, ctx, ticket_text, out.category, out.context, &out.draft);
@@ -100,7 +96,7 @@ pub const TicketFlow = struct {
             _ = try self.backend.exec(insert.sql, &.{
                 .{ .string = insert.params.topic },
                 .{ .string = insert.params.payload },
-                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = std.math.lossyCast(i64, insert.params.max_retries) },
                 .{ .int = insert.params.created_at },
                 .{ .int = insert.params.updated_at },
             });
@@ -202,4 +198,50 @@ test "TicketFlow outbox payload escapes quotes in the drafted reply" {
     try std.testing.expectEqualStrings("billing \"eu\"", obj.get("category").?.string);
     try std.testing.expectEqualStrings("Hi \"Alice\", a \\ b", obj.get("draft").?.string);
     try std.testing.expectEqual(true, obj.get("sent").?.bool);
+}
+
+test "TicketFlow cleans up context without leaking on OOM" {
+    const base = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(base, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(
+        @import("../test_fixtures.zig").outbox_table_sql,
+        &.{},
+    );
+    _ = try client.exec("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, plan TEXT)", &.{});
+    _ = try client.exec("INSERT INTO customers (name, plan) VALUES ('Alice', 'pro')", &.{});
+
+    var backend = SqlxBackend{ .allocator = base, .client = &client };
+    var outbox = OutboxPublisher.init(base, .{ .max_retries = 3 });
+
+    const T = struct {
+        fn classify(a: std.mem.Allocator, _: *SkillContext, _: []const u8, cat: *[]const u8) anyerror!void {
+            cat.* = try a.dupe(u8, "billing");
+        }
+        fn draft(a: std.mem.Allocator, _: *SkillContext, _: []const u8, _: []const u8, context: []const u8, d: *[]const u8) anyerror!void {
+            d.* = try a.print("reply: {s}", .{context});
+        }
+    };
+
+    var flow = TicketFlow.init(base, &backend);
+    flow.context_queries = &.{.{ .name = "customer", .sql = "SELECT name, plan FROM customers LIMIT 1" }};
+    flow.classify = T.classify;
+    flow.draft = T.draft;
+    flow.outbox = &outbox;
+
+    var ctx = SkillContext{ .allocator = base };
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_idx });
+        const a = failing.allocator();
+        if (flow.handle(a, &ctx, "help")) |outcome_val| {
+            var outcome = outcome_val;
+            outcome.deinit(a);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try std.testing.expect(fail_idx > 0 and fail_idx < 64);
 }

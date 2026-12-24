@@ -64,6 +64,41 @@ fn isPlainIdentifier(s: []const u8) bool {
     return std.mem.indexOfScalar(u8, s, '.') == null;
 }
 
+/// Ensure parentheses are balanced and never dip below zero outside quoted
+/// identifiers/strings so `sql` cannot break out of the outer
+/// `SELECT * FROM (<sql>) AS _zt_tenant_scope WHERE ...` tenant wrapper.
+fn hasBalancedParens(sql: []const u8) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < sql.len) : (i += 1) {
+        const ch = sql[i];
+        if (ch == '"' or ch == '`' or ch == '\'') {
+            const quote = ch;
+            i += 1;
+            var closed = false;
+            while (i < sql.len) : (i += 1) {
+                if (sql[i] == quote) {
+                    if (i + 1 < sql.len and sql[i + 1] == quote) {
+                        i += 1;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) return false;
+            continue;
+        }
+        if (ch == '(') {
+            depth += 1;
+        } else if (ch == ')') {
+            if (depth == 0) return false;
+            depth -= 1;
+        }
+    }
+    return depth == 0;
+}
+
 fn jsonToValue(v: std.json.Value) error{InvalidArguments}!sqlx.Value {
     return switch (v) {
         .null => .null,
@@ -166,6 +201,7 @@ pub fn registerBusinessSkillsWith(
                 const sql = std.mem.trim(u8, try json_shape.string(sql_value), " \t\r\n");
                 if (sql.len < 6 or !std.ascii.eqlIgnoreCase(sql[0..6], "SELECT")) return error.ReadOnlyQueryRequired;
                 try sqlx.validateSqlStatement(sql); // rejects literals/comments/`;` — forces ? args
+                if (!hasBalancedParens(sql)) return error.UnsafeSqlFragment;
 
                 // The declaration is `.number`, so `{"limit":-1}` is well-typed
                 // and `@intCast(usize)` of it is a checked panic. A negative
@@ -268,6 +304,7 @@ pub fn registerBusinessSkillsWith(
                 try args_list.append(ctx.allocator, try jsonToValue(id_v));
 
                 if (spec.tenant_column) |tc| {
+                    if (!isValidIdentifier(tc)) return error.UnsafeSqlIdentifier;
                     if (ctx.tenant_id) |tid| {
                         try sql_buf.appendSlice(ctx.allocator, " AND ");
                         try sql_buf.appendSlice(ctx.allocator, tc);
@@ -326,6 +363,7 @@ pub fn registerBusinessSkillsWith(
                     }
                 }
                 if (spec.tenant_column) |tc| {
+                    if (!isValidIdentifier(tc)) return error.UnsafeSqlIdentifier;
                     if (ctx.tenant_id) |tid| {
                         try sql_buf.appendSlice(ctx.allocator, " AND ");
                         try sql_buf.appendSlice(ctx.allocator, tc);
@@ -734,4 +772,68 @@ test "entity.lookup/list are whitelisted and tenant-scoped" {
     try lm.put(a, "filters", .{ .object = filters });
     const list = try registry.dispatch("entity.list", &ctx, .{ .object = lm });
     try std.testing.expectEqual(@as(i64, 1), list.object.get("count").?.integer);
+}
+
+test "db.query rejects parenthesis-escape tenant bypass" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, tenant_id INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO users (name, tenant_id) VALUES ('alice', 1), ('bob', 2)", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerBusinessSkillsWith(&registry, &.{}, .{ .db_query_tenant_column = "tenant_id" });
+
+    var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 1 };
+
+    // Breakout payload closes the outer `SELECT * FROM (` wrapper and UNIONs
+    // an unfiltered scan of every tenant's rows.
+    var bad = std.json.ObjectMap{};
+    try bad.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users) AS _a UNION SELECT id, name, tenant_id FROM (SELECT id, name, tenant_id FROM users" });
+    try std.testing.expectError(error.UnsafeSqlFragment, registry.dispatch("db.query", &ctx, .{ .object = bad }));
+
+    // Balanced parentheses in a normal query remain allowed and tenant-scoped.
+    var ok = std.json.ObjectMap{};
+    try ok.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users WHERE id IN (?, ?)" });
+    var args_arr = std.json.Array.init(a);
+    try args_arr.append(.{ .integer = 1 });
+    try args_arr.append(.{ .integer = 2 });
+    try ok.put(a, "args", .{ .array = args_arr });
+    const res = try registry.dispatch("db.query", &ctx, .{ .object = ok });
+    try std.testing.expectEqual(@as(i64, 1), res.object.get("count").?.integer);
+    try std.testing.expectEqualStrings("alice", res.object.get("rows").?.array.items[0].object.get("name").?.string);
+}
+
+test "entity.lookup and entity.list reject unsafe tenant_column identifiers" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, tenant_id INTEGER)", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]EntitySpec{.{ .name = "user", .table = "users", .pk = "id", .tenant_column = "tenant_id OR 1=1" }};
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerBusinessSkills(&registry, &entities);
+
+    var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 1 };
+
+    var lookup_args = std.json.ObjectMap{};
+    try lookup_args.put(a, "entity", .{ .string = "user" });
+    try lookup_args.put(a, "id", .{ .integer = 1 });
+    try std.testing.expectError(error.UnsafeSqlIdentifier, registry.dispatch("entity.lookup", &ctx, .{ .object = lookup_args }));
+
+    var list_args = std.json.ObjectMap{};
+    try list_args.put(a, "entity", .{ .string = "user" });
+    try std.testing.expectError(error.UnsafeSqlIdentifier, registry.dispatch("entity.list", &ctx, .{ .object = list_args }));
 }

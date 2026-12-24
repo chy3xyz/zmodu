@@ -5,8 +5,9 @@
 //! doc from an app endpoint or feed the catalog to `zmodu ai openapi`.
 
 const std = @import("std");
-const SkillRegistry = @import("skill.zig").SkillRegistry;
-const putJsonField = @import("skill.zig").putJsonField;
+const skill = @import("skill.zig");
+const SkillRegistry = skill.SkillRegistry;
+const putJsonField = skill.putJsonField;
 
 pub const OpenApiOpts = struct {
     title: []const u8 = "AI Skills",
@@ -39,14 +40,14 @@ pub fn toSkillsJson(registry: *SkillRegistry, allocator: std.mem.Allocator) ![]u
             try putString(&po, a, "name", p.name);
             try putString(&po, a, "type", @tagName(p.type));
             try putString(&po, a, "description", p.description);
-            try po.put(a, try a.dupe(u8, "required"), .{ .bool = p.required });
+            try po.put(a, "required", .{ .bool = p.required });
             try params.append(.{ .object = po });
         }
-        try s.put(a, try a.dupe(u8, "parameters"), .{ .array = params });
+        try s.put(a, "parameters", .{ .array = params });
         try skills.append(.{ .object = s });
     }
     var doc = std.json.ObjectMap{};
-    try doc.put(a, try a.dupe(u8, "skills"), .{ .array = skills });
+    try doc.put(a, "skills", .{ .array = skills });
     const out_value: std.json.Value = .{ .object = doc };
     return try std.json.Stringify.valueAlloc(allocator, out_value, .{});
 }
@@ -62,19 +63,21 @@ pub fn toOpenApi(registry: *SkillRegistry, allocator: std.mem.Allocator, opts: O
     var info = std.json.ObjectMap{};
     try putString(&info, a, "title", opts.title);
     try putString(&info, a, "version", opts.version);
-    try doc.put(a, try a.dupe(u8, "info"), .{ .object = info });
+    try doc.put(a, "info", .{ .object = info });
 
     if (opts.security_scheme) |scheme_name| {
         var http_scheme = std.json.ObjectMap{};
         try putString(&http_scheme, a, "type", "http");
         try putString(&http_scheme, a, "scheme", "bearer");
         var schemes = std.json.ObjectMap{};
-        try schemes.put(a, try a.dupe(u8, scheme_name), .{ .object = http_scheme });
+        const scheme_key = try a.dupe(u8, scheme_name);
+        try schemes.put(a, scheme_key, .{ .object = http_scheme });
         var components = std.json.ObjectMap{};
-        try components.put(a, try a.dupe(u8, "securitySchemes"), .{ .object = schemes });
-        try doc.put(a, try a.dupe(u8, "components"), .{ .object = components });
+        try components.put(a, "securitySchemes", .{ .object = schemes });
+        try doc.put(a, "components", .{ .object = components });
     }
     var paths = std.json.ObjectMap{};
+    const base_path = std.mem.trimEnd(u8, opts.base_path, "/");
 
     var names = std.ArrayList([]const u8).empty;
     defer names.deinit(a);
@@ -91,50 +94,55 @@ pub fn toOpenApi(registry: *SkillRegistry, allocator: std.mem.Allocator, opts: O
             var ps = std.json.ObjectMap{};
             try putString(&ps, a, "type", jsonType(p.type));
             try putString(&ps, a, "description", p.description);
-            try props.put(a, try a.dupe(u8, p.name), .{ .object = ps });
-            if (p.required) try required.append(.{ .string = try a.dupe(u8, p.name) });
+            const param_key = try a.dupe(u8, p.name);
+            try props.put(a, param_key, .{ .object = ps });
+            if (p.required) {
+                const req_name = try a.dupe(u8, p.name);
+                try required.append(.{ .string = req_name });
+            }
         }
         var schema = std.json.ObjectMap{};
         try putString(&schema, a, "type", "object");
-        try schema.put(a, try a.dupe(u8, "properties"), .{ .object = props });
-        try schema.put(a, try a.dupe(u8, "required"), .{ .array = required });
+        try schema.put(a, "properties", .{ .object = props });
+        try schema.put(a, "required", .{ .array = required });
 
         var media = std.json.ObjectMap{};
-        try media.put(a, try a.dupe(u8, "schema"), .{ .object = schema });
+        try media.put(a, "schema", .{ .object = schema });
         var content = std.json.ObjectMap{};
-        try content.put(a, try a.dupe(u8, "application/json"), .{ .object = media });
+        try content.put(a, "application/json", .{ .object = media });
         var request_body = std.json.ObjectMap{};
-        try request_body.put(a, try a.dupe(u8, "required"), .{ .bool = true });
-        try request_body.put(a, try a.dupe(u8, "content"), .{ .object = content });
-        try op.put(a, try a.dupe(u8, "requestBody"), .{ .object = request_body });
+        try request_body.put(a, "required", .{ .bool = true });
+        try request_body.put(a, "content", .{ .object = content });
+        try op.put(a, "requestBody", .{ .object = request_body });
 
         var ok_schema = std.json.ObjectMap{};
         try putString(&ok_schema, a, "type", "object");
         var ok_media = std.json.ObjectMap{};
-        try ok_media.put(a, try a.dupe(u8, "schema"), .{ .object = ok_schema });
+        try ok_media.put(a, "schema", .{ .object = ok_schema });
         var ok_content = std.json.ObjectMap{};
-        try ok_content.put(a, try a.dupe(u8, "application/json"), .{ .object = ok_media });
+        try ok_content.put(a, "application/json", .{ .object = ok_media });
         var ok = std.json.ObjectMap{};
         try putString(&ok, a, "description", "OK");
-        try ok.put(a, try a.dupe(u8, "content"), .{ .object = ok_content });
+        try ok.put(a, "content", .{ .object = ok_content });
         var responses = std.json.ObjectMap{};
-        try responses.put(a, try a.dupe(u8, "200"), .{ .object = ok });
-        try op.put(a, try a.dupe(u8, "responses"), .{ .object = responses });
+        try responses.put(a, "200", .{ .object = ok });
+        try op.put(a, "responses", .{ .object = responses });
 
         if (opts.security_scheme) |scheme_name| {
             var req = std.json.ObjectMap{};
-            try req.put(a, try a.dupe(u8, scheme_name), .{ .array = std.json.Array.init(a) });
+            const scheme_key = try a.dupe(u8, scheme_name);
+            try req.put(a, scheme_key, .{ .array = std.json.Array.init(a) });
             var security = std.json.Array.init(a);
             try security.append(.{ .object = req });
-            try op.put(a, try a.dupe(u8, "security"), .{ .array = security });
+            try op.put(a, "security", .{ .array = security });
         }
 
         var post = std.json.ObjectMap{};
-        try post.put(a, try a.dupe(u8, "post"), .{ .object = op });
-        const path_key = try a.print("{s}/{s}", .{ opts.base_path, tool.name });
+        try post.put(a, "post", .{ .object = op });
+        const path_key = try a.print("{s}/{s}", .{ base_path, tool.name });
         try paths.put(a, path_key, .{ .object = post });
     }
-    try doc.put(a, try a.dupe(u8, "paths"), .{ .object = paths });
+    try doc.put(a, "paths", .{ .object = paths });
     const out_value: std.json.Value = .{ .object = doc };
     return try std.json.Stringify.valueAlloc(allocator, out_value, .{});
 }
@@ -161,7 +169,7 @@ fn collectNames(registry: *SkillRegistry, allocator: std.mem.Allocator, out: *st
     for (slice) |nm| try out.append(allocator, nm);
 }
 
-fn jsonType(t: @import("skill.zig").Param.Type) []const u8 {
+fn jsonType(t: skill.Param.Type) []const u8 {
     return switch (t) {
         .string => "string",
         .number => "number",
@@ -183,7 +191,7 @@ test "toSkillsJson and toOpenApi render a registry" {
             .{ .name = "window", .type = .number, .description = "Lookback days", .required = false },
         },
         .handler = struct {
-            fn h(_: *@import("skill.zig").SkillContext, _: std.json.Value) anyerror!std.json.Value {
+            fn h(_: *skill.SkillContext, _: std.json.Value) anyerror!std.json.Value {
                 return .null;
             }
         }.h,
@@ -232,7 +240,7 @@ test "both renderers are arena-bounded at every allocation point (OOM scan)" {
             .{ .name = "window", .type = .number, .description = "Lookback days", .required = false },
         },
         .handler = struct {
-            fn h(_: *@import("skill.zig").SkillContext, _: std.json.Value) anyerror!std.json.Value {
+            fn h(_: *skill.SkillContext, _: std.json.Value) anyerror!std.json.Value {
                 return .null;
             }
         }.h,
@@ -249,4 +257,32 @@ test "both renderers are arena-bounded at every allocation point (OOM scan)" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{&registry});
+}
+
+test "toOpenApi normalizes trailing slash in base_path" {
+    const allocator = std.testing.allocator;
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registry.register(.{
+        .name = "kpi.query",
+        .description = "Query a business metric",
+        .parameters = &.{},
+        .handler = struct {
+            fn h(_: *skill.SkillContext, _: std.json.Value) anyerror!std.json.Value {
+                return .null;
+            }
+        }.h,
+    });
+
+    const trailing = try toOpenApi(&registry, allocator, .{ .base_path = "/skills/" });
+    defer allocator.free(trailing);
+    var parsed1 = try std.json.parseFromSlice(std.json.Value, allocator, trailing, .{});
+    defer parsed1.deinit();
+    try std.testing.expect(parsed1.value.object.get("paths").?.object.get("/skills/kpi.query") != null);
+
+    const root = try toOpenApi(&registry, allocator, .{ .base_path = "/" });
+    defer allocator.free(root);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, allocator, root, .{});
+    defer parsed2.deinit();
+    try std.testing.expect(parsed2.value.object.get("paths").?.object.get("/kpi.query") != null);
 }

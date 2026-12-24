@@ -120,10 +120,10 @@ pub const MemoryCooldownStore = struct {
         defer self.mutex.unlock(self.io);
         // ArrayHashMap stores keys by reference — own a copy on insert.
         if (self.cooling.getPtr(key)) |until| {
-            until.* = self.now_fn() + ttl_ms;
+            until.* = self.now_fn() +| ttl_ms;
         } else {
             const owned = self.allocator.dupe(u8, key) catch return;
-            self.cooling.put(owned, self.now_fn() + ttl_ms) catch {
+            self.cooling.put(owned, self.now_fn() +| ttl_ms) catch {
                 self.allocator.free(owned);
             };
         }
@@ -137,7 +137,7 @@ pub const MemoryCooldownStore = struct {
         // map operation.
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const count = (self.failures.get(key) orelse 0) + 1;
+        const count = (self.failures.get(key) orelse 0) +| 1;
         if (self.failures.getPtr(key)) |c| {
             c.* = count;
         } else {
@@ -242,6 +242,7 @@ pub const RedisCooldownStore = struct {
         const rkey = redisKey(&kbuf, key);
         // Redis is authoritative; fall back to the local mirror on failure.
         if (self.redis.get(rkey)) |v| {
+            if (v) |slice| self.redis.allocator.free(slice);
             return v != null;
         } else |_| {
             // Uncancelable, for the same reason as the in-process store's
@@ -263,7 +264,7 @@ pub const RedisCooldownStore = struct {
         // failed stays in rotation. The mirror write is one map operation.
         self.mutex.lockUncancelable(self.io);
         if (self.mirror_cooling.getPtr(key)) |until| {
-            until.* = self.now_fn() + ttl_ms;
+            until.* = self.now_fn() +| ttl_ms;
         } else {
             // The mirror key is owned — freed if the insert itself fails, the same
             // shape the in-process store uses (this used to call the old
@@ -275,7 +276,7 @@ pub const RedisCooldownStore = struct {
                 self.mutex.unlock(self.io);
                 return;
             };
-            self.mirror_cooling.put(owned, self.now_fn() + ttl_ms) catch |err| {
+            self.mirror_cooling.put(owned, self.now_fn() +| ttl_ms) catch |err| {
                 self.allocator.free(owned);
                 std.log.debug("[RedisCooldownStore] mirror cool insert failed ({s})", .{@errorName(err)});
             };
@@ -284,7 +285,8 @@ pub const RedisCooldownStore = struct {
 
         var kbuf: [128]u8 = undefined;
         const rkey = redisKey(&kbuf, key);
-        const ttl_sec: u32 = @intCast(@max(@divTrunc(ttl_ms + 999, 1000), 1));
+        const ttl_sec_i64 = @min(@max(@divTrunc(ttl_ms +| 999, 1000), 1), @as(i64, std.math.maxInt(u32)));
+        const ttl_sec: u32 = @intCast(ttl_sec_i64);
         self.redis.set(rkey, "1", ttl_sec) catch |err| {
             std.log.warn("[RedisCooldownStore] set failed ({}), using local cooldown for '{s}'", .{ err, key });
         };
@@ -296,7 +298,7 @@ pub const RedisCooldownStore = struct {
         // that comes back, and a fabricated `0` reads as a key that has never
         // failed — the comparison `KeyPool` makes before cooling it.
         self.mutex.lockUncancelable(self.io);
-        const count = (self.mirror_failures.get(key) orelse 0) + 1;
+        const count = (self.mirror_failures.get(key) orelse 0) +| 1;
         if (self.mirror_failures.getPtr(key)) |c| {
             c.* = count;
         } else {
@@ -605,4 +607,25 @@ test "canceled lock wait does not lose a redis store cool, failure count or rese
     try std.testing.expect(store.asStore().isCooling("c:0"));
     try readUnderCanceledLockWait(RedisCooldownStore, &store, &store.mutex, io, ResetRead.read);
     try std.testing.expect(!store.asStore().isCooling("c:0"));
+}
+
+test "CooldownStore saturates huge ttl_ms without overflow or @intCast panic" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mem = MemoryCooldownStore.init(allocator, io);
+    defer mem.deinit();
+    mem.asStore().cool("k:huge", std.math.maxInt(i64));
+    try std.testing.expect(mem.asStore().isCooling("k:huge"));
+
+    var redis_client = redis_mod.Redis{
+        .allocator = allocator,
+        .io = io,
+        .stream = null,
+        .config = .{},
+    };
+    var rstore = RedisCooldownStore.init(allocator, io, &redis_client);
+    defer rstore.deinit();
+    rstore.asStore().cool("k:huge", std.math.maxInt(i64));
+    try std.testing.expect(rstore.asStore().isCooling("k:huge"));
 }

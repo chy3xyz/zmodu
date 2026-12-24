@@ -94,10 +94,12 @@ pub const DiagnosisFlow = struct {
             for (causes.items) |c| allocator.free(c);
         }
         var summary: []const u8 = "";
-        try self.diagnose(allocator, ctx, case, blocks.items, &causes, &actions, &summary);
-        // The callback's summary is owned by us from here on, and every exit
-        // below can fail (the two `toOwnedSlice`s, then the outbox write).
+        // Armed before `diagnose` runs: a callback that populates `out_summary`
+        // and then returns an error (e.g. OOM on `out_causes` or malformed
+        // input) leaves `summary` for the flow to free, and every exit below
+        // can also fail (the two `toOwnedSlice`s, then the outbox write).
         errdefer if (summary.len > 0) allocator.free(summary);
+        try self.diagnose(allocator, ctx, case, blocks.items, &causes, &actions, &summary);
 
         const causes_slice = try causes.toOwnedSlice(allocator);
         errdefer {
@@ -398,4 +400,41 @@ test "DiagnosisFlow outbox payload escapes quotes in the diagnosed text" {
     try std.testing.expectEqual(@as(usize, 1), obj.get("causes").?.array.items.len);
     try std.testing.expectEqualStrings(cause, obj.get("causes").?.array.items[0].string);
     try std.testing.expectEqualStrings(action, obj.get("actions").?.array.items[0].string);
+}
+
+test "DiagnosisFlow frees summary when diagnose fails after populating it" {
+    const allocator = std.testing.allocator;
+    var client = @import("../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+
+    const PartialDiagnoser = struct {
+        fn run(
+            a: std.mem.Allocator,
+            _: *SkillContext,
+            _: AnomalyCase,
+            _: []const EvidenceBlock,
+            out_causes: *std.ArrayList([]const u8),
+            _: *std.ArrayList([]const u8),
+            out_summary: *[]const u8,
+        ) anyerror!void {
+            out_summary.* = try a.dupe(u8, "partial summary before failure");
+            const cause = try a.dupe(u8, "partial cause");
+            out_causes.append(a, cause) catch |err| {
+                a.free(cause);
+                return err;
+            };
+            return error.PartialFailure;
+        }
+    };
+
+    var flow = DiagnosisFlow.init(allocator, &backend, PartialDiagnoser.run);
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.PartialFailure, flow.run(allocator, &ctx, .{
+        .source = "alert",
+        .subject = "orders",
+        .severity = .warning,
+        .description = "spike",
+    }));
 }

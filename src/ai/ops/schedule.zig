@@ -94,6 +94,7 @@ pub fn registerScheduleSkills(
             fn h(ctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try ctx.checkDeadline();
                 const sc: *ScheduleCtx = @ptrCast(@alignCast(ctx.userdata orelse return error.SchedulerNotConfigured));
+                if (args != .object) return error.InvalidArguments;
                 const obj = args.object;
                 const task_value = obj.get("task") orelse return error.InvalidArguments;
                 const expr_value = obj.get("expr") orelse return error.InvalidArguments;
@@ -109,7 +110,7 @@ pub fn registerScheduleSkills(
                 const entry = found orelse return error.TaskNotFound;
 
                 const expr = try Expression.parse(expr_value.string);
-                try sc.scheduler.addJob(task_value.string, expr, entry.task, entry.context);
+                try sc.scheduler.addJob(entry.name, expr, entry.task, entry.context);
 
                 var out = std.json.ObjectMap{};
                 // Same contract as the other handlers: the tree is the
@@ -117,7 +118,7 @@ pub fn registerScheduleSkills(
                 // fields are `putJsonField` copies (self-guarding).
                 errdefer freeValue(ctx.allocator, .{ .object = out });
                 try putOwned(&out, ctx.allocator, "ok", .{ .bool = true });
-                try skill.putJsonField(ctx.allocator, &out, "job", .{ .string = task_value.string });
+                try skill.putJsonField(ctx.allocator, &out, "job", .{ .string = entry.name });
                 try skill.putJsonField(ctx.allocator, &out, "expr", .{ .string = expr_value.string });
                 return .{ .object = out };
             }
@@ -170,6 +171,7 @@ pub fn registerScheduleSkills(
             fn h(ctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try ctx.checkDeadline();
                 const sc: *ScheduleCtx = @ptrCast(@alignCast(ctx.userdata orelse return error.SchedulerNotConfigured));
+                if (args != .object) return error.InvalidArguments;
                 const obj = args.object;
                 const job_v = obj.get("job") orelse return error.InvalidArguments;
                 if (job_v != .string) return error.InvalidArguments;
@@ -376,4 +378,26 @@ test "cancel_job hands back its response at every allocation point (OOM scan)" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &registry, &base_ctx });
+}
+
+test "schedule_job and cancel_job reject non-object args instead of panicking" {
+    const allocator = std.testing.allocator;
+    var dummy: u8 = 0;
+    const tasks = [_]ScheduledTask{
+        .{ .name = "ping", .description = "increment a counter", .task = ScanTaskState.noop, .context = &dummy },
+    };
+    var scheduler = Scheduler.init(allocator, std.testing.io);
+    defer scheduler.deinit();
+    var sched_ctx: ScheduleCtx = undefined;
+    var registry: SkillRegistry = undefined;
+    try setupScanRegistry(allocator, &registry, &scheduler, &sched_ctx, &tasks);
+    defer registry.deinit();
+    var ctx = SkillContext{ .allocator = allocator, .userdata = @ptrCast(&sched_ctx) };
+
+    inline for (.{ "schedule_job", "cancel_job" }) |name| {
+        const tool = registry.get(name).?;
+        try std.testing.expectError(error.InvalidArguments, tool.handler(&ctx, .null));
+        try std.testing.expectError(error.InvalidArguments, tool.handler(&ctx, .{ .integer = 1 }));
+        try std.testing.expectError(error.InvalidArguments, tool.handler(&ctx, .{ .string = "ping" }));
+    }
 }

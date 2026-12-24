@@ -37,6 +37,9 @@ pub const Goal = struct {
     /// see the right tenant and user.
     tenant_id: ?i64 = null,
     user_id: ?i64 = null,
+    /// Allocator that owns `text` (set by `post`); falls back to
+    /// `AgentWorker.allocator` when null.
+    text_allocator: ?std.mem.Allocator = null,
 };
 
 /// What came back. `result` is owned by the worker and released the moment
@@ -88,7 +91,7 @@ pub const AgentWorker = struct {
 
     pub fn handle(self: *@This(), goal: Goal, ctx: anytype) anyerror!void {
         _ = ctx;
-        defer self.allocator.free(goal.text);
+        defer (goal.text_allocator orelse self.allocator).free(goal.text);
 
         var result = self.executor(self.allocator, self.agent, goal, self.max_steps) catch |err| {
             self.failed += 1;
@@ -116,7 +119,12 @@ pub fn post(
 ) !void {
     const owned = try allocator.dupe(u8, text);
     errdefer allocator.free(owned);
-    try handle.send(.{ .text = owned, .tenant_id = tenant_id, .user_id = user_id });
+    try handle.send(.{
+        .text = owned,
+        .tenant_id = tenant_id,
+        .user_id = user_id,
+        .text_allocator = allocator,
+    });
 }
 
 // ─────────────────────────────────────────────────
@@ -154,7 +162,7 @@ const Sink = struct {
         const self: *Sink = @ptrCast(@alignCast(ud.?));
         if (d.err) |e| {
             self.last_err = e;
-            _ = self.failed.fetchAdd(1, .monotonic);
+            _ = self.failed.fetchAdd(1, .release);
             return;
         }
         const r = d.result.?;
@@ -164,7 +172,7 @@ const Sink = struct {
             self.first_len = n;
             self.first_steps = r.steps;
         }
-        _ = self.done.fetchAdd(1, .monotonic);
+        _ = self.done.fetchAdd(1, .release);
     }
 
     fn reset(self: *Sink) void {
@@ -201,8 +209,8 @@ test "AgentWorker: goals run as worker messages and come back with their result"
     try post(allocator, 8, worker, "goal two", 1, 7);
 
     var spins: usize = 0;
-    while (sink.done.load(.monotonic) != 2 and spins < 100_000_000) : (spins += 1) std.atomic.spinLoopHint();
-    try std.testing.expectEqual(@as(usize, 2), sink.done.load(.monotonic));
+    while (sink.done.load(.acquire) != 2 and spins < 100_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(usize, 2), sink.done.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), FakeExec.calls);
     // The goal reached the handler intact (posted through `post`, which dupes).
     try std.testing.expectEqualStrings("goal one", sink.first_goal[0..sink.first_len]);
@@ -237,9 +245,9 @@ test "AgentWorker: a failed run is reported to the app, not charged to the super
 
     try post(allocator, 4, worker, "will fail", null, null);
     var spins: usize = 0;
-    while (sink.failed.load(.monotonic) != 1 and spins < 100_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    while (sink.failed.load(.acquire) != 1 and spins < 100_000_000) : (spins += 1) std.atomic.spinLoopHint();
 
-    try std.testing.expectEqual(@as(usize, 1), sink.failed.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), sink.failed.load(.acquire));
     try std.testing.expectEqual(error.ProviderDown, sink.last_err.?);
     try std.testing.expectEqual(@as(u64, 1), worker.state.failed);
     try std.testing.expectEqual(@as(u64, 0), worker.state.ran);
@@ -248,6 +256,42 @@ test "AgentWorker: a failed run is reported to the app, not charged to the super
     try std.testing.expectEqual(@as(u64, 0), worker.stats().handler_errors);
 
     FakeExec.fail = false;
+    worker.stop();
+    worker.join();
+}
+
+test "AgentWorker: post with a distinct allocator frees goal text with the posting allocator" {
+    const allocator = std.testing.allocator;
+    var clk = runtime.Clock.Manual{ .now_ms = 0 };
+    var rt = runtime.Runtime.init(allocator, std.testing.io, .{ .manual = &clk });
+    defer rt.deinit();
+
+    var agent = Agent{ .provider = undefined, .registry = undefined };
+    var sink = Sink{};
+    sink.reset();
+    FakeExec.calls = 0;
+    FakeExec.fail = false;
+
+    const worker = try rt.spawn(AgentWorker, .{
+        .allocator = allocator,
+        .agent = &agent,
+        .on_result = Sink.collect,
+        .ud = &sink,
+        .executor = FakeExec.run,
+    }, 4);
+
+    // Allocate the goal text from a distinct FixedBufferAllocator: freeing it
+    // through `worker.state.allocator` (`std.testing.allocator`) would fail as
+    // a cross-allocator free.
+    var post_buf: [256]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&post_buf);
+    try post(fba.allocator(), 4, worker, "cross-alloc goal", 1, 2);
+
+    var spins: usize = 0;
+    while (sink.done.load(.acquire) != 1 and spins < 100_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(usize, 1), sink.done.load(.acquire));
+    try std.testing.expectEqualStrings("cross-alloc goal", sink.first_goal[0..sink.first_len]);
+
     worker.stop();
     worker.join();
 }

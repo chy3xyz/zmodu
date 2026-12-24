@@ -32,7 +32,10 @@ pub fn skillContext(ctx: *http.Context) !SkillContext {
     const user_id = std.fmt.parseInt(i64, user_raw, 10) catch return error.MalformedUser;
 
     var perms = std.ArrayList([]const u8).empty;
-    errdefer perms.deinit(ctx.allocator);
+    errdefer {
+        for (perms.items) |p| ctx.allocator.free(p);
+        perms.deinit(ctx.allocator);
+    }
     if (ctx.permissionsCsv()) |csv| {
         var it = std.mem.splitScalar(u8, csv, ',');
         while (it.next()) |raw| {
@@ -87,4 +90,30 @@ test "skillContext fails closed without a verified identity" {
     // a string subject is refused instead of being silently hashed or zeroed.
     try ctx.setAttr("user_id", "alice");
     try std.testing.expectError(error.MalformedUser, skillContext(&ctx));
+}
+
+test "skillContext cleans up partial permissions on OOM" {
+    const base = std.testing.allocator;
+    var ctx = try http.Context.init(base, .POST, "/agent/run");
+    defer ctx.deinit();
+    try ctx.setAttr("tenant_id", "7");
+    try ctx.setAttr("user_id", "42");
+    try ctx.setAttr("permissions", "order:read,order:write,order:delete");
+
+    var fail_idx: usize = 0;
+    while (fail_idx < 32) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_idx });
+        ctx.allocator = failing.allocator();
+        defer ctx.allocator = base;
+
+        if (skillContext(&ctx)) |sctx| {
+            const a = failing.allocator();
+            for (sctx.permissions) |p| a.free(p);
+            a.free(sctx.permissions);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try std.testing.expect(fail_idx > 0 and fail_idx < 32);
 }

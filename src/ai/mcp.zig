@@ -280,7 +280,10 @@ fn serveLine(
         // internal failure — and rather than the abort it used to be.
         const result = handleToolCall(registry, ctx, params) catch |err| switch (err) {
             error.MalformedJson, error.MissingToolName => return rpcError(allocator, id, -32602, "Invalid params"),
-            else => return err,
+            error.OutOfMemory => return err,
+            // Preserve the caller's JSON-RPC `id` on tool dispatch failures so
+            // MCP clients can correlate the error response instead of hanging.
+            else => return rpcError(allocator, id, -32603, @errorName(err)),
         };
         defer freeValue(ctx.allocator, result);
         return rpcSuccess(allocator, a, id, result);

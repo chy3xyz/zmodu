@@ -73,8 +73,20 @@ pub const NotificationHub = struct {
         ctx: *SkillContext,
         body: []const u8,
     ) !DeliveryReport {
+        return self.deliverChannels(allocator, ctx, self.channels, body);
+    }
+
+    /// Deliver `body` (JSON) to an explicit channel slice without mutating
+    /// `self.channels` (safe for concurrent callers sharing one hub).
+    pub fn deliverChannels(
+        self: *NotificationHub,
+        allocator: std.mem.Allocator,
+        ctx: *SkillContext,
+        channels: []const NotificationChannel,
+        body: []const u8,
+    ) !DeliveryReport {
         var delivered: usize = 0;
-        for (self.channels) |ch| {
+        for (channels) |ch| {
             switch (ch.kind) {
                 .webhook => |target| {
                     var req = HttpClient.HttpRequest.init(allocator, "POST", target.url);
@@ -94,7 +106,7 @@ pub const NotificationHub = struct {
         }
 
         // No channel configured/matched → durable outbox fallback.
-        if (self.channels.len == 0) {
+        if (channels.len == 0) {
             if (self.outbox) |ob| {
                 const insert = try ob.buildInsert(self.outbox_topic, body);
                 _ = try self.backend.exec(insert.sql, &.{
@@ -108,7 +120,7 @@ pub const NotificationHub = struct {
             }
         }
 
-        return .{ .delivered = delivered, .channels = @max(self.channels.len, 1) };
+        return .{ .delivered = delivered, .channels = @max(channels.len, 1) };
     }
 };
 
@@ -135,6 +147,7 @@ pub fn registerNotifySkills(registry: *SkillRegistry) !void {
             fn h(sctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try sctx.checkDeadline();
                 const nc: *NotificationCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.NotifyNotConfigured));
+                if (args != .object) return error.InvalidArguments;
                 const obj = args.object;
                 const ch_v = obj.get("channel") orelse return error.InvalidArguments;
                 const title_v = obj.get("title") orelse return error.InvalidArguments;
@@ -167,10 +180,7 @@ pub fn registerNotifySkills(registry: *SkillRegistry) !void {
                 });
                 defer sctx.allocator.free(payload);
 
-                const saved_channels = nc.hub.channels;
-                nc.hub.channels = named.items;
-                defer nc.hub.channels = saved_channels;
-                const report = try nc.hub.deliver(sctx.allocator, sctx, payload);
+                const report = try nc.hub.deliverChannels(sctx.allocator, sctx, named.items, payload);
 
                 var out = std.json.ObjectMap{};
                 // The tree is the caller's on success and freed here on
@@ -340,14 +350,14 @@ test "notification.send payload escapes quotes and backslashes in the message te
     const title = "disk \"full\" on /var";
     const body = "line1\nline2 with a \\ backslash";
     var args_map = std.json.ObjectMap{};
-    try putOwned(&args_map, allocator, "channel", .{ .string = try allocator.dupe(u8, "ops") });
-    try putOwned(&args_map, allocator, "title", .{ .string = try allocator.dupe(u8, title) });
-    try putOwned(&args_map, allocator, "body", .{ .string = try allocator.dupe(u8, body) });
+    defer skill.freeValue(allocator, .{ .object = args_map });
+    try skill.putJsonField(allocator, &args_map, "channel", .{ .string = "ops" });
+    try skill.putJsonField(allocator, &args_map, "title", .{ .string = title });
+    try skill.putJsonField(allocator, &args_map, "body", .{ .string = body });
 
     var sctx = SkillContext{ .allocator = allocator, .userdata = &nc };
     const res = try registry.dispatch("notification.send", &sctx, .{ .object = args_map });
     defer skill.freeValue(allocator, res);
-    defer skill.freeValue(allocator, .{ .object = args_map });
 
     try std.testing.expectEqual(@as(i64, 1), res.object.get("delivered").?.integer);
 
@@ -410,4 +420,63 @@ test "notification.send hands back its report at every allocation point (OOM sca
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &registry, &base_ctx });
+}
+
+test "notification.send rejects non-object args and leaves shared hub.channels intact" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var http = HttpClient.init(allocator, std.testing.io, 1, 1000);
+    defer http.deinit();
+
+    const InspectSink = struct {
+        hub: *NotificationHub,
+        expected_ptr: [*]const NotificationChannel,
+        expected_len: usize,
+        observed_intact: bool = false,
+
+        fn sink(ud: *anyopaque, _: std.mem.Allocator, _: *SkillContext, _: []const u8, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ud));
+            self.observed_intact = self.hub.channels.ptr == self.expected_ptr and
+                self.hub.channels.len == self.expected_len;
+        }
+    };
+
+    var hub = NotificationHub.init(allocator, &backend, &http);
+    var inspect = InspectSink{
+        .hub = &hub,
+        .expected_ptr = undefined,
+        .expected_len = 2,
+    };
+    const channels = [_]NotificationChannel{
+        .{ .name = "ops", .kind = .{ .sink = .{ .userdata = &inspect, .call = InspectSink.sink } } },
+        .{ .name = "sec", .kind = .{ .sink = .{ .userdata = &inspect, .call = InspectSink.sink } } },
+    };
+    inspect.expected_ptr = &channels;
+    hub.channels = &channels;
+    var nc = NotificationCtx{ .hub = &hub };
+
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerNotifySkills(&registry);
+
+    var sctx = SkillContext{ .allocator = allocator, .userdata = &nc };
+    // Non-object args must return InvalidArguments instead of panicking on `.object`.
+    const tool = registry.get("notification.send").?;
+    try std.testing.expectError(error.InvalidArguments, tool.handler(&sctx, .null));
+    try std.testing.expectError(error.InvalidArguments, tool.handler(&sctx, .{ .integer = 42 }));
+    try std.testing.expectError(error.InvalidArguments, tool.handler(&sctx, .{ .string = "ops" }));
+
+    // Delivering to one named channel must not overwrite `hub.channels` during the call.
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "channel", .{ .string = "ops" });
+    try skill.putJsonField(allocator, &args, "title", .{ .string = "t" });
+    try skill.putJsonField(allocator, &args, "body", .{ .string = "b" });
+    const res = try registry.dispatch("notification.send", &sctx, .{ .object = args });
+    defer skill.freeValue(allocator, res);
+    try std.testing.expect(inspect.observed_intact);
+    try std.testing.expectEqual(@as(i64, 1), res.object.get("delivered").?.integer);
 }

@@ -56,7 +56,7 @@ pub const SlaTracker = struct {
         const now = Time.monotonicNowSeconds();
         var fired: usize = 0;
         for (self.items) |item| {
-            const remaining_s = item.deadline_s - now;
+            const remaining_s = item.deadline_s -| now;
             const level: SlaLevel = if (remaining_s < 0) .breach else if (remaining_s <= self.warn_before_s) .warn else continue;
             fired += 1;
 
@@ -179,4 +179,20 @@ test "SlaTracker outbox payload escapes quotes in the item text" {
     try std.testing.expectEqualStrings(items[0].subject, obj.get("subject").?.string);
     try std.testing.expectEqualStrings("warn", obj.get("level").?.string);
     try std.testing.expectEqual(@as(i64, 1), obj.get("priority").?.integer);
+}
+
+test "SlaTracker handles extreme minInt deadline without signed overflow" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+
+    const items = [_]SlaItem{
+        .{ .id = "old", .kind = "ticket", .subject = "ancient", .deadline_s = std.math.minInt(i64) },
+    };
+    var tracker = SlaTracker.init(allocator, &backend);
+    tracker.items = &items;
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectEqual(@as(usize, 1), try tracker.check(allocator, &ctx));
 }

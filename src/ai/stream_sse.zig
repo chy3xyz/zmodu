@@ -61,8 +61,8 @@ pub fn DeltaSse(comptime W: type) type {
                 .{ .content = .{ .delta = d } }
             else if (delta.reasoning_delta) |d|
                 .{ .reasoning = .{ .delta = d } }
-            else if (delta.tool_name) |n|
-                .{ .tool = .{ .name = n, .arguments_delta = delta.tool_arguments_delta orelse "" } }
+            else if (delta.tool_name != null or delta.tool_arguments_delta != null)
+                .{ .tool = .{ .name = delta.tool_name orelse "", .arguments_delta = delta.tool_arguments_delta orelse "" } }
             else if (delta.done)
                 .{ .done = .{} }
             else
@@ -106,11 +106,15 @@ fn serializeFitting(buf: []u8, event: DeltaEvent) ?[]const u8 {
     return null;
 }
 
-/// Rebuild `event` with every string field truncated to `cap` bytes.
+/// Rebuild `event` with every string field truncated to `cap` bytes without
+/// splitting a multi-byte UTF-8 sequence.
 fn capEvent(event: DeltaEvent, cap: usize) DeltaEvent {
     const capStr = struct {
         fn f(s: []const u8, c: usize) []const u8 {
-            return s[0..@min(s.len, c)];
+            if (s.len <= c) return s;
+            var cut = c;
+            while (cut > 0 and (s[cut] & 0xC0) == 0x80) cut -= 1;
+            return s[0..cut];
         }
     }.f;
     return switch (event) {
@@ -198,4 +202,29 @@ test "DeltaSse degrades an oversized delta to a truncated event instead of alloc
     try std.testing.expect(x_count > 0);
     try std.testing.expect(x_count < big.items.len);
     try std.testing.expect(std.mem.indexOf(u8, wire, "event: done\ndata: [DONE]\n\n") != null);
+}
+
+test "DeltaSse emits continuation tool_arguments_delta and preserves UTF-8 on truncation" {
+    const allocator = std.testing.allocator;
+    const Sse = @import("../http/Sse.zig");
+
+    var rec = Sse.SseRecorder.init(allocator);
+    defer rec.deinit();
+    const Bridge = DeltaSse(Sse.SseRecorder);
+    var bridge = Bridge.init(allocator, &rec);
+
+    // Continuation chunk without tool_name must still be forwarded.
+    try Bridge.onDelta(&bridge, .{ .tool_arguments_delta = "\"id\":42}" });
+    try std.testing.expect(std.mem.indexOf(u8, rec.bytes(), "\"arguments_delta\":\"\\\"id\\\":42}\"") != null);
+
+    // Oversized UTF-8 delta must truncate on a valid UTF-8 character boundary.
+    var rec2 = Sse.SseRecorder.init(allocator);
+    defer rec2.deinit();
+    var bridge2 = Bridge.init(allocator, &rec2);
+    var cjk = std.ArrayList(u8).empty;
+    defer cjk.deinit(allocator);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) try cjk.appendSlice(allocator, "数");
+    try Bridge.onDelta(&bridge2, .{ .content_delta = cjk.items });
+    try std.testing.expect(std.unicode.utf8ValidateSlice(rec2.bytes()));
 }

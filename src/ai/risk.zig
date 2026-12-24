@@ -53,7 +53,7 @@ pub const RiskReview = struct {
         for (self.rules) |rule| {
             var cursor = try self.backend.client.queryCursorEx(rule.sql, rule.args, .{});
             defer cursor.deinit();
-            if ((try cursor.next()) != null) score += rule.score;
+            if ((try cursor.next()) != null) score +|= rule.score;
         }
 
         const level: RiskLevel = if (score >= self.high_threshold)

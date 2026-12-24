@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const provider_mod = @import("provider.zig");
+const retriever_mod = @import("retriever.zig");
 const SkillContext = @import("skill.zig").SkillContext;
 const freeValue = @import("skill.zig").freeValue;
 const putJsonField = @import("skill.zig").putJsonField;
@@ -30,7 +31,7 @@ pub const LlmPolicyCtx = struct {
     json_fn: LlmJsonFn = llmJson,
     /// Optional RAG retriever: its top-k chunks are injected into the policy
     /// prompts as business context (policies, history, playbooks...).
-    retriever: ?@import("retriever.zig").Retriever = null,
+    retriever: ?retriever_mod.Retriever = null,
     /// Query used for retrieval (e.g. "approval policy for high-value orders").
     retrieval_query: []const u8 = "",
     top_k: usize = 3,
@@ -55,7 +56,7 @@ pub fn llmJson(
     var resp = try provider.chat(&messages);
     defer provider.freeResponse(&resp);
 
-    const trimmed = std.mem.trim(u8, resp.content, " \n\t");
+    const trimmed = std.mem.trim(u8, resp.content, " \r\n\t");
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
     defer parsed.deinit();
     // The parsed tree lives in an arena; deep-copy it into independent
@@ -63,13 +64,33 @@ pub fn llmJson(
     return deepCopyJson(allocator, parsed.value);
 }
 
-fn deepCopyJson(allocator: std.mem.Allocator, v: std.json.Value) !std.json.Value {
+const DeepCopyError = std.mem.Allocator.Error || error{ MalformedLlmResponse, JsonTooDeep };
+const max_json_depth: usize = 64;
+
+fn deepCopyJson(allocator: std.mem.Allocator, v: std.json.Value) DeepCopyError!std.json.Value {
+    return deepCopyJsonDepth(allocator, v, 0);
+}
+
+fn deepCopyJsonDepth(allocator: std.mem.Allocator, v: std.json.Value, depth: usize) DeepCopyError!std.json.Value {
+    if (depth > max_json_depth) return error.JsonTooDeep;
     return switch (v) {
         .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        // `number_string` borrows from `std.json.parseFromSlice`'s arena, which
+        // is freed before `llmJson` returns; convert to a finite float or reject
+        // instead of returning a dangling slice.
+        .number_string => |s| blk: {
+            const f = std.fmt.parseFloat(f64, s) catch return error.MalformedLlmResponse;
+            if (!std.math.isFinite(f)) return error.MalformedLlmResponse;
+            break :blk .{ .float = f };
+        },
         .array => |*arr| blk: {
             var out = std.json.Array.init(allocator);
-            errdefer out.deinit();
-            for (arr.items) |item| try out.append(try deepCopyJson(allocator, item));
+            errdefer freeValue(allocator, .{ .array = out });
+            for (arr.items) |item| {
+                const copy = try deepCopyJsonDepth(allocator, item, depth + 1);
+                errdefer freeValue(allocator, copy);
+                try out.append(copy);
+            }
             break :blk .{ .array = out };
         },
         .object => |*obj| blk: {
@@ -79,13 +100,14 @@ fn deepCopyJson(allocator: std.mem.Allocator, v: std.json.Value) !std.json.Value
             while (it.next()) |e| {
                 const key = try allocator.dupe(u8, e.key_ptr.*);
                 errdefer allocator.free(key);
-                const val = try deepCopyJson(allocator, e.value_ptr.*);
+                const val = try deepCopyJsonDepth(allocator, e.value_ptr.*, depth + 1);
                 errdefer freeValue(allocator, val);
                 try out.put(allocator, key, val);
             }
             break :blk .{ .object = out };
         },
-        else => v,
+        .float => |f| if (std.math.isFinite(f)) .{ .float = f } else return error.MalformedLlmResponse,
+        .null, .bool, .integer => v,
     };
 }
 
@@ -159,6 +181,14 @@ pub fn llmDiagnose(
         return error.MalformedLlmResponse;
     const actions = (json_shape.getArray(obj, "actions") catch return error.MalformedLlmResponse) orelse
         return error.MalformedLlmResponse;
+    // Validate element types before allocating any out-parameter so a malformed
+    // entry never leaves a half-populated diagnosis behind.
+    for (causes.items) |c| {
+        _ = json_shape.string(c) catch return error.MalformedLlmResponse;
+    }
+    for (actions.items) |a| {
+        _ = json_shape.string(a) catch return error.MalformedLlmResponse;
+    }
 
     out_summary.* = try allocator.dupe(u8, summary);
     // Every element is copied and handed over in one guarded step: the copy is
@@ -332,7 +362,7 @@ fn putOwned(obj: *std.json.ObjectMap, allocator: std.mem.Allocator, key: []const
 test "buildContext injects retrieved policy chunks into the approval prompt" {
     const allocator = std.testing.allocator;
 
-    var retriever = @import("retriever.zig").KeywordRetriever.init(allocator);
+    var retriever = retriever_mod.KeywordRetriever.init(allocator);
     defer retriever.deinit();
     try retriever.add("policy-1", "approval policy: large orders above 100000 always need CFO approval.", "approval-policy");
     const retriever_iface = retriever.asRetriever();
@@ -342,7 +372,8 @@ test "buildContext injects retrieved policy chunks into the approval prompt" {
         fn f(_: *anyopaque, a: std.mem.Allocator, _: []const u8, user: []const u8) anyerror!std.json.Value {
             seen_prompt = try a.dupe(u8, user);
             var obj = std.json.ObjectMap{};
-            try putOwned(&obj, a, "decision", .{ .string = try a.dupe(u8, "escalate") });
+            errdefer freeValue(a, .{ .object = obj });
+            try putJsonField(a, &obj, "decision", .{ .string = "escalate" });
             return .{ .object = obj };
         }
     };
@@ -636,4 +667,52 @@ test "putOwned hands back its key copy at every allocation point (OOM scan)" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{});
+}
+
+test "deepCopyJson frees partial arrays on OOM, handles number_string safely, and bounds depth" {
+    const allocator = std.testing.allocator;
+
+    // OOM scan on nested array of strings/objects: previously leaked already-copied
+    // elements and stranded the inline copy when `Array.append` failed.
+    const Scan = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var parsed = try std.json.parseFromSlice(
+                std.json.Value,
+                a,
+                "{\"items\":[\"alpha\",\"beta\",{\"k\":\"gamma\"}]}",
+                .{},
+            );
+            defer parsed.deinit();
+            const copy = try deepCopyJson(a, parsed.value);
+            defer freeValue(a, copy);
+            try std.testing.expectEqual(@as(usize, 3), copy.object.get("items").?.array.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{});
+
+    // `.number_string` borrows its backing slice; `deepCopyJson` must convert
+    // it to a finite `.float` so freeing the original slice never leaves a UAF.
+    {
+        const backing = try allocator.dupe(u8, "999999999999999999999999999999");
+        const copy = try deepCopyJson(allocator, .{ .number_string = backing });
+        allocator.free(backing);
+        defer freeValue(allocator, copy);
+        try std.testing.expect(copy == .float);
+        try std.testing.expect(std.math.isFinite(copy.float));
+    }
+
+    // Overflowing `.number_string` and non-finite `.float` fail closed.
+    try std.testing.expectError(error.MalformedLlmResponse, deepCopyJson(allocator, .{ .number_string = "1e500" }));
+    try std.testing.expectError(error.MalformedLlmResponse, deepCopyJson(allocator, .{ .float = std.math.inf(f64) }));
+
+    // Excessive nesting returns JsonTooDeep instead of overflowing the stack.
+    {
+        var deep_buf: [256]u8 = undefined;
+        const depth = max_json_depth + 2;
+        @memset(deep_buf[0..depth], '[');
+        @memset(deep_buf[depth .. depth * 2], ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, deep_buf[0 .. depth * 2], .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.JsonTooDeep, deepCopyJson(allocator, parsed.value));
+    }
 }

@@ -111,6 +111,7 @@ pub const KeywordRetriever = struct {
 
     fn retrieveImpl(ptr: *anyopaque, allocator: std.mem.Allocator, query: []const u8, top_k: usize) anyerror![]RetrievedChunk {
         const self: *KeywordRetriever = @ptrCast(@alignCast(ptr));
+        if (top_k == 0) return &.{};
         var scored: std.ArrayList(RetrievedChunk) = .empty;
         errdefer {
             for (scored.items) |c| freeChunk(allocator, c);
@@ -264,4 +265,15 @@ test "Scope.scoped treats the zero default as unscoped" {
     try std.testing.expect(!(Scope{}).scoped());
     try std.testing.expect(!(Scope{ .tenant_id = 0 }).scoped());
     try std.testing.expect((Scope{ .tenant_id = 1 }).scoped());
+}
+
+test "KeywordRetriever top_k=0 returns empty slice" {
+    const a = std.testing.allocator;
+    var kr = KeywordRetriever.init(a);
+    defer kr.deinit();
+    try kr.add("1", "Order 42", "");
+    const r = kr.asRetriever();
+    const chunks = try r.retrieve(a, "order", 0);
+    defer r.free(a, chunks);
+    try std.testing.expectEqual(@as(usize, 0), chunks.len);
 }

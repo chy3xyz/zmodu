@@ -235,7 +235,7 @@ pub const ReconCheck = struct {
             .null => return "null",
             .bool => |b| return if (b) "true" else "false",
             .int => |i| return std.fmt.bufPrint(buf, "{d}", .{i}) catch "int",
-            .float => |f| return std.fmt.bufPrint(buf, "{d}", .{f}) catch "float",
+            .float => |f| return std.fmt.bufPrint(buf, "{d}", .{f}) catch (std.fmt.bufPrint(buf, "{e}", .{f}) catch "float"),
             .string => |s| return s,
         }
     }
@@ -411,4 +411,25 @@ test "ReconCheck reports clean when snapshots match" {
     try std.testing.expect(out.result.clean());
     try std.testing.expectEqual(@as(usize, 2), out.result.compared);
     try std.testing.expectEqual(@as(usize, 0), out.diffs.len);
+}
+
+test "ReconCheck distinguishes large float keys without collapsing them" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE src_f (k REAL, v INTEGER)", &.{});
+    _ = try client.exec("CREATE TABLE tgt_f (k REAL, v INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO src_f VALUES (1e100, 1), (2e100, 2)", &.{});
+    _ = try client.exec("INSERT INTO tgt_f VALUES (1e100, 1)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var recon = ReconCheck.init(allocator, &backend, "SELECT k, v FROM src_f", "SELECT k, v FROM tgt_f");
+    var ctx = SkillContext{ .allocator = allocator };
+    const out = try recon.check(allocator, &ctx);
+    defer freeDiffs(allocator, out.diffs);
+
+    try std.testing.expectEqual(@as(usize, 2), out.result.compared);
+    try std.testing.expectEqual(@as(usize, 1), out.result.missing_in_target);
+    try std.testing.expect(!out.result.clean());
 }

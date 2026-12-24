@@ -71,7 +71,9 @@ fn runSql(
     var cursor = try backend.client.queryCursorEx(sql, args, .{});
     defer cursor.deinit();
     const row = (try cursor.next()) orelse return error.NoRows;
-    if ((try cursor.next()) != null) return error.MultipleRows;
+    // Extract and parse the first row BEFORE advancing the cursor a second
+    // time: `cursor.next()` resets the row arena / frees the previous row's
+    // string storage on drivers like PostgreSQL/SQLite.
     const v = row.get(metric.value_column) orelse return error.MissingColumn;
     const value: f64 = switch (v) {
         .int => |i| @floatFromInt(i),
@@ -84,6 +86,8 @@ fn runSql(
         .string => |text| std.fmt.parseFloat(f64, text) catch return error.InvalidMetricValue,
         .bool => return error.InvalidMetricValue,
     };
+    if (!std.math.isFinite(value)) return error.InvalidMetricValue;
+    if ((try cursor.next()) != null) return error.MultipleRows;
     _ = allocator;
     return .{ .name = metric.name, .value = value };
 }
@@ -102,6 +106,7 @@ pub fn registerKpiSkills(registry: *SkillRegistry) !void {
             fn h(sctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try sctx.checkDeadline();
                 const kc: *KpiCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.KpiNotConfigured));
+                if (args != .object) return error.InvalidArguments;
                 const obj = args.object;
                 const name_v = obj.get("metric") orelse return error.InvalidArguments;
                 if (name_v != .string) return error.InvalidArguments;
@@ -210,6 +215,10 @@ test "Kpi.query reads a decimal-text value (SUM on PostgreSQL arrives as NUMERIC
     // A non-numeric string stays a refusal, not a zero.
     const bad = KpiMetric{ .name = "bad", .description = "", .sql = "SELECT 'n/a' AS value" };
     try std.testing.expectError(error.InvalidMetricValue, query(allocator, &backend, bad));
+    const nan_m = KpiMetric{ .name = "nan", .description = "", .sql = "SELECT 'nan' AS value" };
+    try std.testing.expectError(error.InvalidMetricValue, query(allocator, &backend, nan_m));
+    const inf_m = KpiMetric{ .name = "inf", .description = "", .sql = "SELECT 'inf' AS value" };
+    try std.testing.expectError(error.InvalidMetricValue, query(allocator, &backend, inf_m));
 }
 
 // Same harness as the "kpi.query returns an app-registered metric" test, with
@@ -329,6 +338,7 @@ test "kpi.query refuses a tenant-scoped dispatch without tenant_sql" {
     try registerKpiSkills(&registry);
 
     var sctx = SkillContext{ .allocator = a, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.InvalidArguments, registry.get("kpi.query").?.handler(&sctx, .null));
     try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = blk: {
         var o = std.json.ObjectMap{};
         try putOwned(&o, a, "metric", .{ .string = try a.dupe(u8, "paid_revenue") });

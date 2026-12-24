@@ -113,6 +113,7 @@ pub const Pipeline = struct {
                 .approve => {},
                 .escalate => {
                     const flow = self.approval orelse return .{ .verdict = .needs_human, .risk = r };
+                    if (self.approval_steps.len == 0) return .{ .verdict = .needs_human, .risk = r };
                     const status = try flow.submit(allocator, ctx, subject, p.amount, self.approval_steps);
                     approval_status = status;
                     switch (status) {
@@ -344,4 +345,36 @@ test "Pipeline: an approval chain is what turns an escalation into execution" {
     try std.testing.expectEqual(Verdict.executed, out2.verdict);
     try std.testing.expectEqual(@as(?ports.ApprovalStatus, .approved), out2.approval_status);
     try std.testing.expectEqual(@as(usize, 1), TestExec.calls);
+}
+
+test "Pipeline: an approval port with empty approval_steps fails closed to needs_human" {
+    const risk_mod = @import("risk.zig");
+    const approval_mod = @import("approval.zig");
+    const allocator = std.testing.allocator;
+    TestExec.reset();
+
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (amount) VALUES (5000)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+
+    const warm_rules = [_]risk_mod.RiskRule{
+        .{ .name = "large", .sql = "SELECT id FROM orders WHERE amount >= 1000", .score = 60 },
+    };
+    var warm = risk_mod.RiskReview.init(allocator, &backend);
+    warm.rules = &warm_rules;
+
+    var guard = guard_mod.Guard.init(.{ .allow = &.{"order.submit"}, .allow_execute = true });
+    var ctx = SkillContext{ .allocator = allocator };
+    var approving_chain = approval_mod.ApprovalFlow.init(allocator, &backend, approveAllPolicy);
+
+    var p = Pipeline.init(&guard, TestExec.run);
+    p.risk = warm.toPort();
+    p.approval = approving_chain.toPort();
+    // Intentionally leave `p.approval_steps` empty: must not vacuously approve.
+    const out = try p.submit(allocator, &ctx, .{ .action = "order.submit", .payload = "order-empty", .amount = 5000 });
+    try std.testing.expectEqual(Verdict.needs_human, out.verdict);
+    try std.testing.expectEqual(@as(usize, 0), TestExec.calls);
 }

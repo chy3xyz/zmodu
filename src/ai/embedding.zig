@@ -116,8 +116,11 @@ pub fn buildRequestBody(
 pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8, expected: usize) !OpenAiEmbeddings.Result {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidEmbeddingResponse;
     const root = parsed.value.object;
-    const data = (root.get("data") orelse return error.InvalidEmbeddingResponse).array;
+    const data_v = root.get("data") orelse return error.InvalidEmbeddingResponse;
+    if (data_v != .array) return error.InvalidEmbeddingResponse;
+    const data = data_v.array;
     if (data.items.len != expected) return error.EmbeddingCountMismatch;
 
     var out = try allocator.alloc([]f32, data.items.len);
@@ -128,7 +131,10 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8, expected: u
     }
     var dims: usize = 0;
     for (data.items, 0..) |item, i| {
-        const arr = (item.object.get("embedding") orelse return error.InvalidEmbeddingResponse).array;
+        if (item != .object) return error.InvalidEmbeddingResponse;
+        const emb_v = item.object.get("embedding") orelse return error.InvalidEmbeddingResponse;
+        if (emb_v != .array) return error.InvalidEmbeddingResponse;
+        const arr = emb_v.array;
         if (arr.items.len == 0) return error.EmptyEmbedding;
         if (i == 0) {
             dims = arr.items.len;
@@ -149,10 +155,10 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8, expected: u
     if (root.get("usage")) |usage| {
         if (usage == .object) {
             if (usage.object.get("prompt_tokens")) |v| if (v == .integer) {
-                prompt_tokens = @intCast(v.integer);
+                prompt_tokens = std.math.cast(usize, v.integer) orelse 0;
             };
             if (usage.object.get("total_tokens")) |v| if (v == .integer) {
-                total_tokens = @intCast(v.integer);
+                total_tokens = std.math.cast(usize, v.integer) orelse 0;
             };
         }
     }
@@ -191,4 +197,17 @@ test "parseResponse builds vectors and validates count/dimensions" {
     try std.testing.expectError(error.EmbeddingDimensionMismatch, parseResponse(allocator,
         \\{"data":[{"embedding":[0.1]},{"embedding":[0.1,0.2]}]}
     , 2));
+}
+
+test "parseResponse rejects non-object/non-array shapes and negative usage without panicking" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidEmbeddingResponse, parseResponse(allocator, "[]", 1));
+    try std.testing.expectError(error.InvalidEmbeddingResponse, parseResponse(allocator, "{\"data\":123}", 1));
+    try std.testing.expectError(error.InvalidEmbeddingResponse, parseResponse(allocator, "{\"data\":[42]}", 1));
+    try std.testing.expectError(error.InvalidEmbeddingResponse, parseResponse(allocator, "{\"data\":[{\"embedding\":\"bad\"}]}", 1));
+
+    var res = try parseResponse(allocator, "{\"data\":[{\"embedding\":[1.0]}],\"usage\":{\"prompt_tokens\":-5,\"total_tokens\":-1}}", 1);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), res.prompt_tokens);
+    try std.testing.expectEqual(@as(usize, 0), res.total_tokens);
 }

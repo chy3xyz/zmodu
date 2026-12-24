@@ -36,7 +36,7 @@ pub const Budget = struct {
         if (n == 0) return true;
         var cur = self.used.load(.monotonic);
         while (true) {
-            if (cur + n > self.limit) return false;
+            if (n > self.limit -| cur) return false;
             const prev = self.used.cmpxchgWeak(cur, cur + n, .monotonic, .monotonic);
             if (prev == null) return true;
             cur = prev.?;
@@ -47,7 +47,7 @@ pub const Budget = struct {
     pub fn consume(self: *Budget, n: u64) void {
         var cur = self.used.load(.monotonic);
         while (true) {
-            const next = @min(self.limit, cur + n);
+            const next = @min(self.limit, cur +| n);
             const prev = self.used.cmpxchgWeak(cur, next, .monotonic, .monotonic);
             if (prev == null) return;
             cur = prev.?;
@@ -76,4 +76,13 @@ test "Budget warn mode still tracks usage" {
     b.mode = .warn;
     try std.testing.expect(!b.tryConsume(11));
     try std.testing.expectEqual(@as(u64, 0), b.usedTokens());
+}
+
+test "Budget guards against u64 overflow in tryConsume and consume" {
+    var b = Budget.init(100);
+    try std.testing.expect(b.tryConsume(50));
+    try std.testing.expect(!b.tryConsume(std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(u64, 50), b.usedTokens());
+    b.consume(std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(u64, 100), b.usedTokens());
 }

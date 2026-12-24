@@ -61,8 +61,8 @@ pub const TokenQuota = struct {
         const tenant = try self.bucketFor(&self.buckets, tenant_id);
         const key = UserKey{ .tenant_id = tenant_id, .user_id = user_id };
         const user = try self.bucketFor(&self.user_buckets, key);
-        if (tenant.used + tokens > tenant.limit) return error.QuotaExceeded;
-        if (user.used + tokens > user.limit) return error.QuotaExceeded;
+        if (tokens > tenant.limit -| tenant.used) return error.QuotaExceeded;
+        if (tokens > user.limit -| user.used) return error.QuotaExceeded;
         tenant.used += tokens;
         user.used += tokens;
     }
@@ -117,12 +117,12 @@ pub const TokenQuota = struct {
             gop.value_ptr.* = .{ .limit = self.default_limit, .used = 0 };
         }
         const b = gop.value_ptr;
-        if (b.used + tokens > b.limit) return error.QuotaExceeded;
+        if (tokens > b.limit -| b.used) return error.QuotaExceeded;
         b.used += tokens;
     }
 
     pub fn record(self: *TokenQuota, tenant_id: i64, prompt_tokens: usize, completion_tokens: usize) !void {
-        const total = prompt_tokens +% completion_tokens;
+        const total = prompt_tokens +| completion_tokens;
         try self.tryConsume(tenant_id, total);
     }
 
@@ -355,4 +355,16 @@ test "per-user quota narrows the tenant bound and refuses atomically" {
     try std.testing.expectEqual(@as(usize, 9), q.used(1));
     try std.testing.expectError(error.QuotaExceeded, q.tryConsumeFor(1, 43, 2));
     try std.testing.expectEqual(@as(usize, 9), q.used(1));
+}
+
+test "TokenQuota guards against usize overflow on consume and record" {
+    const allocator = std.testing.allocator;
+    var q = TokenQuota.init(allocator, std.testing.io, 100);
+    defer q.deinit();
+
+    try q.tryConsume(1, 50);
+    try std.testing.expectError(error.QuotaExceeded, q.tryConsume(1, std.math.maxInt(usize)));
+    try std.testing.expectError(error.QuotaExceeded, q.tryConsumeFor(1, 2, std.math.maxInt(usize)));
+    try std.testing.expectError(error.QuotaExceeded, q.record(1, std.math.maxInt(usize), 1));
+    try std.testing.expectEqual(@as(usize, 50), q.used(1));
 }

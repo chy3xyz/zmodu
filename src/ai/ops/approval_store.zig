@@ -5,6 +5,7 @@
 //! memory version.
 
 const std = @import("std");
+const Time = @import("../../core/Time.zig");
 const SqlxBackend = @import("../../data.zig").SqlxBackend;
 const sqlx = @import("../../data.zig").sqlx;
 const SkillContext = @import("../skill.zig").SkillContext;
@@ -38,7 +39,7 @@ pub const PersistentApprovalQueue = struct {
         try sqlx.validateIdentifier(self.table);
         // Wall clock: a pending row outlives the process, and "waiting since
         // 3h after boot" is not an answer an operator can act on.
-        const now = @import("../../core/Time.zig").wallClockSeconds(self.backend.client.io);
+        const now = Time.wallClockSeconds(self.backend.client.io);
         if (item.tenant_id) |tid| {
             const sql = try self.allocator.print(
                 "INSERT INTO {s} (run_id, subject, amount, note, step_name, tenant_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
@@ -101,7 +102,10 @@ pub const PersistentApprovalQueue = struct {
             .amount = row.get("amount").?.int,
             .note = row.get("note").?.string,
             .step_name = row.get("step_name").?.string,
-            .tenant_id = if (row.get("tenant_id")) |t| t.int else null,
+            .tenant_id = if (row.get("tenant_id")) |t| switch (t) {
+                .int => |v| v,
+                else => null,
+            } else null,
         };
     }
 
@@ -109,7 +113,7 @@ pub const PersistentApprovalQueue = struct {
     /// a row was updated.
     pub fn resolve(self: *Self, run_id: []const u8, tenant_id: ?i64) !bool {
         try sqlx.validateIdentifier(self.table);
-        const now = @import("../../core/Time.zig").wallClockSeconds(self.backend.client.io);
+        const now = Time.wallClockSeconds(self.backend.client.io);
         const sql = if (tenant_id) |tid| try self.allocator.print(
             "UPDATE {s} SET status = 1, updated_at = ? WHERE run_id = ? AND tenant_id = {d} AND status = 0",
             .{ self.table, tid },
@@ -131,7 +135,13 @@ pub const PersistentApprovalQueue = struct {
         defer self.allocator.free(sql);
         var cursor = try self.backend.client.queryCursorEx(sql, &.{}, .{});
         defer cursor.deinit();
-        return @intCast((try cursor.next()).?.get("n").?.int);
+        const row = (try cursor.next()) orelse return 0;
+        const val = row.get("n") orelse return 0;
+        return switch (val) {
+            .int => |i| if (i > 0) @intCast(i) else 0,
+            .string => |s| std.fmt.parseInt(usize, s, 10) catch 0,
+            else => 0,
+        };
     }
 };
 

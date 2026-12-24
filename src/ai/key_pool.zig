@@ -331,7 +331,7 @@ pub const KeyPool = struct {
 
     fn backoffMs(self: *Self, failures: u32) i64 {
         const exponent: u32 = @min(failures -| 1, 6);
-        const delay = self.opts.cooldown_base_ms * (@as(i64, 1) << @intCast(exponent));
+        const delay = self.opts.cooldown_base_ms *| (@as(i64, 1) << @intCast(exponent));
         return @min(delay, self.opts.cooldown_max_ms);
     }
 };

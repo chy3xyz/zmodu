@@ -121,12 +121,12 @@ pub const RunAuditStore = struct {
             .{ .string = @tagName(entry.kind) },
             .{ .string = entry.status },
             if (entry.tenant_id) |tid| .{ .int = tid } else .null,
-            .{ .int = @intCast(entry.steps) },
+            .{ .int = @intCast(@min(entry.steps, @as(usize, std.math.maxInt(i64)))) },
             .{ .int = entry.duration_ms },
             .{ .int = now },
             if (entry.model) |m| .{ .string = m } else .null,
-            .{ .int = @intCast(entry.prompt_tokens) },
-            .{ .int = @intCast(entry.completion_tokens) },
+            .{ .int = @intCast(@min(entry.prompt_tokens, @as(u64, std.math.maxInt(i64)))) },
+            .{ .int = @intCast(@min(entry.completion_tokens, @as(u64, std.math.maxInt(i64)))) },
         });
     }
 
@@ -143,7 +143,7 @@ pub const RunAuditStore = struct {
         try sqlx.validateIdentifier(self.table);
         var where = std.ArrayList(u8).empty;
         defer where.deinit(allocator);
-        var args = std.ArrayList(@import("../data.zig").sqlx.Value).empty;
+        var args = std.ArrayList(sqlx.Value).empty;
         defer args.deinit(allocator);
         var first = true;
         if (kind) |k| {
@@ -186,18 +186,28 @@ pub const RunAuditStore = struct {
         errdefer allocator.free(run_id);
         const status = try allocator.dupe(u8, row.get("status").?.string);
         errdefer allocator.free(status);
-        const model: ?[]const u8 = if (row.get("model")) |m| try allocator.dupe(u8, m.string) else null;
+        const model: ?[]const u8 = if (row.get("model")) |m| switch (m) {
+            .string => |s| try allocator.dupe(u8, s),
+            else => null,
+        } else null;
         errdefer if (model) |mm| allocator.free(mm);
+        const tenant_id: ?i64 = if (row.get("tenant_id")) |t| switch (t) {
+            .int => |v| v,
+            else => null,
+        } else null;
         try out.append(allocator, .{
             .run_id = run_id,
             .kind = std.meta.stringToEnum(RunKind, row.get("kind").?.string) orelse .workflow,
             .status = status,
-            .tenant_id = if (row.get("tenant_id")) |t| t.int else null,
-            .steps = @intCast(row.get("steps").?.int),
-            .duration_ms = row.get("duration_ms").?.int,
+            .tenant_id = tenant_id,
+            .steps = @intCast(@min(numericValue(row.get("steps")), std.math.maxInt(usize))),
+            .duration_ms = if (row.get("duration_ms")) |d| switch (d) {
+                .int => |v| v,
+                else => 0,
+            } else 0,
             .model = model,
-            .prompt_tokens = if (row.get("prompt_tokens")) |v| @intCast(v.int) else 0,
-            .completion_tokens = if (row.get("completion_tokens")) |v| @intCast(v.int) else 0,
+            .prompt_tokens = numericValue(row.get("prompt_tokens")),
+            .completion_tokens = numericValue(row.get("completion_tokens")),
         });
     }
 
@@ -279,7 +289,8 @@ pub const RunAuditStore = struct {
         defer self.allocator.free(sql);
         var cursor = try self.backend.client.queryCursorEx(sql, &.{}, .{});
         defer cursor.deinit();
-        return @intCast(numericValue((try cursor.next()).?.get("n")));
+        const row = (try cursor.next()) orelse return 0;
+        return @intCast(@min(numericValue(row.get("n")), std.math.maxInt(usize)));
     }
 };
 
@@ -290,14 +301,21 @@ pub const RunAuditStore = struct {
 /// `.string` (NUMERIC decoded as decimal text). Reading `.int`
 /// unconditionally panicked on PostgreSQL — "access of union field 'int' while
 /// field 'string' is active" — on the very query a tenant statement runs.
+fn floatToU64(f: f64) u64 {
+    if (!std.math.isFinite(f) or f <= 0) return 0;
+    const max_f: f64 = @floatFromInt(std.math.maxInt(u64));
+    if (f >= max_f) return std.math.maxInt(u64);
+    return @intFromFloat(f);
+}
+
 fn numericValue(v: ?sqlx.Value) u64 {
     const value = v orelse return 0;
     return switch (value) {
         .int => |i| if (i > 0) @intCast(i) else 0,
-        .float => |f| if (f > 0) @intFromFloat(f) else 0,
+        .float => |f| floatToU64(f),
         .string => |s| blk: {
             if (std.fmt.parseInt(u64, s, 10)) |i| break :blk i else |_| {}
-            if (std.fmt.parseFloat(f64, s)) |f| break :blk if (f > 0) @intFromFloat(f) else 0 else |_| {}
+            if (std.fmt.parseFloat(f64, s)) |f| break :blk floatToU64(f) else |_| {}
             break :blk 0;
         },
         else => 0,
@@ -603,4 +621,36 @@ test "RunAuditStore aggregates token usage per tenant, kind and model" {
     try std.testing.expectEqual(@as(u64, 2), rows.items[0].runs);
     try std.testing.expectEqualStrings("m2", rows.items[1].model);
     try std.testing.expectEqual(@as(u64, 7), rows.items[1].prompt_tokens);
+}
+
+test "numericValue handles NaN, Inf, huge floats, negatives, and string decimals safely" {
+    try std.testing.expectEqual(@as(u64, 0), numericValue(.{ .float = std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(u64, 0), numericValue(.{ .float = std.math.inf(f64) }));
+    try std.testing.expectEqual(@as(u64, 0), numericValue(.{ .float = -std.math.inf(f64) }));
+    try std.testing.expectEqual(@as(u64, 0), numericValue(.{ .float = -42.5 }));
+    try std.testing.expectEqual(std.math.maxInt(u64), numericValue(.{ .float = 1e30 }));
+    try std.testing.expectEqual(@as(u64, 0), numericValue(.{ .int = -5 }));
+    try std.testing.expectEqual(@as(u64, 123), numericValue(.{ .string = "123" }));
+    try std.testing.expectEqual(@as(u64, 0), numericValue(.{ .string = "nan" }));
+}
+
+test "RunAuditStore.record clamps u64 token counts exceeding i64 max" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var store = RunAuditStore.init(allocator, &backend);
+    try store.migrate();
+
+    try store.record(.{
+        .run_id = "big",
+        .kind = .agent,
+        .status = "ok",
+        .steps = 1,
+        .duration_ms = 1,
+        .prompt_tokens = std.math.maxInt(u64),
+        .completion_tokens = std.math.maxInt(u64),
+    });
+    try std.testing.expectEqual(@as(usize, 1), try store.count());
 }

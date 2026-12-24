@@ -7,6 +7,7 @@ const std = @import("std");
 const tokenizer = @import("tokenizer.zig");
 const http_client = @import("../http/HttpClient.zig");
 const key_pool = @import("key_pool.zig");
+const RateLimiter = @import("../resilience/RateLimiter.zig").RateLimiter;
 
 pub const AiProvider = struct {
     allocator: std.mem.Allocator,
@@ -62,7 +63,7 @@ pub const AiProvider = struct {
     };
 
     pub const RateLimiterState = struct {
-        limiter: @import("../resilience/RateLimiter.zig").RateLimiter,
+        limiter: RateLimiter,
         io: std.Io,
         mutex: std.Io.Mutex,
     };
@@ -197,7 +198,7 @@ pub const AiProvider = struct {
     }
 
     pub fn enableRateLimit(self: *AiProvider, io: std.Io, tokens_per_sec: u32) !void {
-        const limiter = try @import("../resilience/RateLimiter.zig").RateLimiter.init(
+        const limiter = try RateLimiter.init(
             self.allocator,
             "ai_provider",
             tokens_per_sec,
@@ -487,6 +488,7 @@ pub const AiProvider = struct {
         for (tcs.array.items) |item| {
             if (item != .object) continue;
             var d: StreamToolCallDelta = .{};
+            errdefer d.deinit(allocator);
             if (item.object.get("index")) |idx| {
                 d.index = switch (idx) {
                     .integer => |i| if (i < 0) 0 else @intCast(i),
@@ -673,6 +675,7 @@ pub const AiProvider = struct {
 
     pub fn parseResponse(self: *AiProvider, body: []const u8) !ChatResponse {
         var resp = ChatResponse{};
+        errdefer self.freeResponse(&resp);
 
         // Prefer structured JSON parse for tool_calls.
         if (std.json.parseFromSlice(std.json.Value, self.allocator, body, .{})) |parsed| {
@@ -790,10 +793,15 @@ pub const AiProvider = struct {
                         .string => |s| s,
                         else => "{}",
                     } else "{}";
+                    const id_copy = try self.allocator.dupe(u8, id);
+                    errdefer self.allocator.free(id_copy);
+                    const name_copy = try self.allocator.dupe(u8, name);
+                    errdefer self.allocator.free(name_copy);
+                    const args_copy = try self.allocator.dupe(u8, args);
                     list[n] = .{
-                        .id = try self.allocator.dupe(u8, id),
-                        .name = try self.allocator.dupe(u8, name),
-                        .arguments = try self.allocator.dupe(u8, args),
+                        .id = id_copy,
+                        .name = name_copy,
+                        .arguments = args_copy,
                     };
                     n += 1;
                 }
@@ -855,7 +863,8 @@ pub const AiProvider = struct {
 
     pub fn fitsBudget(self: *AiProvider, messages: []const ChatMsg, context_limit: usize) bool {
         const est = tokenizer.estimateMessages(messages);
-        return est + self.max_output_tokens < (context_limit * 4 / 5);
+        const budget = (context_limit / 5) * 4 + ((context_limit % 5) * 4) / 5;
+        return est +| self.max_output_tokens < budget;
     }
 
     pub fn cacheHitRatio(self: *AiProvider) f64 {
@@ -1024,10 +1033,15 @@ const StreamAccum = struct {
             }
         }
         for (self.pending_tools.items) |*t| {
+            const id_copy = try allocator.dupe(u8, t.id.items);
+            errdefer allocator.free(id_copy);
+            const name_copy = try allocator.dupe(u8, t.name.items);
+            errdefer allocator.free(name_copy);
+            const args_copy = try allocator.dupe(u8, t.arguments.items);
             out[n] = .{
-                .id = try allocator.dupe(u8, t.id.items),
-                .name = try allocator.dupe(u8, t.name.items),
-                .arguments = try allocator.dupe(u8, t.arguments.items),
+                .id = id_copy,
+                .name = name_copy,
+                .arguments = args_copy,
             };
             n += 1;
         }
@@ -1804,4 +1818,28 @@ test "chatWith and chatStream report a canceled rate-limit lock wait as error.Ca
     StreamRead.seen = null;
     try readUnderCanceledLockWait(AiProvider, &p, &rl.mutex, io, StreamRead.read);
     try std.testing.expectEqual(@as(?anyerror, error.Canceled), StreamRead.seen);
+}
+
+test "AiProvider.fitsBudget guards against usize overflow" {
+    var dummy_http: http_client.HttpClient = undefined;
+    var p = AiProvider.init(std.testing.allocator, &dummy_http, "http://localhost", "k", "m");
+    p.max_output_tokens = std.math.maxInt(usize);
+    const msgs = [_]AiProvider.ChatMsg{.{ .role = "user", .content = "hello" }};
+    try std.testing.expect(!p.fitsBudget(&msgs, std.math.maxInt(usize)));
+}
+
+test "AiProvider.parseResponse frees partial allocations on OOM" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{"model":"gpt-4","choices":[{"message":{"content":"hi","reasoning_content":"think","tool_calls":[{"id":"c1","function":{"name":"fn","arguments":"{}"}}]}}]}
+    ;
+    const Scan = struct {
+        fn run(a: std.mem.Allocator, raw: []const u8) !void {
+            var dummy_http: http_client.HttpClient = undefined;
+            var p = AiProvider.init(a, &dummy_http, "http://localhost", "k", "m");
+            var resp = try p.parseResponse(raw);
+            p.freeResponse(&resp);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{body});
 }

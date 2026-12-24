@@ -108,18 +108,17 @@ pub const Trigger = struct {
         expr: []const u8,
         input: []const u8,
     ) !void {
+        // Parse before allocating so malformed expressions never strand an
+        // orphan context inside `cron_ctxs`.
+        const parsed_expr = try Expression.parse(expr);
+        const input_copy = try self.allocator.dupe(u8, input);
+        errdefer self.allocator.free(input_copy);
         const c = try self.allocator.create(CronCtx);
-        var registered = false;
-        errdefer if (!registered) self.allocator.destroy(c);
-        c.* = .{ .trigger = self, .input = try self.allocator.dupe(u8, input) };
-        try self.cron_ctxs.append(self.allocator, c);
-        // Past this point the trigger owns `c` (and frees it in `deinit`), so the
-        // guard above must stop firing: `Expression.parse` rejecting a malformed
-        // expression — a config/agent-supplied string, not an OOM-only path — used
-        // to destroy `c` while `cron_ctxs` still held the pointer, and `deinit`
-        // then freed it a second time.
-        registered = true;
-        try scheduler.addJob(name, try Expression.parse(expr), cronTask, c);
+        errdefer self.allocator.destroy(c);
+        c.* = .{ .trigger = self, .input = input_copy };
+        try self.cron_ctxs.ensureUnusedCapacity(self.allocator, 1);
+        try scheduler.addJob(name, parsed_expr, cronTask, c);
+        self.cron_ctxs.appendAssumeCapacity(c);
     }
 };
 
@@ -260,4 +259,40 @@ test "trigger outbox payload escapes quotes in the run outcome" {
     try std.testing.expectEqualStrings("run\"1\"", obj.get("run_id").?.string);
     try std.testing.expectEqual(true, obj.get("ok").?.bool);
     try std.testing.expectEqualStrings("workflow said \"ok\" \\ done", obj.get("message").?.string);
+}
+
+test "trigger registerCron cleans up on invalid expression and every OOM point" {
+    const allocator = std.testing.allocator;
+    const Noop = struct {
+        fn run(_: std.mem.Allocator, _: *SkillContext, _: []const u8, _: *TriggerResult) anyerror!void {}
+    };
+
+    // Malformed cron expression must fail without appending an orphan CronCtx.
+    {
+        const ctx = SkillContext{ .allocator = allocator };
+        var trigger = Trigger.init(allocator, std.testing.io, Noop.run, ctx);
+        defer trigger.deinit();
+        var scheduler = Scheduler.init(allocator, std.testing.io);
+        defer scheduler.deinit();
+        var failed = false;
+        trigger.registerCron(&scheduler, "bad", "not a cron", "payload") catch {
+            failed = true;
+        };
+        try std.testing.expect(failed);
+        try std.testing.expectEqual(@as(usize, 0), trigger.cron_ctxs.items.len);
+    }
+
+    // Every allocation failure inside registerCron must free both `c` and `c.input`.
+    const Scan = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const ctx = SkillContext{ .allocator = a };
+            var trigger = Trigger.init(a, std.testing.io, Noop.run, ctx);
+            defer trigger.deinit();
+            var scheduler = Scheduler.init(a, std.testing.io);
+            defer scheduler.deinit();
+            try trigger.registerCron(&scheduler, "job", "* * * * *", "cron-input");
+            try std.testing.expectEqual(@as(usize, 1), trigger.cron_ctxs.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{});
 }

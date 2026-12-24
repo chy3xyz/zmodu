@@ -85,7 +85,10 @@ pub const Permissions = struct {
     }
 
     pub fn isInert(self: Permissions) bool {
-        return self.allow.len == 0;
+        for (self.allow) |name| {
+            if (!contains(self.deny, name)) return false;
+        }
+        return true;
     }
 };
 
@@ -120,25 +123,25 @@ pub const Guard = struct {
     pub fn check(self: *Guard, action: Action, name: []const u8, estimated_tokens: u64) Decision {
         const decision = self.permissions.permits(action, name);
         switch (decision) {
-            .denied_not_listed => self.denied_not_listed += 1,
-            .denied_explicitly => self.denied_explicitly += 1,
-            .denied_execute_class => self.denied_execute_class += 1,
+            .denied_not_listed => _ = @atomicRmw(u64, &self.denied_not_listed, .Add, 1, .monotonic),
+            .denied_explicitly => _ = @atomicRmw(u64, &self.denied_explicitly, .Add, 1, .monotonic),
+            .denied_execute_class => _ = @atomicRmw(u64, &self.denied_execute_class, .Add, 1, .monotonic),
+            .denied_budget => _ = @atomicRmw(u64, &self.denied_budget, .Add, 1, .monotonic),
             .allowed => {},
-            .denied_budget => unreachable, // produced below, not by `permits`
         }
         if (decision != .allowed) return decision;
 
         if (estimated_tokens > 0) {
             if (!self.budget.tryConsume(estimated_tokens)) {
-                self.denied_budget += 1;
+                _ = @atomicRmw(u64, &self.denied_budget, .Add, 1, .monotonic);
                 return .denied_budget;
             }
         }
-        self.allowed += 1;
+        _ = @atomicRmw(u64, &self.allowed, .Add, 1, .monotonic);
         return .allowed;
     }
 
-    /// True when every action would be allowed — the policy grants nothing, so the
+    /// True when every action would be refused — the policy grants nothing, so the
     /// agent cannot act at all. Callers use it to fail a misconfiguration loudly at
     /// startup instead of discovering it as "the agent does nothing".
     pub fn isInert(self: *const Guard) bool {
@@ -147,11 +150,11 @@ pub const Guard = struct {
 
     pub fn stats(self: *Guard) Stats {
         return .{
-            .allowed = self.allowed,
-            .denied_not_listed = self.denied_not_listed,
-            .denied_explicitly = self.denied_explicitly,
-            .denied_execute_class = self.denied_execute_class,
-            .denied_budget = self.denied_budget,
+            .allowed = @atomicLoad(u64, &self.allowed, .monotonic),
+            .denied_not_listed = @atomicLoad(u64, &self.denied_not_listed, .monotonic),
+            .denied_explicitly = @atomicLoad(u64, &self.denied_explicitly, .monotonic),
+            .denied_execute_class = @atomicLoad(u64, &self.denied_execute_class, .monotonic),
+            .denied_budget = @atomicLoad(u64, &self.denied_budget, .monotonic),
             .tokens_used = self.budget.usedTokens(),
             .tokens_remaining = self.budget.remainingTokens(),
         };
@@ -224,4 +227,27 @@ test "Guard: a refused action costs no budget; an allowed one is charged" {
     try std.testing.expectEqual(Decision.allowed, guard.check(.read, "market.quote", 40));
     try std.testing.expectEqual(@as(u64, 100), guard.stats().tokens_used);
     try std.testing.expectEqual(@as(u64, 0), guard.stats().tokens_remaining);
+}
+
+test "Guard: deny shadowing every allow entry is inert and concurrent checks keep exact counts" {
+    const shadowed = Guard.init(.{
+        .allow = &.{ "a", "b" },
+        .deny = &.{ "a", "b" },
+    });
+    try std.testing.expect(shadowed.isInert());
+
+    var guard = Guard.init(.{ .allow = &.{"market.quote"} });
+    const Worker = struct {
+        fn run(g: *Guard) void {
+            var i: usize = 0;
+            while (i < 1000) : (i += 1) {
+                _ = g.check(.read, "market.quote", 0);
+            }
+        }
+    };
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{&guard});
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&guard});
+    t1.join();
+    t2.join();
+    try std.testing.expectEqual(@as(u64, 2000), guard.stats().allowed);
 }

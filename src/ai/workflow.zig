@@ -23,6 +23,8 @@ const skill_mod = @import("skill.zig");
 const agent_mod = @import("agent.zig");
 const tokenizer = @import("tokenizer.zig");
 const Budget = @import("budget.zig").Budget;
+const guard_mod = @import("guard.zig");
+const run_audit = @import("run_audit.zig");
 const WAL = @import("../core/eventbus/WAL.zig").WAL;
 const Time = @import("../core/Time.zig");
 
@@ -151,7 +153,7 @@ pub const Workflow = struct {
     /// workflow that is policed as a whole does not silently run unbounded agent
     /// steps. `null` (the default) keeps the legacy behavior; see
     /// `docs/reference/AGENT_RUNTIME.md` §二 and `SkillRegistry.auditPolicy`.
-    guard: ?*@import("guard.zig").Guard = null,
+    guard: ?*guard_mod.Guard = null,
     steps: []const Step,
     /// Reflection quality gate on the final step's output.
     reflection: ?VerifyFn = null,
@@ -170,7 +172,7 @@ pub const Workflow = struct {
     /// exists).
     approval_flow: ?ports.ApprovalPort = null,
     /// Optional durable run-audit store; every run / resume writes one row.
-    audit: ?*@import("run_audit.zig").RunAuditStore = null,
+    audit: ?*run_audit.RunAuditStore = null,
 
     pub fn init(registry: *SkillRegistry, steps: []const Step) Workflow {
         return .{ .registry = registry, .steps = steps };
@@ -226,7 +228,7 @@ pub const Workflow = struct {
         if (self.metrics) |m| m.runs += 1;
         try self.runSteps(allocator, ctx, 0, &completed, &result);
         if (self.audit) |a| {
-            try @import("run_audit.zig").recordRun(a, allocator, ctx, self.run_id, .workflow, @tagName(result.status), result.steps.items.len, Time.monotonicNowMilliseconds() - started_ms);
+            try run_audit.recordRun(a, allocator, ctx, self.run_id, .workflow, @tagName(result.status), result.steps.items.len, @max(@as(i64, 0), Time.monotonicNowMilliseconds() -| started_ms));
         }
         return result;
     }
@@ -280,20 +282,20 @@ pub const Workflow = struct {
         if (replayed_failed) {
             result.status = .failed;
             if (self.audit) |a| {
-                try @import("run_audit.zig").recordRun(a, allocator, ctx, run_id, .workflow, @tagName(result.status), result.steps.items.len, Time.monotonicNowMilliseconds() - started_ms);
+                try run_audit.recordRun(a, allocator, ctx, run_id, .workflow, @tagName(result.status), result.steps.items.len, @max(@as(i64, 0), Time.monotonicNowMilliseconds() -| started_ms));
             }
             return result;
         }
         if (next_index >= self.steps.len) {
             if (self.audit) |a| {
-                try @import("run_audit.zig").recordRun(a, allocator, ctx, run_id, .workflow, @tagName(result.status), result.steps.items.len, Time.monotonicNowMilliseconds() - started_ms);
+                try run_audit.recordRun(a, allocator, ctx, run_id, .workflow, @tagName(result.status), result.steps.items.len, @max(@as(i64, 0), Time.monotonicNowMilliseconds() -| started_ms));
             }
             return result;
         }
         if (self.metrics) |m| m.runs += 1;
         try self.runSteps(allocator, ctx, next_index, &completed, &result);
         if (self.audit) |a| {
-            try @import("run_audit.zig").recordRun(a, allocator, ctx, run_id, .workflow, @tagName(result.status), result.steps.items.len, Time.monotonicNowMilliseconds() - started_ms);
+            try run_audit.recordRun(a, allocator, ctx, run_id, .workflow, @tagName(result.status), result.steps.items.len, @max(@as(i64, 0), Time.monotonicNowMilliseconds() -| started_ms));
         }
         return result;
     }

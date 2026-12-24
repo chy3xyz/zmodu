@@ -197,23 +197,23 @@ pub fn queuedEscalation(
     step_name: []const u8,
     note: []const u8,
 ) anyerror!void {
+    _ = allocator;
     const queue: *ApprovalQueue = @ptrCast(@alignCast(userdata));
+    const qa = queue.allocator;
+    // Allocate using the queue's own allocator because `ApprovalQueue.resolve`
+    // and `ApprovalQueue.deinit` free these strings with `self.allocator`.
+    // Using the call-site `allocator` (often a request-scoped arena) caused
+    // UAF and cross-allocator frees.
     // Every copy is guarded as it is made, and `push` — the hand-over to the
-    // queue, which owns the item's strings from there (`ApprovalQueue.deinit`)
-    // — is the last statement: the guards are disarmed by the normal return at
-    // exactly the moment the queue takes ownership. Built inside the struct
-    // literal, the copies were allocated in order ahead of the `push`, so a
-    // failed dupe stranded the ones before it and a failed `push` stranded all
-    // four; a single guard around the whole literal would instead stay armed
-    // past the hand-over and free what the queue already owns.
-    const run_id = try allocator.dupe(u8, subject);
-    errdefer allocator.free(run_id);
-    const subject_copy = try allocator.dupe(u8, subject);
-    errdefer allocator.free(subject_copy);
-    const note_copy = try allocator.dupe(u8, note);
-    errdefer allocator.free(note_copy);
-    const step_name_copy = try allocator.dupe(u8, step_name);
-    errdefer allocator.free(step_name_copy);
+    // queue — is the last statement so the guards are disarmed on normal return.
+    const run_id = try qa.dupe(u8, subject);
+    errdefer qa.free(run_id);
+    const subject_copy = try qa.dupe(u8, subject);
+    errdefer qa.free(subject_copy);
+    const note_copy = try qa.dupe(u8, note);
+    errdefer qa.free(note_copy);
+    const step_name_copy = try qa.dupe(u8, step_name);
+    errdefer qa.free(step_name_copy);
     try queue.push(.{
         .run_id = run_id,
         .subject = subject_copy,
@@ -313,7 +313,7 @@ pub fn ApprovalApi(comptime QueueT: type) type {
         };
 
         fn listPending(ctx: *http.Context, self: *State) !void {
-            var items = std.ArrayList(@import("approval_api.zig").PendingApproval).empty;
+            var items = std.ArrayList(PendingApproval).empty;
             defer {
                 for (items.items) |item| {
                     ctx.allocator.free(item.run_id);
@@ -1058,4 +1058,26 @@ test "approval API cannot resolve another tenant's escalation" {
     // answers 404 (no existence oracle) and the item stays pending.
     try std.testing.expectEqual(@as(u16, 404), ctx.status_code);
     try std.testing.expectEqual(@as(usize, 1), queue.count());
+}
+
+test "queuedEscalation owns copies under queue allocator (no cross-allocator free or UAF)" {
+    const allocator = std.testing.allocator;
+    var queue = ApprovalQueue.init(allocator, std.testing.io);
+    defer queue.deinit();
+
+    // Simulate a short-lived request arena passed to the escalation hook; once
+    // torn down, the queue must still hold valid strings owned by `queue.allocator`.
+    {
+        var req_arena = std.heap.ArenaAllocator.init(allocator);
+        defer req_arena.deinit();
+        var sctx = SkillContext{ .allocator = req_arena.allocator(), .tenant_id = 7 };
+        try queuedEscalation(&queue, req_arena.allocator(), &sctx, "order-9", 50000, "finance", "needs CFO");
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), queue.count());
+    try std.testing.expectEqualStrings("order-9", queue.items.items[0].run_id);
+    try std.testing.expectEqualStrings("finance", queue.items.items[0].step_name);
+    try std.testing.expectEqualStrings("needs CFO", queue.items.items[0].note);
+    try std.testing.expect(try queue.resolve("order-9", 7));
+    try std.testing.expectEqual(@as(usize, 0), queue.count());
 }

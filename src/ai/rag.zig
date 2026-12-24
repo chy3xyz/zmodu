@@ -200,10 +200,15 @@ pub const VectorIndex = struct {
         }
         for (scored.items[0..n]) |s| {
             const e = self.entries.items[s.idx];
+            const id_copy = try allocator.dupe(u8, e.id);
+            errdefer allocator.free(id_copy);
+            const text_copy = try allocator.dupe(u8, e.text);
+            errdefer allocator.free(text_copy);
+            const source_copy = try allocator.dupe(u8, e.source);
             out[built] = .{
-                .id = try allocator.dupe(u8, e.id),
-                .text = try allocator.dupe(u8, e.text),
-                .source = try allocator.dupe(u8, e.source),
+                .id = id_copy,
+                .text = text_copy,
+                .source = source_copy,
                 .score = s.score,
             };
             built += 1;
@@ -222,7 +227,8 @@ fn cosine(a: []const f32, b: []const f32) f64 {
         nb += @as(f64, y) * @as(f64, y);
     }
     if (na == 0 or nb == 0) return 0;
-    return dot / (@sqrt(na) * @sqrt(nb));
+    const res = dot / (@sqrt(na) * @sqrt(nb));
+    return if (std.math.isFinite(res)) res else 0;
 }
 
 fn freeChunk(allocator: std.mem.Allocator, c: RetrievedChunk) void {
@@ -396,4 +402,24 @@ test "IndexRetriever embeds the query and keeps the run's scope" {
     const unscoped = try r.retrieve(allocator, "q", 5);
     defer r.free(allocator, unscoped);
     try std.testing.expectEqual(@as(usize, 0), unscoped.len);
+}
+
+test "VectorIndex.search releases partial copies on OOM and handles NaN vectors" {
+    const allocator = std.testing.allocator;
+    var index = try VectorIndex.init(allocator, 2);
+    defer index.deinit();
+    try index.add(.{ .tenant_id = 1 }, "id-1", "text-1", "src-1", &.{ 1.0, 0.0 });
+    try index.add(.{ .tenant_id = 1 }, "id-2", "text-2", "src-2", &.{ std.math.nan(f32), 0.0 });
+
+    // Exercise OOM at every allocation inside search().
+    const Probe = struct {
+        fn run(a: std.mem.Allocator, idx: *const VectorIndex) !void {
+            const out = try idx.search(a, .{ .tenant_id = 1 }, &.{ 1.0, 0.0 }, 2);
+            defer {
+                for (out) |c| freeChunk(a, c);
+                a.free(out);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Probe.run, .{&index});
 }

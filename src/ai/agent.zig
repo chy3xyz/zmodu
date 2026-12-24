@@ -14,6 +14,7 @@ const tokenizer = @import("tokenizer.zig");
 const guard_mod = @import("guard.zig");
 const memory_mod = @import("memory.zig");
 const Sequencer = @import("../runtime.zig").Sequencer;
+const Time = @import("../core/Time.zig");
 
 /// Monotonic sequence so `agent-<ms>-<seq>` run ids never collide, even for
 /// concurrent runs in the same millisecond. `runtime.Sequencer` *is* this
@@ -140,32 +141,44 @@ pub const AgentMetrics = struct {
     };
 
     pub fn toPrometheusFormat(self: AgentMetrics, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        var escaped_name: std.ArrayList(u8) = .empty;
+        defer escaped_name.deinit(allocator);
+        for (name) |c| {
+            switch (c) {
+                '\\' => try escaped_name.appendSlice(allocator, "\\\\"),
+                '"' => try escaped_name.appendSlice(allocator, "\\\""),
+                '\n' => try escaped_name.appendSlice(allocator, "\\n"),
+                '\r' => try escaped_name.appendSlice(allocator, "\\r"),
+                else => try escaped_name.append(allocator, c),
+            }
+        }
+        const safe_name = escaped_name.items;
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
         try buf.print(allocator, "# HELP zigmodu_ai_agent_runs_total Agent run invocations.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_runs_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_runs_total{{agent=\"{s}\"}} {d}\n", .{ name, self.runs.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_runs_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.runs.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_steps_total LLM steps executed.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_steps_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_steps_total{{agent=\"{s}\"}} {d}\n", .{ name, self.steps.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_steps_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.steps.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_tool_calls_total Tool dispatches.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_tool_calls_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_tool_calls_total{{agent=\"{s}\"}} {d}\n", .{ name, self.tool_calls.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_tool_calls_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.tool_calls.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_tool_errors_total Tool dispatch failures.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_tool_errors_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_tool_errors_total{{agent=\"{s}\"}} {d}\n", .{ name, self.tool_errors.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_tool_errors_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.tool_errors.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_tool_denied_total Tools denied by approval gate.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_tool_denied_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_tool_denied_total{{agent=\"{s}\"}} {d}\n", .{ name, self.tool_denied.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_tool_denied_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.tool_denied.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_max_steps_hits_total Runs stopped by max_steps.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_max_steps_hits_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_max_steps_hits_total{{agent=\"{s}\"}} {d}\n", .{ name, self.max_steps_hits.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_max_steps_hits_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.max_steps_hits.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_budget_exhausted_total Runs stopped by budget exhaustion.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_budget_exhausted_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_budget_exhausted_total{{agent=\"{s}\"}} {d}\n", .{ name, self.budget_exhausted.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_budget_exhausted_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.budget_exhausted.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_canceled_total Runs canceled via AgentHandle.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_canceled_total counter\n", .{});
-        try buf.print(allocator, "zigmodu_ai_agent_canceled_total{{agent=\"{s}\"}} {d}\n", .{ name, self.canceled.load(.monotonic) });
+        try buf.print(allocator, "zigmodu_ai_agent_canceled_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.canceled.load(.monotonic) });
         return try buf.toOwnedSlice(allocator);
     }
 };
@@ -402,7 +415,7 @@ pub const Agent = struct {
         if (self.audit) |log| {
             log.record(.run_start, "", goal, skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
         }
-        const started_ms = @import("../core/Time.zig").monotonicNowMilliseconds();
+        const started_ms = Time.monotonicNowMilliseconds();
 
         const tools_json = try self.registry.toOpenAiFunctionsAlloc(allocator);
         defer allocator.free(tools_json);
@@ -485,15 +498,20 @@ pub const Agent = struct {
         if (self.tracer) |tr| {
             if (self.parent_span) |p| span = try tr.startSpan(p, "ai.agent.run");
         }
-        defer if (span) |s| s.end();
+        defer if (span) |s| {
+            const tr = self.tracer.?;
+            tr.endSpan(s);
+            s.deinit(tr.allocator);
+            tr.allocator.destroy(s);
+        };
         while (steps < max_steps) : (steps += 1) {
             if (self.handle) |h| {
+                h.waitIfPaused();
                 if (h.isCanceled()) {
                     _ = self.metrics.canceled.fetchAdd(1, .monotonic);
                     canceled_stopped = true;
                     break;
                 }
-                h.waitIfPaused();
                 h.recordStep();
             }
             if (self.context) |cm| {
@@ -523,8 +541,8 @@ pub const Agent = struct {
             var resp = try self.provider.chatStream(messages.items, .{ .tools_json = tools_json }, &delta_bridge, DeltaBridge.onDelta);
             defer self.provider.freeResponse(&resp);
 
-            prompt_tokens_total += @intCast(resp.prompt_tokens);
-            completion_tokens_total += @intCast(resp.completion_tokens);
+            prompt_tokens_total +|= @intCast(resp.prompt_tokens);
+            completion_tokens_total +|= @intCast(resp.completion_tokens);
             if (self.quota) |q| {
                 try q.record(skill_ctx.tenant_id orelse audit_mod.unscoped_identity, resp.prompt_tokens, resp.completion_tokens);
             }
@@ -707,14 +725,19 @@ pub const Agent = struct {
             }
         }
 
-        _ = self.metrics.max_steps_hits.fetchAdd(1, .monotonic);
-        if (self.hooks.on_finish) |cb| cb(self.hooks.ctx, steps, true);
-        if (self.audit) |log| {
-            log.record(.run_max_steps, "", "max_steps exceeded", skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
+        const max_steps_hit = !budget_stopped and !canceled_stopped;
+        const stop_status: []const u8 = if (canceled_stopped) "canceled" else if (budget_stopped) "budget_exhausted" else "max_steps";
+        const stop_detail: []const u8 = if (canceled_stopped) "Agent stopped: canceled" else if (budget_stopped) "Agent stopped: budget exhausted" else "Agent stopped: max_steps exceeded";
+        if (max_steps_hit) {
+            _ = self.metrics.max_steps_hits.fetchAdd(1, .monotonic);
         }
-        try self.recordRunAudit(allocator, skill_ctx, steps, started_ms, "max_steps", null, prompt_tokens_total, completion_tokens_total);
-        const timeout_msg = try allocator.dupe(u8, "Agent stopped: max_steps exceeded");
-        return .{ .answer = timeout_msg, .steps = steps, .owned_answer = true, .budget_exhausted = budget_stopped, .canceled = canceled_stopped };
+        if (self.hooks.on_finish) |cb| cb(self.hooks.ctx, steps, max_steps_hit);
+        if (self.audit) |log| {
+            log.record(if (max_steps_hit) .run_max_steps else .run_finish, "", stop_detail, skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
+        }
+        try self.recordRunAudit(allocator, skill_ctx, steps, started_ms, stop_status, null, prompt_tokens_total, completion_tokens_total);
+        const stop_msg = try allocator.dupe(u8, stop_detail);
+        return .{ .answer = stop_msg, .steps = steps, .owned_answer = true, .budget_exhausted = budget_stopped, .canceled = canceled_stopped };
     }
 
     /// All-or-nothing: a step runs concurrently only when every call targets a
@@ -892,7 +915,7 @@ pub const Agent = struct {
         completion_tokens: u64,
     ) !void {
         const store = self.audit_store orelse return;
-        const now_ms = @import("../core/Time.zig").monotonicNowMilliseconds();
+        const now_ms = Time.monotonicNowMilliseconds();
         const seq = run_id_seq.next();
         const run_id = try allocator.print("agent-{d}-{d}", .{ now_ms, seq });
         defer allocator.free(run_id);
@@ -903,7 +926,7 @@ pub const Agent = struct {
             .tenant_id = skill_ctx.tenant_id,
             .steps = steps,
             .model = model,
-            .duration_ms = now_ms - started_ms,
+            .duration_ms = @max(now_ms - started_ms, 0),
             .prompt_tokens = prompt_tokens,
             .completion_tokens = completion_tokens,
         });
@@ -1374,6 +1397,7 @@ test "Agent.run stops early when the budget is exhausted" {
     defer result.deinit(allocator);
     try std.testing.expect(result.budget_exhausted);
     try std.testing.expectEqual(@as(usize, 1), agent.metrics.budget_exhausted.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), agent.metrics.max_steps_hits.load(.monotonic));
 }
 
 test "Agent.run stops when a cancel is requested mid-run" {
@@ -1430,6 +1454,7 @@ test "Agent.run stops when a cancel is requested mid-run" {
     defer result.deinit(allocator);
     try std.testing.expect(result.canceled);
     try std.testing.expectEqual(@as(usize, 1), agent.metrics.canceled.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), agent.metrics.max_steps_hits.load(.monotonic));
 }
 
 test "Agent.run asks the guard before dispatching a tool" {
@@ -1812,4 +1837,12 @@ test "formatToolError: handler failure, mapped error, and unknown error" {
         defer allocator.free(out);
         try std.testing.expectEqualStrings("{\"error\":\"OutOfMemory\"}", out);
     }
+}
+
+test "AgentMetrics.toPrometheusFormat escapes special characters in agent label" {
+    const allocator = std.testing.allocator;
+    const m = AgentMetrics{};
+    const out = try m.toPrometheusFormat(allocator, "bad\"name\\line\n");
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "agent=\"bad\\\"name\\\\line\\n\"") != null);
 }

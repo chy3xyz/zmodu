@@ -53,7 +53,7 @@ pub const HierarchyResult = struct {
 /// so a result released on one path cannot be released differently on the
 /// other.
 fn freeSubTaskResult(allocator: std.mem.Allocator, r: SubTaskResult) void {
-    allocator.free(r.name);
+    if (r.name.len > 0) allocator.free(r.name);
     if (r.output.len > 0) allocator.free(r.output);
 }
 
@@ -101,18 +101,19 @@ pub const Hierarchy = struct {
         };
         errdefer result.deinit();
 
+        const step = @max(self.max_parallel, 1);
         var wave_start: usize = 0;
-        while (wave_start < plan.items.len) : (wave_start += self.max_parallel) {
-            const wave_end = @min(plan.items.len, wave_start + self.max_parallel);
+        while (wave_start < plan.items.len) : (wave_start += step) {
+            const wave_end = @min(plan.items.len, wave_start + step);
             const wave_len = wave_end - wave_start;
 
             const states = try allocator.alloc(*TaskState, wave_len);
             defer allocator.free(states);
-            var group = std.Io.Group.init;
-            var spawned: usize = 0;
-            errdefer {
-                for (states[0..spawned]) |st| allocator.destroy(st);
-            }
+
+            // Allocate all TaskState boxes BEFORE spawning any async task so a
+            // mid-wave OOM never frees a state still in use by a live worker.
+            var allocated: usize = 0;
+            errdefer for (states[0..allocated]) |st| allocator.destroy(st);
 
             for (plan.items[wave_start..wave_end], 0..) |task, i| {
                 const st = try allocator.create(TaskState);
@@ -124,10 +125,21 @@ pub const Hierarchy = struct {
                     .allocator = allocator,
                 };
                 states[i] = st;
-                spawned += 1;
+                allocated += 1;
+            }
+
+            var group = std.Io.Group.init;
+            var group_active = false;
+            errdefer if (group_active) {
+                group.cancel(self.io);
+                for (states[0..allocated]) |st| freeSubTaskResult(allocator, st.result);
+            };
+            group_active = true;
+            for (states) |st| {
                 group.async(self.io, taskFn, .{st});
             }
             try group.await(self.io);
+            group_active = false;
 
             // Append the whole wave before destroying any of it. Destroying
             // in-loop handed the `errdefer` above states it had already freed —
@@ -140,7 +152,7 @@ pub const Hierarchy = struct {
             // `errdefer result.deinit()`.
             {
                 var transferred: usize = 0;
-                errdefer for (states[transferred..spawned]) |st| freeSubTaskResult(allocator, st.result);
+                errdefer for (states[transferred..allocated]) |st| freeSubTaskResult(allocator, st.result);
                 for (states) |st| {
                     try result.tasks.append(allocator, st.result);
                     transferred += 1;
@@ -215,4 +227,41 @@ test "hierarchy surfaces partial failure" {
     try std.testing.expectEqual(Status.partial_failed, result.status);
     try std.testing.expectEqual(@as(usize, 2), result.tasks.items.len);
     try std.testing.expect(!result.tasks.items[1].ok);
+}
+
+test "hierarchy max_parallel=0 completes and OOM leaves no leaks" {
+    const T = struct {
+        fn plan(a: std.mem.Allocator, _: *SkillContext, _: []const u8, out: *std.ArrayList(SubTask)) anyerror!void {
+            try out.append(a, .{ .name = "t1", .goal = "g1" });
+            try out.append(a, .{ .name = "t2", .goal = "g2" });
+        }
+        fn exec(a: std.mem.Allocator, _: *SkillContext, task: SubTask, out: *SubTaskResult) anyerror!void {
+            out.name = try a.dupe(u8, task.name);
+            out.ok = true;
+            out.output = try a.dupe(u8, "done");
+        }
+        fn noopExec(_: std.mem.Allocator, _: *SkillContext, _: SubTask, out: *SubTaskResult) anyerror!void {
+            out.ok = true;
+        }
+        fn runOom(a: std.mem.Allocator) !void {
+            var ctx = SkillContext{ .allocator = a };
+            var h = Hierarchy.init(a, std.testing.io, plan, noopExec);
+            h.max_parallel = 2;
+            var res = try h.run(a, &ctx, "g");
+            defer res.deinit();
+            try std.testing.expectEqual(Status.completed, res.status);
+            try std.testing.expectEqual(@as(usize, 2), res.tasks.items.len);
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    var ctx = SkillContext{ .allocator = allocator };
+    var h0 = Hierarchy.init(allocator, std.testing.io, T.plan, T.exec);
+    h0.max_parallel = 0;
+    var res0 = try h0.run(allocator, &ctx, "g");
+    defer res0.deinit();
+    try std.testing.expectEqual(Status.completed, res0.status);
+    try std.testing.expectEqual(@as(usize, 2), res0.tasks.items.len);
+
+    try std.testing.checkAllAllocationFailures(allocator, T.runOom, .{});
 }

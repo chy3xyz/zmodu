@@ -195,7 +195,12 @@ pub fn putJsonField(
     errdefer freeValue(allocator, v);
     const k = try allocator.dupe(u8, key);
     errdefer allocator.free(k);
-    try obj.put(allocator, k, v);
+    const gop = try obj.getOrPut(allocator, k);
+    if (gop.found_existing) {
+        allocator.free(k);
+        freeValue(allocator, gop.value_ptr.*);
+    }
+    gop.value_ptr.* = v;
 }
 
 /// What a `guard.Permissions` policy does to the tools that are actually
@@ -268,7 +273,7 @@ pub const SkillRegistry = struct {
     /// tools than this is fine.
     pub fn initCapacity(allocator: std.mem.Allocator, io: std.Io, capacity: usize) Self {
         var tools = std.StringHashMap(Tool).init(allocator);
-        tools.ensureTotalCapacity(@intCast(capacity)) catch |err| {
+        tools.ensureTotalCapacity(std.math.cast(u32, capacity) orelse std.math.maxInt(u32)) catch |err| {
             std.log.warn("[ai.skill] pre-allocating {d} tools failed ({s}); register() will allocate as it goes", .{ capacity, @errorName(err) });
         };
         return .{
@@ -659,7 +664,8 @@ pub const SkillRegistry = struct {
         defer ctx.deadline_ms = prev_deadline;
         const started = Time.monotonicNowMilliseconds();
         if (budget) |ms| {
-            ctx.deadline_ms = started + @as(i64, @intCast(ms));
+            const clamped: i64 = @intCast(@min(ms, @as(u64, std.math.maxInt(i64))));
+            ctx.deadline_ms = started +| clamped;
         } else {
             ctx.deadline_ms = null;
         }
@@ -1283,4 +1289,20 @@ test "SkillContext.fail records a structured failure for one dispatch" {
     const value = try registry.dispatch("ok", &ctx, .{ .object = .{} });
     freeValue(allocator, value);
     try std.testing.expect(ctx.failure == null);
+}
+
+test "putJsonField duplicate key does not leak and maxInt(u64) timeout does not panic" {
+    const allocator = std.testing.allocator;
+    var obj = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = obj });
+    try putJsonField(allocator, &obj, "k", .{ .string = "first" });
+    try putJsonField(allocator, &obj, "k", .{ .string = "second" });
+    try std.testing.expectEqualStrings("second", obj.get("k").?.string);
+
+    var reg = SkillRegistry.init(allocator, std.testing.io);
+    defer reg.deinit();
+    try reg.register(.{ .name = "ping", .description = "d", .parameters = &.{}, .handler = pingHandler });
+    var ctx = SkillContext{ .allocator = allocator };
+    const res = try reg.dispatchWith("ping", &ctx, .null, .{ .timeout_ms = std.math.maxInt(u64) });
+    try std.testing.expectEqualStrings("pong", res.string);
 }

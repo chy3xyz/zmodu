@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const SqlxBackend = @import("../../data.zig").SqlxBackend;
+const sqlx = @import("../../data.zig").sqlx;
 const SkillRegistry = @import("../skill.zig").SkillRegistry;
 const SkillContext = @import("../skill.zig").SkillContext;
 const run_audit = @import("../run_audit.zig");
@@ -58,17 +59,18 @@ pub const ConfigStore = struct {
             }
         }
         if (!mutable) return false;
-        if (self.values.fetchRemove(key)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
-        }
-        // Each copy is guarded on its own until the `put` takes it: built as
-        // `put` arguments, the key copy was stranded when the value copy
-        // failed, and both were stranded when the `put` itself failed.
-        const key_copy = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(key_copy);
+        // Allocate the new value before touching any existing entry so a
+        // self-aliased slice (`store.set(k, store.get(k).?)`) is never freed
+        // before being copied, and an OOM leaves the existing entry intact.
         const value_copy = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(value_copy);
+        if (self.values.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = value_copy;
+            return true;
+        }
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
         try self.values.put(key_copy, value_copy);
         return true;
     }
@@ -130,7 +132,7 @@ pub fn registerAdminSkills(registry: *SkillRegistry) !void {
             fn h(sctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try sctx.checkDeadline();
                 const ac: *AdminCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.AdminNotConfigured));
-                const obj = args.object;
+                const obj = try json_shape.object(args);
                 const cache_v = obj.get("cache") orelse return error.InvalidArguments;
                 const key_v = obj.get("key") orelse return error.InvalidArguments;
                 if (cache_v != .string or key_v != .string) return error.InvalidArguments;
@@ -163,7 +165,7 @@ pub fn registerAdminSkills(registry: *SkillRegistry) !void {
             fn h(sctx: *SkillContext, args: std.json.Value) anyerror!std.json.Value {
                 try sctx.checkDeadline();
                 const ac: *AdminCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.AdminNotConfigured));
-                const obj = args.object;
+                const obj = try json_shape.object(args);
                 const cache_v = obj.get("cache") orelse return error.InvalidArguments;
                 const all_v = obj.get("all") orelse return error.InvalidArguments;
                 if (cache_v != .string or all_v != .bool or !all_v.bool) return error.InvalidArguments;
@@ -193,7 +195,7 @@ pub fn registerAdminSkills(registry: *SkillRegistry) !void {
                 try sctx.checkDeadline();
                 const ac: *AdminCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.AdminNotConfigured));
                 const store = ac.config orelse return error.ConfigNotConfigured;
-                const obj = args.object;
+                const obj = try json_shape.object(args);
                 const key_v = obj.get("key") orelse return error.InvalidArguments;
                 if (key_v != .string) return error.InvalidArguments;
                 const value = store.get(key_v.string) orelse return error.ConfigKeyNotFound;
@@ -219,12 +221,13 @@ pub fn registerAdminSkills(registry: *SkillRegistry) !void {
                 try sctx.checkDeadline();
                 const ac: *AdminCtx = @ptrCast(@alignCast(sctx.userdata orelse return error.AdminNotConfigured));
                 const store = ac.config orelse return error.ConfigNotConfigured;
-                const obj = args.object;
+                const obj = try json_shape.object(args);
                 const key_v = obj.get("key") orelse return error.InvalidArguments;
                 const value_v = obj.get("value") orelse return error.InvalidArguments;
                 if (key_v != .string or value_v != .string) return error.InvalidArguments;
                 if (!try store.set(key_v.string, value_v.string)) return error.ConfigKeyReadOnly;
                 var out = std.json.ObjectMap{};
+                errdefer freeValue(sctx.allocator, .{ .object = out });
                 try putOwned(&out, sctx.allocator, "ok", .{ .bool = true });
                 return .{ .object = out };
             }
@@ -253,7 +256,15 @@ pub fn registerAdminSkills(registry: *SkillRegistry) !void {
                     std.meta.stringToEnum(run_audit.RunKind, k) orelse return error.InvalidArguments
                 else
                     null;
-                const tenant = json_shape.getInt(obj, "tenant_id") catch return error.InvalidArguments;
+                const requested_tenant = json_shape.getInt(obj, "tenant_id") catch return error.InvalidArguments;
+                // When the skill context is tenant-scoped, never widen or cross
+                // tenants based on model-supplied arguments.
+                const tenant: ?i64 = if (sctx.tenant_id) |scoped| blk: {
+                    if (requested_tenant) |req| {
+                        if (req != scoped) return error.TenantMismatch;
+                    }
+                    break :blk scoped;
+                } else requested_tenant;
                 // `{"limit":-1}` used to be a checked panic in `@intCast(usize)`
                 // (and `{"limit":"x"}` reached `.integer`): a negative limit is
                 // not a small limit.
@@ -283,7 +294,8 @@ pub fn registerAdminSkills(registry: *SkillRegistry) !void {
                     try putJsonField(sctx.allocator, &rec, "run_id", .{ .string = e.run_id });
                     try putJsonField(sctx.allocator, &rec, "kind", .{ .string = @tagName(e.kind) });
                     try putJsonField(sctx.allocator, &rec, "status", .{ .string = e.status });
-                    try putOwned(&rec, sctx.allocator, "steps", .{ .integer = @intCast(e.steps) });
+                    const steps_i64 = std.math.cast(i64, e.steps) orelse std.math.maxInt(i64);
+                    try putOwned(&rec, sctx.allocator, "steps", .{ .integer = steps_i64 });
                     if (e.tenant_id) |tid| try putOwned(&rec, sctx.allocator, "tenant_id", .{ .integer = tid });
                     try arr.append(.{ .object = rec });
                 }
@@ -414,7 +426,7 @@ test "admin.config.set respects the mutable whitelist" {
 
 test "admin.audit.export lists runs with filters" {
     const allocator = std.testing.allocator;
-    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
     defer client.deinit();
     try client.connect();
     var backend = SqlxBackend{ .allocator = allocator, .client = &client };
@@ -584,7 +596,7 @@ test "admin.config.get hands back its tree at every allocation point (OOM scan)"
 // `RunAuditStore.list` itself.
 test "admin.audit.export hands back its tree at every allocation point (OOM scan)" {
     const allocator = std.testing.allocator;
-    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
     defer client.deinit();
     try client.connect();
     var backend = SqlxBackend{ .allocator = allocator, .client = &client };
@@ -628,4 +640,98 @@ test "putOwned hands back its key copy at every allocation point (OOM scan)" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{});
+}
+
+test "admin.audit.export enforces SkillContext tenant scope" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var store = run_audit.RunAuditStore.init(allocator, &backend);
+    try store.migrate();
+    try store.record(.{ .run_id = "r1", .kind = .workflow, .status = "completed", .tenant_id = 1, .steps = 2, .duration_ms = 3 });
+    try store.record(.{ .run_id = "r2", .kind = .workflow, .status = "completed", .tenant_id = 2, .steps = 1, .duration_ms = 1 });
+
+    var admin_ctx = AdminCtx{ .backend = &backend };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerAdminSkills(&registry);
+    const perms = [_][]const u8{"admin:audit"};
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &admin_ctx, .permissions = &perms };
+
+    // Omitting tenant_id still confines export to the context's tenant.
+    {
+        const args = std.json.ObjectMap{};
+        defer freeValue(allocator, .{ .object = args });
+        const res = try registry.dispatch("admin.audit.export", &sctx, .{ .object = args });
+        defer freeValue(allocator, res);
+        const runs = res.object.get("runs").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), runs.len);
+        try std.testing.expectEqualStrings("r1", runs[0].object.get("run_id").?.string);
+    }
+
+    // Requesting another tenant is refused with TenantMismatch.
+    {
+        var args = std.json.ObjectMap{};
+        defer freeValue(allocator, .{ .object = args });
+        try putOwned(&args, allocator, "tenant_id", .{ .integer = 2 });
+        try std.testing.expectError(error.TenantMismatch, registry.dispatch("admin.audit.export", &sctx, .{ .object = args }));
+    }
+}
+
+test "ConfigStore.set preserves existing entry on OOM and supports self-alias" {
+    const allocator = std.testing.allocator;
+
+    const Scan = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const mutable = [_][]const u8{"feature.flag"};
+            var store = ConfigStore.init(a, &mutable);
+            defer store.deinit();
+            try std.testing.expect(try store.set("feature.flag", "dark"));
+            // Self-alias: value slice points into the store's own buffer.
+            try std.testing.expect(try store.set("feature.flag", store.get("feature.flag").?));
+            try std.testing.expectEqualStrings("dark", store.get("feature.flag").?);
+            // A failed update must leave the existing entry intact, not delete it.
+            _ = store.set("feature.flag", "light") catch |err| {
+                try std.testing.expectEqualStrings("dark", store.get("feature.flag").?);
+                return err;
+            };
+            try std.testing.expectEqualStrings("light", store.get("feature.flag").?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{});
+}
+
+test "admin cache and config handlers reject non-object args" {
+    const allocator = std.testing.allocator;
+    const mutable = [_][]const u8{"feature.flag"};
+    var store = ConfigStore.init(allocator, &mutable);
+    defer store.deinit();
+    var admin_ctx = AdminCtx{ .backend = undefined, .config = &store };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerAdminSkills(&registry);
+
+    const cache_perms = [_][]const u8{"admin:cache"};
+    var cache_ctx = SkillContext{ .allocator = allocator, .userdata = &admin_ctx, .permissions = &cache_perms };
+    for ([_][]const u8{ "admin.cache.invalidate", "admin.cache.clear" }) |name| {
+        if (registry.dispatch(name, &cache_ctx, .null)) |v| {
+            freeValue(allocator, v);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err != error.OutOfMemory);
+        }
+    }
+
+    const cfg_perms = [_][]const u8{"admin:config"};
+    var cfg_ctx = SkillContext{ .allocator = allocator, .userdata = &admin_ctx, .permissions = &cfg_perms };
+    for ([_][]const u8{ "admin.config.get", "admin.config.set" }) |name| {
+        if (registry.dispatch(name, &cfg_ctx, .{ .integer = 1 })) |v| {
+            freeValue(allocator, v);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err != error.OutOfMemory);
+        }
+    }
 }
