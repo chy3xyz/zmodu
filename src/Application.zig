@@ -18,6 +18,8 @@ const ModuleContext = @import("core/ModuleContext.zig").ModuleContext;
 const ModuleState = @import("core/ModuleState.zig").ModuleState;
 const sqlx = @import("sqlx/sqlx.zig");
 const Container = @import("di/Container.zig").Container;
+const EventBus = @import("core/EventBus.zig");
+const AppSecurity = @import("security/AppSecurity.zig").AppSecurity;
 
 /// Atomic flag for graceful shutdown coordination (set by signal handler).
 var shutdown_requested = std.atomic.Value(bool).init(false);
@@ -353,7 +355,7 @@ pub const Application = struct {
     }
 
     /// Get or create the shared thread-safe bus for event type `T`.
-    pub fn eventBus(self: *Self, comptime T: type) !*@import("core/EventBus.zig").ThreadSafeEventBus(T) {
+    pub fn eventBus(self: *Self, comptime T: type) !*EventBus.ThreadSafeEventBus(T) {
         return self.events.bus(T);
     }
 
@@ -551,8 +553,8 @@ pub const ApplicationBuilder = struct {
     }
 
     /// Create a production `AppSecurity` bundle (wall-clock JWT) using this builder's io + allocator.
-    pub fn security(self: *ApplicationBuilder, jwt_secret: []const u8, token_expiry_seconds: i64) @import("security/AppSecurity.zig").AppSecurity {
-        return @import("security/AppSecurity.zig").AppSecurity.init(self.allocator, self.io, .{
+    pub fn security(self: *ApplicationBuilder, jwt_secret: []const u8, token_expiry_seconds: i64) AppSecurity {
+        return AppSecurity.init(self.allocator, self.io, .{
             .jwt_secret = jwt_secret,
             .token_expiry_seconds = token_expiry_seconds,
         });

@@ -107,6 +107,7 @@ pub const Hole = struct {
     before: u64,
 
     pub fn missing(self: Hole) u64 {
+        if (self.before <= self.after) return 0;
         return self.before - self.after - 1;
     }
 };
@@ -256,10 +257,10 @@ pub fn inspect(
 
         if (i > 0) {
             const prev = scanned.records[i - 1].seq;
-            if (r.seq > prev + 1) {
-                try holes.append(allocator, .{ .after = prev, .before = r.seq });
-            } else if (r.seq <= prev) {
+            if (r.seq <= prev) {
                 out_of_order += 1;
+            } else if (r.seq - prev > 1) {
+                try holes.append(allocator, .{ .after = prev, .before = r.seq });
             }
         }
 
@@ -286,13 +287,17 @@ pub fn inspect(
                     continue;
                 }
             }
-            try rows.append(allocator, .{
-                .seq = r.seq,
-                .track_id = try allocator.dupe(u8, r.track_id),
-                .kind = r.kind,
-                .recorded_ns = r.recorded_ns,
-                .payload_len = @intCast(r.payload.len),
-            });
+            {
+                const track_id = try allocator.dupe(u8, r.track_id);
+                errdefer allocator.free(track_id);
+                try rows.append(allocator, .{
+                    .seq = r.seq,
+                    .track_id = track_id,
+                    .kind = r.kind,
+                    .recorded_ns = r.recorded_ns,
+                    .payload_len = @intCast(r.payload.len),
+                });
+            }
         }
     }
 
@@ -304,8 +309,10 @@ pub fn inspect(
     {
         var it = track_counts.iterator();
         while (it.next()) |e| {
+            const track_id = try allocator.dupe(u8, e.key_ptr.*);
+            errdefer allocator.free(track_id);
             try tracks.append(allocator, .{
-                .track_id = try allocator.dupe(u8, e.key_ptr.*),
+                .track_id = track_id,
                 .count = e.value_ptr.*,
             });
         }
@@ -317,6 +324,19 @@ pub fn inspect(
         }
     }.lt);
 
+    const owned_tracks = try tracks.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_tracks) |t| allocator.free(t.track_id);
+        allocator.free(owned_tracks);
+    }
+    const owned_holes = try holes.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_holes);
+    const owned_rows = try rows.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_rows) |r| allocator.free(r.track_id);
+        allocator.free(owned_rows);
+    }
+
     return .{
         .segments = segments,
         .records = scanned.records.len,
@@ -324,12 +344,12 @@ pub fn inspect(
         .seq_last = if (scanned.records.len > 0) scanned.records[scanned.records.len - 1].seq else null,
         .kind_message = kind_message,
         .kind_timer = kind_timer,
-        .tracks = try tracks.toOwnedSlice(allocator),
-        .holes = try holes.toOwnedSlice(allocator),
+        .tracks = owned_tracks,
+        .holes = owned_holes,
         .out_of_order = out_of_order,
         .damage = scanned.damage,
         .window = window,
-        .rows = try rows.toOwnedSlice(allocator),
+        .rows = owned_rows,
         .skipped_before = skipped_before,
         .skipped_after = skipped_after,
         .skipped_unselected = skipped_unselected,
@@ -368,15 +388,14 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
 
+    // Keep `iter` alive for the full lifetime of `main`: on Windows (UTF-16 ->
+    // UTF-8), `iter.next()` returns slices borrowed from `iter`'s internal
+    // buffer, so deiniting it early would leave `args` with dangling pointers.
+    var iter = try init.minimal.args.iterateAllocator(allocator);
+    defer iter.deinit();
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(allocator);
-    {
-        // Windows args need an allocator (UTF-16 -> UTF-8); init() is a
-        // compile error there.
-        var iter = try init.minimal.args.iterateAllocator(allocator);
-        defer iter.deinit();
-        while (iter.next()) |arg| try args.append(allocator, arg);
-    }
+    while (iter.next()) |arg| try args.append(allocator, arg);
 
     var out_buf: [4096]u8 = undefined;
     var out_file = std.Io.File.stdout();
@@ -460,6 +479,21 @@ fn usageError(detail: []const u8) noreturn {
     std.process.exit(1);
 }
 
+/// Write `s` to `out`, escaping ASCII control characters (`0x00..0x1f`, `0x7f`)
+/// as `\xNN` so crafted/corrupted on-disk `track_id` bytes cannot inject
+/// newlines or terminal escape sequences into the report.
+fn writeSanitized(out: anytype, s: []const u8) !void {
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        if (c < 0x20 or c == 0x7f) {
+            if (i > start) try out.writeAll(s[start..i]);
+            try out.print("\\x{x:0>2}", .{c});
+            start = i + 1;
+        }
+    }
+    if (start < s.len) try out.writeAll(s[start..]);
+}
+
 fn printReport(out: anytype, dir: []const u8, report: *const Report) !void {
     try out.print("replay-inspect: {s}\n", .{dir});
     try out.print("segments: {d}\n", .{report.segments});
@@ -471,7 +505,11 @@ fn printReport(out: anytype, dir: []const u8, report: *const Report) !void {
     }
     try out.print("kinds: message={d} timer={d}\n", .{ report.kind_message, report.kind_timer });
     try out.print("tracks ({d}):", .{report.tracks.len});
-    for (report.tracks) |t| try out.print(" {s}={d}", .{ t.track_id, t.count });
+    for (report.tracks) |t| {
+        try out.writeAll(" ");
+        try writeSanitized(out, t.track_id);
+        try out.print("={d}", .{t.count});
+    }
     try out.writeAll("\n");
 
     try out.print("holes: {d}\n", .{report.holes.len});
@@ -522,8 +560,10 @@ fn printReport(out: anytype, dir: []const u8, report: *const Report) !void {
             report.skipped_unselected,
         });
         for (report.rows) |r| {
-            try out.print("  seq={d} track={s} kind={s} recorded_ns={d} payload={d}B\n", .{
-                r.seq, r.track_id, @tagName(r.kind), r.recorded_ns, r.payload_len,
+            try out.print("  seq={d} track=", .{r.seq});
+            try writeSanitized(out, r.track_id);
+            try out.print(" kind={s} recorded_ns={d} payload={d}B\n", .{
+                @tagName(r.kind), r.recorded_ns, r.payload_len,
             });
         }
     }
@@ -838,4 +878,143 @@ test "replay-inspect: --limit caps the listing and counts the rest as after" {
     try std.testing.expectEqual(@as(u64, 3), combo.skipped_unselected);
     try std.testing.expectEqual(@as(u64, 1), combo.skipped_after);
     try std.testing.expectEqual(@as(u64, 0), combo.skipped_before);
+}
+
+test "replay-inspect: maxInt(u64) seq does not overflow hole detection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Build two valid single-record segments: one at maxInt(u64), one at 0.
+    // Combining their records into one segment yields a verified sequence where
+    // `prev == maxInt(u64)` is followed by `0`, which used to panic on `prev + 1`.
+    var ta = TestDir.init();
+    defer ta.deinit();
+    const dir_a = try ta.path();
+    {
+        var w = try dlog.Writer.open(allocator, io, testConfig(dir_a));
+        defer w.deinit();
+        try w.append(.{
+            .seq = std.math.maxInt(u64),
+            .track_id = "book",
+            .kind = .message,
+            .recorded_ns = 1000,
+            .payload = "hi",
+        });
+    }
+
+    var tb = TestDir.init();
+    defer tb.deinit();
+    const dir_b = try tb.path();
+    {
+        var w = try dlog.Writer.open(allocator, io, testConfig(dir_b));
+        defer w.deinit();
+        try w.append(.{
+            .seq = 0,
+            .track_id = "book",
+            .kind = .message,
+            .recorded_ns = 2000,
+            .payload = "lo",
+        });
+    }
+
+    const seg_a = try readSegment(io, allocator, dir_a, 0);
+    defer allocator.free(seg_a);
+    const seg_b = try readSegment(io, allocator, dir_b, 0);
+    defer allocator.free(seg_b);
+
+    // 12-byte file header + record_a + record_b (strip seg_b's 12-byte header).
+    const combined = try allocator.alloc(u8, seg_a.len + (seg_b.len - 12));
+    defer allocator.free(combined);
+    @memcpy(combined[0..seg_a.len], seg_a);
+    @memcpy(combined[seg_a.len..], seg_b[12..]);
+    try writeSegment(io, dir_a, 0, combined);
+
+    var report = try inspect(allocator, io, dir_a, .{});
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), report.records);
+    try std.testing.expectEqual(@as(usize, 0), report.holes.len);
+    try std.testing.expectEqual(@as(u64, 1), report.out_of_order);
+
+    // Defensive underflow guard on Hole.missing().
+    try std.testing.expectEqual(@as(u64, 0), (Hole{ .after = 10, .before = 5 }).missing());
+    try std.testing.expectEqual(@as(u64, 0), (Hole{ .after = 10, .before = 10 }).missing());
+}
+
+test "replay-inspect: OOM during inspect leaves no leaks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var t = TestDir.init();
+    defer t.deinit();
+    const dir_path = try t.path();
+    try writeTestLog(io, dir_path);
+
+    // Measure allocations made by dlog.scan + segmentIds so we fail every
+    // subsequent allocation inside `inspect` (rows/tracks dupes, appends,
+    // and toOwnedSlice transfers) and verify std.testing.allocator reports 0 leaks.
+    var probe = std.testing.FailingAllocator.init(allocator, .{});
+    {
+        var scanned = try dlog.scan(probe.allocator(), io, .{ .dir_path = dir_path });
+        defer scanned.deinit(probe.allocator());
+        const dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        defer dir.close(io);
+        const ids = try dlog.segmentIds(probe.allocator(), io, dir);
+        defer probe.allocator().free(ids);
+    }
+
+    var fail_idx = probe.alloc_index;
+    while (true) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_idx });
+        if (inspect(fa.allocator(), io, dir_path, .{ .from = 0, .to = 100 })) |rep_val| {
+            var rep = rep_val;
+            rep.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+        }
+    }
+}
+
+test "replay-inspect: printReport escapes control characters in track_id" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var t = TestDir.init();
+    defer t.deinit();
+    const dir_path = try t.path();
+    {
+        var w = try dlog.Writer.open(allocator, io, testConfig(dir_path));
+        defer w.deinit();
+        try w.append(.{
+            .seq = 0,
+            .track_id = "bad\nfake\x1b[31m",
+            .kind = .message,
+            .recorded_ns = 100,
+            .payload = "x",
+        });
+    }
+
+    var report = try inspect(allocator, io, dir_path, .{ .from = 0 });
+    defer report.deinit(allocator);
+
+    const BufWriter = struct {
+        buf: [2048]u8 = undefined,
+        len: usize = 0,
+
+        fn writeAll(self: *@This(), bytes: []const u8) !void {
+            if (self.len + bytes.len > self.buf.len) return error.NoSpaceLeft;
+            @memcpy(self.buf[self.len .. self.len + bytes.len], bytes);
+            self.len += bytes.len;
+        }
+
+        fn print(self: *@This(), comptime fmt: []const u8, args: anytype) !void {
+            const slice = try std.fmt.bufPrint(self.buf[self.len..], fmt, args);
+            self.len += slice.len;
+        }
+    };
+
+    var out: BufWriter = .{};
+    try printReport(&out, dir_path, &report);
+    const rendered = out.buf[0..out.len];
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "bad\\x0afake\\x1b[31m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "bad\nfake") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "\x1b") == null);
 }

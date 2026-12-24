@@ -102,6 +102,7 @@ test "compile all source files" {
 
     // HTTP
     _ = @import("http/HttpClient.zig");
+    _ = @import("http/Reactor.zig");
 
     // Log
     _ = @import("log/ModuleLogger.zig");
