@@ -194,9 +194,15 @@ fn convertField(comptime FT: type, raw: ?[]const u8, default_val: ?FT) FT {
     }
     if (FT == bool) {
         if (raw) |r| {
-            if (std.mem.eql(u8, r, "1") or std.mem.eql(u8, r, "true") or std.mem.eql(u8, r, "yes") or std.mem.eql(u8, r, "on"))
+            if (std.mem.eql(u8, r, "1") or
+                std.ascii.eqlIgnoreCase(r, "true") or
+                std.ascii.eqlIgnoreCase(r, "yes") or
+                std.ascii.eqlIgnoreCase(r, "on"))
                 return true;
-            if (std.mem.eql(u8, r, "0") or std.mem.eql(u8, r, "false") or std.mem.eql(u8, r, "no") or std.mem.eql(u8, r, "off"))
+            if (std.mem.eql(u8, r, "0") or
+                std.ascii.eqlIgnoreCase(r, "false") or
+                std.ascii.eqlIgnoreCase(r, "no") or
+                std.ascii.eqlIgnoreCase(r, "off"))
                 return false;
         }
         return default_val orelse false;
@@ -282,4 +288,24 @@ test "loadProfileName" {
     try std.testing.expectEqualStrings("", loadProfileName(&env));
     try env.put("APP_PROFILE", "prod");
     try std.testing.expectEqualStrings("prod", loadProfileName(&env));
+}
+
+test "bindFromMap parses case-insensitive boolean strings" {
+    const S = struct {
+        a: bool = false,
+        b: bool = true,
+        c: bool = false,
+        d: bool = true,
+    };
+    var map = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer map.deinit();
+    try map.put("A", "TRUE");
+    try map.put("B", "False");
+    try map.put("C", "YES");
+    try map.put("D", "OFF");
+    const s = bindFromMap(S, map);
+    try std.testing.expect(s.a);
+    try std.testing.expect(!s.b);
+    try std.testing.expect(s.c);
+    try std.testing.expect(!s.d);
 }

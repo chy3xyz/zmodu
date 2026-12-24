@@ -166,13 +166,15 @@ pub const X402Store = struct {
             .{self.table},
         );
         defer self.allocator.free(sql);
+        const amount_i64 = std.math.cast(i64, invoice.amount) orelse return error.InvalidInvoice;
+        const chain_i64 = std.math.cast(i64, invoice.chain_id) orelse return error.InvalidInvoice;
         _ = self.backend.exec(sql, &.{
             .{ .string = invoice.id },
             .{ .string = invoice.payee_did },
             if (payer_did) |p| .{ .string = p } else .null,
-            .{ .int = @intCast(invoice.amount) },
+            .{ .int = amount_i64 },
             .{ .string = @tagName(invoice.currency) },
-            .{ .int = @intCast(invoice.chain_id) },
+            .{ .int = chain_i64 },
             .{ .int = invoice.deadline },
             .{ .string = invoice.description },
             .{ .int = now },
@@ -223,30 +225,39 @@ pub const X402Store = struct {
     pub fn redeem(self: *Self, invoice_id: []const u8, tx_hash: []const u8, payer_did: ?[]const u8) !RedeemResult {
         try sqlx.validateIdentifier(self.table);
         const now = Time.wallClockSeconds(self.io());
-        const select = try self.allocator.print(
-            "SELECT status, deadline, payer_did FROM {s} WHERE invoice_id = ?",
-            .{self.table},
-        );
-        defer self.allocator.free(select);
-        var cursor = try self.backend.client.queryCursorEx(select, &.{.{ .string = invoice_id }}, .{});
-        defer cursor.deinit();
-        const row = (try cursor.next()) orelse return .not_found;
-        // Binding first, and before the write: a caller the invoice was not
-        // issued to gets no redemption *and* no report of the row's state
-        // (spent / expired / still open) — that state is the payer's business.
-        // `get` cannot tell a NULL column from a missing one (the SQLite driver
-        // maps SQLITE_NULL to a null optional), which is fine here: both mean
-        // "no payer on file", and a *missing* column would have failed this
-        // SELECT outright rather than reaching this line.
-        if (row.get("payer_did")) |stored| switch (stored) {
-            .string => |bound| if (bound.len > 0) {
-                const claim = payer_did orelse return .payer_mismatch;
-                if (!std.mem.eql(u8, bound, claim)) return .payer_mismatch;
-            },
-            else => {},
-        };
-        if (row.get("status").?.int != 0) return .already_used;
-        if (row.get("deadline").?.int > 0 and row.get("deadline").?.int < now) return .expired;
+        // Scope the SELECT cursor so it is closed BEFORE `UPDATE` runs: holding
+        // an open cursor across `backend.exec` deadlocks `max_open_conns = 1`
+        // pools and triggers MySQL `Commands out of sync`.
+        {
+            const select = try self.allocator.print(
+                "SELECT status, deadline, payer_did FROM {s} WHERE invoice_id = ?",
+                .{self.table},
+            );
+            defer self.allocator.free(select);
+            var cursor = try self.backend.client.queryCursorEx(select, &.{.{ .string = invoice_id }}, .{});
+            defer cursor.deinit();
+            const row = (try cursor.next()) orelse return .not_found;
+            // Binding first, and before the write: a caller the invoice was not
+            // issued to gets no redemption *and* no report of the row's state
+            // (spent / expired / still open) — that state is the payer's business.
+            if (row.get("payer_did")) |stored| switch (stored) {
+                .string => |bound| if (bound.len > 0) {
+                    const claim = payer_did orelse return .payer_mismatch;
+                    if (!std.mem.eql(u8, bound, claim)) return .payer_mismatch;
+                },
+                else => {},
+            };
+            const status_val = switch (row.get("status") orelse return error.DatabaseError) {
+                .int => |v| v,
+                else => return error.DatabaseError,
+            };
+            const deadline_val = switch (row.get("deadline") orelse return error.DatabaseError) {
+                .int => |v| v,
+                else => return error.DatabaseError,
+            };
+            if (status_val != 0) return .already_used;
+            if (deadline_val > 0 and deadline_val < now) return .expired;
+        }
 
         const update = try self.allocator.print(
             "UPDATE {s} SET status = 1, redeemed_at = ?, tx_hash = ? WHERE invoice_id = ? AND status = 0",
@@ -672,4 +683,30 @@ test "X402Store finds the payer column in information_schema on PostgreSQL" {
 
 test "X402Store finds the payer column in information_schema on MySQL" {
     try probeCatalogColumn(.mysql);
+}
+
+test "X402Store redeem works on a single-connection pool without cursor deadlock" {
+    const allocator = std.testing.allocator;
+    var client = try sqlx.Client.open(allocator, std.testing.io, .{
+        .driver = .sqlite,
+        .sqlite_path = ":memory:",
+        .max_open_conns = 1,
+        .max_idle_conns = 1,
+        .max_wait_ms = 200,
+    });
+    defer client.deinit();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var store = X402Store.init(allocator, &backend);
+    try store.migrate();
+
+    try store.create(.{
+        .id = "inv-pool-1",
+        .payee_did = "did:key:payee",
+        .amount = 100,
+        .currency = .usdc,
+        .deadline = 0,
+        .description = "pool",
+    }, "did:key:alice");
+    try std.testing.expectEqual(RedeemResult.redeemed, try store.redeem("inv-pool-1", "0xtx1", "did:key:alice"));
+    try std.testing.expectEqual(RedeemResult.already_used, try store.redeem("inv-pool-1", "0xtx2", "did:key:alice"));
 }

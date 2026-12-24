@@ -88,14 +88,14 @@ pub fn x402Middleware(cfg: *X402Config) api.Middleware {
                         try ctx.sendError(402, "missing invoice id");
                         return;
                     };
+                    const tx_copy = try ctx.allocator.dupe(u8, tx);
+                    defer ctx.allocator.free(tx_copy);
+                    const inv_copy = try ctx.allocator.dupe(u8, invoice_id);
+                    defer ctx.allocator.free(inv_copy);
                     const proof = x402_mod.PaymentProof{
-                        .tx_hash = try ctx.allocator.dupe(u8, tx),
-                        .invoice_id = try ctx.allocator.dupe(u8, invoice_id),
+                        .tx_hash = tx_copy,
+                        .invoice_id = inv_copy,
                     };
-                    defer {
-                        ctx.allocator.free(proof.tx_hash);
-                        ctx.allocator.free(proof.invoice_id);
-                    }
                     // The verifier decides validity — **always**, store or not.
                     // The store is a ledger: it records that this invoice was
                     // redeemed once. Letting it stand in for verification (the
@@ -275,13 +275,18 @@ pub fn didAuthMiddleware(cfg: *DidAuthConfig) api.Middleware {
                     try ctx.sendError(401, "invalid signature encoding");
                     return;
                 };
-                const signature = try ctx.allocator.alloc(u8, sig_len);
-                defer ctx.allocator.free(signature);
-                dec.decode(signature, sig_b64) catch {
+                // Ed25519 signatures are always 64 bytes; reject oversized headers
+                // before decoding without heap allocation.
+                if (sig_len != 64) {
+                    try ctx.sendError(401, "invalid signature");
+                    return;
+                }
+                var signature: [64]u8 = undefined;
+                dec.decode(&signature, sig_b64) catch {
                     try ctx.sendError(401, "invalid signature encoding");
                     return;
                 };
-                if (!try key.verify(message, signature)) {
+                if (!try key.verify(message, &signature)) {
                     try ctx.sendError(401, "invalid signature");
                     return;
                 }

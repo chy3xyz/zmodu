@@ -16,19 +16,15 @@ pub const ConfigLoader = struct {
 
     /// Load configuration from a JSON file
     pub fn loadJson(self: *Self, path: []const u8) !std.json.Parsed(std.json.Value) {
-        const file = try std.Io.Dir.cwd().openFile(self.io, path, .{});
-        defer file.close(self.io);
-
-        const file_len = try std.Io.File.length(file, self.io);
-        const content = try self.allocator.alloc(u8, file_len);
+        const content = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(16 * 1024 * 1024));
         defer self.allocator.free(content);
-        _ = try std.Io.File.readPositionalAll(file, self.io, content, 0);
 
         return try std.json.parseFromSlice(std.json.Value, self.allocator, content, .{});
     }
 
     /// Get a string value from config
     pub fn getString(config: std.json.Parsed(std.json.Value), key: []const u8) ?[]const u8 {
+        if (config.value != .object) return null;
         const obj = config.value.object;
         const val = obj.get(key) orelse return null;
         if (val != .string) return null;
@@ -37,6 +33,7 @@ pub const ConfigLoader = struct {
 
     /// Get an integer value from config
     pub fn getInt(config: std.json.Parsed(std.json.Value), key: []const u8) ?i64 {
+        if (config.value != .object) return null;
         const obj = config.value.object;
         const val = obj.get(key) orelse return null;
         if (val != .integer) return null;
@@ -45,6 +42,7 @@ pub const ConfigLoader = struct {
 
     /// Get a boolean value from config
     pub fn getBool(config: std.json.Parsed(std.json.Value), key: []const u8) ?bool {
+        if (config.value != .object) return null;
         const obj = config.value.object;
         const val = obj.get(key) orelse return null;
         if (val != .bool) return null;
@@ -127,4 +125,13 @@ test "ModuleConfig wrapper" {
     defer module_config.deinit();
 
     try std.testing.expectEqualStrings("1.0.0", module_config.getString("version").?);
+}
+
+test "ConfigLoader getters return null for non-object JSON root" {
+    const allocator = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "[1, 2, 3]", .{});
+    defer parsed.deinit();
+    try std.testing.expect(ConfigLoader.getString(parsed, "a") == null);
+    try std.testing.expect(ConfigLoader.getInt(parsed, "a") == null);
+    try std.testing.expect(ConfigLoader.getBool(parsed, "a") == null);
 }

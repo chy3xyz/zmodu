@@ -230,14 +230,14 @@ pub const SecurityScanner = struct {
         errdefer result.findings.deinit(self.allocator);
 
         // Scan every .zig file in the module directory
-        var dir = std.Io.Dir.cwd().openDir(std.testing.io, module_path, .{ .iterate = true }) catch |err| {
+        var dir = std.Io.Dir.cwd().openDir(self.io, module_path, .{ .iterate = true }) catch |err| {
             std.log.err("Cannot open module directory {s}: {}", .{ module_path, err });
             return result;
         };
-        defer dir.close(std.testing.io);
+        defer dir.close(self.io);
 
         var iter = dir.iterate();
-        while (try iter.next(std.testing.io)) |entry| {
+        while (try iter.next(self.io)) |entry| {
             if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".zig")) {
                 result.total_files += 1;
 
@@ -272,6 +272,7 @@ pub const SecurityScanner = struct {
     /// Renders a Markdown report for a scan result
     pub fn generateReport(self: *Self, result: *const ScanResult) ![]const u8 {
         var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(self.allocator);
 
         try buf.appendSlice(self.allocator, "# Security Scan Report\n\n");
         try buf.print(self.allocator, "Total Files Scanned: {d}\n", .{result.total_files});
@@ -428,14 +429,23 @@ pub const DependencyScanner = struct {
         const fix_copy: ?[]const u8 = if (vuln.fix_version) |v| try self.allocator.dupe(u8, v) else null;
         errdefer if (fix_copy) |v| self.allocator.free(v);
 
-        try self.vulnerability_db.put(key, .{
+        const gop = try self.vulnerability_db.getOrPut(key);
+        if (gop.found_existing) {
+            self.allocator.free(key);
+            self.allocator.free(gop.value_ptr.id);
+            self.allocator.free(gop.value_ptr.package_name);
+            self.allocator.free(gop.value_ptr.affected_versions);
+            self.allocator.free(gop.value_ptr.description);
+            if (gop.value_ptr.fix_version) |old_fix| self.allocator.free(old_fix);
+        }
+        gop.value_ptr.* = .{
             .id = id_copy,
             .package_name = package_copy,
             .affected_versions = affected_copy,
             .severity = vuln.severity,
             .description = description_copy,
             .fix_version = fix_copy,
-        });
+        };
     }
 
     /// Known vulnerability for `package_name`, or null. `version` is not consulted yet.
@@ -695,4 +705,31 @@ test "SecurityScanner isSecure" {
 
     try testing.expect(scanner.isSecure(&secure_result));
     try testing.expect(!scanner.isSecure(&insecure_result));
+}
+
+test "DependencyScanner duplicate addVulnerability replaces cleanly without leaking" {
+    const allocator = std.testing.allocator;
+    var scanner = DependencyScanner.init(allocator);
+    defer scanner.deinit();
+
+    try scanner.addVulnerability(.{
+        .id = "CVE-2026-0001",
+        .package_name = "pkg",
+        .affected_versions = "<1.0.0",
+        .severity = .HIGH,
+        .description = "first",
+        .fix_version = "1.0.0",
+    });
+    try scanner.addVulnerability(.{
+        .id = "CVE-2026-0002",
+        .package_name = "pkg",
+        .affected_versions = "<1.0.0",
+        .severity = .CRITICAL,
+        .description = "updated",
+        .fix_version = "1.0.1",
+    });
+
+    const found = scanner.checkDependency("pkg", "0.5.0").?;
+    try std.testing.expectEqualStrings("CVE-2026-0002", found.id);
+    try std.testing.expectEqualStrings("updated", found.description);
 }

@@ -53,29 +53,62 @@ pub const ShardRouter = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        for (self.pools) |*pool| {
-            self.allocator.free(pool.name);
-            self.allocator.free(pool.host);
-            self.allocator.free(pool.database);
-            self.allocator.free(pool.username);
-            if (pool.password.len > 0) @memset(@constCast(pool.password), 0);
-            self.allocator.free(pool.password);
-        }
-        self.allocator.free(self.pools);
+        self.freePools(self.pools);
         self.tenant_map.deinit();
         self.* = undefined;
     }
 
-    /// Configure the available shard pools.
-    pub fn setPools(self: *Self, pools: []ShardPool) !void {
-        self.pools = try self.allocator.dupe(ShardPool, pools);
-        for (self.pools) |*pool| {
-            pool.name = try self.allocator.dupe(u8, pool.name);
-            pool.host = try self.allocator.dupe(u8, pool.host);
-            pool.database = try self.allocator.dupe(u8, pool.database);
-            pool.username = try self.allocator.dupe(u8, pool.username);
-            pool.password = try self.allocator.dupe(u8, pool.password);
+    fn freePools(self: *Self, pools: []ShardPool) void {
+        for (pools) |*pool| {
+            self.allocator.free(pool.name);
+            self.allocator.free(pool.host);
+            self.allocator.free(pool.database);
+            self.allocator.free(pool.username);
+            if (pool.password.len > 0) std.crypto.secureZero(u8, @constCast(pool.password));
+            self.allocator.free(pool.password);
         }
+        self.allocator.free(pools);
+    }
+
+    /// Configure the available shard pools. Replaces any previously configured
+    /// pools atomically so OOM leaves the prior configuration intact.
+    pub fn setPools(self: *Self, pools: []const ShardPool) !void {
+        const new_pools = try self.allocator.alloc(ShardPool, pools.len);
+        var built: usize = 0;
+        errdefer {
+            for (new_pools[0..built]) |*pool| {
+                self.allocator.free(pool.name);
+                self.allocator.free(pool.host);
+                self.allocator.free(pool.database);
+                self.allocator.free(pool.username);
+                if (pool.password.len > 0) std.crypto.secureZero(u8, @constCast(pool.password));
+                self.allocator.free(pool.password);
+            }
+            self.allocator.free(new_pools);
+        }
+        for (pools, 0..) |src, i| {
+            const name = try self.allocator.dupe(u8, src.name);
+            errdefer self.allocator.free(name);
+            const host = try self.allocator.dupe(u8, src.host);
+            errdefer self.allocator.free(host);
+            const database = try self.allocator.dupe(u8, src.database);
+            errdefer self.allocator.free(database);
+            const username = try self.allocator.dupe(u8, src.username);
+            errdefer self.allocator.free(username);
+            const password = try self.allocator.dupe(u8, src.password);
+            new_pools[i] = .{
+                .name = name,
+                .host = host,
+                .port = src.port,
+                .database = database,
+                .username = username,
+                .password = password,
+                .max_conns = src.max_conns,
+            };
+            built += 1;
+        }
+        self.freePools(self.pools);
+        self.pools = new_pools;
     }
 
     /// Assign a specific tenant to a shard pool by index.
@@ -244,4 +277,22 @@ test "ShardRouter buildSqlxConfig" {
     try std.testing.expectEqual(@as(u16, 3307), cfg.port);
     try std.testing.expectEqualStrings("app_main", cfg.database);
     try std.testing.expectEqual(@as(u16, 20), cfg.max_open_conns);
+}
+
+test "ShardRouter setPools replaces cleanly and handles OOM without leak" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var router = ShardRouter.init(allocator, .{ .shard_count = 2 });
+            defer router.deinit();
+            const first = [_]ShardPool{
+                .{ .name = "s0", .host = "h0", .port = 3306, .database = "d0", .username = "u", .password = "p0", .max_conns = 4 },
+            };
+            try router.setPools(&first);
+            const second = [_]ShardPool{
+                .{ .name = "s1", .host = "h1", .port = 3307, .database = "d1", .username = "u1", .password = "p1", .max_conns = 8 },
+            };
+            try router.setPools(&second);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

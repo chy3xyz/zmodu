@@ -399,6 +399,8 @@ pub fn loadCache(env: *const EnvMap) Cache {
     return .{ .prefix = get(env, "CACHE_PREFIX", "") };
 }
 
+pub const HttpIoMode = enum { threaded, reactor };
+
 /// Aligns with `Server.fromEnv` + `Server.Config.request_timeout_ms`.
 pub const Http = struct {
     port: u16,
@@ -411,6 +413,10 @@ pub const Http = struct {
     request_timeout_ms: u32,
     ws_write_timeout_ms: u32,
     socket_buffer_bytes: u32,
+    io_mode: HttpIoMode = .threaded,
+    reactor_shards: usize = 0,
+    reactor_worker_threads: usize = 0,
+    reactor_worker_queue_cap: usize = 0,
 };
 
 /// `HTTP_PORT`, then any `legacy_port_keys`, then `default_port`. Other keys match `Server.fromEnv`.
@@ -428,6 +434,10 @@ pub fn loadHttp(env: *const EnvMap, default_port: u16, legacy_port_keys: []const
             }
         }
     }
+    const io_mode: HttpIoMode = if (env.get("HTTP_IO_MODE")) |m|
+        if (std.ascii.eqlIgnoreCase(m, "reactor")) .reactor else .threaded
+    else
+        .threaded;
     return .{
         .port = port,
         .max_body_size = parseUsize(env, "HTTP_MAX_BODY", 8 * 1024 * 1024),
@@ -439,6 +449,10 @@ pub fn loadHttp(env: *const EnvMap, default_port: u16, legacy_port_keys: []const
         .request_timeout_ms = parseU32(env, "HTTP_REQUEST_TIMEOUT_MS", 30_000),
         .ws_write_timeout_ms = parseU32(env, "WS_WRITE_TIMEOUT_MS", 0),
         .socket_buffer_bytes = parseU32(env, "HTTP_SOCKET_BUFFER_BYTES", 2048),
+        .io_mode = io_mode,
+        .reactor_shards = parseUsize(env, "HTTP_REACTOR_SHARDS", 0),
+        .reactor_worker_threads = parseUsize(env, "HTTP_REACTOR_WORKERS", 0),
+        .reactor_worker_queue_cap = parseUsize(env, "HTTP_REACTOR_WORKER_QUEUE_CAP", 0),
     };
 }
 
@@ -462,6 +476,16 @@ pub fn applyHttpToServer(server: anytype, http: Http, opts: ApplyHttpOpts) void 
     server.response_write_timeout_ms = http.response_write_timeout_ms;
     server.ws_write_timeout_ms = http.ws_write_timeout_ms;
     server.socket_buffer_bytes = http.socket_buffer_bytes;
+    const ServerT = @TypeOf(server.*);
+    if (@hasField(ServerT, "io_mode")) {
+        server.io_mode = switch (http.io_mode) {
+            .threaded => .threaded,
+            .reactor => .reactor,
+        };
+    }
+    if (@hasField(ServerT, "reactor_shards")) server.reactor_shards = http.reactor_shards;
+    if (@hasField(ServerT, "reactor_worker_threads")) server.reactor_worker_threads = http.reactor_worker_threads;
+    if (@hasField(ServerT, "reactor_worker_queue_cap")) server.reactor_worker_queue_cap = http.reactor_worker_queue_cap;
 }
 
 pub const Jwt = struct {
@@ -1297,4 +1321,41 @@ test "AppSettings.applyJsonBodyToHttp nested object" {
     try std.testing.expect(fake.max_connections == 64);
     try std.testing.expect(fake.body_timeout_ms == 5000);
     try std.testing.expect(fake.port == 8080);
+}
+
+test "loadHttp and applyHttpToServer parse and copy Reactor settings" {
+    var env = EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HTTP_IO_MODE", "reactor");
+    try env.put("HTTP_REACTOR_SHARDS", "4");
+    try env.put("HTTP_REACTOR_WORKERS", "8");
+    try env.put("HTTP_REACTOR_WORKER_QUEUE_CAP", "256");
+
+    const h = loadHttp(&env, 8080, &.{});
+    try std.testing.expectEqual(HttpIoMode.reactor, h.io_mode);
+    try std.testing.expectEqual(@as(usize, 4), h.reactor_shards);
+    try std.testing.expectEqual(@as(usize, 8), h.reactor_worker_threads);
+    try std.testing.expectEqual(@as(usize, 256), h.reactor_worker_queue_cap);
+
+    const FakeIoMode = enum { threaded, reactor };
+    var fake_server = struct {
+        max_body_size: usize = 0,
+        request_timeout_ms: u32 = 0,
+        max_connections: usize = 0,
+        header_timeout_ms: u32 = 0,
+        idle_timeout_ms: u32 = 0,
+        body_timeout_ms: u32 = 0,
+        response_write_timeout_ms: u32 = 0,
+        ws_write_timeout_ms: u32 = 0,
+        socket_buffer_bytes: u32 = 0,
+        io_mode: FakeIoMode = .threaded,
+        reactor_shards: usize = 0,
+        reactor_worker_threads: usize = 0,
+        reactor_worker_queue_cap: usize = 0,
+    }{};
+    applyHttpToServer(&fake_server, h, .{});
+    try std.testing.expectEqual(FakeIoMode.reactor, fake_server.io_mode);
+    try std.testing.expectEqual(@as(usize, 4), fake_server.reactor_shards);
+    try std.testing.expectEqual(@as(usize, 8), fake_server.reactor_worker_threads);
+    try std.testing.expectEqual(@as(usize, 256), fake_server.reactor_worker_queue_cap);
 }

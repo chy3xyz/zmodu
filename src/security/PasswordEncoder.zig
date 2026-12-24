@@ -24,6 +24,7 @@ pub const PasswordEncoder = struct {
         try std.Io.randomSecure(self.io, &salt);
 
         var derived_key: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &derived_key);
         try crypto.pwhash.pbkdf2(
             &derived_key,
             raw_password,
@@ -63,7 +64,8 @@ pub const PasswordEncoder = struct {
     /// checked. The comparison itself is constant time on the digest bytes.
     pub fn matches(self: *PasswordEncoder, raw_password: []const u8, encoded_hash: []const u8) PasswordError!bool {
         var parts = std.mem.splitSequence(u8, encoded_hash, "$");
-        _ = parts.next();
+        const leading = parts.next() orelse return error.MalformedStoredHash;
+        if (leading.len != 0) return error.MalformedStoredHash;
         const algo = parts.next() orelse return error.MalformedStoredHash;
         if (!std.mem.eql(u8, algo, "pbkdf2")) return error.MalformedStoredHash;
 
@@ -72,6 +74,7 @@ pub const PasswordEncoder = struct {
 
         const salt_b64 = parts.next() orelse return error.MalformedStoredHash;
         const hash_b64 = parts.next() orelse return error.MalformedStoredHash;
+        if (parts.next() != null) return error.MalformedStoredHash;
 
         // Both decodes run before the key derivation: a failure here is
         // answered without doing (or timing) the PBKDF2 work, so it cannot be
@@ -88,6 +91,7 @@ pub const PasswordEncoder = struct {
         if (expected_hash.len != derived_key_len) return error.MalformedStoredHash;
 
         var derived_key: [derived_key_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &derived_key);
         crypto.pwhash.pbkdf2(
             &derived_key,
             raw_password,
@@ -135,6 +139,7 @@ fn base64Decode(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     const decoder = std.base64.standard.Decoder;
     const len = try decoder.calcSizeForSlice(text);
     const buf = try allocator.alloc(u8, len);
+    errdefer allocator.free(buf);
     try decoder.decode(buf, text);
     return buf;
 }
@@ -245,11 +250,14 @@ test "matches refuses an unusable stored hash instead of answering false" {
         "$pbkdf2$100000$c2FsdA==$aGFzaA==", // digest of the wrong length (4 bytes)
         "$pbkdf2$not-a-number$c2FsdA==$aGFzaA==", // rounds field corrupt
         "$pbkdf2$100000$not*base64$aGFzaA==", // salt undecodable
+        "$pbkdf2$100000$not*base$aGFzaA==", // 8-char invalid base64 (must not leak decode buffer)
         "$pbkdf2$100000$c2FsdA==$not*base64", // digest undecodable
         "$pbkdf2$100000$c2FsdA==", // record truncated
         "$bcrypt$100000$c2FsdA==$aGFzaA==", // another algorithm's hash
         "$pbkdf2$0$c2FsdA==$aGFzaA==", // rounds < 1
         "$pbkdf2$100000$c2FsdA==$AAAA", // digest not `derived_key_len` bytes
+        "prefix$pbkdf2$100000$c2FsdA==$AAAA", // non-empty leading prefix
+        "$pbkdf2$100000$c2FsdA==$AAAA$extra", // trailing segment
     };
     for (unusable) |stored| {
         try std.testing.expectError(error.MalformedStoredHash, encoder.matches(password, stored));

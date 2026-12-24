@@ -252,9 +252,11 @@ pub const ApiKeyGenerator = struct {
     /// predictable seed.
     pub fn generate(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
         var buf: [16]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
         try std.Io.randomSecure(io, &buf);
         const hex_chars = "0123456789abcdef";
         var hex: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &hex);
         for (buf, 0..) |byte, i| {
             hex[i * 2] = hex_chars[byte >> 4];
             hex[i * 2 + 1] = hex_chars[byte & 0x0F];

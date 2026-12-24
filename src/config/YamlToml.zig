@@ -1,5 +1,19 @@
 const std = @import("std");
 
+/// Insert an owned copy of `key` and `val`, freeing any previous entry for `key`
+/// so duplicate config keys never leak memory and OOM leaves no stranded buffers.
+fn putOwned(allocator: std.mem.Allocator, map: *std.StringHashMap([]const u8), key: []const u8, val: []const u8) !void {
+    const key_copy = try allocator.dupe(u8, key);
+    errdefer allocator.free(key_copy);
+    const val_copy = try allocator.dupe(u8, val);
+    errdefer allocator.free(val_copy);
+    if (map.fetchRemove(key)) |old| {
+        allocator.free(old.key);
+        allocator.free(old.value);
+    }
+    try map.put(key_copy, val_copy);
+}
+
 /// Lightweight YAML parser for basic configuration files
 /// Supports: key-value pairs, nested objects (2 levels), arrays of strings, comments
 pub const YamlParser = struct {
@@ -51,8 +65,18 @@ pub const YamlParser = struct {
 
             // Section header
             if (line[0] == '[' and line[line.len - 1] == ']') {
+                // Flush any pending array before switching sections.
+                if (array_key) |k| {
+                    if (array_buffer.items.len > 0) {
+                        try putOwned(self.allocator, &result, k, array_buffer.items);
+                        array_buffer.clearRetainingCapacity();
+                    }
+                    self.allocator.free(k);
+                    array_key = null;
+                }
+                const next_section = try self.allocator.dupe(u8, line[1 .. line.len - 1]);
                 if (current_section) |s| self.allocator.free(s);
-                current_section = try self.allocator.dupe(u8, line[1 .. line.len - 1]);
+                current_section = next_section;
                 continue;
             }
 
@@ -67,12 +91,12 @@ pub const YamlParser = struct {
             }
 
             // If we were building an array and now hit a key-value, save the array first
-            if (array_key != null and array_buffer.items.len > 0) {
-                const key_copy = try self.allocator.dupe(u8, array_key.?);
-                const value_copy = try self.allocator.dupe(u8, array_buffer.items);
-                try result.put(key_copy, value_copy);
-                array_buffer.clearRetainingCapacity();
-                if (array_key) |k| self.allocator.free(k);
+            if (array_key) |k| {
+                if (array_buffer.items.len > 0) {
+                    try putOwned(self.allocator, &result, k, array_buffer.items);
+                    array_buffer.clearRetainingCapacity();
+                }
+                self.allocator.free(k);
                 array_key = null;
             }
 
@@ -82,29 +106,29 @@ pub const YamlParser = struct {
                 const raw_value = std.mem.trim(u8, line[colon_idx + 1 ..], " \t");
                 const value = stripQuotes(raw_value);
 
-                const full_key = if (current_section) |section| blk: {
-                    const fk = try self.allocator.print("{s}.{s}", .{ section, key });
-                    break :blk fk;
-                } else try self.allocator.dupe(u8, key);
+                const full_key = if (current_section) |section|
+                    try self.allocator.print("{s}.{s}", .{ section, key })
+                else
+                    try self.allocator.dupe(u8, key);
+                defer self.allocator.free(full_key);
 
                 // Check if value is empty (might be array start)
                 if (value.len == 0) {
+                    const next_array_key = try self.allocator.dupe(u8, full_key);
                     if (array_key) |k| self.allocator.free(k);
-                    array_key = try self.allocator.dupe(u8, full_key);
-                    self.allocator.free(full_key);
+                    array_key = next_array_key;
                     continue;
                 }
 
-                const value_copy = try self.allocator.dupe(u8, value);
-                try result.put(full_key, value_copy);
+                try putOwned(self.allocator, &result, full_key, value);
             }
         }
 
         // Flush remaining array
-        if (array_key != null and array_buffer.items.len > 0) {
-            const key_copy = try self.allocator.dupe(u8, array_key.?);
-            const value_copy = try self.allocator.dupe(u8, array_buffer.items);
-            try result.put(key_copy, value_copy);
+        if (array_key) |k| {
+            if (array_buffer.items.len > 0) {
+                try putOwned(self.allocator, &result, k, array_buffer.items);
+            }
         }
 
         return result;
@@ -177,23 +201,30 @@ pub const TomlParser = struct {
 
             // Section header
             if (line[0] == '[' and line[line.len - 1] == ']') {
+                if (array_key) |k| {
+                    if (array_buffer.items.len > 0) {
+                        try putOwned(self.allocator, &result, k, array_buffer.items);
+                        array_buffer.clearRetainingCapacity();
+                    }
+                    self.allocator.free(k);
+                    array_key = null;
+                }
+                const next_section = try self.allocator.dupe(u8, line[1 .. line.len - 1]);
                 if (current_section) |s| self.allocator.free(s);
-                current_section = try self.allocator.dupe(u8, line[1 .. line.len - 1]);
+                current_section = next_section;
                 continue;
             }
 
             // Array items in TOML multi-line arrays
-            if (array_key != null) {
+            if (array_key) |k| {
                 const trimmed = std.mem.trim(u8, line, " \t,");
                 if (trimmed.len == 0) continue;
                 if (trimmed[0] == ']') {
                     if (array_buffer.items.len > 0) {
-                        const key_copy = try self.allocator.dupe(u8, array_key.?);
-                        const value_copy = try self.allocator.dupe(u8, array_buffer.items);
-                        try result.put(key_copy, value_copy);
+                        try putOwned(self.allocator, &result, k, array_buffer.items);
                         array_buffer.clearRetainingCapacity();
                     }
-                    self.allocator.free(array_key.?);
+                    self.allocator.free(k);
                     array_key = null;
                     continue;
                 }
@@ -210,33 +241,33 @@ pub const TomlParser = struct {
                 const key = std.mem.trim(u8, line[0..eq_idx], " \t");
                 const raw_value = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
 
-                const full_key = if (current_section) |section| blk: {
-                    const fk = try self.allocator.print("{s}.{s}", .{ section, key });
-                    break :blk fk;
-                } else try self.allocator.dupe(u8, key);
+                const full_key = if (current_section) |section|
+                    try self.allocator.print("{s}.{s}", .{ section, key })
+                else
+                    try self.allocator.dupe(u8, key);
+                defer self.allocator.free(full_key);
 
                 // Array start
                 if (raw_value.len > 0 and raw_value[0] == '[') {
                     if (raw_value[raw_value.len - 1] == ']') {
                         // Single-line array
                         const inner = std.mem.trim(u8, raw_value[1 .. raw_value.len - 1], " \t");
-                        const value_copy = try self.allocator.dupe(u8, inner);
-                        try result.put(full_key, value_copy);
+                        try putOwned(self.allocator, &result, full_key, inner);
                     } else {
                         // Multi-line array start
-                        array_key = try self.allocator.dupe(u8, full_key);
+                        const next_array_key = try self.allocator.dupe(u8, full_key);
+                        if (array_key) |k| self.allocator.free(k);
+                        array_key = next_array_key;
                         const first_item = stripQuotes(std.mem.trim(u8, raw_value[1..], " \t,\"'"));
                         if (first_item.len > 0) {
                             try array_buffer.appendSlice(first_item);
                         }
-                        self.allocator.free(full_key);
                     }
                     continue;
                 }
 
                 const value = stripQuotes(raw_value);
-                const value_copy = try self.allocator.dupe(u8, value);
-                try result.put(full_key, value_copy);
+                try putOwned(self.allocator, &result, full_key, value);
             }
         }
 
@@ -384,4 +415,35 @@ test "YamlParser.parseFile reads a YAML file end to end" {
     }
     try std.testing.expectEqualStrings("8080", map.get("server.port").?);
     try std.testing.expectEqualStrings("127.0.0.1", map.get("server.host").?);
+}
+
+test "YamlParser and TomlParser duplicate keys and section transitions leak nothing" {
+    const allocator = std.testing.allocator;
+
+    var yp = YamlParser.init(allocator);
+    var ym = try yp.parse(
+        \\a: 1
+        \\a: 2
+        \\items:
+        \\  - x
+        \\  - y
+        \\[next]
+        \\k: v
+    );
+    defer yp.deinitMap(&ym);
+    try std.testing.expectEqualStrings("2", ym.get("a").?);
+    try std.testing.expectEqualStrings("x,y", ym.get("items").?);
+    try std.testing.expectEqualStrings("v", ym.get("next.k").?);
+
+    var tp = TomlParser.init(allocator);
+    var tm = try tp.parse(
+        \\a = "1"
+        \\a = "2"
+        \\[s]
+        \\a = "3"
+        \\a = "4"
+    );
+    defer tp.deinitMap(&tm);
+    try std.testing.expectEqualStrings("2", tm.get("a").?);
+    try std.testing.expectEqualStrings("4", tm.get("s.a").?);
 }

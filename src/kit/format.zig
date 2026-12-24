@@ -17,6 +17,7 @@ pub fn formatFileSize(allocator: std.mem.Allocator, bytes: u64) ![]const u8 {
 pub fn formatNumber(allocator: std.mem.Allocator, n: u64) ![]const u8 {
     const s = try allocator.print("{d}", .{n});
     if (s.len <= 3) return s;
+    defer allocator.free(s);
     const commas = (s.len - 1) / 3;
     const result = try allocator.alloc(u8, s.len + commas);
     var ri: usize = result.len;
@@ -33,7 +34,6 @@ pub fn formatNumber(allocator: std.mem.Allocator, n: u64) ![]const u8 {
             count = 0;
         }
     }
-    allocator.free(s);
     return result;
 }
 
@@ -66,4 +66,14 @@ test "formatDuration" {
     const r = try formatDuration(a, 3723);
     defer a.free(r);
     try std.testing.expect(std.mem.eql(u8, r, "1h 2m 3s"));
+}
+
+test "formatNumber frees intermediate buffer on OOM" {
+    const Scan = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const r = try formatNumber(a, 123456789);
+            a.free(r);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scan.run, .{});
 }

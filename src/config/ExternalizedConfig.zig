@@ -146,15 +146,7 @@ pub const ExternalizedConfig = struct {
 
             var iter = source_props.iterator();
             while (iter.next()) |entry| {
-                const key = try self.allocator.dupe(u8, entry.key_ptr.*);
-                const value = try self.allocator.dupe(u8, entry.value_ptr.*);
-
-                // Key already exists: free the old value, the later source wins
-                if (self.properties.get(key)) |old_value| {
-                    self.allocator.free(old_value);
-                }
-
-                try self.properties.put(key, value);
+                try putFlat(self.allocator, &self.properties, entry.key_ptr.*, entry.value_ptr.*);
             }
         }
 
@@ -202,6 +194,7 @@ pub const ExternalizedConfig = struct {
     /// The caller owns the returned slice and decides how to report the error.
     pub fn validateRequired(self: *Self, required_keys: []const []const u8, allocator: std.mem.Allocator) ![]const []const u8 {
         var missing = std.ArrayList([]const u8).empty;
+        errdefer missing.deinit(allocator);
         for (required_keys) |key| {
             if (self.properties.get(key) == null) {
                 try missing.append(allocator, key);
@@ -212,15 +205,7 @@ pub const ExternalizedConfig = struct {
 
     /// Set a config value, then notify the listeners.
     pub fn set(self: *Self, key: []const u8, value: []const u8) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
-        const value_copy = try self.allocator.dupe(u8, value);
-
-        if (self.properties.fetchRemove(key_copy)) |old_kv| {
-            self.allocator.free(old_kv.key);
-            self.allocator.free(old_kv.value);
-        }
-
-        try self.properties.put(key_copy, value_copy);
+        try putFlat(self.allocator, &self.properties, key, value);
 
         // Notify the listeners
         for (self.listeners.items) |listener| {
@@ -349,27 +334,28 @@ pub const ExternalizedConfig = struct {
             const key = entry.key_ptr.*;
             const new_value = entry.value_ptr.*;
 
-            if (self.properties.get(key)) |old_value| {
-                if (!std.mem.eql(u8, old_value, new_value)) {
-                    // Value changed
+            if (self.properties.getPtr(key)) |old_value_ptr| {
+                if (!std.mem.eql(u8, old_value_ptr.*, new_value)) {
+                    // Allocate new value + notification key BEFORE mutating or
+                    // freeing `old_value_ptr.*`, so an OOM cannot leave a freed
+                    // pointer in `self.properties`.
+                    const new_value_copy = try self.allocator.dupe(u8, new_value);
+                    errdefer self.allocator.free(new_value_copy);
                     const key_copy = try self.allocator.dupe(u8, key);
+                    errdefer self.allocator.free(key_copy);
                     try changed_keys.append(self.allocator, key_copy);
 
-                    // Update the config (existing HashMap key pointer stays owned)
-                    self.allocator.free(old_value);
-                    const new_value_copy = try self.allocator.dupe(u8, new_value);
-                    try self.properties.put(key, new_value_copy);
+                    self.allocator.free(old_value_ptr.*);
+                    old_value_ptr.* = new_value_copy;
 
                     std.log.info("Config updated: {s} = {s}", .{ key, new_value });
                 }
             } else {
                 // New key
+                try putFlat(self.allocator, &self.properties, key, new_value);
                 const key_copy = try self.allocator.dupe(u8, key);
+                errdefer self.allocator.free(key_copy);
                 try changed_keys.append(self.allocator, key_copy);
-
-                const key_copy2 = try self.allocator.dupe(u8, key);
-                const value_copy = try self.allocator.dupe(u8, new_value);
-                try self.properties.put(key_copy2, value_copy);
 
                 std.log.info("Config added: {s} = {s}", .{ key, new_value });
             }
@@ -462,15 +448,20 @@ pub fn freeFlatStringMap(allocator: std.mem.Allocator, map: *std.StringHashMap([
 const freeOwnedMap = freeFlatStringMap;
 
 fn putFlat(allocator: std.mem.Allocator, out: *std.StringHashMap([]const u8), key: []const u8, value: []const u8) !void {
-    const k = try allocator.dupe(u8, key);
-    errdefer allocator.free(k);
     const v = try allocator.dupe(u8, value);
     errdefer allocator.free(v);
-    if (out.fetchRemove(k)) |old| {
-        allocator.free(old.key);
-        allocator.free(old.value);
+    const gop = try out.getOrPut(key);
+    if (gop.found_existing) {
+        allocator.free(gop.value_ptr.*);
+        gop.value_ptr.* = v;
+        return;
     }
-    try out.put(k, v);
+    const k = allocator.dupe(u8, key) catch |err| {
+        _ = out.remove(key);
+        return err;
+    };
+    gop.key_ptr.* = k;
+    gop.value_ptr.* = v;
 }
 
 /// Flatten `std.json.Value` into dotted string keys (objects nested; arrays as `.0`, `.1`, …).

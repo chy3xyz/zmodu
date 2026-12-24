@@ -31,13 +31,15 @@ pub const TenantInterceptor = struct {
         return @hasField(T, col);
     }
 
-    /// Wrap SELECT query, auto-append AND {tenant_column} = ?
+    /// Wrap SELECT query, auto-append AND {tenant_column} = ?.
+    /// Always returns an owned slice allocated from `self.allocator` (even when
+    /// `ctx` is inactive) so callers can unconditionally `allocator.free(...)`.
     pub fn wrapSelect(
         self: *TenantInterceptor,
         ctx: *const TenantContext,
         sql: []const u8,
     ) ![]const u8 {
-        if (!ctx.isActive()) return sql;
+        if (!ctx.isActive()) return try self.allocator.dupe(u8, sql);
 
         return try self.allocator.print(
             "{s} AND {s} = ?",
@@ -126,6 +128,12 @@ test "TenantInterceptor wrapSelect uses configured column" {
     const wrapped = try ix.wrapSelect(&ctx, "SELECT * FROM products WHERE status = 1");
     defer allocator.free(wrapped);
     try std.testing.expectEqualStrings("SELECT * FROM products WHERE status = 1 AND app_id = ?", wrapped);
+
+    // Inactive context still returns an owned slice so callers can unconditionally free it.
+    const inactive = TenantContext{ .tenant_id = 0 };
+    const unwrapped = try ix.wrapSelect(&inactive, "SELECT * FROM products");
+    defer allocator.free(unwrapped);
+    try std.testing.expectEqualStrings("SELECT * FROM products", unwrapped);
 }
 
 test "TenantRepositoryCol buildTenantWhere app_id" {

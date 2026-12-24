@@ -64,11 +64,22 @@ pub fn maxLength(value: []const u8, max: usize) Result {
     return Result.ok();
 }
 
-/// Validate email format (simplified)
+/// Validate email format (simplified): requires exactly one `@` with a non-empty
+/// local part, a domain containing at least one `.` with non-empty labels, and no
+/// ASCII whitespace or control characters.
 pub fn email(value: []const u8) Result {
     if (value.len == 0) return Result.fail("email cannot be empty");
-    if (std.mem.indexOf(u8, value, "@") == null) return Result.fail("invalid email format");
-    if (std.mem.indexOf(u8, value, ".") == null) return Result.fail("invalid email format");
+    for (value) |c| {
+        if (c <= 0x20 or c == 0x7f) return Result.fail("invalid email format");
+    }
+    const at = std.mem.indexOfScalar(u8, value, '@') orelse return Result.fail("invalid email format");
+    if (at == 0) return Result.fail("invalid email format");
+    const domain = value[at + 1 ..];
+    if (domain.len < 3) return Result.fail("invalid email format");
+    if (std.mem.indexOfScalar(u8, domain, '@') != null) return Result.fail("invalid email format");
+    if (domain[0] == '.' or domain[domain.len - 1] == '.') return Result.fail("invalid email format");
+    if (std.mem.indexOfScalar(u8, domain, '.') == null) return Result.fail("invalid email format");
+    if (std.mem.indexOf(u8, domain, "..") != null) return Result.fail("invalid email format");
     return Result.ok();
 }
 
@@ -109,16 +120,22 @@ pub fn uuid(value: []const u8) Result {
     return Result.ok();
 }
 
-/// Validate URL format. Rejects: empty, non-http(s), embedded null bytes,
-/// newlines (header injection), and dangerous schemes.
+/// Validate URL format. Rejects: empty, non-http(s), missing host, embedded
+/// control characters / ASCII whitespace (header injection), and dangerous schemes.
 pub fn url(value: []const u8) Result {
     if (value.len == 0) return Result.fail("url cannot be empty");
-    // Reject embedded control characters (null, CR, LF) to prevent header injection
+    // Reject control characters and ASCII whitespace (null, tab, CR, LF, space)
     for (value) |c| {
-        if (c == 0 or c == '\r' or c == '\n') return Result.fail("url contains invalid characters");
+        if (c <= 0x20 or c == 0x7f) return Result.fail("url contains invalid characters");
     }
-    if (!std.mem.startsWith(u8, value, "http://") and !std.mem.startsWith(u8, value, "https://")) {
+    const rest = if (std.mem.startsWith(u8, value, "https://"))
+        value["https://".len..]
+    else if (std.mem.startsWith(u8, value, "http://"))
+        value["http://".len..]
+    else
         return Result.fail("url must start with http:// or https://");
+    if (rest.len == 0 or rest[0] == '/' or rest[0] == '?' or rest[0] == '#') {
+        return Result.fail("url must include a host");
     }
     return Result.ok();
 }
@@ -705,4 +722,20 @@ test "validateStructCollect message override survives every allocation point fai
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{});
+}
+
+test "email and url reject malformed inputs, empty hosts, and control chars" {
+    try std.testing.expect(email("user@example.com").valid);
+    try std.testing.expect(!email("@.").valid);
+    try std.testing.expect(!email("a@b.").valid);
+    try std.testing.expect(!email("a@.b").valid);
+    try std.testing.expect(!email("a@b..c").valid);
+    try std.testing.expect(!email("a@b@c.com").valid);
+    try std.testing.expect(!email("a@b.com\r\nBcc: evil@x.com").valid);
+
+    try std.testing.expect(url("https://example.com/path").valid);
+    try std.testing.expect(!url("http://").valid);
+    try std.testing.expect(!url("https:///path").valid);
+    try std.testing.expect(!url("https://a b.com").valid);
+    try std.testing.expect(!url("https://a.com/\tfoo").valid);
 }

@@ -26,6 +26,7 @@ pub const Reader = struct {
     pub fn readRow(self: *Self) !?[][]const u8 {
         if (self.pos >= self.input.len) return null;
         var fields = std.ArrayList([]const u8).empty;
+        errdefer fields.deinit(self.allocator);
 
         while (self.pos < self.input.len) {
             const field = try self.readField();
@@ -41,7 +42,10 @@ pub const Reader = struct {
                 break;
             }
         }
-        if (fields.items.len == 0) return null;
+        if (fields.items.len == 0) {
+            fields.deinit(self.allocator);
+            return null;
+        }
         return @as(?[][]const u8, try fields.toOwnedSlice(self.allocator));
     }
 
@@ -91,6 +95,7 @@ pub const Reader = struct {
             self.allocator.free(header);
         }
         while (try self.readRow()) |row| {
+            errdefer self.allocator.free(row);
             try rows.append(self.allocator, row);
         }
         return rows;
@@ -129,7 +134,8 @@ pub const Writer = struct {
 
     fn writeField(self: *Self, field: []const u8) !void {
         const needs_quote = self.quote_all or
-            std.mem.indexOfAny(u8, field, ",\"\n\r") != null;
+            std.mem.indexOfScalar(u8, field, self.delimiter) != null or
+            std.mem.indexOfAny(u8, field, "\"\n\r") != null;
         if (needs_quote) {
             try self.buf.append(self.allocator, '"');
             for (field) |c| {
@@ -221,6 +227,19 @@ test "reader reads header then rows" {
     defer a.free(row.?);
     try std.testing.expectEqualStrings("1", row.?[0]);
     try std.testing.expect(try r.readRow() == null);
+}
+
+test "csv readRow does not leak on mid-row UnterminatedQuote and quotes custom delimiter" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.UnterminatedQuote, parse(a, "a,b\n1,\"unterminated"));
+
+    var w = Writer.init(a);
+    defer w.deinit();
+    w.delimiter = '\t';
+    try w.writeRow(&.{ "a\tb", "c" });
+    const tsv = try w.toOwnedSlice();
+    defer a.free(tsv);
+    try std.testing.expectEqualStrings("\"a\tb\"\tc", tsv);
 }
 
 // ── Fuzz: the CSV parser only errors or succeeds ───────────────────────────

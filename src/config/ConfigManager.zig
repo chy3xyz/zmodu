@@ -63,49 +63,30 @@ pub const ConfigManager = struct {
         const content = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, std.Io.Limit.limited(1024 * 1024));
         defer self.allocator.free(content);
 
-        var parser = std.json.Parser.init(self.allocator, .alloc_if_needed);
-        defer parser.deinit();
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, content, .{});
+        defer parsed.deinit();
 
-        var tree = try parser.parse(content);
-        defer tree.deinit();
-
-        try self.parseJsonValue(&tree.root, "");
+        try self.parseJsonValue(&parsed.value, "");
     }
 
-    fn parseJsonValue(self: *Self, value: *std.json.Value, prefix: []const u8) !void {
+    fn parseJsonValue(self: *Self, value: *const std.json.Value, prefix: []const u8) !void {
         switch (value.*) {
-            .Object => |obj| {
+            .object => |obj| {
                 var iter = obj.iterator();
                 while (iter.next()) |entry| {
                     const key = if (prefix.len == 0)
                         entry.key_ptr.*
                     else
                         try self.allocator.print("{s}.{s}", .{ prefix, entry.key_ptr.* });
-
-                    if (prefix.len > 0) {
-                        defer self.allocator.free(key);
-                    }
+                    defer if (prefix.len > 0) self.allocator.free(key);
 
                     try self.parseJsonValue(entry.value_ptr, key);
                 }
             },
-            .String => |s| {
-                const key_copy = try self.allocator.dupe(u8, prefix);
-                const value_copy = try self.allocator.dupe(u8, s);
-                try self.values.put(key_copy, .{ .string = value_copy });
-            },
-            .Integer => |i| {
-                const key_copy = try self.allocator.dupe(u8, prefix);
-                try self.values.put(key_copy, .{ .integer = i });
-            },
-            .Float => |f| {
-                const key_copy = try self.allocator.dupe(u8, prefix);
-                try self.values.put(key_copy, .{ .float = f });
-            },
-            .Bool => |b| {
-                const key_copy = try self.allocator.dupe(u8, prefix);
-                try self.values.put(key_copy, .{ .boolean = b });
-            },
+            .string => |s| try self.set(prefix, .{ .string = s }),
+            .integer => |i| try self.set(prefix, .{ .integer = i }),
+            .float => |f| try self.set(prefix, .{ .float = f }),
+            .bool => |b| try self.set(prefix, .{ .boolean = b }),
             else => {},
         }
     }
@@ -158,21 +139,31 @@ pub const ConfigManager = struct {
 
     /// Set a configuration value
     pub fn set(self: *Self, key: []const u8, value: ConfigValue) !void {
-        // Remove old value if exists
-        if (self.values.fetchRemove(key)) |old| {
-            var old_value = old.value;
-            old_value.deinit(self.allocator);
-            self.allocator.free(old.key);
-        }
-
-        const key_copy = try self.allocator.dupe(u8, key);
-        // Duplicate string value so ConfigManager owns the memory
+        // Duplicate string value before touching the map so an OOM cannot drop
+        // an existing entry or leak the copy.
         var owned_value = value;
         switch (owned_value) {
             .string => |s| owned_value.string = try self.allocator.dupe(u8, s),
             else => {},
         }
-        try self.values.put(key_copy, owned_value);
+        errdefer switch (owned_value) {
+            .string => |s| self.allocator.free(s),
+            else => {},
+        };
+
+        const gop = try self.values.getOrPut(key);
+        if (gop.found_existing) {
+            var old_value = gop.value_ptr.*;
+            old_value.deinit(self.allocator);
+            gop.value_ptr.* = owned_value;
+            return;
+        }
+        const key_copy = self.allocator.dupe(u8, key) catch |err| {
+            _ = self.values.remove(key);
+            return err;
+        };
+        gop.key_ptr.* = key_copy;
+        gop.value_ptr.* = owned_value;
     }
 
     /// Check if key exists
@@ -287,4 +278,24 @@ test "ModuleConfig" {
     try std.testing.expectEqual(@as(i64, 30), order_config.getInt("timeout").?);
     try std.testing.expectEqual(@as(i64, 3), order_config.getInt("retries").?);
     try std.testing.expect(order_config.getInt("payment") == null);
+}
+
+test "ConfigManager.loadJson parses nested objects without UAF or leaks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "zmodu_test_config_mgr.json";
+    var tmp = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer {
+        tmp.close(io);
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+    try tmp.writeStreamingAll(io, "{\"db\":{\"host\":\"127.0.0.1\",\"port\":5432,\"tls\":true}}");
+
+    var config = ConfigManager.init(allocator);
+    defer config.deinit();
+    try config.loadJson(path);
+
+    try std.testing.expectEqualStrings("127.0.0.1", config.getString("db.host").?);
+    try std.testing.expectEqual(@as(i64, 5432), config.getInt("db.port").?);
+    try std.testing.expectEqual(true, config.getBool("db.tls").?);
 }

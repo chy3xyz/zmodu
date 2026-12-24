@@ -68,25 +68,22 @@ pub const ChallengeStore = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         if (self.map.fetchRemove(did)) |old| {
-            allocator.free(old.key);
-            allocator.free(old.value.challenge);
+            self.allocator.free(old.key);
+            self.allocator.free(old.value.challenge);
         }
         self.sweepExpiredLocked(Time.monotonicNowSeconds());
         if (self.map.count() >= self.max_entries) return error.ChallengeStoreFull;
-        // Both copies are made before the insert, and either one failing (or the
-        // insert's own growth) would strand whatever was already copied: the key
-        // a caller cannot name, because the call only reports `error.OutOfMemory`.
-        // Red: `web4.challenge.test.ChallengeStore.issue frees the partial copies
-        // when an allocation fails` reports `leaked [addr: …, len: 13 (0xd)]` (the
-        // `did`) and the byte check reads `expected 181, found 168` on the old
-        // inline shape.
-        const key = try allocator.dupe(u8, did);
-        errdefer allocator.free(key);
-        const stored = try allocator.dupe(u8, challenge);
-        errdefer allocator.free(stored);
+        // Map-owned copies MUST use `self.allocator` (not the caller's
+        // `allocator`, which may be a request arena), because `deinit`,
+        // `verifyAndConsume`, and `sweepExpiredLocked` all free with
+        // `self.allocator`.
+        const key = try self.allocator.dupe(u8, did);
+        errdefer self.allocator.free(key);
+        const stored = try self.allocator.dupe(u8, challenge);
+        errdefer self.allocator.free(stored);
         try self.map.put(key, .{
             .challenge = stored,
-            .expires_at = Time.monotonicNowSeconds() + self.ttl_s,
+            .expires_at = Time.monotonicNowSeconds() +| self.ttl_s,
         });
         return challenge;
     }
@@ -117,13 +114,20 @@ pub const ChallengeStore = struct {
             }
             return false;
         }
-        if (!std.mem.eql(u8, entry.challenge, challenge)) return false;
+        if (!constantTimeEql(entry.challenge, challenge)) return false;
         // Consume: remove the challenge so a replayed signature fails.
         if (self.map.fetchRemove(did)) |old| {
             self.allocator.free(old.key);
             self.allocator.free(old.value.challenge);
         }
         return true;
+    }
+
+    fn constantTimeEql(a: []const u8, b: []const u8) bool {
+        if (a.len != b.len) return false;
+        var diff: u8 = 0;
+        for (a, b) |x, y| diff |= x ^ y;
+        return diff == 0;
     }
 
     /// Drop every entry past its TTL. Runs under the mutex from `issue`;
@@ -402,4 +406,19 @@ test "canceled lock wait leaves the challenge to be retried" {
     // Nothing was spent, so the client's retry with the same challenge passes.
     try std.testing.expectEqual(@as(usize, 1), store.map.count());
     try std.testing.expect(store.verifyAndConsume(allocator, did, challenge));
+}
+
+test "ChallengeStore.issue keeps map entries on store allocator when caller uses an arena" {
+    var store = ChallengeStore.init(std.testing.allocator, std.testing.io);
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Returned challenge lives on caller's arena; map entries must live on
+    // `store.allocator` so re-issue / verifyAndConsume / deinit never cross-free.
+    const c1 = try store.issue(arena.allocator(), "did:key:arena");
+    _ = c1;
+    const c2 = try store.issue(arena.allocator(), "did:key:arena");
+    try std.testing.expect(store.verifyAndConsume(arena.allocator(), "did:key:arena", c2));
 }

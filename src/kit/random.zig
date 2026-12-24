@@ -1,12 +1,18 @@
 const std = @import("std");
 
-var test_source: ?std.Random = null;
+threadlocal var test_source: ?std.Random = null;
 
-/// Set a deterministic random source for tests (call in test setup).
-/// This is an explicit, test-only override; it is never consulted by the
-/// security primitives (`ApiKeyGenerator`, `PasswordEncoder`).
+/// Set a deterministic random source for tests on the current thread (call in
+/// test setup). Thread-local so parallel tests or worker threads cannot race on
+/// or inherit another thread's override; never consulted by the security
+/// primitives (`ApiKeyGenerator`, `PasswordEncoder`).
 pub fn setTestSource(rng: std.Random) void {
     test_source = rng;
+}
+
+/// Clear the current thread's deterministic test source override.
+pub fn clearTestSource() void {
+    test_source = null;
 }
 
 /// Generate a UUID v4 string. Caller owns returned memory.
@@ -74,7 +80,7 @@ test "setTestSource makes deterministic output" {
     var prng = std.Random.DefaultPrng.init(42);
     const rng = prng.random();
     setTestSource(rng);
-    defer test_source = null;
+    defer clearTestSource();
 
     const a = std.testing.allocator;
     const id1 = try uuid(a, std.testing.io);
@@ -82,4 +88,30 @@ test "setTestSource makes deterministic output" {
     const id2 = try uuid(a, std.testing.io);
     defer a.free(id2);
     try std.testing.expect(!std.mem.eql(u8, id1, id2));
+}
+
+test "setTestSource is thread-local and clearTestSource restores OS entropy" {
+    var prng = std.Random.DefaultPrng.init(123);
+    setTestSource(prng.random());
+    defer clearTestSource();
+
+    const Worker = struct {
+        var saw_test_source: bool = true;
+        fn run() void {
+            saw_test_source = (test_source != null);
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, Worker.run, .{});
+    t.join();
+    try std.testing.expect(!Worker.saw_test_source);
+
+    var prng_expected = std.Random.DefaultPrng.init(123);
+    var expected_det: [16]u8 = undefined;
+    prng_expected.random().bytes(&expected_det);
+    const got_det = try bytes(std.testing.io, 16);
+    try std.testing.expectEqualSlices(u8, &expected_det, &got_det);
+
+    clearTestSource();
+    try std.testing.expect(test_source == null);
 }

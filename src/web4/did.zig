@@ -35,8 +35,10 @@ pub const DidKey = struct {
     /// Sign a message and return signature bytes.
     pub fn sign(self: *Self, allocator: std.mem.Allocator, msg: []const u8) ![]const u8 {
         var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         @memcpy(&seed, self.secret_key[0..32]);
-        const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        var kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
         const sig = try kp.sign(msg, null);
         return allocator.dupe(u8, &sig.toBytes());
     }
@@ -84,6 +86,7 @@ fn encodeBase58Btc(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 
     const size = data.len * 138 / 100 + 1;
     var b58 = try allocator.alloc(u8, size);
+    defer allocator.free(b58);
     @memset(b58, 0);
     var b58_len: usize = 0;
 
@@ -103,7 +106,6 @@ fn encodeBase58Btc(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 
     var result = try allocator.alloc(u8, b58_len);
     for (0..b58_len) |i| result[i] = alphabet[@intCast(b58[b58_len - 1 - i])];
-    allocator.free(b58);
     return result;
 }
 
@@ -111,6 +113,9 @@ fn encodeBase58Btc(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 pub fn resolve(allocator: std.mem.Allocator, did: []const u8) !DidKey {
     if (!std.mem.startsWith(u8, did, "did:key:z")) return error.InvalidDid;
     const b58 = did["did:key:z".len..];
+    // Ed25519 multicodec payload is 35 bytes (~48 Base58 chars); reject oversized
+    // headers before allocating decode scratch space.
+    if (b58.len == 0 or b58.len > 128) return error.InvalidDid;
     const decoded = try decodeBase58Btc(allocator, b58);
     defer allocator.free(decoded);
     if (decoded.len < 35) return error.InvalidDid;
@@ -125,7 +130,9 @@ pub fn resolve(allocator: std.mem.Allocator, did: []const u8) !DidKey {
 
 fn decodeBase58Btc(allocator: std.mem.Allocator, encoded: []const u8) ![]const u8 {
     const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    var data = try allocator.alloc(u8, encoded.len * 2);
+    const buf_len = std.math.mul(usize, encoded.len, 2) catch return error.InvalidBase58;
+    var data = try allocator.alloc(u8, buf_len);
+    defer allocator.free(data);
     @memset(data, 0);
     var data_len: usize = 0;
     for (encoded) |ch| {
@@ -144,7 +151,6 @@ fn decodeBase58Btc(allocator: std.mem.Allocator, encoded: []const u8) ![]const u
     const result = try allocator.alloc(u8, zeroes + data_len);
     @memset(result[0..zeroes], 0);
     for (0..data_len) |i| result[zeroes + i] = data[data_len - 1 - i];
-    allocator.free(data);
     return result;
 }
 
@@ -166,20 +172,41 @@ pub const VerifiableCredential = struct {
     };
 };
 
+fn appendLengthPrefixed(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), slice: []const u8) !void {
+    var len_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_bytes, @intCast(slice.len), .big);
+    try buf.appendSlice(allocator, &len_bytes);
+    try buf.appendSlice(allocator, slice);
+}
+
+fn encodeCredentialPayload(allocator: std.mem.Allocator, vc: *const VerifiableCredential) ![]u8 {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    try appendLengthPrefixed(allocator, &buf, vc.issuer);
+    try appendLengthPrefixed(allocator, &buf, vc.subject);
+    var ts_bytes: [8]u8 = undefined;
+    std.mem.writeInt(i64, &ts_bytes, vc.issued_at, .big);
+    try buf.appendSlice(allocator, &ts_bytes);
+    var count_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &count_bytes, @intCast(vc.claims.len), .big);
+    try buf.appendSlice(allocator, &count_bytes);
+    for (vc.claims) |c| {
+        try appendLengthPrefixed(allocator, &buf, c.key);
+        try appendLengthPrefixed(allocator, &buf, c.value);
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
 /// Issue a verifiable credential: sign claims with issuer's DID key.
 pub fn issueCredential(allocator: std.mem.Allocator, issuer: *DidKey, vc: *VerifiableCredential) !void {
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.appendSlice(allocator, vc.issuer);
-    try buf.appendSlice(allocator, vc.subject);
-    for (vc.claims) |c| {
-        try buf.appendSlice(allocator, c.key);
-        try buf.appendSlice(allocator, c.value);
-    }
-    const sig = try issuer.sign(allocator, buf.items);
+    const payload = try encodeCredentialPayload(allocator, vc);
+    defer allocator.free(payload);
+    const sig = try issuer.sign(allocator, payload);
+    errdefer allocator.free(sig);
+    const vm = try allocator.print("{s}#keys-1", .{vc.issuer});
     vc.proof = .{
         .created = 0,
-        .verification_method = try allocator.print("{s}#keys-1", .{vc.issuer}),
+        .verification_method = vm,
         .signature = sig,
     };
 }
@@ -192,19 +219,16 @@ test "resolve did:key round-trip" {
     const resolved = try resolve(allocator, did.did);
     defer allocator.free(resolved.did);
     try std.testing.expect(std.mem.eql(u8, &did.public_key, &resolved.public_key));
+
+    // Invalid Base58 characters must return InvalidBase58 without leaking scratch buffer.
+    try std.testing.expectError(error.InvalidBase58, resolve(allocator, "did:key:z0OIl_invalid"));
 }
 
 pub fn verifyCredential(allocator: std.mem.Allocator, issuer: *DidKey, vc: *VerifiableCredential) !bool {
     if (vc.proof == null) return false;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.appendSlice(allocator, vc.issuer);
-    try buf.appendSlice(allocator, vc.subject);
-    for (vc.claims) |c| {
-        try buf.appendSlice(allocator, c.key);
-        try buf.appendSlice(allocator, c.value);
-    }
-    return try issuer.verify(buf.items, vc.proof.?.signature);
+    const payload = try encodeCredentialPayload(allocator, vc);
+    defer allocator.free(payload);
+    return try issuer.verify(payload, vc.proof.?.signature);
 }
 
 test "did:key generate and document" {
@@ -246,6 +270,15 @@ test "issue and verify credential" {
     try issueCredential(allocator, &issuer_did, &vc);
     try std.testing.expect(vc.proof != null);
     try std.testing.expect(try verifyCredential(allocator, &issuer_did, &vc));
+    // Shifting characters across key/value boundary must not reuse the signature.
+    var forged = VerifiableCredential{
+        .issuer = vc.issuer,
+        .subject = vc.subject,
+        .claims = &.{ .{ .key = "nam", .value = "eAlice" }, .{ .key = "role", .value = "admin" } },
+        .issued_at = vc.issued_at,
+        .proof = vc.proof,
+    };
+    try std.testing.expect(!(try verifyCredential(allocator, &issuer_did, &forged)));
     if (vc.proof) |p| {
         allocator.free(p.verification_method);
         allocator.free(p.signature);

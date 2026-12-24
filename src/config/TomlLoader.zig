@@ -34,8 +34,11 @@ pub const TomlLoader = struct {
             if (trimmed.len == 0 or trimmed[0] == '#') continue;
 
             if (trimmed[0] == '[') {
+                // Allocate the replacement BEFORE freeing `current_section` so
+                // an OOM cannot trigger a double-free in the `defer`.
+                const next_section = try self.parseSection(trimmed);
                 if (current_section) |s| self.allocator.free(s);
-                current_section = try self.parseSection(trimmed);
+                current_section = next_section;
                 continue;
             }
 
@@ -55,9 +58,9 @@ pub const TomlLoader = struct {
     }
 
     fn parseSection(self: *Self, line: []const u8) ![]const u8 {
-        var end = line.len - 1;
-        if (line[end] == ']') end -= 1;
-        const inner = line[1 .. end + 1];
+        const rest = line[1..];
+        const end = std.mem.indexOfScalar(u8, rest, ']') orelse rest.len;
+        const inner = std.mem.trim(u8, rest[0..end], " \t");
         return try self.allocator.dupe(u8, inner);
     }
 

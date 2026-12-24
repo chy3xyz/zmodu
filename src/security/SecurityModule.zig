@@ -4,6 +4,7 @@ const Time = @import("../core/Time.zig");
 const types = @import("../http/types.zig");
 const JwksKeyRing = @import("JwksKeyRing.zig").JwksKeyRing;
 const PasswordEncoder = @import("PasswordEncoder.zig").PasswordEncoder;
+const RateLimiter = @import("../resilience/RateLimiter.zig").RateLimiter;
 
 /// Security module - provides authentication, authorization and encryption
 pub const SecurityModule = struct {
@@ -133,7 +134,7 @@ pub const SecurityModule = struct {
         ver: i64,
     ) ![]const u8 {
         const now = self.nowSeconds();
-        const exp = now + self.token_expiry_seconds;
+        const exp = now +| self.token_expiry_seconds;
 
         const header = JwtToken.JwtHeader{ .kid = self.signingKid() };
         const payload = JwtToken.JwtPayload{
@@ -186,11 +187,17 @@ pub const SecurityModule = struct {
         return primary.secret;
     }
 
+    const ParsedJwtHeader = struct {
+        alg: []const u8,
+        kid: ?[]const u8 = null,
+    };
+
     /// Verification secret for a token: the key its `kid` names, falling back
     /// to the module secret for tokens issued before rotation. An unknown
     /// `kid` is rejected rather than silently checked against the default key.
-    fn verificationSecret(self: *const Self, header_json: []const u8) ![]const u8 {
-        const kid = parseKid(header_json) orelse return self.jwt_secret;
+    fn verificationSecret(self: *const Self, kid_opt: ?[]const u8) ![]const u8 {
+        const kid = kid_opt orelse return self.jwt_secret;
+        if (kid.len == 0) return self.jwt_secret;
         const ring = self.keyring orelse return self.jwt_secret;
         const key = ring.getKey(kid) orelse return error.UnknownKeyId;
         return key.secret;
@@ -204,10 +211,22 @@ pub const SecurityModule = struct {
         const signature = parts.next() orelse return error.InvalidToken;
         if (parts.next() != null) return error.InvalidToken;
 
-        // Validate algorithm header (prevent alg confusion attacks)
+        // Parse JWT header strictly as JSON (prevents alg confusion attacks such
+        // as `{"alg":"none","typ":"HS256"}` bypassing substring checks).
         const header_json = try base64UrlDecode(self.allocator, header_b64);
         defer self.allocator.free(header_json);
-        if (!std.mem.containsAtLeast(u8, header_json, 1, "\"HS256\"")) {
+        const parsed_header = std.json.parseFromSlice(
+            ParsedJwtHeader,
+            self.allocator,
+            header_json,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidToken,
+        };
+        defer parsed_header.deinit();
+
+        if (!std.mem.eql(u8, parsed_header.value.alg, "HS256")) {
             return error.UnsupportedAlgorithm;
         }
 
@@ -215,7 +234,7 @@ pub const SecurityModule = struct {
         const signature_base = try self.allocator.print("{s}.{s}", .{ header_b64, payload_b64 });
         defer self.allocator.free(signature_base);
 
-        const verify_secret = try self.verificationSecret(header_json);
+        const verify_secret = try self.verificationSecret(parsed_header.value.kid);
         const expected_signature = try self.signWith(signature_base, verify_secret);
         defer self.allocator.free(expected_signature);
 
@@ -302,12 +321,14 @@ pub const SecurityModule = struct {
         // refused rather than done with a predictable salt.
         const io = self.io orelse return error.EntropyUnavailable;
         var salt: [16]u8 = undefined;
+        defer std.crypto.secureZero(u8, &salt);
         try std.Io.randomSecure(io, &salt);
 
         // SAFETY: Buffer is immediately filled by pbkdf2() before use.
         // The length is the one `verifyPassword` accepts — writing a different
         // one here would make every stored hash unverifiable.
         var derived_key: [PasswordEncoder.derived_key_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &derived_key);
         try crypto.pwhash.pbkdf2(
             &derived_key,
             password,
@@ -333,14 +354,16 @@ pub const SecurityModule = struct {
     /// operational fault into an invisible wrong-password rate.
     pub fn verifyPassword(self: *Self, password: []const u8, hash: []const u8) PasswordError!bool {
         // Parse hash: $pbkdf2$<iterations>$<salt>$<hash>
+        if (!std.mem.startsWith(u8, hash, "$")) return error.MalformedStoredHash;
         var parts = std.mem.splitSequence(u8, hash, "$");
-        _ = parts.next(); // empty
+        _ = parts.next(); // empty leading segment before '$'
         const algo = parts.next() orelse return error.MalformedStoredHash;
         if (!std.mem.eql(u8, algo, "pbkdf2")) return error.MalformedStoredHash;
         const iter_str = parts.next() orelse return error.MalformedStoredHash;
         const iterations = std.fmt.parseInt(u32, iter_str, 10) catch return error.MalformedStoredHash;
         const salt_b64 = parts.next() orelse return error.MalformedStoredHash;
         const expected_hash_b64 = parts.next() orelse return error.MalformedStoredHash;
+        if (parts.next() != null) return error.MalformedStoredHash;
 
         // Decode the stored digest instead of re-encoding the derived key: the
         // comparison then needs no allocation after the PBKDF2 work, and a
@@ -356,6 +379,7 @@ pub const SecurityModule = struct {
 
         // SAFETY: Buffer is immediately filled by pbkdf2() before use
         var derived_key: [PasswordEncoder.derived_key_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &derived_key);
         crypto.pwhash.pbkdf2(
             &derived_key,
             password,
@@ -427,16 +451,22 @@ pub fn authRateLimitMiddleware(
     max_attempts: u32,
     window_seconds: u32,
 ) !types.Middleware {
-    const limiter = try allocator.create(@import("../resilience/RateLimiter.zig").RateLimiter);
-    limiter.* = try @import("../resilience/RateLimiter.zig").RateLimiter.init(
+    if (max_attempts == 0 or window_seconds == 0) return error.InvalidArgument;
+    // Ceiling division prevents integer truncation to 0 when
+    // `max_attempts < window_seconds` (e.g. 5 attempts / 60s), which previously
+    // stalled token refill permanently after the initial burst.
+    const refill_rate: u32 = @max(@as(u32, 1), std.math.divCeil(u32, max_attempts, window_seconds) catch 1);
+    const limiter = try allocator.create(RateLimiter);
+    errdefer allocator.destroy(limiter);
+    limiter.* = try RateLimiter.init(
         allocator,
         "auth_rate_limit",
         max_attempts,
-        max_attempts / window_seconds,
+        refill_rate,
     );
     const S = struct {
         fn handler(ctx: *types.Context, next: types.HandlerFn, user_data: ?*anyopaque) anyerror!void {
-            const lim: *@import("../resilience/RateLimiter.zig").RateLimiter = @ptrCast(@alignCast(user_data orelse return error.InternalError));
+            const lim: *RateLimiter = @ptrCast(@alignCast(user_data orelse return error.InternalError));
             if (!lim.tryAcquire()) {
                 ctx.setHeader("Retry-After", "60") catch |err| std.log.err("[RateLimit] setHeader failed: {}", .{err});
                 try ctx.sendError(429, "Too many requests. Try again later.");
@@ -446,19 +476,6 @@ pub fn authRateLimitMiddleware(
         }
     };
     return .{ .func = S.handler, .user_data = @ptrCast(@constCast(limiter)) };
-}
-
-/// Extract the `"kid":"…"` value from a JWT header without a full JSON parse.
-/// Returns null when absent or `null`.
-fn parseKid(header_json: []const u8) ?[]const u8 {
-    const key = "\"kid\":";
-    const idx = std.mem.indexOf(u8, header_json, key) orelse return null;
-    var rest = std.mem.trimStart(u8, header_json[idx + key.len ..], " \t");
-    if (rest.len == 0 or rest[0] != '"') return null;
-    rest = rest[1..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
-    if (end == 0) return null;
-    return rest[0..end];
 }
 
 /// Constant-time slice comparison (Zig 0.16 `timing_safe.eql` only accepts arrays/vectors)
@@ -906,4 +923,61 @@ test "fuzz: jwt verifyToken only errors or succeeds on arbitrary bytes" {
         "not-a-token", // no dots at all
     };
     try std.testing.fuzz({}, fuzzJwtVerify, .{ .corpus = &corpus });
+}
+
+test "JWT verifyToken strictly parses header JSON (rejects alg:none with HS256 in another field)" {
+    const allocator = std.testing.allocator;
+    var sec = SecurityModule.init(allocator, "test-secret-key-32-bytes-minimum!", 3600);
+
+    // Crafted header: {"alg":"none","typ":"HS256"} contains `"HS256"` as a
+    // substring, so the previous `containsAtLeast` check would have accepted it.
+    const crafted_hdr_b64 = try base64UrlEncode(allocator, "{\"alg\":\"none\",\"typ\":\"HS256\"}");
+    defer allocator.free(crafted_hdr_b64);
+    const payload_b64 = try base64UrlEncode(allocator, "{\"sub\":\"admin\",\"iss\":\"zmodu\",\"aud\":\"t\",\"exp\":9999999999,\"iat\":1,\"roles\":[\"admin\"]}");
+    defer allocator.free(payload_b64);
+    const sig_base = try allocator.print("{s}.{s}", .{ crafted_hdr_b64, payload_b64 });
+    defer allocator.free(sig_base);
+    const sig = try sec.signWith(sig_base, sec.jwt_secret);
+    defer allocator.free(sig);
+    const forged = try allocator.print("{s}.{s}", .{ sig_base, sig });
+    defer allocator.free(forged);
+
+    try std.testing.expectError(error.UnsupportedAlgorithm, sec.verifyToken(forged));
+
+    // Malformed header JSON containing `"HS256"` must also be rejected.
+    const broken_hdr_b64 = try base64UrlEncode(allocator, "not-json \"HS256\"");
+    defer allocator.free(broken_hdr_b64);
+    const broken = try allocator.print("{s}.{s}.sig", .{ broken_hdr_b64, payload_b64 });
+    defer allocator.free(broken);
+    try std.testing.expectError(error.InvalidToken, sec.verifyToken(broken));
+}
+
+test "authRateLimitMiddleware: handles max_attempts < window_seconds without zero refill rate" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Zero arguments are rejected explicitly instead of dividing by zero.
+    try std.testing.expectError(error.InvalidArgument, authRateLimitMiddleware(arena.allocator(), 5, 0));
+    try std.testing.expectError(error.InvalidArgument, authRateLimitMiddleware(arena.allocator(), 0, 60));
+
+    // 5 attempts per 60s previously truncated `5 / 60` to 0 tokens/sec.
+    const mw = try authRateLimitMiddleware(arena.allocator(), 5, 60);
+    const lim: *RateLimiter = @ptrCast(@alignCast(mw.user_data.?));
+    try std.testing.expect(lim.refill_rate >= 1);
+}
+
+test "SecurityModule.verifyPassword rejects missing leading '$' and trailing segments" {
+    const allocator = std.testing.allocator;
+    var sec = SecurityModule.initWithIo(allocator, "secret", 3600, std.testing.io);
+    const good = try sec.hashPassword("pw");
+    defer allocator.free(good);
+
+    const no_lead = try allocator.print("prefix{s}", .{good});
+    defer allocator.free(no_lead);
+    try std.testing.expectError(error.MalformedStoredHash, sec.verifyPassword("pw", no_lead));
+
+    const trailing = try allocator.print("{s}$extra", .{good});
+    defer allocator.free(trailing);
+    try std.testing.expectError(error.MalformedStoredHash, sec.verifyPassword("pw", trailing));
 }

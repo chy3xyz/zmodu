@@ -1,9 +1,20 @@
 const std = @import("std");
 const Time = @import("core/Time.zig");
 
+var random_hex_seq = std.atomic.Value(u64).init(1);
+
+fn mixSeed(x: u64) u64 {
+    var z = x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
 /// Generate a random hex string suitable for trace IDs / request IDs.
 pub fn randomHex(allocator: std.mem.Allocator, len: usize) ![]u8 {
-    const seed = @as(u64, @intCast(Time.monotonicNowMilliseconds())) ^ @as(u64, @intFromPtr(&len));
+    const seq = random_hex_seq.fetchAdd(1, .monotonic);
+    const ts: u64 = @bitCast(Time.monotonicNowMilliseconds());
+    const seed = mixSeed(ts ^ @as(u64, @intFromPtr(&len)) ^ (seq *% 0x9e3779b97f4a7c15));
     // Zig 0.17 moved the default PRNG from std.rand to std.Random.
     var rng = std.Random.DefaultPrng.init(seed);
     const hex_chars = "0123456789abcdef";
@@ -41,8 +52,9 @@ fn isVowel(c: u8) bool {
 
 /// Encode bytes as lowercase hex string. Caller owns result.
 pub fn hexEncode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
+    const out_len = std.math.mul(usize, data.len, 2) catch return error.OutOfMemory;
     const hex = "0123456789abcdef";
-    var out = try allocator.alloc(u8, data.len * 2);
+    var out = try allocator.alloc(u8, out_len);
     for (data, 0..) |b, i| {
         out[i * 2] = hex[b >> 4];
         out[i * 2 + 1] = hex[b & 0xf];
@@ -115,4 +127,26 @@ test "hexEncode and HashKit match known vectors" {
     const sha256 = try HashKit.sha256Hex(allocator, "abc");
     defer allocator.free(sha256);
     try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", sha256);
+}
+
+test "randomHex consecutive calls do not collide within same millisecond" {
+    const allocator = std.testing.allocator;
+    const a = try randomUuid(allocator);
+    defer allocator.free(a);
+    const b = try randomUuid(allocator);
+    defer allocator.free(b);
+    const c = try randomUuid(allocator);
+    defer allocator.free(c);
+
+    try std.testing.expect(!std.mem.eql(u8, a, b));
+    try std.testing.expect(!std.mem.eql(u8, b, c));
+    try std.testing.expect(!std.mem.eql(u8, a, c));
+}
+
+test "hexEncode rejects overflowing length with OutOfMemory" {
+    const allocator = std.testing.allocator;
+    var dummy: u8 = 0;
+    const ptr: [*]const u8 = @ptrCast(&dummy);
+    const huge: []const u8 = ptr[0 .. std.math.maxInt(usize) / 2 + 1];
+    try std.testing.expectError(error.OutOfMemory, hexEncode(allocator, huge));
 }

@@ -67,7 +67,7 @@ pub fn transitionReq(from: model.Status, to: model.Status) ?TransitionReq {
 }
 
 fn nonEmpty(s: []const u8) bool {
-    return std.mem.trim(u8, s, " \t").len > 0;
+    return std.mem.trim(u8, s, " \t\r\n").len > 0;
 }
 
 /// Validate `from → to` against the spec matrix (IllegalTransition), then
@@ -149,7 +149,7 @@ test "required fields enforced on prospective issue" {
     iss.linked_id = "LI-0007";
     try validate(.triaged, .duplicate, &iss);
     iss.linked_id = "";
-    iss.internal_note = "";
+    iss.internal_note = "\r\n \t";
     try std.testing.expectError(error.MissingInternalNote, validate(.triaged, .needs_info, &iss));
 }
 

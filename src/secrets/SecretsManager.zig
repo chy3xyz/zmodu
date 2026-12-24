@@ -123,6 +123,9 @@ pub const SecretsManager = struct {
 
         const client = try self.allocator.create(HttpClient);
         client.* = HttpClient.init(self.allocator, io, 2, timeout_ms);
+        // Bound Vault KV response bodies so a misbehaving or compromised
+        // endpoint cannot force unbounded memory allocation.
+        client.max_response_bytes = 4 * 1024 * 1024;
         client.retry_policy = .{
             .max_retries = 0,
             .initial_delay_ms = 0,
@@ -195,6 +198,7 @@ pub const SecretsManager = struct {
             i += 1;
             const key_start = i;
             while (i < content.len and content[i] != '"') : (i += 1) {}
+            if (i >= content.len) break;
             const key = content[key_start..i];
             i += 1;
             while (i < content.len and (content[i] == ':' or content[i] == ' ' or content[i] == '\t')) : (i += 1) {}
@@ -202,8 +206,8 @@ pub const SecretsManager = struct {
             i += 1;
             const val_start = i;
             while (i < content.len and content[i] != '"') : (i += 1) {}
+            if (i >= content.len) break;
             const value = content[val_start..i];
-            i += 1;
             const key_copy = try self.allocator.dupe(u8, key);
             errdefer self.allocator.free(key_copy);
             const val_copy = try self.allocator.dupe(u8, value);
@@ -227,6 +231,20 @@ pub const SecretsManager = struct {
         offline: bool = false,
     }) !void {
         if (cfg.address.len == 0 or cfg.token.len == 0) return error.InvalidVaultConfig;
+
+        const addr_copy = try self.allocator.dupe(u8, cfg.address);
+        errdefer self.allocator.free(addr_copy);
+        const token_copy = try self.allocator.dupe(u8, cfg.token);
+        errdefer {
+            std.crypto.secureZero(u8, token_copy);
+            self.allocator.free(token_copy);
+        }
+        const mount_copy = if (std.mem.eql(u8, cfg.mount_path, "secret"))
+            "secret"
+        else
+            try self.allocator.dupe(u8, cfg.mount_path);
+        errdefer if (!std.mem.eql(u8, mount_copy, "secret")) self.allocator.free(mount_copy);
+
         if (self.vault_config) |vc| {
             std.crypto.secureZero(u8, @constCast(vc.token));
             self.allocator.free(vc.address);
@@ -235,16 +253,6 @@ pub const SecretsManager = struct {
                 self.allocator.free(vc.mount_path);
             }
         }
-
-        const addr_copy = try self.allocator.dupe(u8, cfg.address);
-        errdefer self.allocator.free(addr_copy);
-        const token_copy = try self.allocator.dupe(u8, cfg.token);
-        errdefer self.allocator.free(token_copy);
-        const mount_copy = if (std.mem.eql(u8, cfg.mount_path, "secret"))
-            "secret"
-        else
-            try self.allocator.dupe(u8, cfg.mount_path);
-        errdefer if (!std.mem.eql(u8, mount_copy, "secret")) self.allocator.free(mount_copy);
 
         self.vault_config = .{
             .address = addr_copy,
@@ -255,13 +263,22 @@ pub const SecretsManager = struct {
         };
     }
 
+    fn isSafeVaultPath(path: []const u8) bool {
+        if (path.len == 0 or path[0] == '/') return false;
+        if (std.mem.containsAtLeast(u8, path, 1, "..")) return false;
+        for (path) |c| {
+            if (c <= 0x20 or c == 0x7f or c == '\\' or c == '?' or c == '#') return false;
+        }
+        return true;
+    }
+
     /// Load secrets from Vault KV at `path` (e.g. `database/creds`).
     /// Uses KV v2 URL: `{addr}/v1/{mount}/data/{path}` with `X-Vault-Token`.
     /// `https://` addresses route through HttpClient's std.http.Client TLS
     /// (system CA bundle); keep Vault's PKI chain in the system trust store.
     pub fn loadFromVault(self: *Self, path: []const u8) !void {
         const vc = self.vault_config orelse return error.VaultNotConfigured;
-        if (path.len == 0) return error.InvalidVaultPath;
+        if (!isSafeVaultPath(path) or !isSafeVaultPath(vc.mount_path)) return error.InvalidVaultPath;
         if (vc.offline) return error.VaultOffline;
 
         const io = self.io orelse return error.IoRequired;
@@ -328,7 +345,10 @@ pub const SecretsManager = struct {
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
             const val_str = try jsonValueToString(self.allocator, entry.value_ptr.*);
-            defer self.allocator.free(val_str);
+            defer {
+                std.crypto.secureZero(u8, val_str);
+                self.allocator.free(val_str);
+            }
 
             const key_copy = try self.allocator.dupe(u8, key);
             errdefer self.allocator.free(key_copy);
@@ -349,23 +369,34 @@ pub const SecretsManager = struct {
     }
 
     pub fn setWithPriority(self: *Self, key: []const u8, value: []const u8, source: SecretsSourcePriority) !void {
-        if (self.secrets.get(key)) |entry| {
-            if (@backingInt(source) >= @backingInt(entry.source)) {
+        const gop = try self.secrets.getOrPut(key);
+        if (gop.found_existing) {
+            if (@backingInt(source) >= @backingInt(gop.value_ptr.source)) {
+                std.crypto.secureZero(u8, @constCast(key));
+                std.crypto.secureZero(u8, @constCast(value));
                 self.allocator.free(key);
                 self.allocator.free(value);
                 return;
             }
-            const old_key = entry.key;
-            const old_val = entry.value;
-            _ = self.secrets.remove(key);
+            const old_key = gop.value_ptr.key;
+            const old_val = gop.value_ptr.value;
+            gop.key_ptr.* = key;
+            gop.value_ptr.* = .{
+                .key = key,
+                .value = value,
+                .source = source,
+            };
+            std.crypto.secureZero(u8, @constCast(old_key));
+            std.crypto.secureZero(u8, @constCast(old_val));
             self.allocator.free(old_key);
             self.allocator.free(old_val);
+            return;
         }
-        try self.secrets.put(key, .{
+        gop.value_ptr.* = .{
             .key = key,
             .value = value,
             .source = source,
-        });
+        };
     }
 
     pub fn get(self: *Self, key: []const u8) ?[]const u8 {
@@ -400,6 +431,7 @@ pub const SecretsManager = struct {
 
     pub fn listKeys(self: *Self) ![]const []const u8 {
         var keys = std.ArrayList([]const u8).empty;
+        errdefer keys.deinit(self.allocator);
         var iter = self.secrets.keyIterator();
         while (iter.next()) |key| {
             try keys.append(self.allocator, key.*);
@@ -426,6 +458,8 @@ pub const SecretsManager = struct {
     pub fn clear(self: *Self) void {
         var iter = self.secrets.iterator();
         while (iter.next()) |entry| {
+            std.crypto.secureZero(u8, @constCast(entry.value_ptr.key));
+            std.crypto.secureZero(u8, @constCast(entry.value_ptr.value));
             self.allocator.free(entry.value_ptr.key);
             self.allocator.free(entry.value_ptr.value);
         }
@@ -860,4 +894,42 @@ test "SecretsManager's first-use race publishes one client for every thread" {
         try std.testing.expect(first == client);
     }
     try std.testing.expect(sm.http_client.load(.acquire).? == first);
+}
+
+test "SecretsManager loadFromVault rejects path traversal and URL injection characters" {
+    const allocator = std.testing.allocator;
+    var sm = SecretsManager.initWithIo(allocator, std.testing.io);
+    defer sm.deinit();
+    try sm.configureVault("http://127.0.0.1:8200", "hvs.token");
+
+    const bad_paths = [_][]const u8{
+        "",
+        "../../sys/mounts",
+        "/leading/slash",
+        "db/creds?version=1",
+        "db/creds#frag",
+        "db\\creds",
+        "db/creds\r\nX-Evil: 1",
+    };
+    for (bad_paths) |p| {
+        try std.testing.expectError(error.InvalidVaultPath, sm.loadFromVault(p));
+    }
+}
+
+test "SecretsManager: configureVaultEx OOM keeps previous config and loadFromJsonContent ignores unclosed quotes" {
+    const allocator = std.testing.allocator;
+    var sm = SecretsManager.init(allocator);
+    defer sm.deinit();
+
+    try sm.configureVault("http://127.0.0.1:8200", "hvs.old-token");
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    sm.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, sm.configureVault("http://127.0.0.1:8201", "hvs.new-token"));
+    sm.allocator = allocator;
+    // Previous config must still be intact and safely freed by deinit (no double-free).
+    try std.testing.expectEqualStrings("http://127.0.0.1:8200", sm.vault_config.?.address);
+
+    try sm.loadFromJsonContent("{\"GOOD\":\"ok\",\"BROKEN\":\"unclosed");
+    try std.testing.expectEqualStrings("ok", sm.get("GOOD").?);
+    try std.testing.expect(sm.get("BROKEN") == null);
 }

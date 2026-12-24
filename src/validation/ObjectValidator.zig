@@ -1,4 +1,5 @@
 const std = @import("std");
+const FieldValidation = @import("FieldValidation.zig");
 
 /// Validates DTO fields, accumulating one error per failed rule.
 pub const Validator = struct {
@@ -77,15 +78,7 @@ pub const Validator = struct {
     pub fn email(self: *Self, field_name: []const u8, value: []const u8) !void {
         if (value.len == 0) return;
 
-        // Minimal structural check: an '@' plus a '.' after it
-        var has_at = false;
-        var has_dot = false;
-        for (value) |c| {
-            if (c == '@') has_at = true;
-            if (c == '.' and has_at) has_dot = true;
-        }
-
-        if (!has_at or !has_dot) {
+        if (!FieldValidation.email(value).valid) {
             try self.addError(field_name, "Invalid email format", "EMAIL");
         }
     }
@@ -103,8 +96,6 @@ pub const Validator = struct {
                 }
             }
             if (!has_digit) {
-                const err_msg = try self.allocator.print("Field '{s}' must contain at least one digit", .{field_name});
-                defer self.allocator.free(err_msg);
                 try self.addError(field_name, "Must contain at least one digit", "PATTERN");
             }
         }
@@ -128,8 +119,11 @@ pub const Validator = struct {
     /// Appends one error, duplicating all three strings into the allocator.
     fn addError(self: *Self, field: []const u8, message: []const u8, code: []const u8) !void {
         const field_copy = try self.allocator.dupe(u8, field);
+        errdefer self.allocator.free(field_copy);
         const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
         const code_copy = try self.allocator.dupe(u8, code);
+        errdefer self.allocator.free(code_copy);
 
         try self.errors.append(self.allocator, .{
             .field = field_copy,
@@ -148,27 +142,28 @@ pub const Validator = struct {
 
     /// Runs the built-in rules over the fields of a reflected struct.
     pub fn validateObject(self: *Self, comptime T: type, obj: T) !ValidationResult {
-        inline for (@typeInfo(T).@"struct".fields) |field| {
-            const field_name = field.name;
+        const s = @typeInfo(T).@"struct";
+        inline for (s.field_names, s.field_types) |field_name, FieldType| {
             const field_value = @field(obj, field_name);
 
             // Apply the rules that match the field type
-            switch (@typeInfo(field.type)) {
-                .Optional => {
+            switch (@typeInfo(FieldType)) {
+                .optional => {
                     if (field_value == null) {
                         try self.required(field_name, null);
                     }
                 },
-                .Pointer => |ptr| {
-                    if (ptr.size == .Slice and ptr.child == u8) {
+                .pointer => |ptr| {
+                    if (ptr.size == .slice and ptr.child == u8) {
                         // Plain string slice: require 1..255 bytes
                         try self.required(field_name, field_value);
                         try self.minLength(field_name, field_value, 1);
                         try self.maxLength(field_name, field_value, 255);
                     }
                 },
-                .Int => {
-                    try self.range(field_name, field_value, 0, std.math.maxInt(i64));
+                .int => {
+                    const v = std.math.cast(i64, field_value) orelse -1;
+                    try self.range(field_name, v, 0, std.math.maxInt(i64));
                 },
                 else => {},
             }
@@ -207,4 +202,19 @@ test "Validator - validation errors" {
 
     try std.testing.expect(!result.isValid());
     try std.testing.expectEqual(@as(usize, 3), result.errors.len);
+}
+
+test "Validator validateObject compiles and validates reflected struct" {
+    const allocator = std.testing.allocator;
+    const Dto = struct {
+        name: []const u8,
+        age: i32,
+        note: ?[]const u8,
+    };
+
+    var v = Validator.init(allocator);
+    defer v.deinit();
+    const res = try v.validateObject(Dto, .{ .name = "", .age = -1, .note = null });
+    try std.testing.expect(!res.isValid());
+    try std.testing.expect(res.errors.len >= 3);
 }

@@ -111,7 +111,7 @@ pub const MenuTreeNode = struct {
     always_show: bool,
     parent_id: i64,
     sort: i32,
-    children: std.ArrayList(MenuTreeNode) = .{},
+    children: std.ArrayList(MenuTreeNode) = .empty,
 
     pub fn deinit(self: *MenuTreeNode, allocator: std.mem.Allocator) void {
         for (self.children.items) |*child| {
@@ -214,6 +214,7 @@ pub const RbacEngine = struct {
     /// Collects non-empty `menu.permission` values from a flat list into a set.
     pub fn buildPermissionSet(allocator: std.mem.Allocator, menus: []const Menu) !std.StringHashMap(bool) {
         var set = std.StringHashMap(bool).init(allocator);
+        errdefer set.deinit();
         for (menus) |menu| {
             if (menu.permission.len > 0) {
                 try set.put(menu.permission, true);
@@ -225,48 +226,83 @@ pub const RbacEngine = struct {
     /// Builds a parent/child menu tree from a flat menu list.
     /// Nodes whose `parent_id` is `root_id` (or unknown) become top-level.
     pub fn buildMenuTree(self: *const RbacEngine, menus: []const Menu, root_id: i64) !std.ArrayList(MenuTreeNode) {
-        var nodes = std.ArrayList(MenuTreeNode){};
-        var node_map = std.AutoHashMap(i64, *MenuTreeNode).init(self.allocator);
-        defer node_map.deinit();
+        var nodes: std.ArrayList(MenuTreeNode) = .empty;
+        errdefer {
+            for (nodes.items) |*n| n.deinit(self.allocator);
+            nodes.deinit(self.allocator);
+        }
+
+        // Index non-button menus by id so we can detect orphans and cycles before
+        // materializing the owned tree bottom-up.
+        var by_id = std.AutoHashMap(i64, usize).init(self.allocator);
+        defer by_id.deinit();
+        for (menus, 0..) |menu, idx| {
+            if (menu.menu_type == .button) continue;
+            try by_id.put(menu.id, idx);
+        }
+
+        // Track visited ids to guard against cyclic parent_id chains in corrupt DB rows.
+        var visited = std.AutoHashMap(i64, void).init(self.allocator);
+        defer visited.deinit();
 
         for (menus) |menu| {
             if (menu.menu_type == .button) continue;
-            const node = try self.allocator.create(MenuTreeNode);
-            node.* = .{
-                .id = menu.id,
-                .name = menu.name,
-                .path = menu.path,
-                .icon = menu.icon,
-                .component = menu.component,
-                .component_name = menu.component_name,
-                .permission = menu.permission,
-                .menu_type = menu.menu_type,
-                .visible = menu.visible,
-                .keep_alive = menu.keep_alive,
-                .always_show = menu.always_show,
-                .parent_id = menu.parent_id,
-                .sort = menu.sort,
-            };
-            try node_map.put(menu.id, node);
+            const is_root = menu.parent_id == root_id or !by_id.contains(menu.parent_id) or menu.parent_id == menu.id;
+            if (!is_root) continue;
+            var node = try self.buildSubtree(menus, &by_id, &visited, menu);
+            errdefer node.deinit(self.allocator);
+            try nodes.append(self.allocator, node);
         }
 
-        // Attach each node under its parent, or keep it as a root
-        var it = node_map.iterator();
-        while (it.next()) |entry| {
-            const node = entry.value_ptr.*;
-            if (node.parent_id == root_id) {
-                try nodes.append(self.allocator, node);
-            } else {
-                if (node_map.get(node.parent_id)) |parent| {
-                    try parent.children.append(self.allocator, node);
-                } else {
-                    try nodes.append(self.allocator, node);
-                }
-            }
+        // Any remaining unvisited menus belong to a cycle (e.g. A -> B -> A):
+        // attach them as top-level nodes so they are neither silently lost nor
+        // cause infinite recursion.
+        for (menus) |menu| {
+            if (menu.menu_type == .button) continue;
+            if (visited.contains(menu.id)) continue;
+            var node = try self.buildSubtree(menus, &by_id, &visited, menu);
+            errdefer node.deinit(self.allocator);
+            try nodes.append(self.allocator, node);
         }
 
         sortTreeNodes(nodes);
         return nodes;
+    }
+
+    fn buildSubtree(
+        self: *const RbacEngine,
+        menus: []const Menu,
+        by_id: *const std.AutoHashMap(i64, usize),
+        visited: *std.AutoHashMap(i64, void),
+        menu: Menu,
+    ) !MenuTreeNode {
+        try visited.put(menu.id, {});
+        var node = MenuTreeNode{
+            .id = menu.id,
+            .name = menu.name,
+            .path = menu.path,
+            .icon = menu.icon,
+            .component = menu.component,
+            .component_name = menu.component_name,
+            .permission = menu.permission,
+            .menu_type = menu.menu_type,
+            .visible = menu.visible,
+            .keep_alive = menu.keep_alive,
+            .always_show = menu.always_show,
+            .parent_id = menu.parent_id,
+            .sort = menu.sort,
+        };
+        errdefer node.deinit(self.allocator);
+
+        for (menus) |candidate| {
+            if (candidate.menu_type == .button) continue;
+            if (candidate.parent_id != menu.id) continue;
+            if (visited.contains(candidate.id)) continue;
+            var child = try self.buildSubtree(menus, by_id, visited, candidate);
+            errdefer child.deinit(self.allocator);
+            try node.children.append(self.allocator, child);
+        }
+        return node;
     }
 
     /// Prunes nodes without permission grants; childless directories go too.
@@ -471,4 +507,40 @@ test "Menu isDir isMenu isButton" {
     try std.testing.expect(!menu.isButton());
     try std.testing.expect(item.isMenu());
     try std.testing.expect(btn.isButton());
+}
+
+test "RbacEngine buildMenuTree and filterTreeByPermission work without leaks or cycle hang" {
+    const allocator = std.testing.allocator;
+    const engine = RbacEngine.init(allocator);
+    const menus = [_]Menu{
+        .{ .id = 2, .name = "Users", .permission = "user:read", .menu_type = .menu, .sort = 2, .parent_id = 1, .path = "/users", .icon = "", .component = "", .component_name = "", .status = 1, .visible = true, .keep_alive = false, .always_show = false },
+        .{ .id = 1, .name = "System", .permission = "sys:dir", .menu_type = .dir, .sort = 1, .parent_id = 0, .path = "/sys", .icon = "", .component = "", .component_name = "", .status = 1, .visible = true, .keep_alive = false, .always_show = false },
+        .{ .id = 3, .name = "Secret", .permission = "secret:read", .menu_type = .menu, .sort = 1, .parent_id = 1, .path = "/secret", .icon = "", .component = "", .component_name = "", .status = 1, .visible = true, .keep_alive = false, .always_show = false },
+        .{ .id = 4, .name = "Btn", .permission = "user:del", .menu_type = .button, .sort = 1, .parent_id = 2, .path = "", .icon = "", .component = "", .component_name = "", .status = 1, .visible = true, .keep_alive = false, .always_show = false },
+    };
+
+    var tree = try engine.buildMenuTree(&menus, 0);
+    defer {
+        for (tree.items) |*n| n.deinit(allocator);
+        tree.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 1), tree.items.len);
+    try std.testing.expectEqual(@as(i64, 1), tree.items[0].id);
+    try std.testing.expectEqual(@as(usize, 2), tree.items[0].children.items.len);
+    try std.testing.expectEqual(@as(i64, 3), tree.items[0].children.items[0].id); // sort=1 before sort=2
+
+    var auth = AuthInfo{
+        .user_id = 1,
+        .tenant_id = 1,
+        .username = try allocator.dupe(u8, "u"),
+        .role_ids = try allocator.alloc(i64, 0),
+        .permissions = std.StringHashMap(bool).init(allocator),
+    };
+    defer auth.deinit(allocator);
+    try auth.permissions.put(try allocator.dupe(u8, "user:read"), true);
+
+    engine.filterTreeByPermission(&tree, &auth);
+    try std.testing.expectEqual(@as(usize, 1), tree.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tree.items[0].children.items.len);
+    try std.testing.expectEqual(@as(i64, 2), tree.items[0].children.items[0].id);
 }

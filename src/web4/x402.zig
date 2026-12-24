@@ -26,7 +26,7 @@ pub const Invoice = struct {
     description: []const u8,
 };
 
-/// Write a 402 response with invoice as JSON body.
+/// Write a 402 response with invoice as properly JSON-escaped body.
 pub fn writePaymentRequired(ctx: anytype, allocator: std.mem.Allocator, invoice: Invoice) !void {
     const currency_str = switch (invoice.currency) {
         .usdc => "USDC",
@@ -34,9 +34,18 @@ pub fn writePaymentRequired(ctx: anytype, allocator: std.mem.Allocator, invoice:
         .sol => "SOL",
         .btc => "BTC",
     };
-    const body = try allocator.print(
-        \\{{"code":402,"msg":"Payment Required","data":{{"invoice_id":"{s}","payee":"{s}","amount":{d},"currency":"{s}","deadline":{d},"description":"{s}"}}}}
-    , .{ invoice.id, invoice.payee_did, invoice.amount, currency_str, invoice.deadline, invoice.description });
+    const body = try std.json.Stringify.valueAlloc(allocator, .{
+        .code = @as(u16, 402),
+        .msg = "Payment Required",
+        .data = .{
+            .invoice_id = invoice.id,
+            .payee = invoice.payee_did,
+            .amount = invoice.amount,
+            .currency = currency_str,
+            .deadline = invoice.deadline,
+            .description = invoice.description,
+        },
+    }, .{});
     defer allocator.free(body);
     try ctx.json(402, body);
 }
@@ -45,7 +54,10 @@ pub fn writePaymentRequired(ctx: anytype, allocator: std.mem.Allocator, invoice:
 pub fn parseProof(allocator: std.mem.Allocator, headers: anytype) !?PaymentProof {
     const tx_hash = try headers.getFirst("x402-tx-hash") orelse return null;
     const invoice_id = try headers.getFirst("x402-invoice-id") orelse return null;
-    return .{ .tx_hash = try allocator.dupe(u8, tx_hash), .invoice_id = try allocator.dupe(u8, invoice_id) };
+    const owned_tx = try allocator.dupe(u8, tx_hash);
+    errdefer allocator.free(owned_tx);
+    const owned_inv = try allocator.dupe(u8, invoice_id);
+    return .{ .tx_hash = owned_tx, .invoice_id = owned_inv };
 }
 
 pub const PaymentProof = struct {
@@ -113,4 +125,38 @@ test "verify payment fail-closed by default" {
 test "verifyPaymentAllowAll is explicit opt-in" {
     const proof = PaymentProof{ .tx_hash = "0xabc...", .invoice_id = "inv-001" };
     try std.testing.expect(verifyWith(verifyPaymentAllowAll, proof));
+}
+
+test "writePaymentRequired escapes special JSON characters in invoice fields" {
+    const allocator = std.testing.allocator;
+    const MockCtx = struct {
+        status: u16 = 0,
+        captured: []u8 = &.{},
+        alloc: std.mem.Allocator,
+
+        pub fn json(self: *@This(), status: u16, body: []const u8) !void {
+            self.status = status;
+            self.captured = try self.alloc.dupe(u8, body);
+        }
+    };
+
+    var ctx = MockCtx{ .alloc = allocator };
+    defer if (ctx.captured.len > 0) allocator.free(ctx.captured);
+
+    try writePaymentRequired(&ctx, allocator, .{
+        .id = "inv-\"1\"",
+        .payee_did = "did:key:z\\test",
+        .amount = 42,
+        .currency = .usdc,
+        .deadline = 1700000000,
+        .description = "line1\n\"injected\":true",
+    });
+
+    try std.testing.expectEqual(@as(u16, 402), ctx.status);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, ctx.captured, .{});
+    defer parsed.deinit();
+    const data = parsed.value.object.get("data").?.object;
+    try std.testing.expectEqualStrings("inv-\"1\"", data.get("invoice_id").?.string);
+    try std.testing.expectEqualStrings("did:key:z\\test", data.get("payee").?.string);
+    try std.testing.expectEqualStrings("line1\n\"injected\":true", data.get("description").?.string);
 }

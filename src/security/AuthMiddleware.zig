@@ -156,6 +156,8 @@ fn runJwtAuth(
         .role_ids = &.{},
         .permissions = std.StringHashMap(bool).init(allocator),
     };
+    var auth_owned = true;
+    errdefer if (auth_owned) auth.deinit(allocator);
 
     // Copy role strings. Reject malformed role IDs.
     if (payload.roles.len > 0) {
@@ -163,9 +165,8 @@ fn runJwtAuth(
         for (payload.roles, 0..) |role_str, i| {
             role_ids[i] = std.fmt.parseInt(i64, role_str, 10) catch {
                 allocator.free(role_ids);
-                var partial = auth;
-                partial.role_ids = &.{};
-                partial.deinit(allocator);
+                auth_owned = false;
+                auth.deinit(allocator);
                 try ctx.sendErrorResponse(401, 401, "Invalid token: role claim contains non-numeric value");
                 return;
             };
@@ -176,6 +177,7 @@ fn runJwtAuth(
     // Store auth only in auth_info — never overwrite user_data (ComptimeRouter State).
     const auth_ptr = allocator.create(Rbac.AuthInfo) catch return error.OutOfMemory;
     auth_ptr.* = auth;
+    auth_owned = false;
     ctx.auth_info = @ptrCast(auth_ptr);
     defer {
         auth_ptr.deinit(allocator);
@@ -186,7 +188,7 @@ fn runJwtAuth(
     // Populate permissions from roles (RBAC) before the handler chain runs.
     if (loader) |load| {
         load(allocator, auth_ptr) catch |err| {
-            std.log.err("permission loader failed for user {d}: {s}", .{ user_id, @errorName(err) });
+            std.log.warn("permission loader failed for user {d}: {s}", .{ user_id, @errorName(err) });
             try ctx.sendErrorResponse(500, 500, "Failed to load permissions");
             return;
         };
@@ -470,4 +472,32 @@ test "each jwtAuth keeps its own security module" {
     try mw_b.func(&ctx_b, S.handler, mw_b.user_data);
     try std.testing.expectEqual(@as(u16, 401), ctx_b.status_code);
     try std.testing.expect(!S.reached);
+}
+
+test "jwtAuthWithPermissions returns 500 on loader failure and leaks nothing on OOM" {
+    const allocator = std.testing.allocator;
+    var sec = SecurityModule.init(allocator, "secret-loader", 3600);
+    const token = try sec.generateTokenWithTenant("42", &.{"7"}, "1");
+    defer allocator.free(token);
+
+    const S = struct {
+        fn failingLoader(_: std.mem.Allocator, _: *Rbac.AuthInfo) anyerror!void {
+            return error.DbUnavailable;
+        }
+        fn noop(_: *types.Context) anyerror!void {}
+    };
+
+    const mw = try jwtAuthWithPermissions(&sec, allocator, S.failingLoader);
+    var ctx = try types.Context.init(allocator, .GET, "/tenants");
+    defer ctx.deinit();
+    try testPutBearerAuth(&ctx, token);
+    try mw.func(&ctx, S.noop, mw.user_data);
+    try std.testing.expectEqual(@as(u16, 500), ctx.status_code);
+
+    // OOM after username allocation (fail_index = 1 fails role_ids alloc): must not leak username.
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    var ctx_oom = try types.Context.init(allocator, .GET, "/tenants");
+    defer ctx_oom.deinit();
+    try testPutBearerAuth(&ctx_oom, token);
+    try std.testing.expectError(error.OutOfMemory, runJwtAuth(&ctx_oom, S.noop, &sec, failing.allocator(), null));
 }
