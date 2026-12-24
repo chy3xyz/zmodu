@@ -38,14 +38,16 @@ pub fn ApplicationModuleListener(comptime EventType: type) type {
             const handler_ptr = self.handler;
 
             const S = struct {
-                var current_handler: ?*const fn (EventType) anyerror!void = null;
+                var current_handler = std.atomic.Value(usize).init(0);
                 fn wrapper(event: EventType, _: *anyopaque) void {
-                    if (current_handler) |h| {
+                    const raw = current_handler.load(.acquire);
+                    if (raw != 0) {
+                        const h: *const fn (EventType) anyerror!void = @ptrFromInt(raw);
                         h(event) catch |err| std.log.err("Event handler failed: {}", .{err});
                     }
                 }
             };
-            S.current_handler = handler_ptr;
+            S.current_handler.store(@intFromPtr(handler_ptr), .release);
             _ = self.config.async_mode; // delivery mode is informational
 
             try self.event_bus.subscribe(self.event_type, S.wrapper);
@@ -82,6 +84,10 @@ pub const ModuleListenerRegistry = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        var iter = self.listeners.keyIterator();
+        while (iter.next()) |key_ptr| {
+            self.allocator.free(key_ptr.*);
+        }
         self.listeners.deinit();
         self.* = undefined;
     }
@@ -95,14 +101,20 @@ pub const ModuleListenerRegistry = struct {
         is_async: bool,
     ) !void {
         const key = try self.allocator.print("{s}:{s}", .{ module_name, event_type });
-        defer self.allocator.free(key);
+        errdefer self.allocator.free(key);
 
-        try self.listeners.put(key, .{
+        const gop = try self.listeners.getOrPut(key);
+        if (gop.found_existing) {
+            self.allocator.free(key);
+        } else {
+            gop.key_ptr.* = key;
+        }
+        gop.value_ptr.* = .{
             .module_name = module_name,
             .event_type = event_type,
             .handler_ptr = handler,
             .is_async = is_async,
-        });
+        };
     }
 
     /// Get all module listeners
@@ -198,3 +210,39 @@ pub const EventExternalization = struct {
         std.log.warn("No externalizer found for event type: {s}", .{event_type});
     }
 };
+
+test "ModuleListenerRegistry owns keys across rehash and duplicate overwrite" {
+    const allocator = std.testing.allocator;
+    var reg = ModuleListenerRegistry.init(allocator);
+    defer reg.deinit();
+
+    var h1: u8 = 1;
+    var h2: u8 = 2;
+
+    // Insert enough listeners to force map growth/rehashing of stored keys
+    // (previously triggered use-after-free because keys were freed on return).
+    const events = [_][]const u8{
+        "ev0", "ev1", "ev2",  "ev3",  "ev4",  "ev5",  "ev6",  "ev7",
+        "ev8", "ev9", "ev10", "ev11", "ev12", "ev13", "ev14", "ev15",
+    };
+    for (events) |ev| {
+        try reg.registerListener("order", ev, &h1, false);
+    }
+
+    // Overwriting an existing key must update value without leaking the new key.
+    try reg.registerListener("order", "ev0", &h2, true);
+
+    var found = try reg.getModuleListeners("order");
+    defer found.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, events.len), found.items.len);
+
+    var saw_updated = false;
+    for (found.items) |item| {
+        if (std.mem.eql(u8, item.event_type, "ev0")) {
+            try std.testing.expectEqual(@as(*anyopaque, &h2), item.handler_ptr);
+            try std.testing.expect(item.is_async);
+            saw_updated = true;
+        }
+    }
+    try std.testing.expect(saw_updated);
+}

@@ -118,7 +118,7 @@ pub const Transactional = struct {
 
         /// Execute a callback inside a transaction
         pub fn execute(self: TransactionTemplate, callback: TransactionCallback) !void {
-            const status = try self.transaction_manager.begin(self.definition);
+            var status = try self.transaction_manager.begin(self.definition);
             errdefer {
                 if (!status.is_completed) {
                     self.transaction_manager.rollback(status) catch |e| {
@@ -128,7 +128,9 @@ pub const Transactional = struct {
             }
 
             callback.execute_fn(callback.ctx) catch |err| {
-                // Check whether a rollback is needed
+                // Mark completed before settling so the errdefer above does not
+                // issue a second rollback when `return err` unwinds.
+                status.is_completed = true;
                 if (shouldRollback(self.definition, err)) {
                     try self.transaction_manager.rollback(status);
                 } else {
@@ -137,14 +139,20 @@ pub const Transactional = struct {
                 return err;
             };
 
+            status.is_completed = true;
             try self.transaction_manager.commit(status);
         }
 
         fn shouldRollback(definition: Definition, err: anyerror) bool {
-            // By default all errors trigger a rollback
-            _ = definition;
-            _ = @errorName(err);
-            return true;
+            const name = @errorName(err);
+            for (definition.no_rollback_for) |skip| {
+                if (std.mem.eql(u8, name, skip)) return false;
+            }
+            if (definition.rollback_for.len == 0) return true;
+            for (definition.rollback_for) |match| {
+                if (std.mem.eql(u8, name, match)) return true;
+            }
+            return false;
         }
     };
 
@@ -419,4 +427,64 @@ test "TransactionTemplate" {
 
     try template.execute(callback);
     try testing.expect(executed);
+}
+
+test "TransactionTemplate rolls back once on error and respects no_rollback_for" {
+    const Counts = struct {
+        begins: usize = 0,
+        commits: usize = 0,
+        rollbacks: usize = 0,
+
+        fn begin(ctx: *anyopaque, def: Transactional.Definition) !Transactional.Status {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.begins += 1;
+            return .{
+                .definition = def,
+                .is_new_transaction = true,
+                .is_rollback_only = false,
+                .is_completed = false,
+                .start_time = 0,
+            };
+        }
+        fn commit(ctx: *anyopaque, _: Transactional.Status) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.commits += 1;
+        }
+        fn rollback(ctx: *anyopaque, _: Transactional.Status) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.rollbacks += 1;
+        }
+    };
+
+    var counts = Counts{};
+    const vtable = Transactional.TransactionManager.VTable{
+        .begin = Counts.begin,
+        .commit = Counts.commit,
+        .rollback = Counts.rollback,
+    };
+    const tm = Transactional.TransactionManager{ .ctx = &counts, .vtable = &vtable };
+
+    const fail_cb = Transactional.TransactionCallback{
+        .ctx = &counts,
+        .execute_fn = struct {
+            fn exec(_: *anyopaque) !void {
+                return error.Boom;
+            }
+        }.exec,
+    };
+
+    const tpl_rb = Transactional.TransactionTemplate{ .transaction_manager = tm, .definition = .{} };
+    try std.testing.expectError(error.Boom, tpl_rb.execute(fail_cb));
+    try std.testing.expectEqual(@as(usize, 1), counts.begins);
+    try std.testing.expectEqual(@as(usize, 0), counts.commits);
+    try std.testing.expectEqual(@as(usize, 1), counts.rollbacks);
+
+    const tpl_no_rb = Transactional.TransactionTemplate{
+        .transaction_manager = tm,
+        .definition = .{ .no_rollback_for = &.{"Boom"} },
+    };
+    try std.testing.expectError(error.Boom, tpl_no_rb.execute(fail_cb));
+    try std.testing.expectEqual(@as(usize, 2), counts.begins);
+    try std.testing.expectEqual(@as(usize, 1), counts.commits);
+    try std.testing.expectEqual(@as(usize, 1), counts.rollbacks);
 }

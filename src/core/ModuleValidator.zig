@@ -146,9 +146,12 @@ fn interfaceNamed(domains: []const Subdomain, name: []const u8) bool {
 
 fn safeDomainPath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/' or path[0] == '\\') return false;
+    for (path) |c| {
+        if (c == '\\' or c == ':' or c == 0) return false;
+    }
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return false;
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
     }
     return true;
 }
@@ -205,8 +208,8 @@ fn checkCircularDependencies(modules: *ApplicationModules) !void {
     var iter = modules.modules.iterator();
     while (iter.next()) |entry| {
         const module_name = entry.key_ptr.*;
+        if (visited.contains(module_name)) continue;
 
-        visited.clearRetainingCapacity();
         in_stack.clearRetainingCapacity();
         path.clearRetainingCapacity();
 
@@ -233,11 +236,11 @@ fn hasCircularDependency(
         return false;
     }
 
+    const module_info = modules.get(module_name) orelse return false;
+
     try visited.put(module_name, {});
     try in_stack.put(module_name, {});
     try path.append(modules.allocator, module_name);
-
-    const module_info = modules.get(module_name) orelse return false;
 
     for (module_info.deps) |dep| {
         if (try hasCircularDependency(modules, dep, visited, in_stack, path)) {
@@ -353,4 +356,14 @@ test "validateModules empty" {
     defer modules.deinit();
 
     try validateModules(&modules);
+}
+
+test "safeDomainPath rejects backslash, dot segments, empty segments, and drive colons" {
+    try std.testing.expect(safeDomainPath("trade/order"));
+    try std.testing.expect(!safeDomainPath("trade\\..\\secret"));
+    try std.testing.expect(!safeDomainPath("trade//order"));
+    try std.testing.expect(!safeDomainPath("trade/"));
+    try std.testing.expect(!safeDomainPath("trade/./order"));
+    try std.testing.expect(!safeDomainPath("."));
+    try std.testing.expect(!safeDomainPath("C:trade"));
 }

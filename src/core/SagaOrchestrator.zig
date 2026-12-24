@@ -133,6 +133,11 @@ pub const SagaOrchestrator = struct {
         errdefer self.allocator.free(name_copy);
 
         const steps_copy = try self.allocator.alloc(SagaStep, steps.len);
+        var filled: usize = 0;
+        errdefer {
+            for (steps_copy[0..filled]) |s| self.allocator.free(s.name);
+            self.allocator.free(steps_copy);
+        }
         for (steps, 0..) |step, i| {
             steps_copy[i] = .{
                 .name = try self.allocator.dupe(u8, step.name),
@@ -141,6 +146,13 @@ pub const SagaOrchestrator = struct {
                 .retryable = step.retryable,
                 .timeout_seconds = step.timeout_seconds,
             };
+            filled = i + 1;
+        }
+
+        if (self.sagas.fetchRemove(name)) |old| {
+            self.allocator.free(old.key);
+            for (old.value.steps) |s| self.allocator.free(s.name);
+            self.allocator.free(old.value.steps);
         }
 
         try self.sagas.put(name_copy, .{
@@ -156,29 +168,28 @@ pub const SagaOrchestrator = struct {
         if (!self.sagas.contains(saga_name)) return error.SagaNotFound;
 
         self.instance_counter += 1;
-        const instance_id = try self.allocator.print("saga-{s}-{d}", .{ saga_name, self.instance_counter });
+        const instance_id = blk: {
+            const id = try self.allocator.print("saga-{s}-{d}", .{ saga_name, self.instance_counter });
+            errdefer self.allocator.free(id);
 
-        const instance = SagaInstance{
-            .id = instance_id,
-            .saga_name = try self.allocator.dupe(u8, saga_name),
-            .status = .running,
-            .current_step = 0,
-            .step_logs = std.ArrayList(SagaLog.StepLog).empty,
-            .started_at = Time.monotonicNowSeconds(),
-            .last_error = null,
+            const saga_name_copy = try self.allocator.dupe(u8, saga_name);
+            errdefer self.allocator.free(saga_name_copy);
+
+            const instance = SagaInstance{
+                .id = id,
+                .saga_name = saga_name_copy,
+                .status = .running,
+                .current_step = 0,
+                .step_logs = std.ArrayList(SagaLog.StepLog).empty,
+                .started_at = Time.monotonicNowSeconds(),
+                .last_error = null,
+            };
+
+            try self.running_instances.put(id, instance);
+            break :blk id;
         };
 
-        try self.running_instances.put(instance_id, instance);
-
         try self.runFrom(instance_id, 0);
-
-        const inst = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
-        inst.status = .completed;
-
-        // Persist final state
-        self.saveSagaState(instance_id);
-
-        std.log.info("[Saga] '{s}' completed successfully", .{instance_id});
         return instance_id;
     }
 
@@ -188,72 +199,87 @@ pub const SagaOrchestrator = struct {
     fn runFrom(self: *Self, instance_id: []const u8, start_index: usize) !void {
         const inst = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
         const saga = self.sagas.get(inst.saga_name) orelse return error.SagaNotFound;
-        if (start_index >= saga.steps.len) return;
 
-        for (saga.steps[start_index..], start_index..) |step, i| {
-            const running = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
-            running.current_step = i;
+        if (start_index < saga.steps.len) {
+            for (saga.steps[start_index..], start_index..) |step, i| {
+                const running = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
+                running.current_step = i;
 
-            // Milliseconds are what the budget is checked against; the step log
-            // keeps seconds. divFloor(ms) == monotonicNowSeconds().
-            const step_start_ms = Time.monotonicNowMilliseconds();
-            const step_start = @divFloor(step_start_ms, std.time.ms_per_s);
+                // Milliseconds are what the budget is checked against; the step log
+                // keeps seconds. divFloor(ms) == monotonicNowSeconds().
+                const step_start_ms = Time.monotonicNowMilliseconds();
+                const step_start = @divFloor(step_start_ms, std.time.ms_per_s);
 
-            step.action() catch |err| {
-                const step_end = Time.monotonicNowSeconds();
-                const err_msg = try self.allocator.print("{s}", .{@errorName(err)});
+                step.action() catch |err| {
+                    const step_end = Time.monotonicNowSeconds();
+                    const err_msg = blk: {
+                        const msg = try self.allocator.print("{s}", .{@errorName(err)});
+                        errdefer self.allocator.free(msg);
+                        const step_name_copy = try self.allocator.dupe(u8, step.name);
+                        errdefer self.allocator.free(step_name_copy);
 
-                try running.step_logs.append(self.allocator, .{
-                    .step_name = try self.allocator.dupe(u8, step.name),
-                    .status = .failed,
-                    .started_at = step_start,
-                    .ended_at = step_end,
-                    .error_message = err_msg,
-                });
+                        try running.step_logs.append(self.allocator, .{
+                            .step_name = step_name_copy,
+                            .status = .failed,
+                            .started_at = step_start,
+                            .ended_at = step_end,
+                            .error_message = msg,
+                        });
+                        break :blk msg;
+                    };
 
-                running.last_error = try self.allocator.dupe(u8, err_msg);
+                    const last_err_copy = try self.allocator.dupe(u8, err_msg);
+                    if (running.last_error) |old| self.allocator.free(old);
+                    running.last_error = last_err_copy;
 
-                std.log.warn("[Saga] Step '{s}' failed in '{s}': {s}", .{ step.name, instance_id, err_msg });
+                    std.log.warn("[Saga] Step '{s}' failed in '{s}': {s}", .{ step.name, instance_id, err_msg });
 
-                // Persist state before compensation
+                    // Persist state before compensation
+                    self.saveSagaState(instance_id);
+
+                    // Undo the steps that already succeeded
+                    try self.compensate(instance_id, i);
+                    return error.SagaStepFailed;
+                };
+
+                const step_end_ms = Time.monotonicNowMilliseconds();
+                const step_end = @divFloor(step_end_ms, std.time.ms_per_s);
+
+                {
+                    const step_name_copy = try self.allocator.dupe(u8, step.name);
+                    errdefer self.allocator.free(step_name_copy);
+                    try running.step_logs.append(self.allocator, .{
+                        .step_name = step_name_copy,
+                        .status = .completed,
+                        .started_at = step_start,
+                        .ended_at = step_end,
+                        .error_message = null,
+                    });
+                }
+
+                // Post-hoc timeout judgement: a step cannot be preempted mid-flight,
+                // so the budget is only checked when it returns. The step DID
+                // complete — its side effects are real — so it is compensated along
+                // with the steps before it (`compensate` covers indices `< i + 1`).
+                const elapsed_ms = step_end_ms - step_start_ms;
+                if (step.timeout_seconds > 0 and
+                    @as(u128, @intCast(elapsed_ms)) > @as(u128, step.timeout_seconds) * std.time.ms_per_s)
+                {
+                    const timeout_msg = try self.allocator.print("step '{s}' exceeded its {d}s budget (took {d}ms)", .{ step.name, step.timeout_seconds, elapsed_ms });
+                    if (running.last_error) |old| self.allocator.free(old);
+                    running.last_error = timeout_msg;
+                    std.log.warn("[Saga] Step '{s}' in '{s}' timed out: {d}ms over a {d}s budget", .{ step.name, instance_id, elapsed_ms, step.timeout_seconds });
+                    self.saveSagaState(instance_id);
+                    try self.compensate(instance_id, i + 1);
+                    const done = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
+                    done.status = .timed_out;
+                    self.saveSagaState(instance_id);
+                    return error.SagaStepTimeout;
+                }
+
+                std.log.info("[Saga] Step '{s}' completed in '{s}'", .{ step.name, instance_id });
                 self.saveSagaState(instance_id);
-
-                // Undo the steps that already succeeded
-                try self.compensate(instance_id, i);
-                return error.SagaStepFailed;
-            };
-
-            const step_end_ms = Time.monotonicNowMilliseconds();
-            const step_end = @divFloor(step_end_ms, std.time.ms_per_s);
-
-            try running.step_logs.append(self.allocator, .{
-                .step_name = try self.allocator.dupe(u8, step.name),
-                .status = .completed,
-                .started_at = step_start,
-                .ended_at = step_end,
-                .error_message = null,
-            });
-
-            // Post-hoc timeout judgement: a step cannot be preempted mid-flight,
-            // so the budget is only checked when it returns. The step DID
-            // complete — its side effects are real — so it is compensated along
-            // with the steps before it (`compensate` covers indices `< i + 1`).
-            const elapsed_ms = step_end_ms - step_start_ms;
-            if (step.timeout_seconds > 0 and
-                @as(u128, @intCast(elapsed_ms)) > @as(u128, step.timeout_seconds) * std.time.ms_per_s)
-            {
-                running.last_error = try self.allocator.print("step '{s}' exceeded its {d}s budget (took {d}ms)", .{ step.name, step.timeout_seconds, elapsed_ms });
-                std.log.warn("[Saga] Step '{s}' in '{s}' timed out: {d}ms over a {d}s budget", .{ step.name, instance_id, elapsed_ms, step.timeout_seconds });
-                self.saveSagaState(instance_id);
-                try self.compensate(instance_id, i + 1);
-                const done = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
-                done.status = .timed_out;
-                self.saveSagaState(instance_id);
-                return error.SagaStepTimeout;
             }
-
-            std.log.info("[Saga] Step '{s}' completed in '{s}'", .{ step.name, instance_id });
-            self.saveSagaState(instance_id);
         }
 
         const done = self.running_instances.getPtr(instance_id) orelse return error.InternalError;
@@ -342,13 +368,24 @@ pub const SagaOrchestrator = struct {
         const inst = self.running_instances.get(instance_id) orelse return null;
 
         var step_logs_copy = std.ArrayList(SagaLog.StepLog).empty;
+        errdefer {
+            for (step_logs_copy.items) |l| {
+                self.allocator.free(l.step_name);
+                if (l.error_message) |em| self.allocator.free(em);
+            }
+            step_logs_copy.deinit(self.allocator);
+        }
         for (inst.step_logs.items) |log| {
+            const step_name_copy = try self.allocator.dupe(u8, log.step_name);
+            errdefer self.allocator.free(step_name_copy);
+            const err_copy = if (log.error_message) |em| try self.allocator.dupe(u8, em) else null;
+            errdefer if (err_copy) |ec| self.allocator.free(ec);
             try step_logs_copy.append(self.allocator, .{
-                .step_name = try self.allocator.dupe(u8, log.step_name),
+                .step_name = step_name_copy,
                 .status = log.status,
                 .started_at = log.started_at,
                 .ended_at = log.ended_at,
-                .error_message = if (log.error_message) |em| try self.allocator.dupe(u8, em) else null,
+                .error_message = err_copy,
             });
         }
 
@@ -365,6 +402,7 @@ pub const SagaOrchestrator = struct {
     /// Lists the ids of all currently active saga instances
     pub fn listActiveInstances(self: *Self) ![]const []const u8 {
         var result = std.ArrayList([]const u8).empty;
+        errdefer result.deinit(self.allocator);
 
         var iter = self.running_instances.iterator();
         while (iter.next()) |entry| {
@@ -434,27 +472,23 @@ pub const SagaOrchestrator = struct {
             self.allocator.free(entries);
         }
 
-        // A crash leaves a *chain* of records per instance (running → running →
-        // completed). Restoring on "any record says running" resurrects instances
-        // that already finished or compensated — so decide from each instance's
-        // LAST record, which means looking at all of them before creating any.
-        var latest = std.StringHashMap(SagaStatus).init(self.allocator);
+        // A crash leaves a *chain* of records per instance (running step 0 →
+        // running step 1 → completed). Restoring on the first matching record
+        // loses step progress (replays already-completed steps!) and restoring on
+        // "any record says running" resurrects finished instances — so reduce
+        // every valid record per `saga_id` to its LAST snapshot first, then
+        // materialize only in-progress instances from that final snapshot.
+        const LatestSnapshot = struct {
+            saga_name: []const u8,
+            status: SagaStatus,
+            current_step: usize,
+            started_at: i64,
+        };
+        var latest = std.StringHashMap(LatestSnapshot).init(self.allocator);
         defer latest.deinit();
-        for (entries) |entry| {
-            if (!std.mem.eql(u8, entry.topic, "saga-state")) continue;
-            var it = std.mem.splitScalar(u8, entry.payload, '|');
-            const id = it.next() orelse continue;
-            _ = it.next() orelse continue; // saga_name
-            const status_str = it.next() orelse continue;
-            const status_int = std.fmt.parseInt(u8, status_str, 10) catch continue;
-            const status: SagaStatus = @fromBackingInt(@intCast(status_int));
-            // Later entries overwrite earlier ones: `put` keeps the newest.
-            latest.put(id, status) catch continue;
-        }
 
         for (entries) |entry| {
             if (!std.mem.eql(u8, entry.topic, "saga-state")) continue;
-
             // Parse: {saga_id}|{saga_name}|{status:int}|{current_step}|{started_at}
             var parts = std.mem.splitScalar(u8, entry.payload, '|');
             const saga_id = parts.next() orelse continue;
@@ -464,34 +498,47 @@ pub const SagaOrchestrator = struct {
             const started_at_str = parts.next() orelse continue;
 
             const status_int = std.fmt.parseInt(u8, status_int_str, 10) catch continue;
-            const status: SagaStatus = @fromBackingInt(@intCast(status_int));
+            const status = std.enums.fromInt(SagaStatus, status_int) orelse continue;
             const current_step = std.fmt.parseInt(usize, current_step_str, 10) catch continue;
             const started_at = std.fmt.parseInt(i64, started_at_str, 10) catch continue;
 
+            // Later entries overwrite earlier ones: `put` keeps the newest snapshot.
+            try latest.put(saga_id, .{
+                .saga_name = saga_name,
+                .status = status,
+                .current_step = current_step,
+                .started_at = started_at,
+            });
+        }
+
+        var it = latest.iterator();
+        while (it.next()) |kv| {
+            const saga_id = kv.key_ptr.*;
+            const snap = kv.value_ptr.*;
+
             // Only restore sagas whose *latest* state is still in-progress.
-            const final_status = latest.get(saga_id) orelse status;
-            if (final_status != .running and final_status != .compensating and final_status != .pending) continue;
+            if (snap.status != .running and snap.status != .compensating and snap.status != .pending) continue;
 
             // Check if already restored
             if (self.running_instances.contains(saga_id)) continue;
 
             const id_copy = try self.allocator.dupe(u8, saga_id);
             errdefer self.allocator.free(id_copy);
-            const name_copy = try self.allocator.dupe(u8, saga_name);
+            const name_copy = try self.allocator.dupe(u8, snap.saga_name);
             errdefer self.allocator.free(name_copy);
 
             const instance = SagaInstance{
                 .id = id_copy,
                 .saga_name = name_copy,
-                .status = status,
-                .current_step = current_step,
+                .status = snap.status,
+                .current_step = snap.current_step,
                 .step_logs = std.ArrayList(SagaLog.StepLog).empty,
-                .started_at = started_at,
+                .started_at = snap.started_at,
                 .last_error = null,
             };
 
             try self.running_instances.put(id_copy, instance);
-            std.log.info("[Saga] Restored instance '{s}' ({s}) from WAL", .{ saga_id, saga_name });
+            std.log.info("[Saga] Restored instance '{s}' ({s}) from WAL at step {d}", .{ saga_id, snap.saga_name, snap.current_step });
         }
     }
 };
@@ -972,4 +1019,69 @@ test "restoreFromWal keeps the *latest* state per instance (no stale resurrectio
 
     try std.testing.expect(orch.getStatus("saga-old-1") == null); // terminal: not resurrected
     try std.testing.expectEqual(SagaStatus.running, orch.getStatus("saga-live-1").?);
+}
+
+test "restoreFromWal preserves latest current_step, skips corrupt status, and re-registerSaga leaks nothing" {
+    const allocator = std.testing.allocator;
+
+    var wal_dir_buf: [64]u8 = undefined;
+    const wal_dir = try testWalDir("wal_test_step_progress", &wal_dir_buf);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    const wal_config = @import("eventbus/WAL.zig").WALConfig{ .dir_path = wal_dir, .max_segment_size = 1024 * 1024 };
+    var wal = try WAL.init(allocator, std.testing.io, wal_config);
+    defer wal.deinit();
+
+    // Multi-step chain: step 0 → step 1 → step 2 (still running), plus a corrupt status byte (99).
+    _ = try wal.append(.{ .topic = "saga-state", .payload = "saga-prog-1|prog|1|0|1700000000", .source_node = "test" });
+    _ = try wal.append(.{ .topic = "saga-state", .payload = "saga-prog-1|prog|1|1|1700000001", .source_node = "test" });
+    _ = try wal.append(.{ .topic = "saga-state", .payload = "saga-prog-1|prog|1|2|1700000002", .source_node = "test" });
+    _ = try wal.append(.{ .topic = "saga-state", .payload = "saga-bad-1|prog|99|0|1700000003", .source_node = "test" });
+
+    const Ctx = struct {
+        var step0_ran: u32 = 0;
+        var step1_ran: u32 = 0;
+        var step2_ran: u32 = 0;
+        fn s0() !void {
+            step0_ran += 1;
+        }
+        fn s1() !void {
+            step1_ran += 1;
+        }
+        fn s2() !void {
+            step2_ran += 1;
+        }
+        fn noop() void {}
+    };
+    Ctx.step0_ran = 0;
+    Ctx.step1_ran = 0;
+    Ctx.step2_ran = 0;
+
+    var orch = SagaOrchestrator.init(allocator);
+    defer orch.deinit();
+    // Register twice with the same name to verify old definition is freed without leaking.
+    try orch.registerSaga("prog", &.{
+        .{ .name = "old_step", .action = Ctx.s0, .compensation = Ctx.noop },
+    });
+    try orch.registerSaga("prog", &.{
+        .{ .name = "s0", .action = Ctx.s0, .compensation = Ctx.noop },
+        .{ .name = "s1", .action = Ctx.s1, .compensation = Ctx.noop },
+        .{ .name = "s2", .action = Ctx.s2, .compensation = Ctx.noop },
+    });
+
+    orch.setWal(&wal);
+    try orch.restoreFromWal();
+
+    // Corrupt status row was skipped without panicking.
+    try std.testing.expect(orch.getStatus("saga-bad-1") == null);
+    // Restored instance must carry the LATEST checkpoint (current_step = 2), not 0!
+    const inst = orch.running_instances.get("saga-prog-1").?;
+    try std.testing.expectEqual(@as(usize, 2), inst.current_step);
+
+    try orch.resumeInstance("saga-prog-1");
+    try std.testing.expectEqual(@as(u32, 0), Ctx.step0_ran);
+    try std.testing.expectEqual(@as(u32, 0), Ctx.step1_ran);
+    try std.testing.expectEqual(@as(u32, 1), Ctx.step2_ran);
+    try std.testing.expectEqual(SagaStatus.completed, orch.getStatus("saga-prog-1").?);
 }

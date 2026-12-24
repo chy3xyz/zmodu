@@ -839,7 +839,7 @@ fn checkDomainFile(
             try appendFinding(allocator, out, "domain-import-not-allowed", module.name, module.domains[from].name, module.domains[dest].name, rel_file, resolved, msg, true);
             continue;
         }
-        if (staysInsideModule(within) or !domainFilePublic(module.domains[from], module.domains[dest], within)) {
+        if (staysInsideModule(within) or !(domainFilePublic(module.domains[from], module.domains[dest], within) or (acknowledged and contains(module.domains[dest].public, within)))) {
             const msg = try allocator.print(
                 "cross-domain import must use the public surface of '{s}', got '{s}'; import a file listed in public/interfaces instead",
                 .{ module.domains[dest].name, within },
@@ -911,9 +911,9 @@ fn domainAllows(from: Domain, dest: Domain, within: []const u8) bool {
 
 fn domainFilePublic(from: Domain, dest: Domain, within: []const u8) bool {
     if (staysInsideModule(within)) return false;
-    if (contains(from.allowed, dest.name)) return contains(dest.public, within);
+    if (contains(from.allowed, dest.name) and contains(dest.public, within)) return true;
     for (dest.interfaces) |iface| {
-        if (contains(from.allowed, iface.name)) return contains(iface.files, within);
+        if (contains(from.allowed, iface.name) and contains(iface.files, within)) return true;
     }
     return false;
 }
@@ -2098,4 +2098,82 @@ test "verify accepts a nested aggregate directory and keeps its imports on the p
     var missing = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
     defer missing.deinit(allocator);
     try std.testing.expect(hasKind(missing.findings, "undeclared-domain-dir"));
+}
+
+test "domainFilePublic checks all allowed interfaces and domain+interface combinations without early exit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/modules/shop/catalog");
+    try tmp.dir.createDirPath(io, "src/modules/shop/orders");
+    try tmp.dir.createDirPath(io, "src/modules/shop/billing");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "shop",
+        \\    .domains = &.{
+        \\        .{
+        \\            .name = "catalog",
+        \\            .path = "catalog",
+        \\            .public = &.{"service.zig"},
+        \\            .interfaces = &.{
+        \\                .{ .name = "catalog.read", .files = &.{"query.zig"} },
+        \\                .{ .name = "catalog.write", .files = &.{"command.zig"} },
+        \\            },
+        \\        },
+        \\        .{
+        \\            .name = "orders",
+        \\            .path = "orders",
+        \\            .public = &.{"service.zig"},
+        \\            .allowed = &.{ "catalog.read", "catalog.write" },
+        \\        },
+        \\        .{
+        \\            .name = "billing",
+        \\            .path = "billing",
+        \\            .public = &.{"service.zig"},
+        \\            .allowed = &.{ "catalog", "catalog.write" },
+        \\        },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/catalog/service.zig", .data = "pub const s = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/catalog/query.zig", .data = "pub const q = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/catalog/command.zig", .data = "pub const c = 3;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/catalog/internal.zig", .data = "pub const i = 4;\n" });
+
+    // `orders` uses the SECOND declared interface (`catalog.write` -> `command.zig`)
+    // alongside the first (`catalog.read` -> `query.zig`). Previously `domainFilePublic`
+    // returned `contains(iface_0.files, "command.zig")` == false on the first match!
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/orders/service.zig", .data =
+        \\const q = @import("../catalog/query.zig");
+        \\const c = @import("../catalog/command.zig");
+        \\pub const n = q.q + c.c;
+        \\
+    });
+    // `billing` allows both `catalog` (`service.zig`) and `catalog.write` (`command.zig`).
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/billing/service.zig", .data =
+        \\const s = @import("../catalog/service.zig");
+        \\const c = @import("../catalog/command.zig");
+        \\pub const n = s.s + c.c;
+        \\
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var ok_report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer ok_report.deinit(allocator);
+    try std.testing.expect(ok_report.ok());
+
+    // Importing an unexposed file (`internal.zig`) must still be rejected.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/orders/service.zig", .data =
+        \\const bad = @import("../catalog/internal.zig");
+        \\pub const n = bad.i;
+        \\
+    });
+    var bad_report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer bad_report.deinit(allocator);
+    try std.testing.expect(!bad_report.ok());
+    try std.testing.expect(hasKind(bad_report.findings, "domain-import-not-allowed") or hasKind(bad_report.findings, "domain-private-file"));
 }

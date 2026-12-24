@@ -363,7 +363,7 @@ pub fn toHttpCode(err: ZmoduError) HttpCode {
 
         error.ConnectionTimeout, error.Timeout => .RequestTimeout,
 
-        error.InvalidInput, error.MissingRequiredField, error.InvalidFormat, error.ValidationFailed, error.ConfigurationError, error.ConfigParseError, error.ConfigValidationFailed, error.DriverNotEnabled => .BadRequest,
+        error.InvalidInput, error.InvalidModuleName, error.MissingRequiredField, error.InvalidFormat, error.ValidationFailed, error.ConfigurationError, error.ConfigParseError, error.ConfigValidationFailed, error.DriverNotEnabled => .BadRequest,
 
         error.HttpError, error.ServerError => .ServerError,
 
@@ -378,13 +378,40 @@ pub const ErrorResponse = struct {
     details: ?[]const u8 = null,
 };
 
+fn appendJsonEscaped(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    const hex = "0123456789abcdef";
+    for (s) |c| {
+        switch (c) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\x08' => try buf.appendSlice(allocator, "\\b"),
+            '\x0c' => try buf.appendSlice(allocator, "\\f"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    try buf.appendSlice(allocator, &[_]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] });
+                } else {
+                    try buf.append(allocator, c);
+                }
+            },
+        }
+    }
+}
+
 /// Build a JSON error response string. Caller owns returned memory.
 pub fn toJson(allocator: std.mem.Allocator, err: ErrorResponse) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.print(allocator, "{{\"code\":{d},\"message\":\"", .{err.code});
+    try appendJsonEscaped(&buf, allocator, err.message);
     if (err.details) |details| {
-        return allocator.print("{{\"code\":{d},\"message\":\"{s}\",\"details\":\"{s}\"}}", .{ err.code, err.message, details });
-    } else {
-        return allocator.print("{{\"code\":{d},\"message\":\"{s}\"}}", .{ err.code, err.message });
+        try buf.appendSlice(allocator, "\",\"details\":\"");
+        try appendJsonEscaped(&buf, allocator, details);
     }
+    try buf.appendSlice(allocator, "\"}");
+    return buf.toOwnedSlice(allocator);
 }
 
 /// Convenience: create JSON from ZmoduError + message
@@ -467,4 +494,22 @@ test "toErrorContext maps known errors" {
     const ctx = toErrorContext(error.OutOfMemory, "allocation failed");
     try std.testing.expectEqual(ZmoduError.OutOfMemory, ctx.error_code);
     try std.testing.expectEqualStrings("allocation failed", ctx.message);
+}
+
+test "toJson escapes quotes, backslashes, and control characters" {
+    const allocator = std.testing.allocator;
+    const json = try toJson(allocator, .{
+        .code = 400,
+        .message = "bad \"input\"\nline2\\end\x00\t",
+        .details = "ctx\r\x1f",
+    });
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"code\":400,\"message\":\"bad \\\"input\\\"\\nline2\\\\end\\u0000\\t\",\"details\":\"ctx\\r\\u001f\"}",
+        json,
+    );
+}
+
+test "toHttpCode maps InvalidModuleName to BadRequest" {
+    try std.testing.expectEqual(HttpCode.BadRequest, toHttpCode(error.InvalidModuleName));
 }

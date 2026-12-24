@@ -41,6 +41,7 @@ pub const ArchitectureTester = struct {
 
     pub fn deinit(self: *Self) void {
         for (self.violations.items) |v| {
+            self.allocator.free(v.module_name);
             self.allocator.free(v.message);
         }
         self.violations.deinit(self.allocator);
@@ -49,11 +50,13 @@ pub const ArchitectureTester = struct {
 
     /// Add violation record
     fn addViolation(self: *Self, rule_name: []const u8, module_name: []const u8, message: []const u8, severity: Severity) !void {
+        const mod_copy = try self.allocator.dupe(u8, module_name);
+        errdefer self.allocator.free(mod_copy);
         const msg_copy = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(msg_copy);
         try self.violations.append(self.allocator, .{
             .rule_name = rule_name,
-            .module_name = module_name,
+            .module_name = mod_copy,
             .message = msg_copy,
             .severity = severity,
         });
@@ -114,10 +117,13 @@ pub const ArchitectureTester = struct {
     ) !bool {
         // Mark current module as visited
         try visited.put(module_name, {});
-        try recursion_stack.put(module_name, {});
 
-        // Get module info
+        // Unregistered/external dependency has no outgoing edges; never leave it
+        // stranded on `recursion_stack` (otherwise a DAG sharing it false-positives).
         const module_info = self.modules.get(module_name) orelse return false;
+
+        try recursion_stack.put(module_name, {});
+        defer _ = recursion_stack.remove(module_name);
 
         // Check all dependencies
         for (module_info.deps) |dep| {
@@ -141,8 +147,6 @@ pub const ArchitectureTester = struct {
             }
         }
 
-        // Remove from recursion stack
-        _ = recursion_stack.remove(module_name);
         return false;
     }
 
@@ -213,6 +217,7 @@ pub const ArchitectureTester = struct {
                     "Module has {d} dependencies, maximum recommended is {d}",
                     .{ module_info.deps.len, max_deps },
                 );
+                defer self.allocator.free(msg);
 
                 try self.addViolation(
                     "LimitedDependencies",
@@ -220,7 +225,6 @@ pub const ArchitectureTester = struct {
                     msg,
                     Severity.warning,
                 );
-                self.allocator.free(msg);
             }
         }
     }
@@ -248,6 +252,7 @@ pub const ArchitectureTester = struct {
                         "Base module should not depend on business module '{s}'",
                         .{dep},
                     );
+                    defer self.allocator.free(msg);
 
                     try self.addViolation(
                         "BaseModulesShouldNotDependOnOthers",
@@ -255,7 +260,6 @@ pub const ArchitectureTester = struct {
                         msg,
                         Severity.err,
                     );
-                    self.allocator.free(msg);
                 }
             }
         }
@@ -339,8 +343,8 @@ pub const ArchitectureTester = struct {
                         }
                         if (!found) {
                             const msg = try self.allocator.print("Contract requires service '{s}' but module does not declare it as a dependency", .{svc.name});
+                            defer self.allocator.free(msg);
                             try self.addViolation("ContractsMatchDependencies", module_name, msg, Severity.err);
-                            self.allocator.free(msg);
                         }
                     }
                 }
@@ -449,4 +453,60 @@ test "ArchitectureTester print report" {
     defer allocator.free(report);
 
     try std.testing.expect(std.mem.indexOf(u8, report, "Architecture Test Report") != null);
+}
+
+test "ArchitectureTester acyclic DAG sharing missing dependency is not circular" {
+    const allocator = std.testing.allocator;
+    var modules = ApplicationModules.init(allocator);
+    defer modules.deinit();
+
+    try modules.register(ModuleInfo.init("a", "A", &.{ "b", "c" }));
+    try modules.register(ModuleInfo.init("b", "B", &.{"external"}));
+    try modules.register(ModuleInfo.init("c", "C", &.{"external"}));
+
+    var tester = ArchitectureTester.init(allocator, &modules);
+    defer tester.deinit();
+
+    try tester.ruleNoCircularDependencies();
+    try std.testing.expectEqual(@as(usize, 0), tester.getViolationCount());
+}
+
+test "ArchitectureTester ruleContractsMatchDependencies and OOM safety" {
+    const allocator = std.testing.allocator;
+    var modules = ApplicationModules.init(allocator);
+    defer modules.deinit();
+
+    try modules.register(ModuleInfo.init("order", "Order", &.{ "dep1", "dep2" }));
+    try modules.register(ModuleInfo.init("base", "Base", &.{"order"}));
+
+    var registry = ContractRegistry.init(allocator);
+    defer registry.deinit();
+    try registry.register(.{
+        .name = "order",
+        .required_services = &.{.{ .name = "payment", .interface_type = "PaymentSvc", .required = true }},
+    });
+    const const_reg: *const ContractRegistry = &registry;
+
+    var tester = ArchitectureTester.init(allocator, &modules);
+    defer tester.deinit();
+    try tester.ruleContractsMatchDependencies(const_reg);
+    try std.testing.expectEqual(@as(usize, 1), tester.getViolationCount());
+
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var oom_tester = ArchitectureTester.init(fa.allocator(), &modules);
+        defer oom_tester.deinit();
+        const run_res: ?anyerror = blk: {
+            oom_tester.ruleLimitedDependencies(1) catch |e| break :blk e;
+            oom_tester.ruleBaseModulesShouldNotDependOnOthers(&.{"base"}) catch |e| break :blk e;
+            oom_tester.ruleContractsMatchDependencies(const_reg) catch |e| break :blk e;
+            break :blk null;
+        };
+        if (run_res) |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        } else {
+            break;
+        }
+    }
 }

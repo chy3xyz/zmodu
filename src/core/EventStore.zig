@@ -87,14 +87,15 @@ pub const EventStore = struct {
         const meta = try self.dupMetadataLocked(metadata);
         errdefer self.freeMetadataLocked(meta);
 
-        stream.version += 1;
+        const next_version = stream.version + 1;
         try stream.events.append(self.allocator, .{
-            .sequence = stream.version,
+            .sequence = next_version,
             .timestamp = Time.monotonicNowSeconds(),
             .event_type = type_copy,
             .event_data = data,
             .metadata = meta,
         });
+        stream.version = next_version;
     }
 
     fn getOrCreateStreamLocked(self: *Self, stream_id: []const u8) !*EventStream {
@@ -102,6 +103,7 @@ pub const EventStore = struct {
             return stream;
         }
         const id_copy = try self.allocator.dupe(u8, stream_id);
+        errdefer self.allocator.free(id_copy);
         try self.streams.put(id_copy, .{
             .stream_id = id_copy,
             .events = std.ArrayList(EventStream.StoredEvent).empty,
@@ -114,10 +116,15 @@ pub const EventStore = struct {
     }
 
     fn dupMetadataLocked(self: *Self, m: EventStream.EventMetadata) !EventStream.EventMetadata {
+        const corr: ?[]const u8 = if (m.correlation_id) |v| try self.allocator.dupe(u8, v) else null;
+        errdefer if (corr) |v| self.allocator.free(v);
+        const caus: ?[]const u8 = if (m.causation_id) |v| try self.allocator.dupe(u8, v) else null;
+        errdefer if (caus) |v| self.allocator.free(v);
+        const uid: ?[]const u8 = if (m.user_id) |v| try self.allocator.dupe(u8, v) else null;
         return .{
-            .correlation_id = if (m.correlation_id) |v| try self.allocator.dupe(u8, v) else null,
-            .causation_id = if (m.causation_id) |v| try self.allocator.dupe(u8, v) else null,
-            .user_id = if (m.user_id) |v| try self.allocator.dupe(u8, v) else null,
+            .correlation_id = corr,
+            .causation_id = caus,
+            .user_id = uid,
         };
     }
 
@@ -215,21 +222,28 @@ pub const SnapshotStore = struct {
     pub fn save(self: *Self, stream_id: []const u8, version: u64, data: []const u8) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        const id_copy = try self.allocator.dupe(u8, stream_id);
-        errdefer self.allocator.free(id_copy);
         const data_copy = try self.allocator.dupe(u8, data);
         errdefer self.allocator.free(data_copy);
 
-        if (self.snapshots.fetchRemove(id_copy)) |old| {
-            self.allocator.free(old.value.data);
-            self.allocator.free(old.key);
+        const gop = try self.snapshots.getOrPut(stream_id);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.data);
+            gop.value_ptr.version = version;
+            gop.value_ptr.timestamp = Time.monotonicNowSeconds();
+            gop.value_ptr.data = data_copy;
+            return;
         }
-        try self.snapshots.put(id_copy, .{
+        const id_copy = self.allocator.dupe(u8, stream_id) catch |err| {
+            _ = self.snapshots.remove(stream_id);
+            return err;
+        };
+        gop.key_ptr.* = id_copy;
+        gop.value_ptr.* = .{
             .stream_id = id_copy,
             .version = version,
             .timestamp = Time.monotonicNowSeconds(),
             .data = data_copy,
-        });
+        };
     }
 
     /// Load latest snapshot (borrowed; valid until the next save).

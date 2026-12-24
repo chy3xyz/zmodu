@@ -143,6 +143,7 @@ pub const TransactionJournal = struct {
     /// append-only heap works on sqlite, PostgreSQL and MySQL alike).
     pub fn migrate(self: *Self) !void {
         const backend = self.backend orelse return;
+        try data.sqlx.validateIdentifier(self.table_name);
         const ddl = try self.allocator.print(
             "CREATE TABLE IF NOT EXISTS {s} (tx_id VARCHAR(191) NOT NULL, state VARCHAR(16) NOT NULL, participants TEXT NOT NULL, updated_at BIGINT NOT NULL)",
             .{self.table_name},
@@ -154,9 +155,15 @@ pub const TransactionJournal = struct {
     /// Appends one lifecycle record. Records are never updated in place, so a
     /// crash can only ever lose a trailing record, never corrupt an earlier one.
     pub fn record(self: *Self, rec: Record) !void {
-        const updated_at = if (rec.updated_at != 0) rec.updated_at else Time.monotonicNowSeconds();
+        const updated_at = if (rec.updated_at != 0)
+            rec.updated_at
+        else if (self.backend) |backend|
+            backend.nowSeconds()
+        else
+            Time.monotonicNowSeconds();
 
         if (self.backend) |backend| {
+            try data.sqlx.validateIdentifier(self.table_name);
             const sql = try self.allocator.print(
                 "INSERT INTO {s} (tx_id, state, participants, updated_at) VALUES (?, ?, ?, ?)",
                 .{self.table_name},
@@ -194,6 +201,7 @@ pub const TransactionJournal = struct {
     /// Free the result with `freeInDoubt`.
     pub fn recover(self: *Self, allocator: std.mem.Allocator) ![]InDoubt {
         const backend = self.backend orelse return self.recoverFromMemory(allocator);
+        try data.sqlx.validateIdentifier(self.table_name);
 
         const sql = try self.allocator.print(
             "SELECT tx_id, participants, updated_at FROM {s} WHERE state = ? AND tx_id NOT IN (SELECT tx_id FROM {s} WHERE state IN (?, ?)) ORDER BY updated_at DESC",
@@ -335,6 +343,7 @@ test "TransactionJournal SQL: round-trips records and drops decided ones" {
     try std.testing.expectEqual(@as(usize, 1), in_doubt.len);
     try std.testing.expectEqualStrings("tx-a", in_doubt[0].tx_id);
     try std.testing.expectEqual(@as(usize, 2), in_doubt[0].participants.len);
+    try std.testing.expect(in_doubt[0].updated_at >= 1_700_000_000);
 
     // The abort decision also takes a transaction out of the in-doubt set.
     try journal.record(.{ .tx_id = "tx-a", .state = .aborted, .participants = "orders,inventory" });

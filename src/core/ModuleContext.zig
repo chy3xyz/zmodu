@@ -7,6 +7,7 @@
 //! declaration at comptime (`@hasDecl`), so modules without it are unaffected.
 
 const std = @import("std");
+const EventBus = @import("EventBus.zig");
 const EventRegistry = @import("EventRegistry.zig").EventRegistry;
 const Container = @import("../di/Container.zig").Container;
 const rt_mod = @import("../runtime.zig");
@@ -42,7 +43,7 @@ pub const ModuleContext = struct {
     };
 
     /// Get or create the shared bus for event type `T`.
-    pub fn eventBus(self: *ModuleContext, comptime T: type) !*@import("EventBus.zig").ThreadSafeEventBus(T) {
+    pub fn eventBus(self: *ModuleContext, comptime T: type) !*EventBus.ThreadSafeEventBus(T) {
         return self.events.bus(T);
     }
 

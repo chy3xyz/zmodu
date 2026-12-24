@@ -29,15 +29,13 @@ pub fn Parallel(
     };
 
     var group: std.Io.Group = .init;
+    errdefer group.cancel(io);
     var start: usize = 0;
     for (0..workers) |w| {
         const n = items.len / workers + @intFromBool(w < items.len % workers);
         const slice = items[start..][0..n];
         start += n;
-        group.concurrent(io, Run.go, .{ slice, func }) catch |err| {
-            group.cancel(io);
-            return err;
-        };
+        try group.concurrent(io, Run.go, .{ slice, func });
     }
     try group.await(io);
 }
@@ -68,13 +66,11 @@ pub fn Map(
     };
 
     var group: std.Io.Group = .init;
+    errdefer group.cancel(io);
     var start: usize = 0;
     for (0..workers) |w| {
         const n = items.len / workers + @intFromBool(w < items.len % workers);
-        group.concurrent(io, Run.go, .{ items[start..][0..n], results[start..][0..n], func }) catch |err| {
-            group.cancel(io);
-            return err;
-        };
+        try group.concurrent(io, Run.go, .{ items[start..][0..n], results[start..][0..n], func });
         start += n;
     }
     try group.await(io);
@@ -120,14 +116,14 @@ pub fn Stream(comptime T: type) type {
         }
 
         pub fn filter(self: *Self, func: *const fn (T) bool) void {
-            var i: usize = 0;
-            while (i < self.items.items.len) {
-                if (!func(self.items.items[i])) {
-                    _ = self.items.swapRemove(i);
-                } else {
-                    i += 1;
+            var write: usize = 0;
+            for (self.items.items) |item| {
+                if (func(item)) {
+                    self.items.items[write] = item;
+                    write += 1;
                 }
             }
+            self.items.items.len = write;
         }
 
         pub fn reduce(self: *Self, initial: T, func: *const fn (T, T) T) T {
@@ -293,4 +289,17 @@ test "fx map on an empty slice returns an empty owned slice" {
     }.f);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqual(@as(usize, 0), out.len);
+}
+
+test "fx stream filter preserves element order" {
+    var s = try Stream(u32).fromSlice(std.testing.allocator, &.{ 1, 2, 3, 4, 5 });
+    defer s.deinit();
+
+    s.filter(struct {
+        fn isOdd(x: u32) bool {
+            return x % 2 == 1;
+        }
+    }.isOdd);
+
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5 }, s.toSlice());
 }

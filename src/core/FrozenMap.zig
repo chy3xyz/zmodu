@@ -49,7 +49,7 @@ fn FrozenMapImpl(comptime Map: type, comptime K: type, comptime V: type) type {
         const Self = @This();
 
         map: Map,
-        frozen: bool = false,
+        frozen: std.atomic.Value(bool) = .init(false),
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{ .map = Map.init(allocator) };
@@ -62,20 +62,20 @@ fn FrozenMapImpl(comptime Map: type, comptime K: type, comptime V: type) type {
         /// Seal the map: from now on `put`/`remove` fail with error.Frozen and
         /// all reads are lock-free and safe for concurrent readers.
         pub fn freeze(self: *Self) void {
-            self.frozen = true;
+            self.frozen.store(true, .release);
         }
 
         pub fn isFrozen(self: *const Self) bool {
-            return self.frozen;
+            return self.frozen.load(.acquire);
         }
 
         pub fn put(self: *Self, key: K, value: V) (FrozenError || std.mem.Allocator.Error)!void {
-            if (self.frozen) return error.Frozen;
+            if (self.frozen.load(.acquire)) return error.Frozen;
             return self.map.put(key, value);
         }
 
         pub fn remove(self: *Self, key: K) FrozenError!bool {
-            if (self.frozen) return error.Frozen;
+            if (self.frozen.load(.acquire)) return error.Frozen;
             return self.map.remove(key);
         }
 
@@ -150,4 +150,25 @@ test "FrozenMap: remove works before freeze" {
     try m.put(1, 1);
     try std.testing.expect(try m.remove(1));
     try std.testing.expectEqual(@as(?u8, null), m.get(1));
+}
+
+test "FrozenMap: concurrent reads and post-freeze write attempts are synchronized" {
+    const allocator = std.testing.allocator;
+    var m = FrozenMap(u32, u32).init(allocator);
+    defer m.deinit();
+    try m.put(7, 42);
+    m.freeze();
+
+    const Worker = struct {
+        fn run(map: *FrozenMap(u32, u32)) void {
+            for (0..200) |_| {
+                std.debug.assert(map.isFrozen());
+                std.debug.assert(map.get(7) == 42);
+                std.debug.assert(map.put(8, 99) == error.Frozen);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, Worker.run, .{&m});
+    for (threads) |th| th.join();
 }

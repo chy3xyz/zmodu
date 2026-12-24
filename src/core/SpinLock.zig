@@ -20,13 +20,15 @@ pub const SpinLock = struct {
     pub fn lock(self: *SpinLock) void {
         var spins: u32 = 0;
         while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            spins += 1;
-            if (spins < 32) {
-                std.atomic.spinLoopHint();
-            } else {
-                // A failed yield is benign (we just retry the acquire), but it is
-                // still an error — surface it at debug rather than swallowing it.
-                std.Thread.yield() catch |err| std.log.debug("[SpinLock] lock wait: yield failed ({s}), retrying", .{@errorName(err)});
+            while (self.state.load(.monotonic)) {
+                if (spins < 32) {
+                    spins += 1;
+                    std.atomic.spinLoopHint();
+                } else {
+                    // A failed yield is benign (we just retry the acquire), but it is
+                    // still an error — surface it at debug rather than swallowing it.
+                    std.Thread.yield() catch |err| std.log.debug("[SpinLock] lock wait: yield failed ({s}), retrying", .{@errorName(err)});
+                }
             }
         }
     }
@@ -78,4 +80,35 @@ test "SpinLock serialises a shared counter" {
     for (threads) |t| t.join();
 
     try std.testing.expectEqual(@as(u64, threads_n * per_thread), shared.counter);
+}
+
+test "SpinLock survives sustained contention past spin threshold" {
+    const Shared = struct {
+        lock_state: SpinLock = .{},
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        acquired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn waiter(self: *@This()) void {
+            self.entered.store(true, .release);
+            self.lock_state.lock();
+            self.acquired.store(true, .release);
+            self.lock_state.unlock();
+        }
+    };
+    var shared: Shared = .{};
+    shared.lock_state.lock();
+
+    const t = try std.Thread.spawn(.{}, Shared.waiter, .{&shared});
+    while (!shared.entered.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+    // Let the waiter spin past the 32-spin threshold and exercise yields.
+    for (0..64) |_| {
+        std.Thread.yield() catch |err| std.log.debug("[SpinLock test] yield: {}", .{err});
+    }
+    const acquired_while_held = shared.acquired.load(.acquire);
+    shared.lock_state.unlock();
+    t.join();
+    try std.testing.expect(!acquired_while_held);
+    try std.testing.expect(shared.acquired.load(.acquire));
 }

@@ -53,17 +53,18 @@ pub const ModuleCapabilities = struct {
     }
 
     pub fn registerCapability(self: *Self, allocator: std.mem.Allocator, kind: []const u8, value: []const u8) !void {
-        const value_copy = try allocator.dupe(u8, value);
-        if (std.mem.eql(u8, kind, "publish")) {
-            try self.published_events.append(allocator, value_copy);
-        } else if (std.mem.eql(u8, kind, "consume")) {
-            try self.consumed_events.append(allocator, value_copy);
-        } else if (std.mem.eql(u8, kind, "api")) {
-            try self.exposed_apis.append(allocator, value_copy);
-        } else {
-            allocator.free(value_copy);
+        const target: *std.ArrayList([]const u8) = if (std.mem.eql(u8, kind, "publish"))
+            &self.published_events
+        else if (std.mem.eql(u8, kind, "consume"))
+            &self.consumed_events
+        else if (std.mem.eql(u8, kind, "api"))
+            &self.exposed_apis
+        else
             return error.InvalidCapabilityKind;
-        }
+
+        const value_copy = try allocator.dupe(u8, value);
+        errdefer allocator.free(value_copy);
+        try target.append(allocator, value_copy);
     }
 
     pub fn count(self: *Self) usize {
@@ -101,7 +102,12 @@ pub const CapabilityRegistry = struct {
     }
 
     pub fn register(self: *Self, caps: ModuleCapabilities) !void {
-        try self.capabilities.put(caps.module_name, caps);
+        const gop = try self.capabilities.getOrPut(caps.module_name);
+        if (gop.found_existing) {
+            gop.value_ptr.deinit(self.allocator);
+        }
+        gop.key_ptr.* = caps.module_name;
+        gop.value_ptr.* = caps;
     }
 
     pub fn get(self: *Self, module_name: []const u8) ?*ModuleCapabilities {
@@ -210,4 +216,41 @@ test "ModuleCapabilities register capability" {
     try cap.registerCapability(allocator, "publish", "order.created");
     try cap.registerCapability(allocator, "consume", "payment.*");
     try std.testing.expectEqual(@as(usize, 2), cap.count());
+}
+
+test "ModuleCapabilities registerCapability frees on OOM and rejects invalid kind" {
+    const allocator = std.testing.allocator;
+    var cap = ModuleCapabilities.init(allocator, "test-module");
+    defer cap.deinit(allocator);
+
+    try std.testing.expectError(
+        error.InvalidCapabilityKind,
+        cap.registerCapability(allocator, "unknown", "x"),
+    );
+
+    // Fail allocation #1 (ArrayList.append) after allocation #0 (dupe) succeeds.
+    var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        cap.registerCapability(fa.allocator(), "publish", "order.created"),
+    );
+    try std.testing.expectEqual(@as(usize, 0), cap.count());
+}
+
+test "CapabilityRegistry register replaces duplicate module without leaking" {
+    const allocator = std.testing.allocator;
+    var registry = CapabilityRegistry.init(allocator);
+    defer registry.deinit();
+
+    var v1 = ModuleCapabilities.init(allocator, "order");
+    try v1.registerCapability(allocator, "publish", "order.v1");
+    try registry.register(v1);
+
+    var v2 = ModuleCapabilities.init(allocator, "order");
+    try v2.registerCapability(allocator, "publish", "order.v2");
+    try registry.register(v2);
+
+    const got = registry.get("order").?;
+    try std.testing.expect(!got.canPublish("order.v1"));
+    try std.testing.expect(got.canPublish("order.v2"));
 }

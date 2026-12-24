@@ -45,18 +45,29 @@ pub const EventLogger = struct {
     }
 
     pub fn log(self: *Self, event_type: []const u8, source_module: []const u8, payload: []const u8, correlation_id: ?[]const u8, causation_id: ?[]const u8) !void {
+        const event_type_copy = try self.allocator.dupe(u8, event_type);
+        errdefer self.allocator.free(event_type_copy);
+        const source_module_copy = try self.allocator.dupe(u8, source_module);
+        errdefer self.allocator.free(source_module_copy);
+        const payload_copy = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(payload_copy);
+        const correlation_id_copy: ?[]const u8 = if (correlation_id) |cid| try self.allocator.dupe(u8, cid) else null;
+        errdefer if (correlation_id_copy) |cid| self.allocator.free(cid);
+        const causation_id_copy: ?[]const u8 = if (causation_id) |caid| try self.allocator.dupe(u8, caid) else null;
+        errdefer if (causation_id_copy) |caid| self.allocator.free(caid);
+
         const event = LoggedEvent{
             .id = self.next_event_id,
             .timestamp = Time.monotonicNowSeconds(),
-            .event_type = try self.allocator.dupe(u8, event_type),
-            .source_module = try self.allocator.dupe(u8, source_module),
-            .payload = try self.allocator.dupe(u8, payload),
-            .correlation_id = if (correlation_id) |cid| try self.allocator.dupe(u8, cid) else null,
-            .causation_id = if (causation_id) |caid| try self.allocator.dupe(u8, caid) else null,
+            .event_type = event_type_copy,
+            .source_module = source_module_copy,
+            .payload = payload_copy,
+            .correlation_id = correlation_id_copy,
+            .causation_id = causation_id_copy,
         };
 
-        self.next_event_id += 1;
         try self.events.append(self.allocator, event);
+        self.next_event_id += 1;
 
         if (self.events.items.len > self.max_events) {
             self.pruneOldest(1);
@@ -78,6 +89,7 @@ pub const EventLogger = struct {
 
     pub fn getEventsByType(self: *Self, event_type: []const u8) ![]LoggedEvent {
         var results = std.ArrayList(LoggedEvent).empty;
+        errdefer results.deinit(self.allocator);
         for (self.events.items) |event| {
             if (std.mem.eql(u8, event.event_type, event_type)) {
                 try results.append(self.allocator, event);
@@ -88,6 +100,7 @@ pub const EventLogger = struct {
 
     pub fn getEventsByModule(self: *Self, source_module: []const u8) ![]LoggedEvent {
         var results = std.ArrayList(LoggedEvent).empty;
+        errdefer results.deinit(self.allocator);
         for (self.events.items) |event| {
             if (std.mem.eql(u8, event.source_module, source_module)) {
                 try results.append(self.allocator, event);
@@ -98,6 +111,7 @@ pub const EventLogger = struct {
 
     pub fn getEventsByCorrelationId(self: *Self, correlation_id: []const u8) ![]LoggedEvent {
         var results = std.ArrayList(LoggedEvent).empty;
+        errdefer results.deinit(self.allocator);
         for (self.events.items) |event| {
             if (event.correlation_id) |cid| {
                 if (std.mem.eql(u8, cid, correlation_id)) {
@@ -161,13 +175,14 @@ pub const TestEventCollector = struct {
 
     pub fn collect(self: *Self, event: anytype, event_type: []const u8) !void {
         const ptr: *anyopaque = @ptrCast(@constCast(&event));
-        // The type copy needs its own guard: built as the `append` argument it
-        // was stranded whenever the list refused it. The appends below end the
-        // fallible part of the function, so the successful `return` disarms it.
+        // Reserve both parallel lists before mutating either so OOM cannot
+        // leave an orphan entry in `collected_events` without its type string.
         const owned_type = try self.allocator.dupe(u8, event_type);
         errdefer self.allocator.free(owned_type);
-        try self.collected_events.append(self.allocator, ptr);
-        try self.event_types.append(self.allocator, owned_type);
+        try self.collected_events.ensureUnusedCapacity(self.allocator, 1);
+        try self.event_types.ensureUnusedCapacity(self.allocator, 1);
+        self.collected_events.appendAssumeCapacity(ptr);
+        self.event_types.appendAssumeCapacity(owned_type);
     }
 
     pub fn getEventCount(self: *Self) usize {
@@ -269,4 +284,63 @@ test "EventLogger mints a distinct correlation id per call" {
     defer allocator.free(first);
     defer allocator.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
+}
+
+test "EventLogger log and queries do not leak on OOM" {
+    const allocator = std.testing.allocator;
+
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var logger = EventLogger.init(fa.allocator(), 10);
+        defer logger.deinit();
+        if (logger.log("created", "order", "{}", "corr-1", "cause-1")) |_| {
+            try std.testing.expectEqual(@as(u64, 2), logger.next_event_id);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(u64, 1), logger.next_event_id);
+        }
+    }
+
+    var seed = EventLogger.init(allocator, 10);
+    defer seed.deinit();
+    for (0..4) |_| {
+        try seed.log("created", "order", "{}", "corr-1", null);
+    }
+
+    var q_fail: usize = 0;
+    while (q_fail < 16) : (q_fail += 1) {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = q_fail });
+        var q_logger = EventLogger{
+            .allocator = fa.allocator(),
+            .events = seed.events,
+            .max_events = seed.max_events,
+            .next_event_id = seed.next_event_id,
+        };
+        if (q_logger.getEventsByType("created")) |items| {
+            fa.allocator().free(items);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "TestEventCollector collect stays consistent on OOM" {
+    const allocator = std.testing.allocator;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var collector = TestEventCollector.init(fa.allocator());
+        defer collector.deinit();
+        if (collector.collect(@as(u32, 7), "evt")) |_| {
+            try std.testing.expectEqual(@as(usize, 1), collector.collected_events.items.len);
+            try std.testing.expectEqual(@as(usize, 1), collector.event_types.items.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(collector.collected_events.items.len, collector.event_types.items.len);
+        }
+    }
 }

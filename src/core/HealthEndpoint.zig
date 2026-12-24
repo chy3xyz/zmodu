@@ -55,16 +55,28 @@ pub const HealthEndpoint = struct {
 
     /// Register a health check with optional context.
     pub fn registerCheck(self: *Self, name: []const u8, description: []const u8, check_fn: *const fn (?*anyopaque) HealthStatus) !void {
-        const name_copy = try self.allocator.dupe(u8, name);
-        const desc_copy = try self.allocator.dupe(u8, description);
-        try self.checks.put(name_copy, .{ .name = name_copy, .check_fn = check_fn, .context = null, .description = desc_copy });
+        try self.registerCheckWithContext(name, description, check_fn, null);
     }
 
     /// Register a health check with context data (e.g. DB pool pointer).
     pub fn registerCheckWithContext(self: *Self, name: []const u8, description: []const u8, check_fn: *const fn (?*anyopaque) HealthStatus, context: ?*anyopaque) !void {
-        const name_copy = try self.allocator.dupe(u8, name);
         const desc_copy = try self.allocator.dupe(u8, description);
-        try self.checks.put(name_copy, .{ .name = name_copy, .check_fn = check_fn, .context = context, .description = desc_copy });
+        errdefer self.allocator.free(desc_copy);
+
+        const gop = try self.checks.getOrPut(name);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.description);
+            gop.value_ptr.check_fn = check_fn;
+            gop.value_ptr.context = context;
+            gop.value_ptr.description = desc_copy;
+            return;
+        }
+        const name_copy = self.allocator.dupe(u8, name) catch |err| {
+            _ = self.checks.remove(name);
+            return err;
+        };
+        gop.key_ptr.* = name_copy;
+        gop.value_ptr.* = .{ .name = name_copy, .check_fn = check_fn, .context = context, .description = desc_copy };
     }
 
     /// Run every registered check and aggregate the results into HealthDetails.
@@ -106,6 +118,7 @@ pub const HealthEndpoint = struct {
     /// Serialize the current health report as a JSON string; caller owns the result.
     pub fn toJson(self: *Self, allocator: std.mem.Allocator) ![]const u8 {
         var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(allocator);
         var health = self.checkHealth();
         defer health.components.deinit();
         try buf.print(allocator, "{{\n  \"status\": \"{s}\"", .{@tagName(health.status)});
@@ -116,9 +129,13 @@ pub const HealthEndpoint = struct {
         while (iter.next()) |entry| {
             if (!first) try buf.appendSlice(allocator, ",\n");
             first = false;
-            try buf.print(allocator, "    \"{s}\": {{\n      \"status\": \"{s}\"", .{ entry.key_ptr.*, @tagName(entry.value_ptr.status) });
+            const key_json = try std.json.Stringify.valueAlloc(allocator, entry.key_ptr.*, .{});
+            defer allocator.free(key_json);
+            try buf.print(allocator, "    {s}: {{\n      \"status\": \"{s}\"", .{ key_json, @tagName(entry.value_ptr.status) });
             if (entry.value_ptr.details) |d| {
-                try buf.print(allocator, ",\n      \"details\": \"{s}\"", .{d});
+                const details_json = try std.json.Stringify.valueAlloc(allocator, d, .{});
+                defer allocator.free(details_json);
+                try buf.print(allocator, ",\n      \"details\": {s}", .{details_json});
             }
             try buf.appendSlice(allocator, "\n    }");
         }
@@ -184,6 +201,16 @@ test "HealthEndpoint aggregates UP/DOWN checks and renders JSON" {
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "DOWN") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "database reachable") != null);
+
+    // ReadinessProbe must not leak the HealthDetails components map, and
+    // re-registering a check must not leak the previous description/name.
+    try std.testing.expectEqual(HealthEndpoint.HealthStatus.DOWN, ReadinessProbe.check(&endpoint));
+    try endpoint.registerCheck("cache", "cache \"quoted\"\nline", HealthEndpoint.alwaysUp);
+    const json2 = try endpoint.toJson(allocator);
+    defer allocator.free(json2);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json2, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("UP", parsed.value.object.get("status").?.string);
 }
 
 /// Liveness probe — always UP while process is running.
@@ -197,7 +224,9 @@ pub const LivenessProbe = struct {
 pub const ReadinessProbe = struct {
     pub fn check(ctx: ?*anyopaque) HealthEndpoint.HealthStatus {
         const ep: *HealthEndpoint = @ptrCast(@alignCast(ctx orelse return .DOWN));
-        return ep.checkHealth().status;
+        var details = ep.checkHealth();
+        defer details.components.deinit();
+        return details.status;
     }
 };
 
@@ -214,11 +243,10 @@ pub fn handleReadiness(endpoint: *HealthEndpoint) api.HandlerFn {
     S.ep = endpoint;
     return struct {
         fn h(ctx: *api.Context) anyerror!void {
-            var details = S.ep.checkHealth();
-            defer details.components.deinit();
             const json = try S.ep.toJson(ctx.allocator);
             defer ctx.allocator.free(json);
-            try ctx.json(200, json);
+            const code: u16 = if (S.ep.getStatus() == .UP) 200 else 503;
+            try ctx.json(code, json);
         }
     }.h;
 }

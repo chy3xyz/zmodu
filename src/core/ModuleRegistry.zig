@@ -47,7 +47,13 @@ pub const ModuleRegistry = struct {
             }
             runtime.* = try ModuleRuntime.init(self.allocator, io, info.name, options);
             initialized = true;
-            try self.runtimes.put(runtime.module_name, runtime);
+            const gop = try self.runtimes.getOrPut(runtime.module_name);
+            if (gop.found_existing) {
+                gop.value_ptr.*.deinit();
+                self.allocator.destroy(gop.value_ptr.*);
+            }
+            gop.key_ptr.* = runtime.module_name;
+            gop.value_ptr.* = runtime;
         }
     }
 

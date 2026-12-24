@@ -61,27 +61,37 @@ pub const FeatureFlagManager = struct {
     pub fn set(self: *Self, key: []const u8, enabled: bool, description: []const u8, rollout_percent: u8) !void {
         const now = Time.monotonicNowSeconds();
 
-        const key_copy = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(key_copy);
         const desc_copy = try self.allocator.dupe(u8, description);
         errdefer self.allocator.free(desc_copy);
 
-        const updated_at = if (self.flags.get(key)) |existing| existing.created_at else now;
+        const gop = try self.flags.getOrPut(key);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.description);
+            gop.value_ptr.enabled = enabled;
+            gop.value_ptr.description = desc_copy;
+            gop.value_ptr.updated_at = now;
+            gop.value_ptr.rollout_percent = @min(rollout_percent, 100);
+        } else {
+            const key_copy = self.allocator.dupe(u8, key) catch |err| {
+                _ = self.flags.remove(key);
+                return err;
+            };
+            gop.key_ptr.* = key_copy;
+            gop.value_ptr.* = .{
+                .key = key_copy,
+                .enabled = enabled,
+                .description = desc_copy,
+                .created_at = now,
+                .updated_at = now,
+                .rollout_percent = @min(rollout_percent, 100),
+            };
+        }
 
-        const flag = FeatureFlag{
-            .key = key_copy,
-            .enabled = enabled,
-            .description = desc_copy,
-            .created_at = updated_at,
-            .updated_at = now,
-            .rollout_percent = @min(rollout_percent, 100),
-        };
-
-        try self.flags.put(key_copy, flag);
-
+        const stored_key = gop.key_ptr.*;
+        const stored_flag = gop.value_ptr.*;
         // Notify the change listeners
         for (self.change_listeners.items) |listener| {
-            listener(key_copy, flag);
+            listener(stored_key, stored_flag);
         }
     }
 
@@ -89,15 +99,21 @@ pub const FeatureFlagManager = struct {
     pub fn setWhitelist(self: *Self, key: []const u8, whitelist: []const []const u8) !void {
         const flag = self.flags.getPtr(key) orelse return error.FlagNotFound;
 
-        // Free the previously stored whitelist
-        for (flag.whitelist) |w| self.allocator.free(w);
-        self.allocator.free(flag.whitelist);
-
-        // Copy the new whitelist into owned memory
+        // Build the new whitelist completely BEFORE freeing the old one so an
+        // OOM cannot leave `flag.whitelist` dangling (double-free on `deinit`).
         var new_whitelist = try self.allocator.alloc([]const u8, whitelist.len);
+        var filled: usize = 0;
+        errdefer {
+            for (new_whitelist[0..filled]) |w| self.allocator.free(w);
+            self.allocator.free(new_whitelist);
+        }
         for (whitelist, 0..) |entry, i| {
             new_whitelist[i] = try self.allocator.dupe(u8, entry);
+            filled = i + 1;
         }
+
+        for (flag.whitelist) |w| self.allocator.free(w);
+        self.allocator.free(flag.whitelist);
         flag.whitelist = new_whitelist;
     }
 
@@ -158,6 +174,7 @@ pub const FeatureFlagManager = struct {
     /// Lists the keys of all flags
     pub fn list(self: *Self) ![]const []const u8 {
         var keys = std.ArrayList([]const u8).empty;
+        errdefer keys.deinit(self.allocator);
         var iter = self.flags.keyIterator();
         while (iter.next()) |key| {
             try keys.append(self.allocator, key.*);
@@ -168,6 +185,7 @@ pub const FeatureFlagManager = struct {
     /// List all enabled flags
     pub fn listEnabled(self: *Self) ![]const []const u8 {
         var keys = std.ArrayList([]const u8).empty;
+        errdefer keys.deinit(self.allocator);
         var iter = self.flags.iterator();
         while (iter.next()) |entry| {
             if (entry.value_ptr.enabled) {
@@ -192,16 +210,18 @@ pub const FeatureFlagManager = struct {
         // Format: {"flag_name": true, "flag2": false}
         var i: usize = 0;
         while (i < content.len) : (i += 1) {
-            while (i < content.len and (content[i] == ' ' or content[i] == '\n' or content[i] == '{' or content[i] == '}' or content[i] == ',')) : (i += 1) {}
+            while (i < content.len and (content[i] == ' ' or content[i] == '\t' or content[i] == '\r' or content[i] == '\n' or content[i] == '{' or content[i] == '}' or content[i] == ',')) : (i += 1) {}
             if (i >= content.len or content[i] != '"') break;
 
             i += 1;
             const key_start = i;
             while (i < content.len and content[i] != '"') : (i += 1) {}
+            if (i >= content.len) break;
             const key = content[key_start..i];
             i += 1;
 
-            while (i < content.len and (content[i] == ':' or content[i] == ' ')) : (i += 1) {}
+            while (i < content.len and (content[i] == ':' or content[i] == ' ' or content[i] == '\t')) : (i += 1) {}
+            if (i >= content.len) break;
 
             var enabled = false;
             if (std.mem.startsWith(u8, content[i..], "true")) {
@@ -237,8 +257,16 @@ test "FeatureFlagManager basic" {
     try ffs.set("new-ui", true, "New UI redesign", 100);
     try std.testing.expect(ffs.isEnabled("new-ui", "user-1"));
 
+    // Updating an existing flag must not leak old description/key or drop whitelist.
+    try ffs.setWhitelist("new-ui", &.{"vip"});
+    try ffs.set("new-ui", true, "Updated description", 0);
+    try std.testing.expect(ffs.isEnabled("new-ui", "vip"));
+
     try ffs.set("beta-feature", false, "Beta feature", 100);
     try std.testing.expect(!ffs.isEnabled("beta-feature", "user-1"));
+
+    // Unterminated quote in JSON must not panic with out-of-bounds slice.
+    try ffs.loadFromJsonContent("{\"unterminated");
 }
 
 test "FeatureFlagManager rollout percentage" {

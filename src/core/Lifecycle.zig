@@ -153,9 +153,9 @@ fn visitModule(
         return;
     }
 
+    const module_info = modules.get(module_name) orelse return;
     try temp_mark.put(module_name, {});
 
-    const module_info = modules.get(module_name) orelse return;
     for (module_info.deps) |dep| {
         try visitModule(modules, dep, visited, temp_mark, result);
     }
@@ -395,4 +395,16 @@ test "initWith-only module fails to start without a context" {
     defer scanned.deinit();
 
     try std.testing.expectError(ZmoduError.ModuleInitializationFailed, startAll(&scanned));
+}
+
+test "topologicalSort does not report false cycle when two modules share a missing dep" {
+    const allocator = std.testing.allocator;
+    var modules = ApplicationModules.init(allocator);
+    defer modules.deinit();
+
+    try modules.register(ModuleInfo.init("a", "A", &.{"ghost"}));
+    try modules.register(ModuleInfo.init("b", "B", &.{"ghost"}));
+
+    const ordered = try getSortedModules(&modules);
+    try std.testing.expectEqual(@as(usize, 2), ordered.len);
 }

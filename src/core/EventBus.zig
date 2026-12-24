@@ -104,7 +104,8 @@ pub fn EventBus(comptime EventType: type) type {
         /// error channel to report a short reservation through.
         pub fn initCapacity(alloc: std.mem.Allocator, capacity: usize) Self {
             var listeners = std.AutoHashMap(EventType, ListenerSet(CallbackType)).init(alloc);
-            listeners.ensureTotalCapacity(@intCast(capacity)) catch |err| std.log.warn("[EventBus] listeners capacity prealloc failed: {}", .{err});
+            const cap_u32 = std.math.cast(u32, capacity) orelse std.math.maxInt(u32);
+            listeners.ensureTotalCapacity(cap_u32) catch |err| std.log.warn("[EventBus] listeners capacity prealloc failed: {}", .{err});
             return .{
                 .allocator = alloc,
                 .listeners = listeners,

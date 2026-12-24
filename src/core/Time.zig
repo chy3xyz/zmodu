@@ -34,6 +34,13 @@ const builtin = @import("builtin");
 /// monotonicity invariant that TTL / rate-limit / breaker logic relies on.
 var fallback_tick = std.atomic.Value(i64).init(1);
 
+fn clampI64(v: anytype) i64 {
+    const T = @TypeOf(v);
+    const min_v: T = std.math.minInt(i64);
+    const max_v: T = std.math.maxInt(i64);
+    return @intCast(std.math.clamp(v, min_v, max_v));
+}
+
 /// Returns monotonic nanoseconds since an arbitrary epoch.
 /// Suitable for elapsed-time measurement, NOT wall-clock time.
 pub fn monotonicNow() i64 {
@@ -48,7 +55,7 @@ pub fn monotonicNow() i64 {
             if (ntdll.RtlQueryPerformanceCounter(&counter) != .FALSE and
                 ntdll.RtlQueryPerformanceFrequency(&freq) != .FALSE and freq > 0)
             {
-                return @intCast(@divFloor(@as(i128, @intCast(counter)) * std.time.ns_per_s, @as(i128, @intCast(freq))));
+                return clampI64(@divFloor(@as(i128, @intCast(counter)) * std.time.ns_per_s, @as(i128, @intCast(freq))));
             }
             return fallback_tick.fetchAdd(1, .monotonic);
         },
@@ -58,7 +65,7 @@ pub fn monotonicNow() i64 {
             var ts: std.c.timespec = undefined;
             const rc = std.c.clock_gettime(.MONOTONIC, &ts);
             if (rc == 0) {
-                return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+                return clampI64(@as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec));
             }
             return fallback_tick.fetchAdd(1, .monotonic);
         },
@@ -90,8 +97,8 @@ var cached_seconds = std.atomic.Value(i64).init(0);
 pub fn cachedNowSeconds() i64 {
     const cached = cached_seconds.load(.monotonic);
     const now = monotonicNowSeconds();
-    if (now - cached >= 1) {
-        cached_seconds.store(now, .monotonic);
+    if (now > cached) {
+        _ = cached_seconds.fetchMax(now, .monotonic);
         return now;
     }
     return cached;
@@ -101,7 +108,7 @@ pub fn cachedNowSeconds() i64 {
 /// 1-second timer or event loop tick) to keep cachedNowSeconds() fresh
 /// without requiring the internal monotonicNowSeconds() call.
 pub fn refreshCache() void {
-    cached_seconds.store(monotonicNowSeconds(), .monotonic);
+    _ = cached_seconds.fetchMax(monotonicNowSeconds(), .monotonic);
 }
 
 /// Returns wall-clock seconds via `std.Io` (async-compatible).
@@ -111,20 +118,21 @@ pub fn refreshCache() void {
 /// helpers for request timestamps (`collected_at`, audit logs, etc.).
 pub fn wallClockSeconds(io: std.Io) i64 {
     const ts = std.Io.Clock.Timestamp.now(io, .real);
-    return @intCast(@divTrunc(ts.raw.nanoseconds, std.time.ns_per_s));
+    return clampI64(@divTrunc(ts.raw.nanoseconds, std.time.ns_per_s));
 }
 
 /// Returns wall-clock milliseconds via `std.Io` (async-compatible).
 pub fn wallClockMilliseconds(io: std.Io) i64 {
     const ts = std.Io.Clock.Timestamp.now(io, .real);
-    return @intCast(@divTrunc(ts.raw.nanoseconds, std.time.ns_per_ms));
+    return clampI64(@divTrunc(ts.raw.nanoseconds, std.time.ns_per_ms));
 }
 
 /// Returns wall-clock nanoseconds since the Unix epoch (OTLP `*UnixNano` fields).
 pub fn wallClockNanoseconds(io: std.Io) i64 {
     const ts = std.Io.Clock.Timestamp.now(io, .real);
-    // `Timestamp` stores i96; Unix ns until ~2262 fits i64.
-    return @as(i64, @truncate(ts.raw.nanoseconds));
+    // `Timestamp` stores i96; clamp instead of truncating so extreme clocks
+    // saturate instead of wrapping negative.
+    return clampI64(ts.raw.nanoseconds);
 }
 
 test "monotonicNow returns positive value" {
@@ -147,4 +155,26 @@ test "cachedNowSeconds returns positive after refresh" {
     refreshCache();
     const t = cachedNowSeconds();
     try std.testing.expect(t > 0);
+}
+
+test "clampI64 saturates out-of-range i96 and i128 values" {
+    const huge_pos: i96 = @as(i96, std.math.maxInt(i64)) + 12345;
+    const huge_neg: i96 = @as(i96, std.math.minInt(i64)) - 12345;
+    try std.testing.expectEqual(std.math.maxInt(i64), clampI64(huge_pos));
+    try std.testing.expectEqual(std.math.minInt(i64), clampI64(huge_neg));
+    try std.testing.expectEqual(@as(i64, 42), clampI64(@as(i128, 42)));
+}
+
+test "wallClock helpers return positive timestamps" {
+    const io = std.testing.io;
+    try std.testing.expect(wallClockSeconds(io) > 0);
+    try std.testing.expect(wallClockMilliseconds(io) > 0);
+    try std.testing.expect(wallClockNanoseconds(io) > 0);
+}
+
+test "cachedNowSeconds is monotonically non-decreasing" {
+    const t1 = cachedNowSeconds();
+    refreshCache();
+    const t2 = cachedNowSeconds();
+    try std.testing.expect(t2 >= t1);
 }

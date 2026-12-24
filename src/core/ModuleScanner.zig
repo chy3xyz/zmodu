@@ -8,6 +8,7 @@ const EvalQuota = @import("EvalQuota.zig");
 pub fn scanModules(allocator: std.mem.Allocator, comptime modules: anytype) !ApplicationModules {
     @setEvalBranchQuota(EvalQuota.forUnits(modules.len));
     var app_modules = ApplicationModules.init(allocator);
+    errdefer app_modules.deinit();
 
     // 1. Register all modules first (runtime registration for backward compat)
     inline for (modules) |mod| {
@@ -62,6 +63,7 @@ pub fn scanModules(allocator: std.mem.Allocator, comptime modules: anytype) !App
     // 2. Runtime topological sort with visited/temp tracking.
     // Avoids comptime ++ edge cases with non-empty dependencies.
     var sorted_list = std.ArrayList([]const u8).empty;
+    errdefer sorted_list.deinit(allocator);
     {
         var visited = std.StringHashMap(void).init(allocator);
         defer visited.deinit();
@@ -90,12 +92,11 @@ fn visitR(
 ) !void {
     if (temp.contains(name)) return;
     if (visited.contains(name)) return;
+    const info = modules.get(name) orelse return;
     try temp.put(name, {});
 
-    if (modules.get(name)) |info| {
-        for (info.deps) |dep| {
-            try visitR(allocator, modules, dep, visited, temp, result);
-        }
+    for (info.deps) |dep| {
+        try visitR(allocator, modules, dep, visited, temp, result);
     }
     _ = temp.remove(name);
     try visited.put(name, {});

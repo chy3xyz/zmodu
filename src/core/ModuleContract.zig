@@ -151,6 +151,7 @@ pub const ModuleContract = struct {
             self.valid = false;
             const allocator = self.errors.allocator;
             const copy = try allocator.dupe(u8, msg);
+            errdefer allocator.free(copy);
             try self.errors.append(copy);
         }
     };
@@ -171,7 +172,9 @@ pub const ModuleContract = struct {
                 try result.addError("Publish event name cannot be empty");
             }
             if (event.payload_type.len == 0) {
-                try result.addError(try allocator.print("Event '{s}' payload type cannot be empty", .{event.name}));
+                const msg = try allocator.print("Event '{s}' payload type cannot be empty", .{event.name});
+                defer allocator.free(msg);
+                try result.addError(msg);
             }
         }
 
@@ -195,7 +198,9 @@ pub const ModuleContract = struct {
                 try result.addError("Dependent service name cannot be empty");
             }
             if (service.interface_type.len == 0) {
-                try result.addError(try allocator.print("Service '{s}' interface type cannot be empty", .{service.name}));
+                const msg = try allocator.print("Service '{s}' interface type cannot be empty", .{service.name});
+                defer allocator.free(msg);
+                try result.addError(msg);
             }
         }
 
@@ -204,44 +209,43 @@ pub const ModuleContract = struct {
 
     /// Generates the PlantUML component diagram description
     pub fn generatePlantUml(self: *const Self, allocator: std.mem.Allocator) ![]u8 {
-        var buf = std.array_list.Managed(u8).init(allocator);
-        defer buf.deinit();
-        const writer = buf.writer();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
 
-        try writer.print("component \"{s}\" as {s} {{\n", .{ self.name, self.name });
+        try buf.print(allocator, "component \"{s}\" as {s} {{\n", .{ self.name, self.name });
 
         // Add the description
         if (self.description.len > 0) {
-            try writer.print("  note right: {s}\n", .{self.description});
+            try buf.print(allocator, "  note right: {s}\n", .{self.description});
         }
 
         // Add the published events
         if (self.published_events.len > 0) {
-            try writer.interface.writeAll("  portout PUBLISHED_EVENTS\n");
+            try buf.appendSlice(allocator, "  portout PUBLISHED_EVENTS\n");
         }
 
         // Add the consumed events
         if (self.consumed_events.len > 0) {
-            try writer.interface.writeAll("  portin CONSUMED_EVENTS\n");
+            try buf.appendSlice(allocator, "  portin CONSUMED_EVENTS\n");
         }
 
         // Add the API endpoints
         if (self.provided_apis.len > 0) {
-            try writer.interface.writeAll("  portout APIS\n");
+            try buf.appendSlice(allocator, "  portout APIS\n");
         }
 
-        try writer.interface.writeAll("}\n");
+        try buf.appendSlice(allocator, "}\n");
 
         // Add notes with the event details
         for (self.published_events) |event| {
-            try writer.print("note right of {s}::PUBLISHED_EVENTS : publishes {s}({s})\n", .{ self.name, event.name, event.payload_type });
+            try buf.print(allocator, "note right of {s}::PUBLISHED_EVENTS : publishes {s}({s})\n", .{ self.name, event.name, event.payload_type });
         }
 
         for (self.consumed_events) |event| {
-            try writer.print("note left of {s}::CONSUMED_EVENTS : consumes {s}({s})\n", .{ self.name, event.name, event.payload_type });
+            try buf.print(allocator, "note left of {s}::CONSUMED_EVENTS : consumes {s}({s})\n", .{ self.name, event.name, event.payload_type });
         }
 
-        return buf.toOwnedSlice();
+        return buf.toOwnedSlice(allocator);
     }
 };
 
@@ -271,13 +275,13 @@ pub const ContractRegistry = struct {
     }
 
     /// Gets a module contract
-    pub fn get(self: *Self, module_name: []const u8) ?ModuleContract {
+    pub fn get(self: *const Self, module_name: []const u8) ?ModuleContract {
         return self.contracts.get(module_name);
     }
 
     /// Validates the compatibility of all contracts
     /// Checks whether event publishers and consumers match
-    pub fn validateContracts(self: *Self, allocator: std.mem.Allocator) !ModuleContract.ValidationResult {
+    pub fn validateContracts(self: *const Self, allocator: std.mem.Allocator) !ModuleContract.ValidationResult {
         var result = ModuleContract.ValidationResult.init(allocator);
         errdefer result.deinit();
 
@@ -292,8 +296,8 @@ pub const ContractRegistry = struct {
             if (!validation.valid) {
                 for (validation.errors.items) |err| {
                     const msg = try allocator.print("[{s}] {s}", .{ contract.name, err });
+                    defer allocator.free(msg);
                     try result.addError(msg);
-                    allocator.free(msg);
                 }
             }
 
@@ -301,8 +305,8 @@ pub const ContractRegistry = struct {
             for (contract.required_services) |service| {
                 if (self.contracts.get(service.name) == null and service.required) {
                     const msg = try allocator.print("[{s}] dependency service '{s}' not found", .{ contract.name, service.name });
+                    defer allocator.free(msg);
                     try result.addError(msg);
-                    allocator.free(msg);
                 }
             }
         }
@@ -314,7 +318,7 @@ pub const ContractRegistry = struct {
     }
 
     /// Validates event publish/consume compatibility
-    fn validateEventCompatibility(self: *Self, result: *ModuleContract.ValidationResult) !void {
+    fn validateEventCompatibility(self: *const Self, result: *ModuleContract.ValidationResult) !void {
         var consumer_iter = self.contracts.iterator();
         while (consumer_iter.next()) |consumer_entry| {
             const consumer = consumer_entry.value_ptr.*;
@@ -333,8 +337,8 @@ pub const ContractRegistry = struct {
                             // Check if load type matches
                             if (!std.mem.eql(u8, consumed_event.payload_type, published_event.payload_type)) {
                                 const msg = try result.errors.allocator.print("[{s}] consumed event '{s}' payload type mismatch with publisher [{s}] match: {s} vs {s}", .{ consumer.name, consumed_event.name, publisher.name, consumed_event.payload_type, published_event.payload_type });
+                                defer result.errors.allocator.free(msg);
                                 try result.addError(msg);
-                                result.errors.allocator.free(msg);
                             }
                             break;
                         }
@@ -345,23 +349,22 @@ pub const ContractRegistry = struct {
 
                 if (!found) {
                     const msg = try result.errors.allocator.print("[{s}] consumed event '{s}' has no corresponding publisher", .{ consumer.name, consumed_event.name });
+                    defer result.errors.allocator.free(msg);
                     try result.addError(msg);
-                    result.errors.allocator.free(msg);
                 }
             }
         }
     }
 
     /// Generates the PlantUML diagram of all contracts
-    pub fn generatePlantUmlDiagram(self: *Self, allocator: std.mem.Allocator) ![]u8 {
-        var buf = std.array_list.Managed(u8).init(allocator);
-        defer buf.deinit();
-        const writer = buf.writer();
+    pub fn generatePlantUmlDiagram(self: *const Self, allocator: std.mem.Allocator) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
 
-        try writer.interface.writeAll("@startuml\n");
-        try writer.interface.writeAll("!theme plain\n");
-        try writer.interface.writeAll("skinparam componentStyle rectangle\n\n");
-        try writer.interface.writeAll("title Module Contracts\n\n");
+        try buf.appendSlice(allocator, "@startuml\n");
+        try buf.appendSlice(allocator, "!theme plain\n");
+        try buf.appendSlice(allocator, "skinparam componentStyle rectangle\n\n");
+        try buf.appendSlice(allocator, "title Module Contracts\n\n");
 
         // Generate each component
         var iter = self.contracts.iterator();
@@ -369,20 +372,20 @@ pub const ContractRegistry = struct {
             const contract = entry.value_ptr.*;
             const component_uml = try contract.generatePlantUml(allocator);
             defer allocator.free(component_uml);
-            try writer.interface.writeAll(component_uml);
-            try writer.interface.writeAll("\n");
+            try buf.appendSlice(allocator, component_uml);
+            try buf.appendSlice(allocator, "\n");
         }
 
         // Generate the event dependency relations
-        try self.generateEventRelations(writer);
+        try self.generateEventRelations(&buf, allocator);
 
-        try writer.interface.writeAll("\n@enduml\n");
+        try buf.appendSlice(allocator, "\n@enduml\n");
 
-        return buf.toOwnedSlice();
+        return buf.toOwnedSlice(allocator);
     }
 
     /// Generates the event relations
-    fn generateEventRelations(self: *Self, writer: anytype) !void {
+    fn generateEventRelations(self: *const Self, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
         var consumer_iter = self.contracts.iterator();
         while (consumer_iter.next()) |consumer_entry| {
             const consumer = consumer_entry.value_ptr.*;
@@ -394,7 +397,7 @@ pub const ContractRegistry = struct {
 
                     for (publisher.published_events) |published_event| {
                         if (std.mem.eql(u8, consumed_event.name, published_event.name)) {
-                            try writer.print("{s}::PUBLISHED_EVENTS --> {s}::CONSUMED_EVENTS : {s}\n", .{ publisher.name, consumer.name, consumed_event.name });
+                            try buf.print(allocator, "{s}::PUBLISHED_EVENTS --> {s}::CONSUMED_EVENTS : {s}\n", .{ publisher.name, consumer.name, consumed_event.name });
                         }
                     }
                 }
@@ -507,4 +510,71 @@ test "ContractRegistry" {
     const retrieved = registry.get("order");
     try testing.expect(retrieved != null);
     try testing.expectEqualStrings("order", retrieved.?.name);
+}
+
+test "ModuleContract validate does not leak formatted error messages" {
+    const allocator = testing.allocator;
+    const bad = ModuleContract{
+        .name = "broken",
+        .published_events = &.{.{ .name = "OrderCreated", .payload_type = "" }},
+        .required_services = &.{.{ .name = "payment", .interface_type = "" }},
+    };
+
+    var res = try bad.validate(allocator);
+    defer res.deinit();
+    try testing.expect(!res.valid);
+    try testing.expectEqual(@as(usize, 2), res.errors.items.len);
+
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (bad.validate(fa.allocator())) |v| {
+            var owned = v;
+            owned.deinit();
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "ContractRegistry validateContracts and generatePlantUmlDiagram" {
+    const allocator = testing.allocator;
+    var registry = ContractRegistry.init(allocator);
+    defer registry.deinit();
+
+    try registry.register(.{
+        .name = "order",
+        .consumed_events = &.{.{ .name = "PaymentDone", .payload_type = "V1" }},
+        .required_services = &.{.{ .name = "missing_svc", .interface_type = "Missing", .required = true }},
+    });
+    try registry.register(.{
+        .name = "payment",
+        .published_events = &.{.{ .name = "PaymentDone", .payload_type = "V2" }},
+    });
+
+    const const_reg: *const ContractRegistry = &registry;
+    try testing.expect(const_reg.get("order") != null);
+
+    var res = try const_reg.validateContracts(allocator);
+    defer res.deinit();
+    try testing.expect(!res.valid);
+    try testing.expect(res.errors.items.len >= 2);
+
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (const_reg.validateContracts(fa.allocator())) |v| {
+            var owned = v;
+            owned.deinit();
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    const uml = try const_reg.generatePlantUmlDiagram(allocator);
+    defer allocator.free(uml);
+    try testing.expect(std.mem.indexOf(u8, uml, "@startuml") != null);
+    try testing.expect(std.mem.indexOf(u8, uml, "PaymentDone") != null);
 }

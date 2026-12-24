@@ -51,10 +51,12 @@ pub const ModuleRuntime = struct {
                 .half_open_max_calls = if (options.cb_half_open_max_calls > 0) options.cb_half_open_max_calls else 1,
             });
         }
+        errdefer if (circuit_breaker) |*cb| cb.deinit();
 
         var worker_pool: ?WorkerPool = null;
         if (options.worker_count > 0) {
-            worker_pool = try WorkerPool.init(allocator, io, name, options.worker_count, options.worker_count * 8);
+            const max_pending = @as(usize, options.worker_count) *| 8;
+            worker_pool = try WorkerPool.init(allocator, io, name, options.worker_count, max_pending);
         }
 
         return .{
@@ -508,4 +510,15 @@ test "canceled lock wait does not fabricate an all-idle stats reading" {
     read_fut.await(io);
 
     try std.testing.expectEqual(@as(u32, 1), Harness.seen_active);
+}
+
+test "ModuleRuntime init cleans up circuit_breaker when worker_pool init fails" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const res = ModuleRuntime.init(allocator, io, "bad-pool", .{
+        .cb_failure_threshold = 3,
+        .worker_count = std.math.maxInt(u32),
+    });
+    try std.testing.expectError(error.ConfigurationError, res);
 }

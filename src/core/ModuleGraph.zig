@@ -430,6 +430,27 @@ pub const OwnedReport = struct {
     }
 };
 
+fn appendFinding(
+    allocator: std.mem.Allocator,
+    findings: *std.ArrayList(Finding),
+    kind: Finding.Kind,
+    subject_src: []const u8,
+    detail_src: ?[]const u8,
+    cycle: ?[]const []const u8,
+) !void {
+    errdefer if (cycle) |c| allocator.free(c);
+    const subject = try allocator.dupe(u8, subject_src);
+    errdefer allocator.free(subject);
+    const detail = if (detail_src) |d| try allocator.dupe(u8, d) else "";
+    errdefer if (detail.len > 0) allocator.free(detail);
+    try findings.append(allocator, .{
+        .kind = kind,
+        .subject = subject,
+        .detail = detail,
+        .cycle = cycle,
+    });
+}
+
 /// Analyse a graph built at runtime (names and dependencies as slices). `nodes`
 /// is copied, so the caller keeps ownership of what it passed.
 pub fn analyzeRuntime(allocator: std.mem.Allocator, nodes_in: []const Node, limits: Limits) !OwnedReport {
@@ -449,75 +470,44 @@ pub fn analyzeRuntime(allocator: std.mem.Allocator, nodes_in: []const Node, limi
     for (nodes, 0..) |node, i| {
         for (node.dependencies) |dep| {
             if (std.mem.eql(u8, dep, node.name)) {
-                try findings.append(allocator, .{
-                    .kind = .self_dependency,
-                    .subject = try allocator.dupe(u8, node.name),
-                });
+                try appendFinding(allocator, &findings, .self_dependency, node.name, null, null);
             }
         }
         for (node.dependencies) |dep| {
             if (!hasNode(nodes, dep)) {
-                try findings.append(allocator, .{
-                    .kind = .missing_dependency,
-                    .subject = try allocator.dupe(u8, node.name),
-                    .detail = try allocator.dupe(u8, dep),
-                });
+                try appendFinding(allocator, &findings, .missing_dependency, node.name, dep, null);
             } else if (nodeInternal(nodes, dep)) {
-                try findings.append(allocator, .{
-                    .kind = .internal_dependency,
-                    .subject = try allocator.dupe(u8, node.name),
-                    .detail = try allocator.dupe(u8, dep),
-                });
+                try appendFinding(allocator, &findings, .internal_dependency, node.name, dep, null);
             }
             if (node.allowed_dependencies.len > 0 and !nameIn(node.allowed_dependencies, dep)) {
-                try findings.append(allocator, .{
-                    .kind = .dependency_not_allowed,
-                    .subject = try allocator.dupe(u8, node.name),
-                    .detail = try allocator.dupe(u8, dep),
-                });
+                try appendFinding(allocator, &findings, .dependency_not_allowed, node.name, dep, null);
             }
         }
         for (node.allowed_dependencies) |allowed| {
             if (!hasNode(nodes, allowed)) {
-                try findings.append(allocator, .{
-                    .kind = .unknown_allowed_dependency,
-                    .subject = try allocator.dupe(u8, node.name),
-                    .detail = try allocator.dupe(u8, allowed),
-                });
+                try appendFinding(allocator, &findings, .unknown_allowed_dependency, node.name, allowed, null);
             }
         }
         for (nodes[0..i]) |earlier| {
             if (std.mem.eql(u8, earlier.name, node.name)) {
-                try findings.append(allocator, .{
-                    .kind = .duplicate_name,
-                    .subject = try allocator.dupe(u8, node.name),
-                });
+                try appendFinding(allocator, &findings, .duplicate_name, node.name, null, null);
             }
         }
         if (node.dependencies.len > limits.max_dependencies) {
-            try findings.append(allocator, .{
-                .kind = .too_many_dependencies,
-                .subject = try allocator.dupe(u8, node.name),
-                .detail = try allocator.print("{d}", .{node.dependencies.len}),
-            });
+            const count_str = try allocator.print("{d}", .{node.dependencies.len});
+            defer allocator.free(count_str);
+            try appendFinding(allocator, &findings, .too_many_dependencies, node.name, count_str, null);
         }
     }
 
     if (try findCycleRuntime(allocator, nodes)) |path| {
-        try findings.append(allocator, .{
-            .kind = .cycle,
-            .subject = try allocator.dupe(u8, path[0]),
-            .cycle = path,
-        });
+        try appendFinding(allocator, &findings, .cycle, path[0], null, path);
     }
 
     if (limits.report_orphans and nodes.len > 1) {
         for (nodes) |node| {
             if (node.dependencies.len == 0 and !isDependedOn(nodes, node.name)) {
-                try findings.append(allocator, .{
-                    .kind = .orphan,
-                    .subject = try allocator.dupe(u8, node.name),
-                });
+                try appendFinding(allocator, &findings, .orphan, node.name, null, null);
             }
         }
     }
@@ -842,4 +832,21 @@ test "renderErrors names every blocking finding" {
     std.debug.print("\n[renderErrors]\n{s}\n", .{text});
     try std.testing.expect(std.mem.indexOf(u8, text, "circular dependency") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "unknown module") != null);
+}
+
+test "ModuleGraph: analyzeRuntime does not leak on OOM across all finding kinds" {
+    const nodes = [_]Node{
+        .{ .name = "a", .description = "", .dependencies = &.{ "a", "b", "missing", "priv" }, .is_internal = false, .allowed_dependencies = &.{ "b", "ghost" } },
+        .{ .name = "b", .description = "", .dependencies = &.{"a"}, .is_internal = false },
+        .{ .name = "a", .description = "", .dependencies = &.{}, .is_internal = false },
+        .{ .name = "priv", .description = "", .dependencies = &.{}, .is_internal = true },
+        .{ .name = "orphan", .description = "", .dependencies = &.{}, .is_internal = false },
+    };
+    const Run = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var owned = try analyzeRuntime(alloc, &nodes, .{ .max_dependencies = 1, .report_orphans = true });
+            defer owned.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
 }

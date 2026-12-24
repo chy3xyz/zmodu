@@ -1,4 +1,5 @@
 const std = @import("std");
+const event_bus = @import("EventBus.zig");
 
 /// Event metadata for declarative publishing
 pub const EventMetadata = struct {
@@ -29,7 +30,7 @@ pub fn PublishableEvent(comptime T: type) type {
 
 /// Event bus type (forward declaration)
 fn EventBus(comptime T: type) type {
-    return @import("EventBus.zig").EventBus(T);
+    return event_bus.EventBus(T);
 }
 
 /// Event publisher mixin - provides event publishing capabilities
@@ -66,7 +67,7 @@ pub fn EventPublisherMixin(comptime EventTypes: anytype) type {
 
             // Validate bus type matches event type (TypedEventBus publishes a
             // single event value).
-            const ExpectedBus = @import("EventBus.zig").TypedEventBus(EventType);
+            const ExpectedBus = event_bus.TypedEventBus(EventType);
             if (BusType != ExpectedBus and BusType != *ExpectedBus) {
                 @compileError("Event bus type mismatch for event");
             }
@@ -100,7 +101,7 @@ pub const EventRegistry = struct {
 
 test "EventPublisherMixin publishes registered events and validates" {
     const MyEvent = struct { id: u32 };
-    var bus = @import("EventBus.zig").TypedEventBus(MyEvent).init(std.testing.allocator);
+    var bus = event_bus.TypedEventBus(MyEvent).init(std.testing.allocator);
     defer bus.deinit();
     const State = struct {
         var seen: u32 = 0;

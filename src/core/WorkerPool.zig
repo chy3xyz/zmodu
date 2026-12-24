@@ -19,7 +19,9 @@ pub const WorkerPool = struct {
     const Shared = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
-        queue: std.ArrayList(Task),
+        ring: []Task,
+        head: usize,
+        len: usize,
         mu: std.Io.Mutex,
         cond: std.Io.Condition,
         shutdown: bool,
@@ -39,6 +41,18 @@ pub const WorkerPool = struct {
         rejected_tasks: u64,
         utilization_pct: f32,
 
+        fn appendPromEscaped(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, raw: []const u8) !void {
+            for (raw) |c| {
+                switch (c) {
+                    '\\' => try buf.appendSlice(allocator, "\\\\"),
+                    '"' => try buf.appendSlice(allocator, "\\\""),
+                    '\n' => try buf.appendSlice(allocator, "\\n"),
+                    '\r' => try buf.appendSlice(allocator, "\\r"),
+                    else => try buf.append(allocator, c),
+                }
+            }
+        }
+
         /// Render as Prometheus text format with the given `pool` label.
         /// Caller owns the returned slice and must `allocator.free(it)`.
         pub fn toPrometheusFormat(
@@ -46,38 +60,43 @@ pub const WorkerPool = struct {
             allocator: std.mem.Allocator,
             pool_name: []const u8,
         ) ![]u8 {
-            var buf = std.array_list.Managed(u8).init(allocator);
-            errdefer buf.deinit();
+            var escaped_name: std.ArrayList(u8) = .empty;
+            defer escaped_name.deinit(allocator);
+            try appendPromEscaped(&escaped_name, allocator, pool_name);
+            const label = escaped_name.items;
 
-            try buf.print("# HELP zigmodu_workerpool_pending_tasks Tasks waiting in the worker pool queue.\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_pending_tasks gauge\n", .{});
-            try buf.print("zigmodu_workerpool_pending_tasks{{pool=\"{s}\"}} {d}\n\n", .{ pool_name, self.pending_count });
-
-            try buf.print("# HELP zigmodu_workerpool_max_pending Maximum queue capacity.\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_max_pending gauge\n", .{});
-            try buf.print("zigmodu_workerpool_max_pending{{pool=\"{s}\"}} {d}\n\n", .{ pool_name, self.max_pending });
-
-            try buf.print("# HELP zigmodu_workerpool_active_workers Workers currently executing a task.\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_active_workers gauge\n", .{});
-            try buf.print("zigmodu_workerpool_active_workers{{pool=\"{s}\"}} {d}\n\n", .{ pool_name, self.active_workers });
-
-            try buf.print("# HELP zigmodu_workerpool_total_workers Configured worker thread count.\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_total_workers gauge\n", .{});
-            try buf.print("zigmodu_workerpool_total_workers{{pool=\"{s}\"}} {d}\n\n", .{ pool_name, self.total_workers });
-
-            try buf.print("# HELP zigmodu_workerpool_completed_tasks_total Tasks that ran to completion.\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_completed_tasks_total counter\n", .{});
-            try buf.print("zigmodu_workerpool_completed_tasks_total{{pool=\"{s}\"}} {d}\n\n", .{ pool_name, self.completed_tasks });
-
-            try buf.print("# HELP zigmodu_workerpool_rejected_tasks_total Tasks rejected because queue was full or pool was shutting down.\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_rejected_tasks_total counter\n", .{});
-            try buf.print("zigmodu_workerpool_rejected_tasks_total{{pool=\"{s}\"}} {d}\n\n", .{ pool_name, self.rejected_tasks });
-
-            try buf.print("# HELP zigmodu_workerpool_utilization Fraction of workers currently active (0.0 to 1.0).\n", .{});
-            try buf.print("# TYPE zigmodu_workerpool_utilization gauge\n", .{});
-            try buf.print("zigmodu_workerpool_utilization{{pool=\"{s}\"}} {d:.3}\n", .{ pool_name, self.utilization_pct });
-
-            return buf.toOwnedSlice();
+            return allocator.print(
+                "# HELP zigmodu_workerpool_pending_tasks Tasks waiting in the worker pool queue.\n" ++
+                    "# TYPE zigmodu_workerpool_pending_tasks gauge\n" ++
+                    "zigmodu_workerpool_pending_tasks{{pool=\"{s}\"}} {d}\n\n" ++
+                    "# HELP zigmodu_workerpool_max_pending Maximum queue capacity.\n" ++
+                    "# TYPE zigmodu_workerpool_max_pending gauge\n" ++
+                    "zigmodu_workerpool_max_pending{{pool=\"{s}\"}} {d}\n\n" ++
+                    "# HELP zigmodu_workerpool_active_workers Workers currently executing a task.\n" ++
+                    "# TYPE zigmodu_workerpool_active_workers gauge\n" ++
+                    "zigmodu_workerpool_active_workers{{pool=\"{s}\"}} {d}\n\n" ++
+                    "# HELP zigmodu_workerpool_total_workers Configured worker thread count.\n" ++
+                    "# TYPE zigmodu_workerpool_total_workers gauge\n" ++
+                    "zigmodu_workerpool_total_workers{{pool=\"{s}\"}} {d}\n\n" ++
+                    "# HELP zigmodu_workerpool_completed_tasks_total Tasks that ran to completion.\n" ++
+                    "# TYPE zigmodu_workerpool_completed_tasks_total counter\n" ++
+                    "zigmodu_workerpool_completed_tasks_total{{pool=\"{s}\"}} {d}\n\n" ++
+                    "# HELP zigmodu_workerpool_rejected_tasks_total Tasks rejected because queue was full or pool was shutting down.\n" ++
+                    "# TYPE zigmodu_workerpool_rejected_tasks_total counter\n" ++
+                    "zigmodu_workerpool_rejected_tasks_total{{pool=\"{s}\"}} {d}\n\n" ++
+                    "# HELP zigmodu_workerpool_utilization Fraction of workers currently active (0.0 to 1.0).\n" ++
+                    "# TYPE zigmodu_workerpool_utilization gauge\n" ++
+                    "zigmodu_workerpool_utilization{{pool=\"{s}\"}} {d:.3}\n",
+                .{
+                    label, self.pending_count,
+                    label, self.max_pending,
+                    label, self.active_workers,
+                    label, self.total_workers,
+                    label, self.completed_tasks,
+                    label, self.rejected_tasks,
+                    label, self.utilization_pct,
+                },
+            );
         }
     };
 
@@ -100,13 +119,18 @@ pub const WorkerPool = struct {
         const name_copy = try allocator.dupe(u8, name);
         errdefer allocator.free(name_copy);
 
+        const ring: []Task = if (max_pending > 0) try allocator.alloc(Task, max_pending) else &.{};
+        errdefer if (ring.len > 0) allocator.free(ring);
+
         const shared = try allocator.create(Shared);
         errdefer allocator.destroy(shared);
 
         shared.* = .{
             .allocator = allocator,
             .io = io,
-            .queue = std.ArrayList(Task).empty,
+            .ring = ring,
+            .head = 0,
+            .len = 0,
             .mu = .init,
             .cond = .init,
             .shutdown = false,
@@ -116,9 +140,6 @@ pub const WorkerPool = struct {
             .completed_tasks = std.atomic.Value(u64).init(0),
             .rejected_tasks = std.atomic.Value(u64).init(0),
         };
-
-        try shared.queue.ensureTotalCapacity(allocator, max_pending);
-        errdefer shared.queue.deinit(allocator);
 
         var threads = std.ArrayList(std.Thread).empty;
         errdefer {
@@ -160,7 +181,7 @@ pub const WorkerPool = struct {
             thread.join();
         }
         self.threads.deinit(self.allocator);
-        self.shared.queue.deinit(self.allocator);
+        if (self.shared.ring.len > 0) self.allocator.free(self.shared.ring);
         self.allocator.destroy(self.shared);
         self.allocator.free(self.name);
         self.* = undefined;
@@ -175,12 +196,14 @@ pub const WorkerPool = struct {
         };
         defer shared.mu.unlock(shared.io);
 
-        if (shared.shutdown or shared.queue.items.len >= shared.max_pending) {
+        if (shared.shutdown or shared.len >= shared.max_pending) {
             _ = shared.rejected_tasks.fetchAdd(1, .monotonic);
             return false;
         }
 
-        shared.queue.appendAssumeCapacity(task);
+        const tail = (shared.head + shared.len) % shared.ring.len;
+        shared.ring[tail] = task;
+        shared.len += 1;
         shared.cond.signal(shared.io);
         return true;
     }
@@ -199,7 +222,7 @@ pub const WorkerPool = struct {
         // length read.
         shared.mu.lockUncancelable(shared.io);
         defer shared.mu.unlock(shared.io);
-        return shared.queue.items.len;
+        return shared.len;
     }
 
     /// Retrieve runtime statistics of this worker pool
@@ -238,7 +261,7 @@ pub const WorkerPool = struct {
             // and the body has no error channel to propagate into.
             shared.mu.lockUncancelable(shared.io);
 
-            while (shared.queue.items.len == 0 and !shared.shutdown) {
+            while (shared.len == 0 and !shared.shutdown) {
                 // Uncancelable: `wait`'s only error is `error.Canceled`, and the
                 // only reason a worker is waiting is an empty queue — so taking
                 // that error out of the loop lands on the `return` below and
@@ -254,12 +277,14 @@ pub const WorkerPool = struct {
                 shared.cond.waitUncancelable(shared.io, &shared.mu);
             }
 
-            if (shared.queue.items.len == 0) {
+            if (shared.len == 0) {
                 shared.mu.unlock(shared.io);
                 return;
             }
 
-            const task = shared.queue.orderedRemove(0);
+            const task = shared.ring[shared.head];
+            shared.head = (shared.head + 1) % shared.ring.len;
+            shared.len -= 1;
             _ = shared.active_workers.fetchAdd(1, .monotonic);
             shared.mu.unlock(shared.io);
 
@@ -469,4 +494,57 @@ test "WorkerPool stats toPrometheusFormat includes expected labels" {
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_workerpool_completed_tasks_total{pool=\"demo\"} 42") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_workerpool_rejected_tasks_total{pool=\"demo\"} 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_workerpool_utilization{pool=\"demo\"} 0.500") != null);
+}
+
+test "WorkerPool stats toPrometheusFormat escapes label metacharacters and ring wraps FIFO" {
+    const allocator = std.testing.allocator;
+    const st: WorkerPool.WorkerPoolStats = .{
+        .pending_count = 0,
+        .max_pending = 4,
+        .active_workers = 0,
+        .total_workers = 1,
+        .completed_tasks = 1,
+        .rejected_tasks = 0,
+        .utilization_pct = 0.0,
+    };
+    const out = try st.toPrometheusFormat(allocator, "a\"b\\c\nd");
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pool=\"a\\\"b\\\\c\\nd\"") != null);
+
+    // Exercise ring-buffer wrap-around (16 tasks through a capacity-4 ring on 1 worker).
+    const Order = struct {
+        var mu: std.Io.Mutex = .init;
+        var seen: [16]u32 = undefined;
+        var idx: usize = 0;
+        var io_ref: std.Io = undefined;
+        fn run(ctx: ?*anyopaque, io: std.Io) void {
+            const val: u32 = @intCast(@intFromPtr(ctx.?));
+            mu.lockUncancelable(io);
+            defer mu.unlock(io);
+            seen[idx] = val;
+            idx += 1;
+        }
+    };
+    Order.idx = 0;
+    Order.io_ref = std.testing.io;
+
+    var pool = try WorkerPool.init(allocator, std.testing.io, "ring-wrap", 1, 4);
+    defer pool.deinit();
+    for (1..17) |v| {
+        while (!pool.dispatch(.{ .run = Order.run, .ctx = @ptrFromInt(v) })) {
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+    }
+    const deadline = Time.monotonicNowMilliseconds() + 5000;
+    while (true) {
+        Order.mu.lockUncancelable(std.testing.io);
+        const cur = Order.idx;
+        Order.mu.unlock(std.testing.io);
+        if (cur >= 16) break;
+        if (Time.monotonicNowMilliseconds() >= deadline) return error.Timeout;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    for (0..16) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), Order.seen[i]);
+    }
 }

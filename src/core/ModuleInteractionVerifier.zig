@@ -130,14 +130,48 @@ pub const ModuleInteractionVerifier = struct {
         const types_copy = try self.allocator.dupe(InteractionType, allowed_types);
         errdefer self.allocator.free(types_copy);
 
+        const from_copy = try self.allocator.dupe(u8, from_module);
+        errdefer self.allocator.free(from_copy);
+
+        const to_copy = try self.allocator.dupe(u8, to_module);
+        errdefer self.allocator.free(to_copy);
+
         const desc_copy = try self.allocator.dupe(u8, description);
         errdefer self.allocator.free(desc_copy);
 
         try self.rules.append(self.allocator, .{
             .allowed_types = types_copy,
-            .from_module = try self.allocator.dupe(u8, from_module),
-            .to_module = try self.allocator.dupe(u8, to_module),
+            .from_module = from_copy,
+            .to_module = to_copy,
             .description = desc_copy,
+        });
+    }
+
+    fn freeViolation(self: *const Self, v: Violation) void {
+        self.allocator.free(v.from_module);
+        self.allocator.free(v.to_module);
+        self.allocator.free(v.message);
+    }
+
+    fn appendViolationOwnedMsg(
+        self: *Self,
+        list: *std.ArrayList(Violation),
+        from_module: []const u8,
+        to_module: []const u8,
+        interaction_type: InteractionType,
+        msg: []u8,
+    ) !void {
+        errdefer self.allocator.free(msg);
+        const from_copy = try self.allocator.dupe(u8, from_module);
+        errdefer self.allocator.free(from_copy);
+        const to_copy = try self.allocator.dupe(u8, to_module);
+        errdefer self.allocator.free(to_copy);
+
+        try list.append(self.allocator, .{
+            .from_module = from_copy,
+            .to_module = to_copy,
+            .interaction_type = interaction_type,
+            .message = msg,
         });
     }
 
@@ -149,6 +183,10 @@ pub const ModuleInteractionVerifier = struct {
         comptime all_modules: []const type,
     ) ![]Violation {
         var result = std.ArrayList(Violation).empty;
+        errdefer {
+            for (result.items) |v| self.freeViolation(v);
+            result.deinit(self.allocator);
+        }
 
         // 1. Check dependency depth
         if (module_info.dependencies.len > self.config.max_dependencies_per_module) {
@@ -156,12 +194,7 @@ pub const ModuleInteractionVerifier = struct {
                 "Module '{s}' has {d} dependencies, exceeding max of {d}",
                 .{ module_info.name, module_info.dependencies.len, self.config.max_dependencies_per_module },
             );
-            try result.append(self.allocator, .{
-                .from_module = try self.allocator.dupe(u8, module_info.name),
-                .to_module = try self.allocator.dupe(u8, "*"),
-                .interaction_type = .direct_dependency,
-                .message = msg,
-            });
+            try self.appendViolationOwnedMsg(&result, module_info.name, "*", .direct_dependency, msg);
         }
 
         // 2. Check circular dependencies
@@ -176,12 +209,7 @@ pub const ModuleInteractionVerifier = struct {
                                     "Circular dependency: '{s}' ↔ '{s}'",
                                     .{ module_info.name, dep_name },
                                 );
-                                try result.append(self.allocator, .{
-                                    .from_module = try self.allocator.dupe(u8, module_info.name),
-                                    .to_module = try self.allocator.dupe(u8, dep_name),
-                                    .interaction_type = .direct_dependency,
-                                    .message = msg,
-                                });
+                                try self.appendViolationOwnedMsg(&result, module_info.name, dep_name, .direct_dependency, msg);
                                 break;
                             }
                         }
@@ -198,12 +226,7 @@ pub const ModuleInteractionVerifier = struct {
                     "Module '{s}' declares self-dependency",
                     .{module_info.name},
                 );
-                try result.append(self.allocator, .{
-                    .from_module = try self.allocator.dupe(u8, module_info.name),
-                    .to_module = try self.allocator.dupe(u8, module_info.name),
-                    .interaction_type = .direct_dependency,
-                    .message = msg,
-                });
+                try self.appendViolationOwnedMsg(&result, module_info.name, module_info.name, .direct_dependency, msg);
             }
         }
 
@@ -216,6 +239,10 @@ pub const ModuleInteractionVerifier = struct {
         comptime modules: anytype,
     ) ![]Violation {
         var result = std.ArrayList(Violation).empty;
+        errdefer {
+            for (result.items) |v| self.freeViolation(v);
+            result.deinit(self.allocator);
+        }
 
         inline for (modules) |mod| {
             const info = @field(mod, "info");
@@ -223,11 +250,15 @@ pub const ModuleInteractionVerifier = struct {
                 info,
                 modules,
             );
+            var transferred = false;
             defer self.allocator.free(mod_violations);
+            errdefer if (!transferred) {
+                for (mod_violations) |v| self.freeViolation(v);
+            };
 
-            for (mod_violations) |v| {
-                try result.append(self.allocator, v);
-            }
+            try result.ensureUnusedCapacity(self.allocator, mod_violations.len);
+            result.appendSliceAssumeCapacity(mod_violations);
+            transferred = true;
         }
 
         return result.toOwnedSlice(self.allocator);
@@ -241,11 +272,18 @@ pub const ModuleInteractionVerifier = struct {
         interaction_type: InteractionType,
         message: []const u8,
     ) !void {
+        const from_copy = try self.allocator.dupe(u8, from_module);
+        errdefer self.allocator.free(from_copy);
+        const to_copy = try self.allocator.dupe(u8, to_module);
+        errdefer self.allocator.free(to_copy);
+        const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
+
         try self.violations.append(self.allocator, .{
-            .from_module = try self.allocator.dupe(u8, from_module),
-            .to_module = try self.allocator.dupe(u8, to_module),
+            .from_module = from_copy,
+            .to_module = to_copy,
             .interaction_type = interaction_type,
-            .message = try self.allocator.dupe(u8, message),
+            .message = msg_copy,
         });
     }
 
@@ -371,4 +409,24 @@ test "ModuleInteractionVerifier config constraints" {
         (ModuleGraph.Limits{}).max_dependencies,
         default_cfg.config.max_dependencies_per_module,
     );
+}
+
+test "ModuleInteractionVerifier OOM safety in addModuleRule and addViolation" {
+    const allocator = std.testing.allocator;
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var verifier = ModuleInteractionVerifier.init(fa.allocator(), .{});
+        defer verifier.deinit();
+        const run_res: ?anyerror = blk: {
+            verifier.addModuleRule("order", "payment", &.{ .event_driven, .api_call }, "order->payment") catch |e| break :blk e;
+            verifier.addViolation("order", "inventory", .direct_dependency, "forbidden") catch |e| break :blk e;
+            break :blk null;
+        };
+        if (run_res) |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        } else {
+            break;
+        }
+    }
 }
