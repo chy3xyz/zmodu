@@ -76,9 +76,13 @@ pub const RateLimiter = struct {
     /// Take `count` tokens if all are available (all-or-nothing).
     pub fn tryAcquireMany(self: *Self, count: u32) bool {
         if (count == 0) return true;
-        self.guard.lock();
-        defer self.guard.unlock();
-        return self.acquireLocked(@floatFromInt(count));
+        const allowed = blk: {
+            self.guard.lock();
+            defer self.guard.unlock();
+            break :blk self.acquireLocked(@floatFromInt(count));
+        };
+        if (allowed) self.last_used_at.store(Time.monotonicNowSeconds(), .monotonic);
+        return allowed;
     }
 
     /// Refund one token (e.g. the request failed before doing the work it was
@@ -421,7 +425,8 @@ pub const SlidingWindowRateLimiter = struct {
     /// Caller holds the guard. Drops timestamps older than the window.
     fn cleanupLocked(self: *Self) void {
         const now = Time.cachedNowSeconds();
-        const cutoff = now - @as(i64, @intCast(self.window_size_seconds));
+        const win = std.math.cast(i64, self.window_size_seconds) orelse std.math.maxInt(i64);
+        const cutoff = std.math.sub(i64, now, win) catch std.math.minInt(i64);
 
         var i: usize = 0;
         while (i < self.requests.items.len) {
@@ -713,4 +718,18 @@ test "registry.max_keys honours an explicit value above the default" {
         _ = try registry.getOrCreate(try std.fmt.bufPrint(&buf, "k{d}", .{i}));
     }
     try std.testing.expectEqual(@as(usize, 10), registry.count());
+}
+
+test "SlidingWindowRateLimiter handles huge window_size_seconds without overflow and tryAcquireMany updates last_used_at" {
+    const allocator = std.testing.allocator;
+    var sw = try SlidingWindowRateLimiter.init(allocator, "huge-win", std.math.maxInt(u64), 2);
+    defer sw.deinit();
+    try std.testing.expect(sw.tryAcquire());
+    try std.testing.expectEqual(@as(usize, 1), sw.currentCount());
+
+    var rl = try RateLimiter.init(allocator, "many", 5, 0);
+    defer rl.deinit();
+    rl.last_used_at.store(0, .monotonic);
+    try std.testing.expect(rl.tryAcquireMany(2));
+    try std.testing.expect(rl.lastUsedAt() > 0);
 }

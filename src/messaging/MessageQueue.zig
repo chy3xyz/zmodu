@@ -85,6 +85,7 @@ pub const MessageQueue = struct {
         /// Records `topic` locally. Does not register with the backend.
         pub fn subscribe(self: *Consumer, topic: []const u8) !void {
             const topic_copy = try self.allocator.dupe(u8, topic);
+            errdefer self.allocator.free(topic_copy);
             try self.topics.append(self.allocator, topic_copy);
         }
     };
@@ -104,6 +105,7 @@ pub const MessageQueue = struct {
         pub fn deinit(self: *InMemoryBackend) void {
             var iter = self.queues.iterator();
             while (iter.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
                 entry.value_ptr.deinit(self.allocator);
             }
             self.queues.deinit();
@@ -111,12 +113,16 @@ pub const MessageQueue = struct {
         }
 
         pub fn publish(self: *InMemoryBackend, msg: Message) !void {
-            const queue = self.queues.getPtr(msg.topic) orelse blk: {
-                const new_queue = std.ArrayList(Message).empty;
-                try self.queues.put(msg.topic, new_queue);
-                break :blk self.queues.getPtr(msg.topic).?;
-            };
-            try queue.append(self.allocator, msg);
+            const gop = try self.queues.getOrPut(msg.topic);
+            if (!gop.found_existing) {
+                const topic_copy = self.allocator.dupe(u8, msg.topic) catch |err| {
+                    _ = self.queues.remove(msg.topic);
+                    return err;
+                };
+                gop.key_ptr.* = topic_copy;
+                gop.value_ptr.* = std.ArrayList(Message).empty;
+            }
+            try gop.value_ptr.append(self.allocator, msg);
         }
 
         pub fn consume(self: *InMemoryBackend, topic: []const u8) !?Message {
@@ -136,6 +142,7 @@ pub const MessageQueue = struct {
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Nats.NatsConfig) !NatsBackend {
             var client = Nats.NatsClient.init(allocator, io, config);
+            errdefer client.deinit();
             try client.connect();
             return .{ .allocator = allocator, .io = io, .client = client };
         }

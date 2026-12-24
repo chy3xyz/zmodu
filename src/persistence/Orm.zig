@@ -151,7 +151,13 @@ pub fn Model(comptime T: type) type {
         };
 
         pub const primary_key = blk: {
-            if (@hasDecl(T, "sql_primary_key")) break :blk T.sql_primary_key;
+            if (@hasDecl(T, "sql_primary_key")) {
+                const declared: []const u8 = T.sql_primary_key;
+                if (camel and !@hasField(T, declared) and @hasField(T, snakeToCamel(declared))) {
+                    break :blk snakeToCamel(declared);
+                }
+                break :blk declared;
+            }
             for (info.@"struct".field_names) |fname| {
                 if (std.mem.eql(u8, fname, "id")) break :blk "id";
             }
@@ -160,6 +166,10 @@ pub fn Model(comptime T: type) type {
             }
             break :blk info.@"struct".field_names[0];
         };
+
+        /// SQL column name for the primary key (snake_case for camelCase models).
+        /// Always use this when constructing SQL; use `primary_key` for `@field`.
+        pub const primary_key_column = if (camel) camelToSnake(primary_key) else primary_key;
 
         /// Struct field names (camelCase if model uses camelCase, otherwise snake_case)
         pub const fields = blk: {
@@ -249,6 +259,17 @@ fn comptimeSelectAll(
     comptime soft_delete: bool,
 ) []const u8 {
     return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ (if (soft_delete) " WHERE deleted = 0" else "");
+}
+
+fn comptimeSelectAllForTenant(
+    comptime table: []const u8,
+    comptime sql_cols: []const []const u8,
+    comptime fields: []const []const u8,
+    comptime camel: bool,
+    comptime col: []const u8,
+    comptime soft_delete: bool,
+) []const u8 {
+    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ " WHERE " ++ col ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
 }
 
 fn comptimeCount(comptime table: []const u8, comptime soft_delete: bool) []const u8 {
@@ -374,12 +395,59 @@ fn effectiveWhere(allocator: std.mem.Allocator, comptime T: type, where_sql: []c
     return try allocator.print("WHERE ({s}) AND deleted = 0", .{predicate});
 }
 
+fn isCreateTimeField(comptime fname: []const u8) bool {
+    return std.mem.eql(u8, fname, "create_time") or std.mem.eql(u8, fname, "createTime");
+}
+
+fn isUpdateTimeField(comptime fname: []const u8) bool {
+    return std.mem.eql(u8, fname, "update_time") or std.mem.eql(u8, fname, "updateTime");
+}
+
 fn comptimeSkipInsertField(comptime fname: []const u8, comptime auto_ts: bool) bool {
     return std.mem.eql(u8, fname, "id") or
         std.mem.eql(u8, fname, "creator") or
         std.mem.eql(u8, fname, "updater") or
         std.mem.eql(u8, fname, "deleted") or
-        ((std.mem.eql(u8, fname, "create_time") or std.mem.eql(u8, fname, "update_time")) and !auto_ts);
+        ((isCreateTimeField(fname) or isUpdateTimeField(fname)) and !auto_ts);
+}
+
+fn backendNowSeconds(backend: anytype) i64 {
+    const B = @TypeOf(backend);
+    if (comptime @hasDecl(B, "nowSeconds")) {
+        return backend.nowSeconds();
+    }
+    return Time.monotonicNowSeconds();
+}
+
+const CountRow = struct { count: i64 };
+
+fn safeCount(row: ?CountRow) usize {
+    const r = row orelse return 0;
+    if (r.count <= 0) return 0;
+    return @intCast(r.count);
+}
+
+fn safePageLimitOffset(page: usize, size: usize) !struct { limit: i64, offset: i64 } {
+    const limit = std.math.cast(i64, size) orelse return error.InvalidInput;
+    const raw_offset = if (page > 0)
+        std.math.mul(usize, page - 1, size) catch return error.InvalidInput
+    else
+        0;
+    const offset = std.math.cast(i64, raw_offset) orelse return error.InvalidInput;
+    return .{ .limit = limit, .offset = offset };
+}
+
+fn assignInsertedId(comptime T: type, e: *T, id: i64) void {
+    if (!@hasField(T, "id")) return;
+    const IdT = @TypeOf(e.id);
+    if (@typeInfo(IdT) == .optional) {
+        const Child = @typeInfo(IdT).optional.child;
+        if (@typeInfo(Child) == .int) {
+            if (std.math.cast(Child, id)) |casted| e.id = casted;
+        }
+    } else if (@typeInfo(IdT) == .int) {
+        if (std.math.cast(IdT, id)) |casted| e.id = casted;
+    }
 }
 
 /// Whether a struct field's type is optional (`?T`). Compile-time only — the
@@ -432,8 +500,8 @@ fn comptimeInsertColumns(
 /// audit columns (create_time/update_time/creator/updater/deleted) are
 /// skipped.
 fn comptimeSkipUpsertField(comptime fname: []const u8) bool {
-    return std.mem.eql(u8, fname, "create_time") or
-        std.mem.eql(u8, fname, "update_time") or
+    return isCreateTimeField(fname) or
+        isUpdateTimeField(fname) or
         std.mem.eql(u8, fname, "creator") or
         std.mem.eql(u8, fname, "updater") or
         std.mem.eql(u8, fname, "deleted");
@@ -473,6 +541,7 @@ fn comptimeInsert(
             cols = cols ++ sql_cols[i];
             placeholders = placeholders ++ "?";
         }
+        if (first) return "INSERT INTO " ++ table ++ " DEFAULT VALUES";
         return "INSERT INTO " ++ table ++ " (" ++ cols ++ ") VALUES (" ++ placeholders ++ ")";
     }
 }
@@ -684,7 +753,7 @@ pub fn Tx(comptime B: type) type {
         pub fn deleteForTenant(self: @This(), comptime T: type, comptime col: []const u8, tenant_id: i64, id: anytype) !u64 {
             const meta = Model(T);
             comptime comptimeRequireTenantField(T, col, meta.camel_case);
-            const sql = comptime comptimeDelete(meta.table_name, meta.primary_key) ++ " AND " ++ col ++ " = ?";
+            const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
             var args = [_]B.Value{ B.fromOrmValue(toOrmValue(id)), B.fromOrmValue(.{ .int = tenant_id }) };
             const res = try self.exec(sql, &args);
             return res.rows_affected;
@@ -697,15 +766,15 @@ pub fn Tx(comptime B: type) type {
             const meta = Model(T);
             comptime comptimeRequireTenantField(T, col, meta.camel_case);
             const auto_ts = comptime @hasDecl(T, "sql_auto_timestamps") and T.sql_auto_timestamps;
-            const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key) ++ " AND " ++ col ++ " = ?";
+            const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
             const n = @typeInfo(T).@"struct".field_names.len;
             var args: [n + 1]B.Value = undefined;
             var idx: usize = 0;
-            const now = Time.monotonicNowSeconds();
+            const now = backendNowSeconds(self.backend.*);
             inline for (@typeInfo(T).@"struct".field_names) |fname| {
                 const is_pk = comptime std.mem.eql(u8, fname, meta.primary_key);
                 if (!is_pk) {
-                    if (auto_ts and std.mem.eql(u8, fname, "update_time")) {
+                    if (auto_ts and isUpdateTimeField(fname)) {
                         args[idx] = B.fromOrmValue(.{ .int = now });
                     } else {
                         args[idx] = fieldToBackendValue(B, @field(entity, fname));
@@ -777,7 +846,7 @@ pub fn Orm(comptime B: type) type {
                 /// filter — it happily returns another tenant's row. For admin
                 /// / audit / reconciliation paths only.
                 pub fn findByIdUnscoped(self: @This(), id: anytype) !?T {
-                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key, meta.camel_case, @hasField(T, "deleted"));
+                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key_column, meta.camel_case, @hasField(T, "deleted"));
                     var args = [_]B.Value{B.fromOrmValue(toOrmValue(id))};
                     return self.orm.backend.queryRow(T, sql, &args);
                 }
@@ -796,7 +865,7 @@ pub fn Orm(comptime B: type) type {
                 /// Unscoped escape hatch: soft-deleted rows too, and **without**
                 /// any tenant filter. Admin / audit / restore paths only.
                 pub fn findByIdIgnoringSoftDeleteUnscoped(self: @This(), id: anytype) !?T {
-                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key, meta.camel_case, false);
+                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key_column, meta.camel_case, false);
                     var args = [_]B.Value{B.fromOrmValue(toOrmValue(id))};
                     return self.orm.backend.queryRow(T, sql, &args);
                 }
@@ -806,7 +875,7 @@ pub fn Orm(comptime B: type) type {
                 /// model lacks that field.
                 pub fn findByIdForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, id: anytype) !?T {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
-                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key, meta.camel_case, @hasField(T, "deleted")) ++ " AND " ++ col ++ " = ?";
+                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key_column, meta.camel_case, @hasField(T, "deleted")) ++ " AND " ++ col ++ " = ?";
                     var args = [_]B.Value{ B.fromOrmValue(toOrmValue(id)), B.fromOrmValue(.{ .int = tenant_id }) };
                     return self.orm.backend.queryRow(T, sql, &args);
                 }
@@ -832,7 +901,7 @@ pub fn Orm(comptime B: type) type {
                     try buf.appendSlice(allocator, " FROM ");
                     try buf.appendSlice(allocator, meta.table_name);
                     try buf.appendSlice(allocator, " WHERE ");
-                    try buf.appendSlice(allocator, meta.primary_key);
+                    try buf.appendSlice(allocator, meta.primary_key_column);
                     try buf.appendSlice(allocator, " IN (");
                     for (0..ids.len) |i| {
                         if (i > 0) try buf.appendSlice(allocator, ",");
@@ -860,7 +929,7 @@ pub fn Orm(comptime B: type) type {
                     try buf.appendSlice(allocator, " FROM ");
                     try buf.appendSlice(allocator, meta.table_name);
                     try buf.appendSlice(allocator, " WHERE ");
-                    try buf.appendSlice(allocator, meta.primary_key);
+                    try buf.appendSlice(allocator, meta.primary_key_column);
                     try buf.appendSlice(allocator, " IN (");
                     for (0..ids.len) |i| {
                         if (i > 0) try buf.appendSlice(allocator, ",");
@@ -912,8 +981,9 @@ pub fn Orm(comptime B: type) type {
                 /// Tenant-scoped full scan: `SELECT … FROM {t} WHERE {col} = ?`.
                 pub fn findAllForTenant(self: @This(), comptime col: []const u8, tenant_id: i64) !sqlx.QueryResult(T) {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
-                    const sql = comptime comptimeSelectAll(meta.table_name, meta.sql_columns, meta.fields, meta.camel_case, @hasField(T, "deleted")) ++ " WHERE " ++ col ++ " = ?";
-                    return self.orm.backend.queryRows(T, sql, &.{.{ .int = tenant_id }});
+                    const sql = comptime comptimeSelectAllForTenant(meta.table_name, meta.sql_columns, meta.fields, meta.camel_case, col, @hasField(T, "deleted"));
+                    var args = [_]B.Value{B.fromOrmValue(.{ .int = tenant_id })};
+                    return self.orm.backend.queryRows(T, sql, &args);
                 }
 
                 /// Row count. On a tenant-isolated model this is a compile
@@ -928,8 +998,8 @@ pub fn Orm(comptime B: type) type {
                 /// Platform metrics / reconciliation only.
                 pub fn countUnscoped(self: @This()) !usize {
                     const sql = comptime comptimeCount(meta.table_name, @hasField(T, "deleted"));
-                    const result = try self.orm.backend.queryRow(struct { count: i64 }, sql, &.{});
-                    return @intCast(result.?.count);
+                    const result = try self.orm.backend.queryRow(CountRow, sql, &.{});
+                    return safeCount(result);
                 }
 
                 /// Paginated scan. On a tenant-isolated model this is a compile
@@ -945,14 +1015,15 @@ pub fn Orm(comptime B: type) type {
                 /// with an unscoped COUNT for `total`.
                 pub fn findPageUnscoped(self: @This(), page: usize, size: usize) !PageResult(T) {
                     const sql = comptime comptimeSelectPage(meta.table_name, meta.sql_columns, meta.fields, meta.camel_case, @hasField(T, "deleted"));
-                    const offset: i64 = if (page > 0) @intCast((page - 1) * size) else 0;
+                    const lo = try safePageLimitOffset(page, size);
+                    // Count first so a failing count never leaks an already-taken QueryResult.
+                    const total = try self.countUnscoped();
                     var args = [_]B.Value{
-                        B.fromOrmValue(.{ .int = @intCast(size) }),
-                        B.fromOrmValue(.{ .int = offset }),
+                        B.fromOrmValue(.{ .int = lo.limit }),
+                        B.fromOrmValue(.{ .int = lo.offset }),
                     };
                     var result = try self.orm.backend.queryRows(T, sql, &args);
                     const owned = result.take();
-                    const total = try self.countUnscoped();
                     const total_page = if (size > 0) @divCeil(total, size) else 0;
                     return .{
                         .items = owned.items,
@@ -971,15 +1042,15 @@ pub fn Orm(comptime B: type) type {
                 pub fn findPageForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, page: usize, size: usize) !PageResult(T) {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
                     const sql = comptime comptimeSelectPageForTenant(meta.table_name, meta.sql_columns, meta.fields, meta.camel_case, col, @hasField(T, "deleted"));
-                    const offset: i64 = if (page > 0) @intCast((page - 1) * size) else 0;
+                    const lo = try safePageLimitOffset(page, size);
+                    const total = try self.countForTenant(col, tenant_id);
                     var args = [_]B.Value{
                         B.fromOrmValue(.{ .int = tenant_id }),
-                        B.fromOrmValue(.{ .int = @intCast(size) }),
-                        B.fromOrmValue(.{ .int = offset }),
+                        B.fromOrmValue(.{ .int = lo.limit }),
+                        B.fromOrmValue(.{ .int = lo.offset }),
                     };
                     var result = try self.orm.backend.queryRows(T, sql, &args);
                     const owned = result.take();
-                    const total = try self.countForTenant(col, tenant_id);
                     const total_page = if (size > 0) @divCeil(total, size) else 0;
                     return .{
                         .items = owned.items,
@@ -995,8 +1066,9 @@ pub fn Orm(comptime B: type) type {
                 pub fn countForTenant(self: @This(), comptime col: []const u8, tenant_id: i64) !usize {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
                     const sql = comptime comptimeCountForTenant(meta.table_name, col, @hasField(T, "deleted"));
-                    const result = try self.orm.backend.queryRow(struct { count: i64 }, sql, &.{.{ .int = tenant_id }});
-                    return @intCast(result.?.count);
+                    var args = [_]B.Value{B.fromOrmValue(.{ .int = tenant_id })};
+                    const result = try self.orm.backend.queryRow(CountRow, sql, &args);
+                    return safeCount(result);
                 }
 
                 /// Filtered pagination with custom WHERE clause and args.
@@ -1027,21 +1099,21 @@ pub fn Orm(comptime B: type) type {
                     defer if (@hasField(T, "deleted")) alloc.free(eff_where);
                     const count_sql = try alloc.print("SELECT COUNT(*) AS count FROM {s} {s}", .{ meta.table_name, eff_where });
                     defer alloc.free(count_sql);
-                    const count_row = try self.orm.backend.queryRow(struct { count: i64 }, count_sql, args);
-                    const total: usize = if (count_row) |c| @intCast(c.count) else 0;
+                    const count_row = try self.orm.backend.queryRow(CountRow, count_sql, args);
+                    const total = safeCount(count_row);
 
-                    const offset: i64 = if (page > 0) @intCast((page - 1) * size) else 0;
+                    const lo = try safePageLimitOffset(page, size);
                     const data_sql = try alloc.print(
                         "SELECT {s} FROM {s} {s} ORDER BY {s} DESC LIMIT ? OFFSET ?",
-                        .{ col_list, meta.table_name, eff_where, meta.primary_key },
+                        .{ col_list, meta.table_name, eff_where, meta.primary_key_column },
                     );
                     defer alloc.free(data_sql);
 
                     const all_args = try alloc.alloc(B.Value, args.len + 2);
                     defer alloc.free(all_args);
                     if (args.len > 0) @memcpy(all_args[0..args.len], args);
-                    all_args[args.len] = B.fromOrmValue(.{ .int = @intCast(size) });
-                    all_args[args.len + 1] = B.fromOrmValue(.{ .int = offset });
+                    all_args[args.len] = B.fromOrmValue(.{ .int = lo.limit });
+                    all_args[args.len + 1] = B.fromOrmValue(.{ .int = lo.offset });
 
                     var result = try self.orm.backend.queryRows(T, data_sql, all_args);
                     const owned = result.take();
@@ -1080,13 +1152,13 @@ pub fn Orm(comptime B: type) type {
                     defer alloc.free(count_args);
                     if (args.len > 0) @memcpy(count_args[0..args.len], args);
                     count_args[args.len] = B.fromOrmValue(.{ .int = tenant_id });
-                    const count_row = try self.orm.backend.queryRow(struct { count: i64 }, count_sql, count_args);
-                    const total: usize = if (count_row) |c| @intCast(c.count) else 0;
+                    const count_row = try self.orm.backend.queryRow(CountRow, count_sql, count_args);
+                    const total = safeCount(count_row);
 
-                    const offset: i64 = if (page > 0) @intCast((page - 1) * size) else 0;
+                    const lo = try safePageLimitOffset(page, size);
                     const data_sql = try alloc.print(
                         "SELECT {s} FROM {s} {s} ORDER BY {s} DESC LIMIT ? OFFSET ?",
-                        .{ col_list, meta.table_name, eff_where, meta.primary_key },
+                        .{ col_list, meta.table_name, eff_where, meta.primary_key_column },
                     );
                     defer alloc.free(data_sql);
 
@@ -1094,8 +1166,8 @@ pub fn Orm(comptime B: type) type {
                     defer alloc.free(all_args);
                     if (args.len > 0) @memcpy(all_args[0..args.len], args);
                     all_args[args.len] = B.fromOrmValue(.{ .int = tenant_id });
-                    all_args[args.len + 1] = B.fromOrmValue(.{ .int = @intCast(size) });
-                    all_args[args.len + 2] = B.fromOrmValue(.{ .int = offset });
+                    all_args[args.len + 1] = B.fromOrmValue(.{ .int = lo.limit });
+                    all_args[args.len + 2] = B.fromOrmValue(.{ .int = lo.offset });
 
                     var result = try self.orm.backend.queryRows(T, data_sql, all_args);
                     const owned = result.take();
@@ -1111,22 +1183,14 @@ pub fn Orm(comptime B: type) type {
                 }
 
                 /// Write the DB-generated primary key back into `e.id` after an
-                /// INSERT. SQLite/MySQL populate `ExecResult.last_insert_id`;
-                /// the Postgres driver leaves it null, so follow up with
-                /// `SELECT lastval()` (safe: per-request session, this INSERT is
-                /// the most recent sequence advance).
-                fn writeBackInsertedId(self: @This(), e: *T, exec_result: anytype) !void {
+                /// INSERT. SQLite/MySQL populate `ExecResult.last_insert_id`.
+                /// PostgreSQL uses `INSERT ... RETURNING id` directly on the
+                /// same statement and connection (never a separate `lastval()`
+                /// call, which would race across pooled connections).
+                fn writeBackInsertedId(self: @This(), e: *T, exec_result: anytype) void {
+                    _ = self;
                     if (exec_result.last_insert_id) |id| {
-                        if (@hasField(T, "id")) e.id = id;
-                        return;
-                    }
-                    if (!@hasField(T, "id")) return;
-                    if (comptime @hasDecl(B, "dialect")) {
-                        if (self.orm.backend.dialect() == .postgres) {
-                            const Wrapper = struct { id: i64 };
-                            const row = (try self.orm.backend.queryRow(Wrapper, "SELECT lastval() AS id", &.{})) orelse Wrapper{ .id = 0 };
-                            if (row.id > 0) e.id = row.id;
-                        }
+                        assignInsertedId(T, e, id);
                     }
                 }
 
@@ -1149,21 +1213,34 @@ pub fn Orm(comptime B: type) type {
                     const n = comptime comptimeInsertArgCount(meta.fields, auto_ts);
                     var args: [n]B.Value = undefined;
                     var idx: usize = 0;
-                    const now = Time.monotonicNowSeconds();
+                    const now = backendNowSeconds(self.orm.backend);
                     inline for (@typeInfo(T).@"struct".field_names) |fname| {
                         if (comptime comptimeSkipInsertField(fname, auto_ts)) continue;
-                        if (auto_ts and (std.mem.eql(u8, fname, "create_time") or std.mem.eql(u8, fname, "update_time"))) {
+                        if (auto_ts and (isCreateTimeField(fname) or isUpdateTimeField(fname))) {
                             args[idx] = B.fromOrmValue(.{ .int = now });
                         } else {
                             args[idx] = fieldToBackendValue(B, @field(e, fname));
                         }
                         idx += 1;
                     }
-                    const exec_result = try self.orm.backend.exec(sql, args[0..idx]);
-                    try self.writeBackInsertedId(&e, exec_result);
+                    const is_pg_returning = if (comptime @hasDecl(B, "dialect") and @hasField(T, "id"))
+                        self.orm.backend.dialect() == .postgres
+                    else
+                        false;
+                    if (is_pg_returning) {
+                        const pg_sql = comptime sql ++ " RETURNING id";
+                        const Wrapper = struct { id: i64 };
+                        const row = (try self.orm.backend.queryRow(Wrapper, pg_sql, args[0..idx])) orelse Wrapper{ .id = 0 };
+                        if (row.id > 0) assignInsertedId(T, &e, row.id);
+                    } else {
+                        const exec_result = try self.orm.backend.exec(sql, args[0..idx]);
+                        self.writeBackInsertedId(&e, exec_result);
+                    }
                     if (auto_ts) {
                         if (@hasField(T, "create_time")) e.create_time = now;
                         if (@hasField(T, "update_time")) e.update_time = now;
+                        if (@hasField(T, "createTime")) e.createTime = now;
+                        if (@hasField(T, "updateTime")) e.updateTime = now;
                     }
                     return e;
                 }
@@ -1190,7 +1267,7 @@ pub fn Orm(comptime B: type) type {
                     defer vals.deinit(allocator);
                     var args = std.ArrayList(B.Value).empty;
                     defer args.deinit(allocator);
-                    const now = Time.monotonicNowSeconds();
+                    const now = backendNowSeconds(self.orm.backend);
                     inline for (@typeInfo(T).@"struct".field_names, 0..) |fname, i| {
                         if (comptime comptimeSkipInsertField(fname, auto_ts)) continue;
                         const val = @field(e, fname);
@@ -1202,20 +1279,38 @@ pub fn Orm(comptime B: type) type {
                             }
                             try cols.appendSlice(allocator, meta.sql_columns[i]);
                             try vals.appendSlice(allocator, "?");
-                            if (auto_ts and (std.mem.eql(u8, fname, "create_time") or std.mem.eql(u8, fname, "update_time"))) {
+                            if (auto_ts and (isCreateTimeField(fname) or isUpdateTimeField(fname))) {
                                 try args.append(allocator, B.fromOrmValue(.{ .int = now }));
                             } else {
                                 try args.append(allocator, fieldToBackendValue(B, val));
                             }
                         }
                     }
-                    const sql = try allocator.print("INSERT INTO {s} ({s}) VALUES ({s})", .{ meta.table_name, cols.items, vals.items });
+                    const dialect = if (comptime @hasDecl(B, "dialect")) self.orm.backend.dialect() else sqlx.Driver.sqlite;
+                    const is_pg_returning = comptime (@hasDecl(B, "dialect") and @hasField(T, "id"));
+                    const returning_suffix: []const u8 = if (is_pg_returning and dialect == .postgres) " RETURNING id" else "";
+                    const sql = if (cols.items.len == 0)
+                        if (dialect == .mysql)
+                            try allocator.print("INSERT INTO {s} () VALUES ()", .{meta.table_name})
+                        else
+                            try allocator.print("INSERT INTO {s} DEFAULT VALUES{s}", .{ meta.table_name, returning_suffix })
+                    else
+                        try allocator.print("INSERT INTO {s} ({s}) VALUES ({s}){s}", .{ meta.table_name, cols.items, vals.items, returning_suffix });
                     defer allocator.free(sql);
-                    const exec_result = try self.orm.backend.exec(sql, args.items);
-                    try self.writeBackInsertedId(&e, exec_result);
+
+                    if (is_pg_returning and dialect == .postgres) {
+                        const Wrapper = struct { id: i64 };
+                        const row = (try self.orm.backend.queryRow(Wrapper, sql, args.items)) orelse Wrapper{ .id = 0 };
+                        if (row.id > 0) assignInsertedId(T, &e, row.id);
+                    } else {
+                        const exec_result = try self.orm.backend.exec(sql, args.items);
+                        self.writeBackInsertedId(&e, exec_result);
+                    }
                     if (auto_ts) {
                         if (@hasField(T, "create_time")) e.create_time = now;
                         if (@hasField(T, "update_time")) e.update_time = now;
+                        if (@hasField(T, "createTime")) e.createTime = now;
+                        if (@hasField(T, "updateTime")) e.updateTime = now;
                     }
                     return e;
                 }
@@ -1238,7 +1333,8 @@ pub fn Orm(comptime B: type) type {
                         for (rows) |r| allocator.free(r);
                         allocator.free(rows);
                     }
-                    _ = try bulk.insertMany(allocator, self.orm.backend, meta.table_name, columns, rows, .sqlite, null);
+                    const dialect = if (comptime @hasDecl(B, "dialect")) self.orm.backend.dialect() else sqlx.Driver.sqlite;
+                    _ = try bulk.insertMany(allocator, self.orm.backend, meta.table_name, columns, rows, dialect, null);
                 }
 
                 /// Multi-row upsert (INSERT … ON CONFLICT DO UPDATE /
@@ -1350,15 +1446,15 @@ pub fn Orm(comptime B: type) type {
                 /// predicate — it can rewrite another tenant's row.
                 pub fn updateUnscoped(self: @This(), entity: T) !void {
                     const auto_ts = comptime @hasDecl(T, "sql_auto_timestamps") and T.sql_auto_timestamps;
-                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key);
+                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column);
                     const n = @typeInfo(T).@"struct".field_names.len;
                     var args: [n]B.Value = undefined;
                     var idx: usize = 0;
-                    const now = Time.monotonicNowSeconds();
+                    const now = backendNowSeconds(self.orm.backend);
                     inline for (@typeInfo(T).@"struct".field_names) |fname| {
                         const is_pk = comptime std.mem.eql(u8, fname, meta.primary_key);
                         if (!is_pk) {
-                            if (auto_ts and std.mem.eql(u8, fname, "update_time")) {
+                            if (auto_ts and isUpdateTimeField(fname)) {
                                 args[idx] = B.fromOrmValue(.{ .int = now });
                             } else {
                                 args[idx] = fieldToBackendValue(B, @field(entity, fname));
@@ -1386,15 +1482,15 @@ pub fn Orm(comptime B: type) type {
                 /// tenant predicate.
                 pub fn updateReturningUnscoped(self: @This(), entity: T) !u64 {
                     const auto_ts = comptime @hasDecl(T, "sql_auto_timestamps") and T.sql_auto_timestamps;
-                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key);
+                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column);
                     const n = @typeInfo(T).@"struct".field_names.len;
                     var args: [n]B.Value = undefined;
                     var idx: usize = 0;
-                    const now = Time.monotonicNowSeconds();
+                    const now = backendNowSeconds(self.orm.backend);
                     inline for (@typeInfo(T).@"struct".field_names) |fname| {
                         const is_pk = comptime std.mem.eql(u8, fname, meta.primary_key);
                         if (!is_pk) {
-                            if (auto_ts and std.mem.eql(u8, fname, "update_time")) {
+                            if (auto_ts and isUpdateTimeField(fname)) {
                                 args[idx] = B.fromOrmValue(.{ .int = now });
                             } else {
                                 args[idx] = fieldToBackendValue(B, @field(entity, fname));
@@ -1428,7 +1524,7 @@ pub fn Orm(comptime B: type) type {
                     defer set_clause.deinit(allocator);
                     var args = std.ArrayList(B.Value).empty;
                     defer args.deinit(allocator);
-                    const now = Time.monotonicNowSeconds();
+                    const now = backendNowSeconds(self.orm.backend);
                     inline for (@typeInfo(T).@"struct".field_names, 0..) |fname, i| {
                         const is_pk = comptime std.mem.eql(u8, fname, meta.primary_key);
                         if (is_pk) continue;
@@ -1438,7 +1534,7 @@ pub fn Orm(comptime B: type) type {
                             if (set_clause.items.len > 0) try set_clause.appendSlice(allocator, ", ");
                             try set_clause.appendSlice(allocator, meta.sql_columns[i]);
                             try set_clause.appendSlice(allocator, " = ?");
-                            if (auto_ts and std.mem.eql(u8, fname, "update_time")) {
+                            if (auto_ts and isUpdateTimeField(fname)) {
                                 try args.append(allocator, B.fromOrmValue(.{ .int = now }));
                             } else {
                                 try args.append(allocator, fieldToBackendValue(B, val));
@@ -1447,7 +1543,7 @@ pub fn Orm(comptime B: type) type {
                     }
                     if (set_clause.items.len == 0) return; // nothing to update
                     try args.append(allocator, fieldToBackendValue(B, @field(entity, meta.primary_key)));
-                    const sql = try allocator.print("UPDATE {s} SET {s} WHERE {s} = ?", .{ meta.table_name, set_clause.items, meta.primary_key });
+                    const sql = try allocator.print("UPDATE {s} SET {s} WHERE {s} = ?", .{ meta.table_name, set_clause.items, meta.primary_key_column });
                     defer allocator.free(sql);
                     _ = try self.orm.backend.exec(sql, args.items);
                 }
@@ -1459,15 +1555,15 @@ pub fn Orm(comptime B: type) type {
                 pub fn updateForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, entity: T) !u64 {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
                     const auto_ts = comptime @hasDecl(T, "sql_auto_timestamps") and T.sql_auto_timestamps;
-                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key) ++ " AND " ++ col ++ " = ?";
+                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
                     const n = @typeInfo(T).@"struct".field_names.len;
                     var args: [n + 1]B.Value = undefined;
                     var idx: usize = 0;
-                    const now = Time.monotonicNowSeconds();
+                    const now = backendNowSeconds(self.orm.backend);
                     inline for (@typeInfo(T).@"struct".field_names) |fname| {
                         const is_pk = comptime std.mem.eql(u8, fname, meta.primary_key);
                         if (!is_pk) {
-                            if (auto_ts and std.mem.eql(u8, fname, "update_time")) {
+                            if (auto_ts and isUpdateTimeField(fname)) {
                                 args[idx] = B.fromOrmValue(.{ .int = now });
                             } else {
                                 args[idx] = fieldToBackendValue(B, @field(entity, fname));
@@ -1495,7 +1591,7 @@ pub fn Orm(comptime B: type) type {
                 /// Unscoped escape hatch: DELETE by primary key with **no**
                 /// tenant predicate — it can drop another tenant's row.
                 pub fn deleteUnscoped(self: @This(), id: anytype) !void {
-                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key);
+                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column);
                     var args = [_]B.Value{B.fromOrmValue(toOrmValue(id))};
                     _ = try self.orm.backend.exec(sql, &args);
                 }
@@ -1513,7 +1609,7 @@ pub fn Orm(comptime B: type) type {
                 /// Unscoped escape hatch: the affected-rows DELETE, with **no**
                 /// tenant predicate.
                 pub fn deleteByIdReturningUnscoped(self: @This(), id: anytype) !u64 {
-                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key);
+                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column);
                     var args = [_]B.Value{B.fromOrmValue(toOrmValue(id))};
                     const res = try self.orm.backend.exec(sql, &args);
                     return res.rows_affected;
@@ -1524,7 +1620,7 @@ pub fn Orm(comptime B: type) type {
                 /// tenant (guarded no-op).
                 pub fn deleteForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, id: anytype) !u64 {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
-                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key) ++ " AND " ++ col ++ " = ?";
+                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
                     var args = [_]B.Value{ B.fromOrmValue(toOrmValue(id)), B.fromOrmValue(.{ .int = tenant_id }) };
                     const res = try self.orm.backend.exec(sql, &args);
                     return res.rows_affected;
@@ -1532,10 +1628,14 @@ pub fn Orm(comptime B: type) type {
 
                 pub fn transact(self: @This(), comptime R: type, fn_tx: *const fn (*Tx(B)) anyerror!R) !R {
                     var tx = try self.orm.backend.beginTx();
-                    errdefer self.orm.backend.rollbackTx(&tx) catch |err| std.log.warn("[Orm] tx rollback failed: {}", .{err});
+                    var committed = false;
+                    errdefer if (!committed) {
+                        self.orm.backend.rollbackTx(&tx) catch |err| std.log.warn("[Orm] tx rollback failed: {}", .{err});
+                    };
                     var wrapper = Tx(B){ .backend = &self.orm.backend, .tx = &tx };
                     const result = try fn_tx(&wrapper);
                     try self.orm.backend.commitTx(&tx);
+                    committed = true;
                     return result;
                 }
             };
@@ -2270,4 +2370,271 @@ test "findPageFilteredUnscoped keeps the soft-delete predicate on every OR branc
     // the `owner_id = ?` branch.
     try std.testing.expectEqual(@as(usize, 2), filtered.items.len);
     for (filtered.items) |item| try std.testing.expectEqual(@as(i64, 0), item.deleted);
+}
+
+test "findAllForTenant works on soft-delete tenant models without duplicate WHERE (sqlite)" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const SoftTenantDoc = struct {
+        pub const sql_table_name: []const u8 = "soft_tenant_doc";
+        pub const sql_tenant_column: ?[]const u8 = "tenant_id";
+        id: i64,
+        tenant_id: i64,
+        title: []const u8,
+        deleted: i64,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        "CREATE TABLE soft_tenant_doc (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, title TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0)",
+        &.{},
+    );
+    _ = try client.exec(
+        "INSERT INTO soft_tenant_doc (id, tenant_id, title, deleted) VALUES (1, 10, 'alive', 0), (2, 10, 'gone', 1), (3, 20, 'other', 0)",
+        &.{},
+    );
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(SoftTenantDoc){ .orm = &orm };
+
+    var rows = try repo.findAllForTenant("tenant_id", 10);
+    defer rows.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqualStrings("alive", rows.items[0].title);
+}
+
+test "camelCase model with non-id primary key generates snake_case SQL across CRUD (sqlite)" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const CamelUser = struct {
+        pub const sql_table_name: []const u8 = "camel_users";
+        pub const sql_column_style = .camelCase;
+        pub const sql_primary_key: []const u8 = "userId";
+        userId: i64,
+        displayName: []const u8,
+        tenantId: i64,
+    };
+
+    const meta = Model(CamelUser);
+    try std.testing.expectEqualStrings("userId", meta.primary_key);
+    try std.testing.expectEqualStrings("user_id", meta.primary_key_column);
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        "CREATE TABLE camel_users (user_id INTEGER PRIMARY KEY, display_name TEXT NOT NULL, tenant_id INTEGER NOT NULL)",
+        &.{},
+    );
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(CamelUser){ .orm = &orm };
+
+    _ = try repo.insert(.{ .userId = 42, .displayName = "Alice", .tenantId = 7 });
+    const found = (try repo.findById(@as(i64, 42))).?;
+    defer allocator.free(found.displayName);
+    try std.testing.expectEqual(@as(i64, 42), found.userId);
+    try std.testing.expectEqualStrings("Alice", found.displayName);
+
+    try repo.update(.{ .userId = 42, .displayName = "Alice Updated", .tenantId = 7 });
+    const updated = (try repo.findByIdForTenant("tenant_id", 7, @as(i64, 42))).?;
+    defer allocator.free(updated.displayName);
+    try std.testing.expectEqualStrings("Alice Updated", updated.displayName);
+
+    var batch = try repo.findByIds(allocator, &.{42});
+    defer batch.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), batch.items.len);
+
+    var page = try repo.findPageFiltered(allocator, "", &.{}, 1, 10);
+    defer if (page.arena) |*a| a.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.items.len);
+
+    const del_n = try repo.deleteForTenant("tenant_id", 7, @as(i64, 42));
+    try std.testing.expectEqual(@as(u64, 1), del_n);
+}
+
+test "sql_auto_timestamps persists wall-clock Unix seconds via SqlxBackend (sqlite)" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const AuditRow = struct {
+        pub const sql_table_name: []const u8 = "audit_wall";
+        pub const sql_auto_timestamps: bool = true;
+        id: i64 = 0,
+        note: []const u8,
+        create_time: i64 = 0,
+        update_time: i64 = 0,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        "CREATE TABLE audit_wall (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL, create_time INTEGER NOT NULL, update_time INTEGER NOT NULL)",
+        &.{},
+    );
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(AuditRow){ .orm = &orm };
+
+    const wall_before = Time.wallClockSeconds(std.testing.io);
+    const ins = try repo.insert(.{ .note = "hello" });
+    const wall_after = Time.wallClockSeconds(std.testing.io);
+    // Must be a real Unix epoch timestamp (>= 2023-11-14), never system uptime.
+    try std.testing.expect(ins.create_time >= 1_700_000_000);
+    try std.testing.expect(ins.create_time >= wall_before and ins.create_time <= wall_after + 1);
+    try std.testing.expectEqual(ins.create_time, ins.update_time);
+}
+
+test "insertOmitNulls with all-null optional fields uses DEFAULT VALUES (sqlite)" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const AllOptional = struct {
+        pub const sql_table_name: []const u8 = "all_opt";
+        id: i64 = 0,
+        label: ?[]const u8 = null,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        "CREATE TABLE all_opt (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT DEFAULT 'fallback')",
+        &.{},
+    );
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(AllOptional){ .orm = &orm };
+
+    const inserted = try repo.insertOmitNulls(allocator, .{});
+    try std.testing.expectEqual(@as(i64, 1), inserted.id);
+    const found = (try repo.findById(@as(i64, 1))).?;
+    defer if (found.label) |s| allocator.free(s);
+    try std.testing.expectEqualStrings("fallback", found.label.?);
+}
+
+test "findPage rejects overflowing page/size without panicking and PostgreSQL insert uses RETURNING id" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const Item = struct {
+        pub const sql_table_name: []const u8 = "items";
+        id: i64 = 0,
+        name: []const u8,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)", &.{});
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(Item){ .orm = &orm };
+
+    try std.testing.expectError(error.InvalidInput, repo.findPage(std.math.maxInt(usize), 10));
+    try std.testing.expectError(error.InvalidInput, repo.findPage(2, std.math.maxInt(usize)));
+
+    // Verify PostgreSQL insert uses single-statement `INSERT ... RETURNING id`
+    // rather than a separate cross-connection `SELECT lastval()`.
+    const DummyTx = struct {};
+    const PgCaptureBackend = struct {
+        last_sql: ?[]const u8 = null,
+        pub const Value = sqlx.Value;
+        pub const ExecResult = sqlx.ExecResult;
+        pub const Tx = DummyTx;
+        pub fn fromOrmValue(v: OrmValue) Value {
+            return switch (v) {
+                .null => .null,
+                .int => |i| .{ .int = i },
+                .float => |f| .{ .float = f },
+                .string => |s| .{ .string = s },
+                .bool => |b| .{ .bool = b },
+            };
+        }
+        pub fn dialect(_: @This()) sqlx.Driver {
+            return .postgres;
+        }
+        pub fn queryRow(self: *@This(), comptime R: type, sql_str: []const u8, _: []const Value) !?R {
+            self.last_sql = sql_str;
+            if (@hasField(R, "id")) return R{ .id = 99 };
+            return null;
+        }
+        pub fn queryRows(_: @This(), comptime R: type, _: []const u8, _: []const Value) !sqlx.QueryResult(R) {
+            return error.NotImplemented;
+        }
+        pub fn exec(_: @This(), _: []const u8, _: []const Value) !ExecResult {
+            return error.UnexpectedExecInsteadOfReturning;
+        }
+        pub fn beginTx(_: @This()) !DummyTx {
+            return .{};
+        }
+        pub fn commitTx(_: @This(), _: *DummyTx) !void {}
+        pub fn rollbackTx(_: @This(), _: *DummyTx) !void {}
+        pub fn execTx(_: @This(), _: *DummyTx, _: []const u8, _: []const Value) !ExecResult {
+            return .{ .rows_affected = 0, .last_insert_id = null };
+        }
+        pub fn queryRowTx(_: @This(), _: *DummyTx, comptime R: type, _: []const u8, _: []const Value) !?R {
+            return null;
+        }
+        pub fn queryRowsTx(_: @This(), _: *DummyTx, comptime R: type, _: []const u8, _: []const Value) !sqlx.QueryResult(R) {
+            return error.NotImplemented;
+        }
+    };
+    const PgRefBackend = struct {
+        allocator: std.mem.Allocator,
+        inner: *PgCaptureBackend,
+        pub const Value = sqlx.Value;
+        pub const ExecResult = sqlx.ExecResult;
+        pub const Tx = DummyTx;
+        pub fn fromOrmValue(v: OrmValue) Value {
+            return PgCaptureBackend.fromOrmValue(v);
+        }
+        pub fn dialect(self: @This()) sqlx.Driver {
+            return self.inner.dialect();
+        }
+        pub fn queryRow(self: @This(), comptime R: type, sql_str: []const u8, args: []const Value) !?R {
+            return self.inner.queryRow(R, sql_str, args);
+        }
+        pub fn queryRows(self: @This(), comptime R: type, sql_str: []const u8, args: []const Value) !sqlx.QueryResult(R) {
+            return self.inner.queryRows(R, sql_str, args);
+        }
+        pub fn exec(self: @This(), sql_str: []const u8, args: []const Value) !ExecResult {
+            return self.inner.exec(sql_str, args);
+        }
+        pub fn beginTx(self: @This()) !DummyTx {
+            return self.inner.beginTx();
+        }
+        pub fn commitTx(self: @This(), tx: *DummyTx) !void {
+            return self.inner.commitTx(tx);
+        }
+        pub fn rollbackTx(self: @This(), tx: *DummyTx) !void {
+            return self.inner.rollbackTx(tx);
+        }
+        pub fn execTx(self: @This(), tx: *DummyTx, sql_str: []const u8, args: []const Value) !ExecResult {
+            return self.inner.execTx(tx, sql_str, args);
+        }
+        pub fn queryRowTx(self: @This(), tx: *DummyTx, comptime R: type, sql_str: []const u8, args: []const Value) !?R {
+            return self.inner.queryRowTx(tx, R, sql_str, args);
+        }
+        pub fn queryRowsTx(self: @This(), tx: *DummyTx, comptime R: type, sql_str: []const u8, args: []const Value) !sqlx.QueryResult(R) {
+            return self.inner.queryRowsTx(tx, R, sql_str, args);
+        }
+    };
+    var cap = PgCaptureBackend{};
+    var pg_orm = Orm(PgRefBackend){ .backend = .{ .allocator = allocator, .inner = &cap } };
+    const pg_repo = Orm(PgRefBackend).Repository(Item){ .orm = &pg_orm };
+    const pg_row = try pg_repo.insert(.{ .name = "pg" });
+    try std.testing.expectEqual(@as(i64, 99), pg_row.id);
+    try std.testing.expect(cap.last_sql != null);
+    try std.testing.expect(std.mem.endsWith(u8, cap.last_sql.?, " RETURNING id"));
 }

@@ -68,11 +68,31 @@ pub const StructuredLogger = struct {
         self.* = undefined;
     }
 
-    /// Adds a context field applied to every later log entry
+    /// Adds or replaces a context field applied to every later log entry
     pub fn withField(self: *Self, key: []const u8, value: []const u8) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
-        const value_copy = try self.allocator.dupe(u8, value);
-        try self.context.put(key_copy, value_copy);
+        try putOwnedField(self.allocator, &self.context, key, value);
+    }
+
+    fn putOwnedField(
+        allocator: std.mem.Allocator,
+        map: *std.StringHashMap([]const u8),
+        key: []const u8,
+        value: []const u8,
+    ) !void {
+        const value_copy = try allocator.dupe(u8, value);
+        errdefer allocator.free(value_copy);
+        const gop = try map.getOrPut(key);
+        if (gop.found_existing) {
+            allocator.free(gop.value_ptr.*);
+            gop.value_ptr.* = value_copy;
+            return;
+        }
+        const key_copy = allocator.dupe(u8, key) catch |e| {
+            _ = map.remove(key);
+            return e;
+        };
+        gop.key_ptr.* = key_copy;
+        gop.value_ptr.* = value_copy;
     }
 
     /// Writes one log entry; entries below the configured level are dropped
@@ -99,9 +119,7 @@ pub const StructuredLogger = struct {
         // Merge the context fields into the entry
         var ctx_iter = self.context.iterator();
         while (ctx_iter.next()) |entry_ctx| {
-            const key = try self.allocator.dupe(u8, entry_ctx.key_ptr.*);
-            const value = try self.allocator.dupe(u8, entry_ctx.value_ptr.*);
-            try entry.fields.put(key, value);
+            try putOwnedField(self.allocator, &entry.fields, entry_ctx.key_ptr.*, entry_ctx.value_ptr.*);
         }
 
         // Merge the caller-supplied fields
@@ -110,11 +128,8 @@ pub const StructuredLogger = struct {
             inline for (fields_info.@"struct".field_names) |key| {
                 const value = @field(fields, key);
                 const value_str = try self.allocator.print("{any}", .{value});
-                // `key` is a comptime string literal (read-only memory) — dupe
-                // it before inserting: the defer above frees every map key.
-                const key_copy = try self.allocator.dupe(u8, key);
-                errdefer self.allocator.free(key_copy);
-                try entry.fields.put(key_copy, value_str);
+                defer self.allocator.free(value_str);
+                try putOwnedField(self.allocator, &entry.fields, key, value_str);
             }
         }
 
@@ -195,45 +210,49 @@ pub const LogRotator = struct {
     }
 
     pub fn write(self: *Self, data: []const u8) !void {
-        if (self.current_file == null or self.current_size + data.len > self.max_size) {
+        if (self.current_file == null or self.current_size +| data.len > self.max_size) {
             try self.rotate();
         }
 
         if (self.current_file) |file| {
             try file.writeStreamingAll(self.io, data);
-            self.current_size += data.len;
+            self.current_size +|= data.len;
         }
     }
 
     fn rotate(self: *Self) !void {
-        // Close the current file first
+        // Close the current file first and clear the handle immediately so a
+        // later failure cannot leave `deinit` closing the same fd twice.
         if (self.current_file) |file| {
             file.close(self.io);
+            self.current_file = null;
         }
 
         // Rotate the old files. Only unexpected rename failures are reported:
         // a missing source (the `.N` slot, or the base file on the first write)
         // is the normal state, and rotation must not block writes to the new log.
-        var i: u32 = self.max_files - 1;
-        while (i > 0) : (i -= 1) {
-            const old_name = try self.allocator.print("{s}.{d}", .{ self.base_path, i - 1 });
-            defer self.allocator.free(old_name);
-            const new_name = try self.allocator.print("{s}.{d}", .{ self.base_path, i });
-            defer self.allocator.free(new_name);
+        if (self.max_files > 0) {
+            var i: u32 = self.max_files - 1;
+            while (i > 0) : (i -= 1) {
+                const old_name = try self.allocator.print("{s}.{d}", .{ self.base_path, i - 1 });
+                defer self.allocator.free(old_name);
+                const new_name = try self.allocator.print("{s}.{d}", .{ self.base_path, i });
+                defer self.allocator.free(new_name);
 
-            std.Io.Dir.rename(self.dir, old_name, self.dir, new_name, self.io) catch |err| switch (err) {
+                std.Io.Dir.rename(self.dir, old_name, self.dir, new_name, self.io) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => reportInternalFailure("rotation rename failed", new_name, err),
+                };
+            }
+
+            // Move the current file to .0
+            const backup_name = try self.allocator.print("{s}.0", .{self.base_path});
+            defer self.allocator.free(backup_name);
+            std.Io.Dir.rename(self.dir, self.base_path, self.dir, backup_name, self.io) catch |err| switch (err) {
                 error.FileNotFound => {},
-                else => reportInternalFailure("rotation rename failed", new_name, err),
+                else => reportInternalFailure("rotation rename failed", backup_name, err),
             };
         }
-
-        // Move the current file to .0
-        const backup_name = try self.allocator.print("{s}.0", .{self.base_path});
-        defer self.allocator.free(backup_name);
-        std.Io.Dir.rename(self.dir, self.base_path, self.dir, backup_name, self.io) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => reportInternalFailure("rotation rename failed", backup_name, err),
-        };
 
         // Open a fresh current file
         self.current_file = try self.dir.createFile(self.io, self.base_path, .{});
@@ -252,16 +271,24 @@ const LogEntry = struct {
         var buf = std.array_list.Managed(u8).init(allocator);
         defer buf.deinit();
 
+        const msg_json = try std.json.Stringify.valueAlloc(allocator, self.message, .{});
+        defer allocator.free(msg_json);
+
         try buf.appendSlice("{");
         try buf.print("\"timestamp\":{d},", .{self.timestamp});
         try buf.print("\"level\":\"{s}\",", .{self.level.asString()});
-        try buf.print("\"message\":\"{s}\"", .{self.message});
+        try buf.print("\"message\":{s}", .{msg_json});
 
         var iter = self.fields.iterator();
         while (iter.next()) |entry| {
-            try buf.print(",\"{s}\":\"{s}\"", .{ entry.key_ptr.*, entry.value_ptr.* });
+            const key_json = try std.json.Stringify.valueAlloc(allocator, entry.key_ptr.*, .{});
+            defer allocator.free(key_json);
+            const val_json = try std.json.Stringify.valueAlloc(allocator, entry.value_ptr.*, .{});
+            defer allocator.free(val_json);
+            try buf.print(",{s}:{s}", .{ key_json, val_json });
         }
 
+        try buf.appendSlice("}\n");
         return buf.toOwnedSlice();
     }
 };
@@ -344,11 +371,22 @@ test "StructuredLogger carries a bound trace_id on every line" {
         traced_file.close(io);
     }
     try traced.withField("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736");
-    try traced.info("charged", .{});
+    // Overwriting an existing field must not leak; special chars must stay valid NDJSON.
+    try traced.withField("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736");
+    try traced.info("charged \"ok\"\nline2", .{});
     try traced.err("refund failed", .{});
     const traced_lines = try readLogFile(tmp.dir, io, "traced.log", &buf);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, traced_lines, "\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\""));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, traced_lines, "\"message\":\""));
+    // Each NDJSON line must parse as valid JSON.
+    var line_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, traced_lines, "\n"), '\n');
+    var line_count: usize = 0;
+    while (line_it.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        parsed.deinit();
+        line_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), line_count);
 }
 
 test "LogLevel ordering" {
@@ -383,6 +421,21 @@ test "LogRotator rotates by size and keeps max_files generations" {
     try expectFileContents(tmp.dir, io, "app.log.1", "aaaabbbb");
     // max_files == 3 → nothing older than .1 survives.
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "app.log.2", .{}));
+}
+
+test "LogRotator with max_files == 0 truncates without underflow" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var rotator = try LogRotator.initIn(allocator, io, tmp.dir, "single.log", 6, 0);
+    defer rotator.deinit();
+
+    try rotator.write("1234");
+    try rotator.write("5678");
+    try expectFileContents(tmp.dir, io, "single.log", "5678");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "single.log.0", .{}));
 }
 
 /// Reads `name` out of `dir` and asserts its exact contents.

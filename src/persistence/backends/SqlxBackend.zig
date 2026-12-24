@@ -6,6 +6,7 @@
 const std = @import("std");
 const sqlx = @import("../../sqlx/sqlx.zig");
 const orm = @import("../Orm.zig");
+const Time = @import("../../core/Time.zig");
 
 pub const SqlxBackend = struct {
     allocator: std.mem.Allocator,
@@ -75,23 +76,34 @@ pub const SqlxBackend = struct {
         return self.client.config.driver;
     }
 
+    /// Wall-clock Unix timestamp in seconds for persisted audit columns
+    /// (`create_time`, `update_time`). Monotonic uptime must never be persisted.
+    pub fn nowSeconds(self: @This()) i64 {
+        return Time.wallClockSeconds(self.client.io);
+    }
+
     pub fn beginTx(self: @This()) !Tx {
+        if (self.ctx.isDone()) return error.Timeout;
         return self.client.beginTx();
     }
 
-    pub fn commitTx(_: @This(), tx: *Tx) !void {
+    pub fn commitTx(self: @This(), tx: *Tx) !void {
+        if (self.ctx.isDone()) return error.Timeout;
         try tx.commit();
     }
 
     pub fn rollbackTx(_: @This(), tx: *Tx) !void {
+        // Rollback is cleanup: never refuse it even if the request budget just expired.
         try tx.rollback();
     }
 
-    pub fn execTx(_: @This(), tx: *Tx, sql_str: []const u8, args: []const Value) !ExecResult {
+    pub fn execTx(self: @This(), tx: *Tx, sql_str: []const u8, args: []const Value) !ExecResult {
+        if (self.ctx.isDone()) return error.Timeout;
         return tx.exec(sql_str, args);
     }
 
     pub fn queryRowTx(self: @This(), tx: *Tx, comptime T: type, sql_str: []const u8, args: []const Value) !?T {
+        if (self.ctx.isDone()) return error.Timeout;
         var rows = try tx.query(self.allocator, sql_str, args);
         defer rows.deinit();
         if (rows.rows.len == 0) return null;
@@ -99,6 +111,7 @@ pub const SqlxBackend = struct {
     }
 
     pub fn queryRowsTx(self: @This(), tx: *Tx, comptime T: type, sql_str: []const u8, args: []const Value) !sqlx.QueryResult(T) {
+        if (self.ctx.isDone()) return error.Timeout;
         var rows = try tx.query(self.allocator, sql_str, args);
         return sqlx.scanRowsToOwned(T, &rows, false) catch |err| {
             rows.deinit();
@@ -220,4 +233,28 @@ test "Orm.withContext arms the request budget for every repository call" {
     try std.testing.expect(orm_instance.backend.ctx.deadline_ms == null);
 }
 
-const Time = @import("../../core/Time.zig");
+test "SqlxBackend transaction methods honor expired SqlContext while rollback still runs" {
+    const allocator = std.testing.allocator;
+
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE User (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)", &.{});
+
+    const expired = sqlx.SqlContext.withDeadline(Time.monotonicNowMilliseconds() - 1);
+    var expired_backend = SqlxBackend{ .allocator = allocator, .client = &client, .ctx = expired };
+
+    // beginTx must fail immediately when deadline already expired.
+    try std.testing.expectError(error.Timeout, expired_backend.beginTx());
+
+    // Start with a live budget, then let it expire mid-transaction.
+    var live_backend = SqlxBackend{ .allocator = allocator, .client = &client, .ctx = sqlx.SqlContext.withTimeout(60_000) };
+    var tx = try live_backend.beginTx();
+    live_backend.ctx = expired;
+
+    try std.testing.expectError(error.Timeout, live_backend.execTx(&tx, "INSERT INTO User (id, name, age) VALUES (1, 'A', 1)", &.{}));
+    try std.testing.expectError(error.Timeout, live_backend.queryRowTx(&tx, User, "SELECT * FROM User", &.{}));
+    try std.testing.expectError(error.Timeout, live_backend.queryRowsTx(&tx, User, "SELECT * FROM User", &.{}));
+    try std.testing.expectError(error.Timeout, live_backend.commitTx(&tx));
+    // Rollback must still run so the connection is never leaked in an open transaction.
+    try live_backend.rollbackTx(&tx);
+}

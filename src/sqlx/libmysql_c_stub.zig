@@ -25,6 +25,7 @@ pub const MYSQL_FIELD = extern struct {
     decimals: c_uint,
     charsetnr: c_uint,
     type: c_int,
+    extension: ?*anyopaque,
 };
 
 pub const enum_field_types = c_int;
@@ -60,10 +61,14 @@ pub const MYSQL_NO_DATA: c_int = 100;
 pub const MYSQL_DATA_TRUNCATED: c_int = 101;
 pub const MYSQL_OPT_CONNECT_TIMEOUT: c_int = 0;
 pub const MYSQL_OPT_READ_TIMEOUT: c_int = 11;
-pub const MYSQL_OPT_SSL_MODE: c_int = 1053;
+pub const MYSQL_OPT_SSL_MODE: c_int = 35;
+pub const MYSQL_OPT_SSL_VERIFY_SERVER_CERT: c_int = 21;
+pub const MYSQL_OPT_SSL_ENFORCE: c_int = 39;
 pub const SSL_MODE_DISABLED: c_int = 1;
 pub const SSL_MODE_PREFERRED: c_int = 2;
 pub const SSL_MODE_REQUIRED: c_int = 3;
+pub const SSL_MODE_VERIFY_CA: c_int = 4;
+pub const SSL_MODE_VERIFY_IDENTITY: c_int = 5;
 
 pub const MYSQL_BIND = extern struct {
     length: ?*c_ulong = null,
@@ -220,4 +225,10 @@ pub fn mysql_set_character_set(_: ?*MYSQL, _: [*c]const u8) c_int {
 }
 pub fn mysql_ping(_: ?*MYSQL) c_int {
     return 1;
+}
+pub fn mysql_get_client_info() [*c]const u8 {
+    return "0.0.0-stub";
+}
+pub fn mysql_get_client_version() c_ulong {
+    return 0;
 }

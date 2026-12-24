@@ -4,6 +4,7 @@
 //! Uses HashMap for O(1) lookup + DoublyLinkedList for O(1) access order tracking.
 
 const std = @import("std");
+const Time = @import("../core/Time.zig");
 
 pub fn Cache(comptime K: type, comptime V: type) type {
     return struct {
@@ -83,7 +84,7 @@ pub fn Cache(comptime K: type, comptime V: type) type {
             const node_ptr = self.map.get(key) orelse return null;
 
             if (node_ptr.expires_at) |expires| {
-                if (0 > expires) {
+                if (Time.monotonicNowMilliseconds() > expires) {
                     self.removeNode(node_ptr);
                     return null;
                 }
@@ -102,10 +103,11 @@ pub fn Cache(comptime K: type, comptime V: type) type {
         /// that went on to read back its own write got a miss. This one has an
         /// error channel, so the cancelation is the caller's to handle.
         pub fn set(self: *Self, key: K, value: V, ttl_ms: ?i64) !void {
+            if (self.max_size == 0) return;
             self.mutex.lock(self.io) catch |err| return err;
             defer self.mutex.unlock(self.io);
 
-            const expires_at = if (ttl_ms) |ttl| 0 + ttl else null;
+            const expires_at = if (ttl_ms) |ttl| Time.monotonicNowMilliseconds() +| ttl else null;
 
             // If key exists, update it
             if (self.map.get(key)) |node_ptr| {
@@ -226,9 +228,24 @@ test "cache ttl" {
     var cache = Cache(u32, []const u8).init(std.testing.allocator, std.testing.io, 10);
     defer cache.deinit();
 
-    try cache.set(1, "hello", 0);
-    // Without real time, we just verify the item was set successfully
+    try cache.set(1, "hello", 5000);
     try std.testing.expectEqualStrings("hello", cache.get(1).?.*);
+
+    // Already-expired negative TTL must immediately evict on get.
+    try cache.set(2, "stale", -1);
+    try std.testing.expect(cache.get(2) == null);
+    try std.testing.expectEqual(@as(usize, 1), cache.size());
+
+    // Positive short TTL expires once monotonic clock advances past it.
+    try cache.set(3, "short", 15);
+    try std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(35), .awake);
+    try std.testing.expect(cache.get(3) == null);
+
+    // max_size == 0 stores nothing.
+    var zero = Cache(u32, u32).init(std.testing.allocator, std.testing.io, 0);
+    defer zero.deinit();
+    try zero.set(1, 42, null);
+    try std.testing.expectEqual(@as(usize, 0), zero.size());
 }
 
 test "cache lru eviction" {

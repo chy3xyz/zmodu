@@ -215,4 +215,9 @@ test "CacheAside warmup" {
     try std.testing.expect(cache.get("a") != null);
     try std.testing.expect(cache.get("b") != null);
     try std.testing.expect(cache.get("c") != null);
+
+    const stats = aside.getStats();
+    try std.testing.expectEqual(@as(usize, 3), stats.entries);
+    try std.testing.expectEqual(@as(u64, 3), stats.hits);
+    try std.testing.expectEqual(@as(u64, 3), stats.misses);
 }

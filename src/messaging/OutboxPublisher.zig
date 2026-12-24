@@ -93,10 +93,19 @@ pub const OutboxPublisher = struct {
         });
     }
 
-    /// Create the outbox table on `client`'s connection, in its dialect.
-    /// Call once at startup; `CREATE TABLE IF NOT EXISTS` makes it idempotent.
+    /// Create the outbox table (and index) on `client`'s connection, in its
+    /// dialect. Call once at startup; `CREATE TABLE/INDEX IF NOT EXISTS` makes
+    /// it idempotent. Executes table and index DDL as separate statements so
+    /// SQLite (`sqlite3_prepare_v2`, which stops at the first `;`) and single-
+    /// statement PG paths always create `idx_status_created`.
     pub fn ensureTable(client: *sqlx.Client) !void {
-        _ = try client.exec(migrationSqlFor(client.config.driver), &.{});
+        const full = migrationSqlFor(client.config.driver);
+        var it = std.mem.splitScalar(u8, full, ';');
+        while (it.next()) |raw| {
+            const stmt = std.mem.trim(u8, raw, " \t\r\n");
+            if (stmt.len == 0) continue;
+            _ = try client.exec(stmt, &.{});
+        }
     }
 
     /// Build SQL to create the outbox table for the given dialect.
@@ -258,7 +267,10 @@ pub const OutboxPublisher = struct {
         }
         if (policy.older_than_seconds) |secs| {
             try sql.appendSlice(self.allocator, " AND updated_at <= ");
-            try sql.appendSlice(self.allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{@divTrunc(now_ms, 1000) - @as(i64, @intCast(secs))}));
+            const now_s = @divTrunc(now_ms, 1000);
+            const delta = std.math.cast(i64, secs) orelse std.math.maxInt(i64);
+            const cutoff = std.math.sub(i64, now_s, delta) catch std.math.minInt(i64);
+            try sql.appendSlice(self.allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{cutoff}));
         }
         if (policy.tenant_id) |t| {
             try sql.appendSlice(self.allocator, " AND tenant_id = ");
@@ -310,11 +322,15 @@ pub const OutboxPublisher = struct {
         }
         const topic_owned = !std.mem.eql(u8, external_topic, topic);
         var owned_topic: ?[]const u8 = null;
+        errdefer if (owned_topic) |t| self.allocator.free(t);
         if (topic_owned) {
             owned_topic = try self.allocator.dupe(u8, external_topic);
             external_topic = owned_topic.?;
         }
-        const envelope = try self.allocator.print("{{\"event\":\"{s}\",\"data\":{s}}}", .{ external_topic, payload });
+        const escaped_topic = try std.json.Stringify.valueAlloc(self.allocator, external_topic, .{});
+        defer self.allocator.free(escaped_topic);
+        const envelope = try self.allocator.print("{{\"event\":{s},\"data\":{s}}}", .{ escaped_topic, payload });
+        errdefer self.allocator.free(envelope);
         const insert = if (tenant_id) |t|
             try self.buildInsertForTenant(external_topic, envelope, t)
         else
@@ -378,21 +394,42 @@ pub const OutboxPoller = struct {
         );
     }
 
+    fn escapeSqlLiteral(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        for (raw) |c| {
+            if (c == '\'') {
+                try out.appendSlice(allocator, "''");
+            } else if (c == 0) {
+                continue;
+            } else {
+                try out.append(allocator, c);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     /// Build the UPDATE query to record a retry failure.
     pub fn buildMarkRetry(self: *Self, entry_id: i64, retry_count: u32, error_msg: []const u8) ![]const u8 {
+        try sqlx.validateIdentifier(self.outbox_table);
         const now = Time.monotonicNowSeconds();
+        const safe_err = try escapeSqlLiteral(self.allocator, error_msg);
+        defer self.allocator.free(safe_err);
         return self.allocator.print(
             "UPDATE {s} SET retry_count = {d}, error_message = '{s}', updated_at = {d} WHERE id = {d}",
-            .{ self.outbox_table, retry_count, error_msg, now, entry_id },
+            .{ self.outbox_table, retry_count, safe_err, now, entry_id },
         );
     }
 
     /// Build the UPDATE query to mark an entry as permanently failed.
     pub fn buildMarkFailed(self: *Self, entry_id: i64, error_msg: []const u8) ![]const u8 {
+        try sqlx.validateIdentifier(self.outbox_table);
         const now = Time.monotonicNowSeconds();
+        const safe_err = try escapeSqlLiteral(self.allocator, error_msg);
+        defer self.allocator.free(safe_err);
         return self.allocator.print(
             "UPDATE {s} SET status = 3, error_message = '{s}', updated_at = {d} WHERE id = {d}",
-            .{ self.outbox_table, error_msg, now, entry_id },
+            .{ self.outbox_table, safe_err, now, entry_id },
         );
     }
 
@@ -732,4 +769,41 @@ test "OutboxPoller process entry failure" {
 test "OutboxStats buildQuery" {
     const sql = OutboxStats.buildQuery("event_outbox");
     try std.testing.expect(std.mem.indexOf(u8, sql, "GROUP BY status") != null);
+}
+
+test "OutboxPublisher ensureTable creates index on sqlite, buildResubmit handles huge secs, externalize escapes JSON, and poller escapes quotes" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    try OutboxPublisher.ensureTable(&client);
+
+    const IdxRow = struct { name: []const u8 };
+    var idxs = try client.queryRows(IdxRow, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_status_created'", &.{});
+    defer idxs.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), idxs.items.len);
+
+    var pub_inst = OutboxPublisher.init(allocator, .{});
+    const resub = try pub_inst.buildResubmit(.{ .older_than_seconds = std.math.maxInt(u64) }, 1_000_000);
+    defer allocator.free(resub);
+    try std.testing.expect(std.mem.indexOf(u8, resub, "AND updated_at <= ") != null);
+
+    var ext = try pub_inst.externalize("a\"b\\c", "{\"k\":1}", null, &.{});
+    defer ext.deinit(allocator);
+    // Envelope must be valid JSON even with quotes and backslashes in topic.
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, ext.insert.params.payload, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("a\"b\\c", parsed.value.object.get("event").?.string);
+
+    const noop = struct {
+        fn f(_: []const u8, _: []const u8) anyerror!void {}
+    }.f;
+    var poller = OutboxPoller.init(allocator, .{}, &noop);
+    const retry_sql = try poller.buildMarkRetry(1, 2, "can't connect; DROP TABLE event_outbox");
+    defer allocator.free(retry_sql);
+    try std.testing.expect(std.mem.indexOf(u8, retry_sql, "error_message = 'can''t connect; DROP TABLE event_outbox'") != null);
+
+    const fail_sql = try poller.buildMarkFailed(1, "it's broken");
+    defer allocator.free(fail_sql);
+    try std.testing.expect(std.mem.indexOf(u8, fail_sql, "error_message = 'it''s broken'") != null);
 }

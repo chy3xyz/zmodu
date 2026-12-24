@@ -186,43 +186,65 @@ pub const NatsClient = struct {
 
         // ── Send CONNECT ──
         var connect_json = std.ArrayList(u8).empty;
-        defer connect_json.deinit(self.allocator);
+        defer {
+            std.crypto.secureZero(u8, connect_json.items);
+            connect_json.deinit(self.allocator);
+        }
 
-        // Build JSON using allocPrint + appendSlice (Zig 0.17 no writer() on ArrayList)
-        const open = try self.allocator.print("{{\"name\":\"{s}\"", .{self.config.name});
-        defer self.allocator.free(open);
-        try connect_json.appendSlice(self.allocator, open);
-
-        const fixed = try self.allocator.print(",\"verbose\":false,\"pedantic\":false,\"lang\":\"zig\",\"version\":\"0.9\"", .{});
-        defer self.allocator.free(fixed);
-        try connect_json.appendSlice(self.allocator, fixed);
+        const name_json = try std.json.Stringify.valueAlloc(self.allocator, self.config.name, .{});
+        defer self.allocator.free(name_json);
+        try connect_json.appendSlice(self.allocator, "{\"name\":");
+        try connect_json.appendSlice(self.allocator, name_json);
+        try connect_json.appendSlice(self.allocator, ",\"verbose\":false,\"pedantic\":false,\"lang\":\"zig\",\"version\":\"0.9\"");
 
         if (self.config.username) |u| {
-            const user_part = try self.allocator.print(",\"user\":\"{s}\"", .{u});
-            defer self.allocator.free(user_part);
-            try connect_json.appendSlice(self.allocator, user_part);
+            const user_json = try std.json.Stringify.valueAlloc(self.allocator, u, .{});
+            defer self.allocator.free(user_json);
+            try connect_json.appendSlice(self.allocator, ",\"user\":");
+            try connect_json.appendSlice(self.allocator, user_json);
         }
         if (self.config.password) |p| {
-            const pass_part = try self.allocator.print(",\"pass\":\"{s}\"", .{p});
-            defer self.allocator.free(pass_part);
-            try connect_json.appendSlice(self.allocator, pass_part);
+            const pass_json = try std.json.Stringify.valueAlloc(self.allocator, p, .{});
+            defer {
+                std.crypto.secureZero(u8, pass_json);
+                self.allocator.free(pass_json);
+            }
+            try connect_json.appendSlice(self.allocator, ",\"pass\":");
+            try connect_json.appendSlice(self.allocator, pass_json);
         }
         if (self.config.token) |t| {
-            const token_part = try self.allocator.print(",\"auth_token\":\"{s}\"", .{t});
-            defer self.allocator.free(token_part);
-            try connect_json.appendSlice(self.allocator, token_part);
+            const tok_json = try std.json.Stringify.valueAlloc(self.allocator, t, .{});
+            defer {
+                std.crypto.secureZero(u8, tok_json);
+                self.allocator.free(tok_json);
+            }
+            try connect_json.appendSlice(self.allocator, ",\"auth_token\":");
+            try connect_json.appendSlice(self.allocator, tok_json);
         }
         try connect_json.append(self.allocator, '}');
 
         var wbuf: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &wbuf);
         var w = stream.writer(self.io, &wbuf);
         try w.interface.writeAll("CONNECT ");
         try w.interface.writeAll(connect_json.items);
         try w.interface.writeAll("\r\n");
         try w.interface.flush();
 
+        // Close any previous socket before replacing it so reconnect never leaks fds.
+        if (self.stream) |*old| old.close(self.io);
+        self.pending.clearRetainingCapacity();
         self.stream = stream;
         return server_info;
+    }
+
+    fn validateToken(token: []const u8) error{InvalidSubject}!void {
+        if (token.len == 0) return error.InvalidSubject;
+        for (token) |c| {
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == 0) {
+                return error.InvalidSubject;
+            }
+        }
     }
 
     /// Publish a message to a subject.
@@ -232,6 +254,8 @@ pub const NatsClient = struct {
 
     /// Publish with optional reply subject (for request-reply).
     pub fn publishReply(self: *Self, subject: []const u8, reply_to: ?[]const u8, payload: []const u8) !void {
+        try validateToken(subject);
+        if (reply_to) |rt| try validateToken(rt);
         const s = self.stream orelse return error.NotConnected;
         var wbuf: [4096]u8 = undefined;
         var w = s.writer(self.io, &wbuf);
@@ -260,10 +284,23 @@ pub const NatsClient = struct {
 
     /// Subscribe with queue group for load-balanced delivery.
     pub fn subscribeGroup(self: *Self, subject: []const u8, queue_group: ?[]const u8, callback: *const fn (Message) void) !u64 {
+        try validateToken(subject);
+        if (queue_group) |qg| try validateToken(qg);
         const s = self.stream orelse return error.NotConnected;
 
         self.sid_counter += 1;
         const sid = self.sid_counter;
+
+        const key = try self.allocator.print("{d}", .{sid});
+        errdefer self.allocator.free(key);
+        const subject_copy = try self.allocator.dupe(u8, subject);
+        errdefer self.allocator.free(subject_copy);
+        const queue_copy: ?[]u8 = if (queue_group) |qg| try self.allocator.dupe(u8, qg) else null;
+        errdefer if (queue_copy) |qg| self.allocator.free(qg);
+
+        // Reserve map capacity BEFORE sending SUB on the wire so an OOM cannot
+        // leave an orphaned subscription on the server.
+        try self.subscriptions.ensureUnusedCapacity(1);
 
         var wbuf: [4096]u8 = undefined;
         var w = s.writer(self.io, &wbuf);
@@ -280,17 +317,7 @@ pub const NatsClient = struct {
         try w.interface.writeAll(sid_str);
         try w.interface.flush();
 
-        const key = try self.allocator.print("{d}", .{sid});
-        errdefer self.allocator.free(key);
-        // Dupe into locals with an errdefer each (the web4/challenge.zig
-        // pattern): built inline in the `put` argument list, the subject copy
-        // leaked when the queue-group dupe failed, and both copies leaked when
-        // `put` itself failed.
-        const subject_copy = try self.allocator.dupe(u8, subject);
-        errdefer self.allocator.free(subject_copy);
-        const queue_copy: ?[]u8 = if (queue_group) |qg| try self.allocator.dupe(u8, qg) else null;
-        errdefer if (queue_copy) |qg| self.allocator.free(qg);
-        try self.subscriptions.put(key, .{
+        self.subscriptions.putAssumeCapacity(key, .{
             .sid = sid,
             .subject = subject_copy,
             .queue_group = queue_copy,
@@ -331,20 +358,19 @@ pub const NatsClient = struct {
     /// error.Timeout when no reply arrives in time, error.ConnectionClosed
     /// when the peer goes away while waiting.
     pub fn request(self: *Self, subject: []const u8, payload: []const u8, timeout_ms: u64) ![]const u8 {
+        try validateToken(subject);
         const s = self.stream orelse return error.NotConnected;
         if (self.draining) return error.Reentrant;
 
-        // Generate unique inbox subject
-        var inbox_buf: [64]u8 = undefined;
-        const inbox = try std.fmt.bufPrint(&inbox_buf, "_INBOX.zm{d}", .{Time.monotonicNowMilliseconds()});
-
-        // Send SUB for the inbox
+        // Generate unique inbox subject (sid_counter breaks same-ms collisions).
         self.sid_counter += 1;
         const req_sid = self.sid_counter;
+        var inbox_buf: [64]u8 = undefined;
+        const inbox = try std.fmt.bufPrint(&inbox_buf, "_INBOX.zm{d}.{d}", .{ Time.monotonicNowMilliseconds(), req_sid });
         {
             var wbuf: [256]u8 = undefined;
             var w = s.writer(self.io, &wbuf);
-            var sub_buf: [64]u8 = undefined;
+            var sub_buf: [96]u8 = undefined;
             const sub_str = try std.fmt.bufPrint(&sub_buf, "SUB {s} {d}\r\n", .{ inbox, req_sid });
             try w.interface.writeAll(sub_str);
             try w.interface.flush();
@@ -361,7 +387,9 @@ pub const NatsClient = struct {
         // `pending` so a reply split across TCP segments — or larger than one
         // 8 KiB read — is still reassembled; other traffic that arrives while
         // waiting is dispatched normally instead of being dropped.
-        const deadline = Time.monotonicNowMilliseconds() + @as(i64, @intCast(timeout_ms));
+        const now_ms = Time.monotonicNowMilliseconds();
+        const delta_ms = std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64);
+        const deadline = std.math.add(i64, now_ms, delta_ms) catch std.math.maxInt(i64);
         var rbuf: [8192]u8 = undefined;
 
         while (true) {
@@ -417,7 +445,9 @@ pub const NatsClient = struct {
         try w.interface.writeAll("PING\r\n");
         try w.interface.flush();
 
-        const deadline = Time.monotonicNowMilliseconds() + @as(i64, @intCast(self.config.ping_timeout_ms));
+        const ping_now = Time.monotonicNowMilliseconds();
+        const ping_delta = std.math.cast(i64, self.config.ping_timeout_ms) orelse std.math.maxInt(i64);
+        const deadline = std.math.add(i64, ping_now, ping_delta) catch std.math.maxInt(i64);
         var rbuf: [8192]u8 = undefined;
         while (true) {
             const n = sockread.readSome(s, &rbuf) catch return error.ConnectionError;
@@ -495,11 +525,14 @@ pub const NatsClient = struct {
                     continue;
                 };
                 const payload_start = line_end + 1;
+                // Guard against malicious/corrupt huge `payload_len` overflowing `usize`.
+                const needed = std.math.add(usize, header.payload_len, 2) catch return error.MessageTooLarge;
+                if (needed > max_pending_bytes) return error.MessageTooLarge;
                 // Header complete but the payload (or its trailing CRLF) is
                 // still in flight: keep the whole frame for the next read.
-                if (payload_start + header.payload_len + 2 > data.len) break;
+                if (data.len - payload_start < needed) break;
                 const payload = data[payload_start .. payload_start + header.payload_len];
-                pos = payload_start + header.payload_len + 2;
+                pos = payload_start + needed;
 
                 if (request_sid) |rs| {
                     if (header.sid == rs) {
@@ -1040,4 +1073,24 @@ test "NatsClient connect returns a ServerInfo backed by the client's buffer" {
     try std.testing.expectEqual(@as(u16, 4222), info.port);
     try std.testing.expectEqual(@as(usize, 1048576), info.max_payload);
     try std.testing.expect(info.raw_json.len > 0);
+}
+
+test "NatsClient rejects CRLF/whitespace subject injection and huge MSG payload_len without overflow" {
+    const allocator = std.testing.allocator;
+    var client = NatsClient.init(allocator, std.testing.io, .{});
+    defer client.deinit();
+
+    // Subject / reply_to / queue_group with CRLF or spaces must fail before writing to wire.
+    try std.testing.expectError(error.InvalidSubject, client.publish("a\r\nSUB > 99", "x"));
+    try std.testing.expectError(error.InvalidSubject, client.publish("a b", "x"));
+    try std.testing.expectError(error.InvalidSubject, client.publish("", "x"));
+    try std.testing.expectError(error.InvalidSubject, client.publishReply("ok", "bad\r\n", "x"));
+    const noop = struct {
+        fn cb(_: NatsClient.Message) void {}
+    }.cb;
+    try std.testing.expectError(error.InvalidSubject, client.subscribeGroup("ok", "bad group", noop));
+
+    // Malicious huge payload_len (maxInt(usize)) must return MessageTooLarge instead of overflowing.
+    try client.appendPending("MSG foo 1 18446744073709551615\r\n");
+    try std.testing.expectError(error.MessageTooLarge, client.drainPending(null));
 }

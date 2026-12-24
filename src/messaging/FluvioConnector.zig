@@ -78,9 +78,9 @@ pub const FluvioConnector = struct {
             return t.produceFn(t.ptr, self.allocator, self.io, topic, key, value);
         }
         if (!self.cli_available) return error.FluvioUnavailable;
-        if (std.mem.indexOfScalar(u8, topic, 0) != null or
-            std.mem.indexOfScalar(u8, key, 0) != null or
-            std.mem.indexOfScalar(u8, value, 0) != null)
+        if (std.mem.indexOfAny(u8, topic, "\x00\r\n") != null or
+            std.mem.indexOfAny(u8, key, "\x00\t\r\n") != null or
+            std.mem.indexOfAny(u8, value, "\x00\r\n") != null)
             return error.FluvioInvalidArgument;
 
         const line = try self.allocator.print("{s}\t{s}\n", .{ key, value });
@@ -203,10 +203,15 @@ fn runWithStdin(
     // Reap on any early return; after a successful `wait` this is a no-op.
     defer child.kill(io);
 
-    const stdin = child.stdin orelse return error.FluvioError;
-    child.stdin = null;
-    defer stdin.close(io);
-    try stdin.writeStreamingAll(io, stdin_bytes);
+    // Close stdin immediately after writing so the child observes EOF before
+    // we drain stdout/stderr (leaving it deferred until function exit deadlocks
+    // any child that reads stdin until EOF, such as `fluvio produce`).
+    {
+        const stdin = child.stdin orelse return error.FluvioError;
+        child.stdin = null;
+        defer stdin.close(io);
+        try stdin.writeStreamingAll(io, stdin_bytes);
+    }
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
@@ -537,4 +542,28 @@ test "FluvioConnector parse empty consume" {
         allocator.free(records);
     }
     try std.testing.expectEqual(@as(usize, 0), records.len);
+}
+
+test "FluvioConnector runWithStdin closes stdin before draining stdout" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const res = try runWithStdin(allocator, std.testing.io, &.{"cat"}, "hello\tworld\n");
+    defer {
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+    }
+    try std.testing.expect(res.term.success());
+    try std.testing.expectEqualStrings("hello\tworld\n", res.stdout);
+}
+
+test "FluvioConnector produce rejects newline and tab smuggling" {
+    const allocator = std.testing.allocator;
+    var connector = try FluvioConnector.init(allocator, std.testing.io, .{});
+    defer connector.deinit();
+    connector.cli_available = true;
+    connector.transport = null;
+
+    try std.testing.expectError(error.FluvioInvalidArgument, connector.produce("t", "k\tbad", "v"));
+    try std.testing.expectError(error.FluvioInvalidArgument, connector.produce("t", "k", "v\ninjected"));
+    try std.testing.expectError(error.FluvioInvalidArgument, connector.produce("t\nbad", "k", "v"));
 }

@@ -19,6 +19,16 @@ pub const Policy = struct {
     jitter: f64 = 0.1,
 };
 
+fn nextDelayMs(delay_ms: u64, policy: Policy) u64 {
+    if (!std.math.isFinite(policy.multiplier) or policy.multiplier <= 0.0) {
+        return @min(delay_ms, policy.max_delay_ms);
+    }
+    const max_f = @as(f64, @floatFromInt(policy.max_delay_ms));
+    const scaled = @as(f64, @floatFromInt(delay_ms)) * policy.multiplier;
+    if (!std.math.isFinite(scaled) or scaled >= max_f) return policy.max_delay_ms;
+    return @intFromFloat(@max(0.0, scaled));
+}
+
 /// Retry function with generic return type
 pub fn retry(comptime T: type, policy: Policy, operation: *const fn () errors.ResultT(T)) errors.ResultT(T) {
     var delay_ms: u64 = policy.initial_delay_ms;
@@ -33,11 +43,8 @@ pub fn retry(comptime T: type, policy: Policy, operation: *const fn () errors.Re
                 return result;
             }
 
-            // Calculate delay with exponential backoff and jitter
-            const jitter_amount = @as(f64, @floatFromInt(delay_ms)) * policy.jitter;
-            _ = jitter_amount;
             // sync shim: no sleep in this context; the io-aware path uses std.Io.sleep
-            delay_ms = @min(policy.max_delay_ms, @as(u64, @intFromFloat(@as(f64, @floatFromInt(delay_ms)) * policy.multiplier)));
+            delay_ms = nextDelayMs(delay_ms, policy);
         }
     }
 
@@ -55,11 +62,9 @@ pub fn retryVoid(policy: Policy, operation: *const fn () errors.Result) errors.R
                 return err;
             }
 
-            const jitter_amount = @as(f64, @floatFromInt(delay_ms)) * policy.jitter;
-            _ = jitter_amount;
             // sync shim: no sleep in this context; the io-aware path uses std.Io.sleep
-
-            delay_ms = @min(policy.max_delay_ms, @as(u64, @intFromFloat(@as(f64, @floatFromInt(delay_ms)) * policy.multiplier)));
+            delay_ms = nextDelayMs(delay_ms, policy);
+            continue;
         };
         return;
     }
@@ -98,4 +103,18 @@ test "retry failure" {
 
     const result = retry(u32, .{ .max_attempts = 2, .initial_delay_ms = 10 }, op);
     try std.testing.expectError(error.ServerError, result);
+}
+
+test "retryVoid actually retries on error instead of returning immediately" {
+    var count: u32 = 0;
+    const Op = struct {
+        var c: *u32 = undefined;
+        fn operation() errors.Result {
+            c.* += 1;
+            if (c.* < 3) return error.ServerError;
+        }
+    };
+    Op.c = &count;
+    try retryVoid(.{ .max_attempts = 5, .initial_delay_ms = 1, .multiplier = 1e300 }, Op.operation);
+    try std.testing.expectEqual(@as(u32, 3), count);
 }

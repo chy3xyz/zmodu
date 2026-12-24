@@ -92,9 +92,12 @@ pub fn sqlStateToError(sql_state: SqlState) DatabaseError {
     if (std.mem.eql(u8, sql_state, "25001")) return error.ReadOnlyViolation;
     if (std.mem.eql(u8, sql_state, "25002")) return error.ReadOnlyViolation;
     if (std.mem.eql(u8, sql_state, "23000")) return error.ConstraintViolation;
+    if (std.mem.eql(u8, sql_state, "23001")) return error.ConstraintViolation;
+    if (std.mem.eql(u8, sql_state, "23502")) return error.ConstraintViolation;
     if (std.mem.eql(u8, sql_state, "23505")) return error.ConstraintViolation;
     if (std.mem.eql(u8, sql_state, "23503")) return error.ConstraintViolation;
     if (std.mem.eql(u8, sql_state, "23514")) return error.ConstraintViolation;
+    if (std.mem.eql(u8, sql_state, "23P01")) return error.ConstraintViolation;
     if (std.mem.eql(u8, sql_state, "08004")) return error.ConnectionFailed;
     if (std.mem.eql(u8, sql_state, "08001")) return error.ConnectionFailed;
     if (std.mem.eql(u8, sql_state, "02000")) return error.NotFound;
@@ -113,6 +116,9 @@ test "sqlStateToError maps known SQLStates and falls back to Other" {
     try std.testing.expectEqual(error.SerializationFailure, sqlStateToError("40001"));
     try std.testing.expectEqual(error.ReadOnlyViolation, sqlStateToError("25001"));
     try std.testing.expectEqual(error.ConstraintViolation, sqlStateToError("23505"));
+    try std.testing.expectEqual(error.ConstraintViolation, sqlStateToError("23502"));
+    try std.testing.expectEqual(error.ConstraintViolation, sqlStateToError("23P01"));
+    try std.testing.expectEqual(error.ConstraintViolation, sqlStateToError("23001"));
     try std.testing.expectEqual(error.NotFound, sqlStateToError("02000"));
     try std.testing.expectEqual(error.QueryFailed, sqlStateToError("42P01"));
     try std.testing.expectEqual(error.Timeout, sqlStateToError("57014"));

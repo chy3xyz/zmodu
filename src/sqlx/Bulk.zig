@@ -111,6 +111,7 @@ fn appendUpsertSuffix(
         else => {
             // SQLite / PostgreSQL: ON CONFLICT ("id") DO UPDATE SET
             // "c"=excluded."c" (double-quoted identifiers are valid in both).
+            if (opts.conflict_columns.len == 0) return error.EmptyConflictColumns;
             try buf.appendSlice(allocator, " ON CONFLICT (");
             for (opts.conflict_columns, 0..) |c, i| {
                 if (i > 0) try buf.appendSlice(allocator, ", ");
@@ -158,19 +159,29 @@ pub fn flattenArgs(
     rows: []const []const sqlx.Value,
 ) ![]sqlx.Value {
     var total: usize = 0;
-    for (rows) |r| total += r.len;
+    for (rows) |r| {
+        total = std.math.add(usize, total, r.len) catch return error.OutOfMemory;
+    }
     const out = try allocator.alloc(sqlx.Value, total);
     var idx: usize = 0;
     for (rows) |r| {
-        for (r) |v| {
-            out[idx] = v;
-            idx += 1;
-        }
+        @memcpy(out[idx .. idx + r.len], r);
+        idx += r.len;
     }
     return out;
 }
 
+/// Safe per-statement parameter budget by dialect (SQLite 32766, PG/MySQL 65535).
+fn maxBindParamsForDialect(dialect: Dialect) usize {
+    return switch (dialect) {
+        .sqlite => 32000,
+        .postgres, .mysql => 65000,
+    };
+}
+
 /// One-shot helper: build the SQL, flatten the args, run `exec`.
+/// Automatically chunks large batches so they stay under the driver's bound
+/// parameter limit (SQLite 32766 / PG & MySQL 65535).
 /// `exec` must expose `exec(sql: []const u8, args: []const Value) !ExecResult`
 /// (Client, Transaction, SqlxBackend all qualify).
 pub fn insertMany(
@@ -182,14 +193,36 @@ pub fn insertMany(
     dialect: Dialect,
     upsert: ?UpsertOpts,
 ) !sqlx.ExecResult {
+    if (rows.len == 0) return error.EmptyRows;
+    if (columns.len == 0) return error.EmptyColumns;
     for (rows) |r| {
         if (r.len != columns.len) return error.ColumnCountMismatch;
     }
-    const sql = try buildInsertMany(allocator, table, columns, rows.len, dialect, upsert);
-    defer allocator.free(sql);
-    const args = try flattenArgs(allocator, rows);
-    defer allocator.free(args);
-    return exec.exec(sql, args);
+    const max_params = maxBindParamsForDialect(dialect);
+    const max_rows_per_chunk = @max(@as(usize, 1), max_params / columns.len);
+    if (rows.len <= max_rows_per_chunk) {
+        const sql = try buildInsertMany(allocator, table, columns, rows.len, dialect, upsert);
+        defer allocator.free(sql);
+        const args = try flattenArgs(allocator, rows);
+        defer allocator.free(args);
+        return exec.exec(sql, args);
+    }
+
+    var total: sqlx.ExecResult = .{};
+    var start: usize = 0;
+    while (start < rows.len) {
+        const end = @min(start + max_rows_per_chunk, rows.len);
+        const chunk = rows[start..end];
+        const sql = try buildInsertMany(allocator, table, columns, chunk.len, dialect, upsert);
+        defer allocator.free(sql);
+        const args = try flattenArgs(allocator, chunk);
+        defer allocator.free(args);
+        const res = try exec.exec(sql, args);
+        total.rows_affected += res.rows_affected;
+        if (total.last_insert_id == null) total.last_insert_id = res.last_insert_id;
+        start = end;
+    }
+    return total;
 }
 
 // ------------------------------------------------------------------
@@ -279,4 +312,22 @@ test "flattenArgs concatenates rows in order" {
     try testing.expectEqual(@as(i64, 1), flat[0].int);
     try testing.expectEqualStrings("a", flat[1].string);
     try testing.expectEqual(@as(i64, 2), flat[2].int);
+}
+
+test "buildInsertMany rejects empty conflict_columns on sqlite and postgres" {
+    try expectBuildRejected(
+        buildInsertMany(testing.allocator, "t", &.{ "id", "name" }, 1, .sqlite, .{ .conflict_columns = &.{} }),
+        "EmptyConflictColumns",
+    );
+    try expectBuildRejected(
+        buildInsertMany(testing.allocator, "t", &.{ "id", "name" }, 1, .postgres, .{ .conflict_columns = &.{} }),
+        "EmptyConflictColumns",
+    );
+    // MySQL ON DUPLICATE KEY UPDATE does not use conflict_columns.
+    const mysql_sql = try buildInsertMany(testing.allocator, "t", &.{ "id", "name" }, 1, .mysql, .{
+        .conflict_columns = &.{},
+        .update_columns = &.{"name"},
+    });
+    defer testing.allocator.free(mysql_sql);
+    try testing.expectEqualStrings("INSERT INTO t (id, name) VALUES (?,?) ON DUPLICATE KEY UPDATE name=VALUES(name)", mysql_sql);
 }

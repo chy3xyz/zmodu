@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const redis = @import("../redis/redis.zig");
+const RateLimiter = @import("RateLimiter.zig").RateLimiter;
 
 /// Distributed rate limiter backed by Redis.
 ///
@@ -27,10 +28,11 @@ pub const RedisRateLimiter = struct {
 
         // Set expiry on the first request in the window
         if (count == 1) {
-            try self.redis.expire(key, @intCast(self.window_seconds));
+            const ttl = std.math.cast(u32, self.window_seconds) orelse std.math.maxInt(u32);
+            try self.redis.expire(key, ttl);
         }
 
-        return count <= @as(i64, @intCast(self.max_requests));
+        return count <= 0 or @as(u64, @intCast(count)) <= self.max_requests;
     }
 
     /// Get the current request count for a key within its window.
@@ -50,8 +52,8 @@ pub const RedisRateLimiter = struct {
     }
 
     /// Try acquire with automatic local fallback when Redis is unreachable or returns error.
-    pub fn allowWithFallback(self: *Self, key: []const u8, local_limiter: ?*@import("RateLimiter.zig").RateLimiter) bool {
-        const is_redis_valid = if (@intFromPtr(self.redis) == 0) false else self.redis.stream != null;
+    pub fn allowWithFallback(self: *Self, key: []const u8, local_limiter: ?*RateLimiter) bool {
+        const is_redis_valid = self.redis.stream != null;
         const allowed = if (!is_redis_valid) blk: {
             std.log.warn("[RedisRateLimiter] Redis client disconnected, falling back to local RateLimiter for key='{s}'", .{key});
             if (local_limiter) |ll| {

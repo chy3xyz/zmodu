@@ -33,6 +33,7 @@ pub const RateLimiter = struct {
             // can't pin a full bucket forever.
             try self.redis.expire(key, window_seconds);
         }
+        if (count <= 0) return true;
         return @as(u64, @intCast(count)) <= max;
     }
 };

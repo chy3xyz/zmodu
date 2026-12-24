@@ -1,5 +1,6 @@
 const std = @import("std");
 const Time = @import("../core/Time.zig");
+const SpinLock = @import("../core/SpinLock.zig").SpinLock;
 
 /// Bulkhead pattern — semaphore-based concurrency isolation
 ///
@@ -30,6 +31,8 @@ pub const Bulkhead = struct {
     waiting: u32,
     /// Statistics
     stats: BulkheadStats,
+    /// Guards active_calls, waiting, and stats across concurrent callers.
+    lock: SpinLock = .{},
 
     pub const BulkheadStats = struct {
         total_acquired: u64 = 0,
@@ -62,6 +65,8 @@ pub const Bulkhead = struct {
     /// Try to acquire the semaphore
     /// Returns true on success, false when busy
     pub fn tryAcquire(self: *Self) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.active_calls < self.max_concurrent) {
             self.active_calls += 1;
             self.stats.total_acquired += 1;
@@ -74,17 +79,17 @@ pub const Bulkhead = struct {
         return false;
     }
 
-    /// Acquire the semaphore (blocks until a slot is available)
+    /// Acquire the semaphore (blocks until a slot is available when queued)
     pub fn acquire(self: *Self) void {
         if (self.tryAcquire()) return;
 
-        // Check whether the caller may queue up and block waiting
+        self.lock.lock();
         if (self.max_queue > 0 and self.waiting < self.max_queue) {
             self.waiting += 1;
-            // Spin-wait (simplified: a real implementation would use a condition variable)
             while (self.active_calls >= self.max_concurrent) {
-                // yield
+                self.lock.unlock();
                 std.atomic.spinLoopHint();
+                self.lock.lock();
             }
             self.waiting -= 1;
             self.active_calls += 1;
@@ -92,14 +97,17 @@ pub const Bulkhead = struct {
             if (self.active_calls > self.stats.peak_concurrent) {
                 self.stats.peak_concurrent = self.active_calls;
             }
+            self.lock.unlock();
             return;
         }
-
         self.stats.total_rejected += 1;
+        self.lock.unlock();
     }
 
     /// Release the semaphore
     pub fn release(self: *Self) void {
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.active_calls > 0) {
             self.active_calls -= 1;
             self.stats.total_released += 1;
@@ -108,6 +116,8 @@ pub const Bulkhead = struct {
 
     /// Get the current number of active calls
     pub fn getActiveCount(self: *Self) u32 {
+        self.lock.lock();
+        defer self.lock.unlock();
         return self.active_calls;
     }
 
@@ -118,23 +128,32 @@ pub const Bulkhead = struct {
 
     /// Get the current number of waiting callers
     pub fn getWaitingCount(self: *Self) u32 {
+        self.lock.lock();
+        defer self.lock.unlock();
         return self.waiting;
     }
 
     /// Get the statistics
     pub fn getStats(self: *Self) BulkheadStats {
+        self.lock.lock();
+        defer self.lock.unlock();
         return self.stats;
     }
 
     /// Check whether the bulkhead is full
     pub fn isFull(self: *Self) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
         return self.active_calls >= self.max_concurrent;
     }
 
     /// Get the current utilization (0.0-1.0)
     pub fn getUtilization(self: *Self) f64 {
         if (self.max_concurrent == 0) return 0;
-        return @as(f64, @floatFromInt(self.active_calls)) / @as(f64, @floatFromInt(self.max_concurrent));
+        self.lock.lock();
+        const active = self.active_calls;
+        self.lock.unlock();
+        return @as(f64, @floatFromInt(active)) / @as(f64, @floatFromInt(self.max_concurrent));
     }
 };
 
@@ -166,7 +185,9 @@ pub const BulkheadRegistry = struct {
         if (self.bulkheads.get(name)) |bh| return bh;
 
         const bh = try self.allocator.create(Bulkhead);
+        errdefer self.allocator.destroy(bh);
         bh.* = try Bulkhead.init(self.allocator, name, max_concurrent, max_queue);
+        errdefer bh.deinit();
         try self.bulkheads.put(bh.name, bh);
         return bh;
     }

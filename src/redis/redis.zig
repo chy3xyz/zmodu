@@ -58,11 +58,13 @@ const ReplyReader = struct {
 
     /// Append one CRLF-terminated line, CRLF included, so `out` holds the exact
     /// wire bytes the pre-framing code used to hand to the parsers.
-    fn readLine(self: *ReplyReader, out: *std.ArrayList(u8)) !void {
+    fn readLine(self: *ReplyReader, out: *std.ArrayList(u8), max_total_bytes: u64) !void {
         while (true) {
+            if (out.items.len >= max_total_bytes) return error.RedisError;
             const c = try self.readByte();
             try out.append(self.allocator, c);
             if (c == '\r') {
+                if (out.items.len >= max_total_bytes) return error.RedisError;
                 const nl = try self.readByte();
                 if (nl != '\n') return error.RedisError;
                 try out.append(self.allocator, nl);
@@ -71,7 +73,10 @@ const ReplyReader = struct {
         }
     }
 
-    fn readExact(self: *ReplyReader, out: *std.ArrayList(u8), count: usize) !void {
+    fn readExact(self: *ReplyReader, out: *std.ArrayList(u8), count: usize, max_total_bytes: u64) !void {
+        if (@as(u64, count) > max_total_bytes or @as(u64, out.items.len) > max_total_bytes - @as(u64, count)) {
+            return error.RedisError;
+        }
         var i: usize = 0;
         var chunk: [512]u8 = undefined;
         while (i < count) {
@@ -87,18 +92,21 @@ const ReplyReader = struct {
     /// Consume the CRLF that terminates a bulk body. It has to come off the
     /// socket, not be synthesised: a phantom CRLF left in the stream shifts the
     /// next reply by two bytes and every later command misparses.
-    fn readCrlf(self: *ReplyReader, out: *std.ArrayList(u8)) !void {
+    fn readCrlf(self: *ReplyReader, out: *std.ArrayList(u8), max_total_bytes: u64) !void {
         const start = out.items.len;
-        try self.readExact(out, 2);
+        try self.readExact(out, 2, max_total_bytes);
         if (!std.mem.eql(u8, out.items[start..], "\r\n")) return error.RedisError;
     }
 
     /// Read a `$`/`*` length line: the digits are returned, the whole line
     /// (CRLF included) is appended to `out`.
-    fn readCount(self: *ReplyReader, out: *std.ArrayList(u8)) !i64 {
+    fn readCount(self: *ReplyReader, out: *std.ArrayList(u8), max_total_bytes: u64) !i64 {
         var line = std.ArrayList(u8).empty;
         defer line.deinit(self.allocator);
-        try self.readLine(&line);
+        try self.readLine(&line, max_count_line_bytes);
+        if (@as(u64, line.items.len) > max_total_bytes or @as(u64, out.items.len) > max_total_bytes - @as(u64, line.items.len)) {
+            return error.RedisError;
+        }
         try out.appendSlice(self.allocator, line.items);
         return std.fmt.parseInt(i64, std.mem.trimEnd(u8, line.items, "\r\n"), 10) catch error.RedisError;
     }
@@ -110,38 +118,53 @@ const ReplyReader = struct {
 /// past anything a real command answers with (the deepest shapes are ~3).
 const max_reply_depth: u32 = 32;
 
-/// Largest single `$` bulk string accepted, in bytes. The length comes from the
-/// peer, and `readExact` grows `out` to match it, so without a cap a peer picks
-/// how much heap this client allocates for one reply. 64 MiB is well past any
-/// value a sane deployment stores in one key.
+/// Cumulative cap for one complete RESP reply (simple line, bulk string, or
+/// nested array), in bytes. Enforced across every line, bulk body, and array
+/// element so a `*N\r\n` fan-out or unterminated line cannot bypass the limit.
 const max_reply_bytes: u64 = 64 * 1024 * 1024;
+
+/// Maximum elements accepted in a single RESP `*` array.
+const max_reply_elements: i64 = 1_000_000;
+
+/// Maximum byte length of a `$`/`*` count header line (`-1\r\n` .. `i64\r\n`).
+const max_count_line_bytes: u64 = 64;
 
 /// Frame one complete RESP reply into `out`, keeping the wire shape
 /// (`+OK\r\n`, `:12\r\n`, `$5\r\nhello\r\n`, `*-1\r\n`) so a command's
 /// existing parsing keeps working on a now-complete buffer.
 fn readWholeReply(reader: *ReplyReader, out: *std.ArrayList(u8)) !void {
-    return readWholeReplyAt(reader, out, 0);
+    return readWholeReplyBounded(reader, out, max_reply_bytes);
 }
 
-fn readWholeReplyAt(reader: *ReplyReader, out: *std.ArrayList(u8), depth: u32) !void {
+fn readWholeReplyBounded(reader: *ReplyReader, out: *std.ArrayList(u8), max_total_bytes: u64) !void {
+    return readWholeReplyAt(reader, out, 0, max_total_bytes);
+}
+
+fn readWholeReplyAt(reader: *ReplyReader, out: *std.ArrayList(u8), depth: u32, max_total_bytes: u64) !void {
+    if (out.items.len >= max_total_bytes) return error.RedisError;
     const type_byte = try reader.readByte();
     try out.append(reader.allocator, type_byte);
     switch (type_byte) {
         // Simple string / error / integer: one line.
-        '+', '-', ':' => try reader.readLine(out),
+        '+', '-', ':' => try reader.readLine(out, max_total_bytes),
         '$' => {
-            const len = try reader.readCount(out);
+            const len = try reader.readCount(out, max_total_bytes);
+            if (len < -1) return error.RedisError;
             if (len >= 0) {
-                if (@as(u64, @intCast(len)) > max_reply_bytes) return error.RedisError;
-                try reader.readExact(out, @intCast(len));
-                try reader.readCrlf(out);
+                const body_len: u64 = @intCast(len);
+                if (body_len > max_total_bytes or @as(u64, out.items.len) > max_total_bytes - body_len) {
+                    return error.RedisError;
+                }
+                try reader.readExact(out, @intCast(body_len), max_total_bytes);
+                try reader.readCrlf(out, max_total_bytes);
             }
         },
         '*' => {
-            const count = try reader.readCount(out);
+            const count = try reader.readCount(out, max_total_bytes);
+            if (count < -1 or count > max_reply_elements) return error.RedisError;
             if (depth >= max_reply_depth) return error.RedisError;
             var i: i64 = 0;
-            while (i < count) : (i += 1) try readWholeReplyAt(reader, out, depth + 1);
+            while (i < count) : (i += 1) try readWholeReplyAt(reader, out, depth + 1, max_total_bytes);
         },
         else => return error.RedisError,
     }
@@ -152,6 +175,20 @@ fn writeCmd(stream: *const std.Io.net.Stream, io: std.Io, cmd: []const u8) error
     var wstream = stream.writer(io, &wbuf);
     wstream.interface.writeAll(cmd) catch return error.RedisError;
     wstream.interface.flush() catch return error.RedisError;
+}
+
+/// Parse a framed RESP bulk string (`$-1\r\n` → `null`, `$0\r\n\r\n` → `""`,
+/// `$N\r\n<N bytes>\r\n` → owned copy). Rejects non-bulk replies (e.g. `-ERR`).
+fn parseBulkString(allocator: std.mem.Allocator, response: []const u8) errors.ResultT(?[]const u8) {
+    if (response.len < 4 or response[0] != '$') return error.RedisError;
+    const end_idx = std.mem.indexOfPos(u8, response, 1, "\r\n") orelse return error.RedisError;
+    const len = std.fmt.parseInt(i64, response[1..end_idx], 10) catch return error.RedisError;
+    if (len == -1) return null;
+    if (len < 0) return error.RedisError;
+    const n: usize = std.math.cast(usize, len) orelse return error.RedisError;
+    const value_start = end_idx + 2;
+    if (value_start > response.len or n > response.len - value_start) return error.RedisError;
+    return allocator.dupe(u8, response[value_start .. value_start + n]) catch return error.RedisError;
 }
 
 // ==== §2  Config & connection ====
@@ -501,25 +538,8 @@ pub const Redis = struct {
                 return error.RedisError;
             };
             const response = response_list.items;
-
-            // Parse bulk string response
-            if (response.len > 1) {
-                if (response[0] == '$') {
-                    if (response[1] == '-') {
-                        return null; // Null bulk string
-                    }
-                    var end_idx: usize = 1;
-                    while (end_idx < response.len and response[end_idx] != '\r') : (end_idx += 1) {}
-                    const len = std.fmt.parseInt(i32, response[1..end_idx], 10) catch return error.RedisError;
-                    if (len <= 0) return null;
-
-                    const value_start = end_idx + 2;
-                    const value = self.allocator.dupe(u8, response[value_start..@min(value_start + @as(usize, @intCast(len)), response.len)]) catch return error.RedisError;
-                    return value;
-                }
-            }
+            return parseBulkString(self.allocator, response);
         }
-        return error.RedisError;
     }
 
     /// Set a value with expiration
@@ -542,6 +562,9 @@ pub const Redis = struct {
             self.evictStream(borrowed);
             return error.RedisError;
         };
+        const response = response_list.items;
+        if (response.len >= 3 and response[0] == '+') return;
+        return error.RedisError;
     }
 
     /// Set a value only if key doesn't exist
@@ -708,7 +731,9 @@ pub const Redis = struct {
             self.evictStream(borrowed);
             return error.RedisError;
         };
-        return;
+        const response = response_list.items;
+        if (response.len > 1 and response[0] == ':') return;
+        return error.RedisError;
     }
 
     /// Get remaining TTL
@@ -744,7 +769,7 @@ pub const Redis = struct {
         const borrowed = try self.acquireStream();
         defer self.releaseStream(borrowed.pool_idx);
         const stream = borrowed.stream;
-        const px = ttl_seconds * 1000;
+        const px: u64 = @as(u64, ttl_seconds) * 1000;
         const px_len = std.fmt.count("{d}", .{px});
         var cmd_builder: std.ArrayList(u8) = std.ArrayList(u8).empty;
         defer cmd_builder.deinit(self.allocator);
@@ -855,23 +880,7 @@ pub const Redis = struct {
             return error.RedisError;
         };
         const response = response_list.items;
-
-        if (response.len > 1) {
-            if (response[0] == '$') {
-                if (response[1] == '-') {
-                    return null;
-                }
-                var end_idx: usize = 1;
-                while (end_idx < response.len and response[end_idx] != '\r') : (end_idx += 1) {}
-                const len = std.fmt.parseInt(i32, response[1..end_idx], 10) catch return error.RedisError;
-                if (len <= 0) return null;
-
-                const value_start = end_idx + 2;
-                const value = self.allocator.dupe(u8, response[value_start..@min(value_start + @as(usize, @intCast(len)), response.len)]) catch return error.RedisError;
-                return value;
-            }
-        }
-        return error.RedisError;
+        return parseBulkString(self.allocator, response);
     }
 
     /// Hash operations
@@ -925,23 +934,7 @@ pub const Redis = struct {
             return error.RedisError;
         };
         const response = response_list.items;
-
-        if (response.len > 1) {
-            if (response[0] == '$') {
-                if (response[1] == '-') {
-                    return null;
-                }
-                var end_idx: usize = 1;
-                while (end_idx < response.len and response[end_idx] != '\r') : (end_idx += 1) {}
-                const len = std.fmt.parseInt(i32, response[1..end_idx], 10) catch return error.RedisError;
-                if (len <= 0) return null;
-
-                const value_start = end_idx + 2;
-                const value = self.allocator.dupe(u8, response[value_start..@min(value_start + @as(usize, @intCast(len)), response.len)]) catch return error.RedisError;
-                return value;
-            }
-        }
-        return error.RedisError;
+        return parseBulkString(self.allocator, response);
     }
 
     /// Pub/Sub
@@ -1189,7 +1182,8 @@ pub const Lock = struct {
     /// Release a lock
     pub fn release(self: *Lock) errors.Result {
         if (self.acquired) {
-            return self.redis.unlock(self.key);
+            try self.redis.unlock(self.key);
+            self.acquired = false;
         }
     }
 };
@@ -1960,4 +1954,88 @@ test "redis: real server answers arrive as data (TTL -1, SETNX false)" {
     try r.unlock(lock_key);
 
     _ = r.del(&.{ key, lock_key }) catch {};
+}
+
+test "RESP readWholeReplyBounded rejects cumulative array overflow, unterminated long lines, and invalid negative counts" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        wire: []const u8,
+        limit: u64,
+    }{
+        // Array of 4 elements × 8 bytes exceeds cumulative limit of 24 bytes
+        // even though each individual bulk string is well under the limit.
+        .{ .wire = "*4\r\n$8\r\n12345678\r\n$8\r\n12345678\r\n$8\r\n12345678\r\n$8\r\n12345678\r\n", .limit = 24 },
+        // Simple string line exceeding limit without CRLF.
+        .{ .wire = "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n", .limit = 16 },
+        // Invalid negative bulk length (< -1).
+        .{ .wire = "$-2\r\n", .limit = 64 },
+        // Invalid negative array count (< -1).
+        .{ .wire = "*-2\r\n", .limit = 64 },
+    };
+
+    for (cases) |c| {
+        var fds: [2]std.posix.socket_t = undefined;
+        const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            else => return error.SkipZigTest,
+        }
+        defer _ = std.posix.system.close(fds[0]);
+        defer _ = std.posix.system.close(fds[1]);
+
+        try std.testing.expectEqual(@as(isize, @intCast(c.wire.len)), std.c.write(fds[1], c.wire.ptr, c.wire.len));
+        const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+        var reader = ReplyReader{
+            .stream = stream,
+            .io = std.testing.io,
+            .allocator = allocator,
+            .timeout_ms = 500,
+        };
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try std.testing.expectError(error.RedisError, readWholeReplyBounded(&reader, &out, c.limit));
+    }
+}
+
+test "parseBulkString distinguishes empty string from nil, and set/expire reject -ERR replies" {
+    const allocator = std.testing.allocator;
+
+    // Nil bulk string -> null
+    try std.testing.expect((try parseBulkString(allocator, "$-1\r\n")) == null);
+    // Empty bulk string -> owned "" (NOT null!)
+    const empty = (try parseBulkString(allocator, "$0\r\n\r\n")).?;
+    defer allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    // Normal bulk string
+    const hi = (try parseBulkString(allocator, "$5\r\nhello\r\n")).?;
+    defer allocator.free(hi);
+    try std.testing.expectEqualStrings("hello", hi);
+    // Server error reply -> RedisError
+    try std.testing.expectError(error.RedisError, parseBulkString(allocator, "-ERR boom\r\n"));
+
+    // End-to-end over a local socketpair: `set` and `expire` must reject `-ERR`,
+    // and `lock` must accept large ttl_seconds without u32 overflow panic.
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    defer _ = std.posix.system.close(fds[1]);
+
+    var r = try Redis.new(allocator, std.testing.io, .{ .pool_size = 1, .read_timeout_ms = 500 });
+    r.stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    defer r.deinit();
+
+    const err_reply = "-READONLY You can't write against a read only replica.\r\n";
+    try std.testing.expectEqual(@as(isize, @intCast(err_reply.len)), std.c.write(fds[1], err_reply.ptr, err_reply.len));
+    try std.testing.expectError(error.RedisError, r.set("k", "v", null));
+
+    try std.testing.expectEqual(@as(isize, @intCast(err_reply.len)), std.c.write(fds[1], err_reply.ptr, err_reply.len));
+    try std.testing.expectError(error.RedisError, r.expire("k", 10));
+
+    // ttl_seconds = 5_000_000 (> u32.max / 1000) used to panic with u32 overflow.
+    const ok_reply = "+OK\r\n";
+    try std.testing.expectEqual(@as(isize, @intCast(ok_reply.len)), std.c.write(fds[1], ok_reply.ptr, ok_reply.len));
+    try std.testing.expect(try r.lock("lk", "tok", 5_000_000));
 }

@@ -60,10 +60,43 @@ pub fn CrudService(comptime Entity: type, comptime P: type) type {
             return id;
         }
 
+        fn enforceTenantField(comptime field_name: []const u8, e: Entity, org_id: i64) error{TenantMismatch}!Entity {
+            var out = e;
+            const F = @TypeOf(@field(out, field_name));
+            if (F == i64) {
+                const cur = @field(out, field_name);
+                if (cur != 0 and cur != org_id) return error.TenantMismatch;
+                @field(out, field_name) = org_id;
+            } else if (F == ?i64) {
+                if (@field(out, field_name)) |cur| {
+                    if (cur != 0 and cur != org_id) return error.TenantMismatch;
+                }
+                @field(out, field_name) = org_id;
+            }
+            return out;
+        }
+
+        fn enforceTenant(e: Entity, org_id: i64) error{TenantMismatch}!Entity {
+            if (@hasDecl(Entity, "sql_tenant_column")) {
+                const col_opt: ?[]const u8 = comptime Entity.sql_tenant_column;
+                if (col_opt) |col| {
+                    if (@hasField(Entity, col)) {
+                        return enforceTenantField(col, e, org_id);
+                    }
+                }
+                return e;
+            }
+            if (@hasField(Entity, "org_id")) return enforceTenantField("org_id", e, org_id);
+            if (@hasField(Entity, "tenant_id")) return enforceTenantField("tenant_id", e, org_id);
+            if (@hasField(Entity, "app_id")) return enforceTenantField("app_id", e, org_id);
+            return e;
+        }
+
         pub fn update(self: *Self, e: Entity, org_id: i64) !void {
-            if (self.validate) |v| try v(e);
-            try self.persistence.update(e, org_id);
-            self.publish(.{ .updated = e.id });
+            const scoped = try enforceTenant(e, org_id);
+            if (self.validate) |v| try v(scoped);
+            try self.persistence.update(scoped, org_id);
+            self.publish(.{ .updated = scoped.id });
         }
 
         pub fn delete(self: *Self, org_id: i64, id: i64) !void {
@@ -84,6 +117,7 @@ const FakeEntity = struct {
 const FakePersistence = struct {
     created: i64 = 0,
     updated: bool = false,
+    last_updated_org_id: i64 = 0,
     deleted: bool = false,
 
     pub fn list(_: *@This(), _: i64, _: usize, _: usize, _: ?result_set.SortSpec) !result_set.ResultSet(FakeEntity) {
@@ -99,7 +133,7 @@ const FakePersistence = struct {
     }
     pub fn update(self: *@This(), e: FakeEntity, _: i64) !void {
         self.updated = true;
-        _ = e;
+        self.last_updated_org_id = e.org_id;
     }
     pub fn delete(self: *@This(), _: i64, _: i64) !void {
         self.deleted = true;
@@ -131,7 +165,41 @@ test "CrudService delegates and publishes events" {
     try std.testing.expectEqual(@as(i64, 7), persist.created);
     try svc.update(.{ .id = 7 }, 1);
     try std.testing.expect(persist.updated);
+    try std.testing.expectEqual(@as(i64, 1), persist.last_updated_org_id);
     try svc.delete(1, 7);
     try std.testing.expect(persist.deleted);
     try std.testing.expectEqual(@as(usize, 1), bus.subscriberCount());
+}
+
+test "CrudService.update rejects cross-tenant entity and pins unset tenant" {
+    var persist = FakePersistence{};
+    var svc = CrudService(FakeEntity, FakePersistence).init(&persist);
+
+    // Explicit tenant mismatch must fail before touching persistence.
+    try std.testing.expectError(error.TenantMismatch, svc.update(.{ .id = 7, .org_id = 99 }, 1));
+    try std.testing.expect(!persist.updated);
+
+    // Default (0) org_id on partial DTO is pinned to the authenticated org_id.
+    try svc.update(.{ .id = 7, .org_id = 0 }, 42);
+    try std.testing.expect(persist.updated);
+    try std.testing.expectEqual(@as(i64, 42), persist.last_updated_org_id);
+
+    // Custom sql_tenant_column is honored without disturbing unrelated fields.
+    const AppScoped = struct {
+        pub const sql_tenant_column: ?[]const u8 = "app_id";
+        id: i64 = 0,
+        org_id: i64 = 555,
+        app_id: i64 = 0,
+    };
+    const AppPersist = struct {
+        last_app_id: i64 = 0,
+        pub fn update(self: *@This(), e: AppScoped, _: i64) !void {
+            self.last_app_id = e.app_id;
+        }
+    };
+    var app_persist = AppPersist{};
+    var app_svc = CrudService(AppScoped, AppPersist).init(&app_persist);
+    try std.testing.expectError(error.TenantMismatch, app_svc.update(.{ .id = 1, .app_id = 2 }, 10));
+    try app_svc.update(.{ .id = 1, .org_id = 555, .app_id = 0 }, 10);
+    try std.testing.expectEqual(@as(i64, 10), app_persist.last_app_id);
 }

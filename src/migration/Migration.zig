@@ -47,7 +47,7 @@ fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![][]const 
                 if (i + 1 < sql.len and sql[i + 1] == '*') {
                     i += 2;
                     while (i + 1 < sql.len and !(sql[i] == '*' and sql[i + 1] == '/')) i += 1;
-                    i += 2;
+                    i = @min(i + 2, sql.len);
                 } else i += 1;
             },
             '$' => {
@@ -295,6 +295,7 @@ pub const MigrationRunner = struct {
 
         // Compute the checksum
         const checksum = try computeChecksum(self.allocator, sql);
+        errdefer self.allocator.free(checksum);
 
         try self.migrations.append(self.allocator, .{
             .version = version,
@@ -322,6 +323,7 @@ pub const MigrationRunner = struct {
         errdefer self.allocator.free(rb_copy);
 
         const checksum = try computeChecksum(self.allocator, sql);
+        errdefer self.allocator.free(checksum);
 
         try self.migrations.append(self.allocator, .{
             .version = version,
@@ -402,16 +404,42 @@ pub const MigrationRunner = struct {
         execution_time_ms: u64,
         success: bool,
     ) !void {
+        return self.recordMigrationAt(version, description, checksum, Time.monotonicNowSeconds(), execution_time_ms, success);
+    }
+
+    fn recordMigrationAt(
+        self: *Self,
+        version: i64,
+        description: []const u8,
+        checksum: []const u8,
+        applied_at: i64,
+        execution_time_ms: u64,
+        success: bool,
+    ) !void {
         const desc_copy = try self.allocator.dupe(u8, description);
         errdefer self.allocator.free(desc_copy);
 
         const cs_copy = try self.allocator.dupe(u8, checksum);
         errdefer self.allocator.free(cs_copy);
 
+        // Replace any prior failed attempt for the same version so in-memory
+        // history & `getMigrationStatus` reflect the latest outcome.
+        var idx: usize = 0;
+        while (idx < self.history.items.len) {
+            const h = self.history.items[idx];
+            if (h.version == version and !h.success) {
+                self.allocator.free(h.description);
+                self.allocator.free(h.checksum);
+                _ = self.history.orderedRemove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+
         try self.history.append(self.allocator, .{
             .version = version,
             .description = desc_copy,
-            .applied_at = Time.monotonicNowSeconds(),
+            .applied_at = applied_at,
             .checksum = cs_copy,
             .execution_time_ms = execution_time_ms,
             .success = success,
@@ -512,14 +540,15 @@ pub const MigrationRunner = struct {
                 };
             }
             const elapsed_ms = @import("../core/Time.zig").monotonicNowMilliseconds() - start_ms;
+            const applied_at = wallClockNowSeconds(client);
 
             const checksum = migration.checksum orelse "";
             if (mig_ok) {
-                try self.recordMigration(migration.version, migration.description, checksum, @intCast(elapsed_ms), true);
-                try self.insertHistoryRecord(client, migration.version, migration.description, checksum, @intCast(elapsed_ms), true);
+                try self.recordMigrationAt(migration.version, migration.description, checksum, applied_at, @intCast(elapsed_ms), true);
+                try self.insertHistoryRecordAt(client, migration.version, migration.description, checksum, applied_at, @intCast(elapsed_ms), true);
             } else {
-                try self.recordMigration(migration.version, migration.description, checksum, @intCast(elapsed_ms), false);
-                try self.insertHistoryRecord(client, migration.version, migration.description, checksum, @intCast(elapsed_ms), false);
+                try self.recordMigrationAt(migration.version, migration.description, checksum, applied_at, @intCast(elapsed_ms), false);
+                try self.insertHistoryRecordAt(client, migration.version, migration.description, checksum, applied_at, @intCast(elapsed_ms), false);
                 return error.MigrationFailed;
             }
         }
@@ -545,6 +574,7 @@ pub const MigrationRunner = struct {
             const desc = try self.allocator.dupe(u8, h.description);
             errdefer self.allocator.free(desc);
             const cs = try self.allocator.dupe(u8, h.checksum);
+            errdefer self.allocator.free(cs);
             try self.history.append(self.allocator, .{
                 .version = h.version,
                 .description = desc,
@@ -558,12 +588,27 @@ pub const MigrationRunner = struct {
 
     /// Persist one applied-migration record so restarts skip it.
     fn insertHistoryRecord(self: *Self, client: anytype, version: i64, description: []const u8, checksum: []const u8, elapsed_ms: u64, success: bool) !void {
+        const applied_at = wallClockNowSeconds(client);
+        return self.insertHistoryRecordAt(client, version, description, checksum, applied_at, elapsed_ms, success);
+    }
+
+    fn insertHistoryRecordAt(self: *Self, client: anytype, version: i64, description: []const u8, checksum: []const u8, applied_at: i64, elapsed_ms: u64, success: bool) !void {
+        // Clear any prior failed attempt for this version so retrying a fixed
+        // migration does not hit a PRIMARY KEY conflict on `version`.
+        // Succeeded rows (`success = true`) are never overwritten.
+        const clear_sql = try self.allocator.print("DELETE FROM {s} WHERE version = ? AND success = ?", .{self.history_table});
+        defer self.allocator.free(clear_sql);
+        _ = try client.exec(clear_sql, &.{
+            .{ .int = version },
+            .{ .bool = false },
+        });
+
         const sql = try self.allocator.print("INSERT INTO {s} (version, description, applied_at, checksum, execution_time_ms, success) VALUES (?, ?, ?, ?, ?, ?)", .{self.history_table});
         defer self.allocator.free(sql);
         _ = try client.exec(sql, &.{
             .{ .int = version },
             .{ .string = description },
-            .{ .int = Time.monotonicNowSeconds() },
+            .{ .int = applied_at },
             .{ .string = checksum },
             .{ .int = @intCast(elapsed_ms) },
             .{ .bool = success },
@@ -681,19 +726,40 @@ fn alterAddColumnTarget(stmt: []const u8) ?AlterAddColumn {
     return .{ .table = table, .column = col };
 }
 
-/// Same shape rule as `sqlx.validateIdentifier` (`[A-Za-z_][A-Za-z0-9_.]*`),
-/// kept local so this file stays free of a driver import.
+/// Same shape rule as `sqlx.validateIdentifier` (`[A-Za-z_][A-Za-z0-9_]*`
+/// segments separated by single `.`), kept local so this file stays free of a
+/// driver import.
 fn isBareIdentifier(s: []const u8) bool {
     if (s.len == 0 or s.len > 128) return false;
-    for (s, 0..) |c, i| {
+    var seg_start = true;
+    for (s) |c| {
+        if (c == '.') {
+            if (seg_start) return false;
+            seg_start = true;
+            continue;
+        }
         const ok = switch (c) {
             'a'...'z', 'A'...'Z', '_' => true,
-            '0'...'9', '.' => i > 0,
+            '0'...'9' => !seg_start,
             else => false,
         };
         if (!ok) return false;
+        seg_start = false;
     }
-    return true;
+    return !seg_start;
+}
+
+/// Persisted wall-clock Unix timestamp (seconds) using `client.io` when the
+/// DB client exposes it (e.g. `sqlx.Client`). Monotonic uptime is only a last-
+/// resort fallback for synthetic test mocks that carry no `std.Io`.
+fn wallClockNowSeconds(client: anytype) i64 {
+    const T = @TypeOf(client);
+    const info = @typeInfo(T);
+    const StructT = if (info == .pointer) info.pointer.child else T;
+    if (@typeInfo(StructT) == .@"struct" and @hasField(StructT, "io")) {
+        return Time.wallClockSeconds(client.io);
+    }
+    return Time.monotonicNowSeconds();
 }
 
 /// True when `sql` has a comma outside parens and string/identifier quotes.
@@ -816,6 +882,7 @@ pub const MigrationLoader = struct {
         const sep = std.mem.indexOf(u8, inner, "__") orelse return null;
         const ver_str = inner[0..sep];
         const desc = inner[sep + 2 ..];
+        if (desc.len == 0) return null;
 
         const version = std.fmt.parseInt(i64, ver_str, 10) catch return null;
         return .{ .version = version, .description = desc };
@@ -1393,4 +1460,74 @@ test "migration: a second replica refuses to run while the lock is held" {
     runner.lock = null;
     try runner.run(&db);
     try std.testing.expectEqual(@as(usize, 1), runner.getAppliedCount());
+}
+
+test "MigrationRunner retries a previously failed migration without PK conflict and stores wall-clock applied_at" {
+    const allocator = std.testing.allocator;
+    const sqlx = @import("../sqlx/sqlx.zig");
+    var db = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer db.deinit();
+
+    // First attempt: V2 fails via a thin wrapper over real SQLite (so history
+    // still hits the real `_zigmodu_migrations` PRIMARY KEY without triggering
+    // SQLite's `std.log.err` prepare log in the test log gate).
+    const FailOnceClient = struct {
+        inner: *sqlx.Client,
+        io: std.Io,
+        fail_sql: []const u8,
+        pub fn exec(self: *@This(), sql_str: []const u8, args: []const sqlx.Value) !sqlx.ExecResult {
+            if (std.mem.eql(u8, sql_str, self.fail_sql)) return error.MockFailed;
+            return self.inner.exec(sql_str, args);
+        }
+        pub fn queryRows(self: *@This(), comptime T: type, sql_str: []const u8, args: []const sqlx.Value) !sqlx.QueryResult(T) {
+            return self.inner.queryRows(T, sql_str, args);
+        }
+    };
+    {
+        var failing = FailOnceClient{ .inner = &db, .io = std.testing.io, .fail_sql = "CREATE TABLE t_retry_v2 (id INTEGER PRIMARY KEY)" };
+        var r1 = MigrationRunner.init(allocator);
+        defer r1.deinit();
+        try r1.addMigration(1, "init", "CREATE TABLE t_retry (id INTEGER PRIMARY KEY)");
+        try r1.addMigration(2, "broken", "CREATE TABLE t_retry_v2 (id INTEGER PRIMARY KEY)");
+        try std.testing.expectError(error.MigrationFailed, r1.run(&failing));
+    }
+
+    // Second attempt after fixing V2: must succeed without hitting PRIMARY KEY
+    // conflict on `_zigmodu_migrations.version` and update status to `.applied`.
+    {
+        var r2 = MigrationRunner.init(allocator);
+        defer r2.deinit();
+        try r2.addMigration(1, "init", "CREATE TABLE t_retry (id INTEGER PRIMARY KEY)");
+        try r2.addMigration(2, "fixed", "CREATE TABLE t_retry_v2 (id INTEGER PRIMARY KEY)");
+        try r2.run(&db);
+        try std.testing.expectEqual(@as(usize, 2), r2.getAppliedCount());
+
+        var statuses: [4]MigrationStatusEntry = undefined;
+        const st = r2.getMigrationStatus(&statuses);
+        try std.testing.expectEqual(@as(usize, 2), st.len);
+        try std.testing.expectEqual(MigrationStatus.applied, st[1].status);
+        // Persisted applied_at must be a real Unix epoch timestamp, not monotonic uptime.
+        try std.testing.expect(r2.history.items[1].applied_at >= 1_700_000_000);
+    }
+}
+
+test "MigrationRunner edge cases: unterminated block comment, dotted identifiers, empty filename description" {
+    const allocator = std.testing.allocator;
+    const stmts = try splitSqlStatements(allocator, "SELECT 1; /* unterminated");
+    defer {
+        for (stmts) |s| allocator.free(s);
+        allocator.free(stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 2), stmts.len);
+    try std.testing.expectEqualStrings("SELECT 1", stmts[0]);
+
+    try std.testing.expect(isBareIdentifier("users"));
+    try std.testing.expect(isBareIdentifier("public.users"));
+    try std.testing.expect(!isBareIdentifier(".users"));
+    try std.testing.expect(!isBareIdentifier("users."));
+    try std.testing.expect(!isBareIdentifier("public..users"));
+    try std.testing.expect(!isBareIdentifier("public.1users"));
+
+    try std.testing.expect(MigrationLoader.parseMigrationFilename("V20260101__.sql") == null);
+    try std.testing.expect(MigrationLoader.parseMigrationFilename("V20260101__init.sql") != null);
 }

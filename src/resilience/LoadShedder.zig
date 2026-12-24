@@ -63,11 +63,12 @@ pub fn RollingWindow(comptime T: type) type {
         }
 
         fn advance(self: *Self, now_ms: i64) void {
+            if (self.size == 0 or self.bucket_duration_ms <= 0) return;
             if (self.last_add_time_ms == 0) {
                 self.last_add_time_ms = now_ms;
                 return;
             }
-            const diff = now_ms - self.last_add_time_ms;
+            const diff = now_ms -| self.last_add_time_ms;
             const steps = @divFloor(diff, self.bucket_duration_ms);
             if (steps <= 0) return;
             const n = @min(steps, @as(i64, @intCast(self.size)));
@@ -77,7 +78,7 @@ pub fn RollingWindow(comptime T: type) type {
                 self.buckets[idx] = .{};
             }
             self.last_index = (self.last_index + @as(usize, @intCast(steps))) % self.size;
-            self.last_add_time_ms += steps * self.bucket_duration_ms;
+            self.last_add_time_ms +|= steps *| self.bucket_duration_ms;
         }
 
         pub fn add(self: *Self, value: T) void {
@@ -119,10 +120,10 @@ pub const Promise = struct {
 
     pub fn pass(self: *const Promise) void {
         if (self.shedder) |s| {
-            const rt = @as(f64, @floatFromInt(0 - self.start_ms));
-            const rt_ceil: i64 = @intFromFloat(@ceil(rt));
+            const now_ms = Time.monotonicNowMilliseconds();
+            const rt = @max(@as(i64, 1), now_ms -| self.start_ms);
             s.addFlying(-1);
-            s.rt_counter.add(rt_ceil);
+            s.rt_counter.add(rt);
             s.pass_counter.add(1);
         }
     }
@@ -175,8 +176,12 @@ pub const AdaptiveShedder = struct {
     const Self = @This();
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, opts: ShedderOptions) !Self {
-        const bucket_duration_ms = @divFloor(opts.window_ms, @as(i64, @intCast(opts.buckets)));
+        const buckets = @max(@as(usize, 1), opts.buckets);
+        const bucket_duration_ms = @max(@as(i64, 1), @divFloor(opts.window_ms, @as(i64, @intCast(buckets))));
         const window_scale = 1.0 / @as(f64, @floatFromInt(bucket_duration_ms));
+        var pass_counter = try RollingWindow(i64).init(allocator, buckets, bucket_duration_ms);
+        errdefer pass_counter.deinit();
+        const rt_counter = try RollingWindow(i64).init(allocator, buckets, bucket_duration_ms);
         return .{
             .io = io,
             .cpu_threshold = opts.cpu_threshold,
@@ -186,8 +191,8 @@ pub const AdaptiveShedder = struct {
             .avg_flying_mutex = std.Io.Mutex.init,
             .overload_time_ms = std.atomic.Value(i64).init(0),
             .dropped_recently = std.atomic.Value(bool).init(false),
-            .pass_counter = try RollingWindow(i64).init(allocator, opts.buckets, bucket_duration_ms),
-            .rt_counter = try RollingWindow(i64).init(allocator, opts.buckets, bucket_duration_ms),
+            .pass_counter = pass_counter,
+            .rt_counter = rt_counter,
             .cpu_overloaded_fn = opts.cpu_overloaded_fn,
         };
     }
@@ -205,7 +210,7 @@ pub const AdaptiveShedder = struct {
         }
         self.addFlying(1);
         return Promise{
-            .start_ms = 0,
+            .start_ms = Time.monotonicNowMilliseconds(),
             .shedder = self,
         };
     }
@@ -233,7 +238,7 @@ pub const AdaptiveShedder = struct {
         if (!self.cpu_overloaded_fn(self.cpu_threshold)) {
             return false;
         }
-        self.overload_time_ms.store(0, .monotonic);
+        self.overload_time_ms.store(Time.monotonicNowMilliseconds(), .monotonic);
         return true;
     }
 
@@ -245,7 +250,7 @@ pub const AdaptiveShedder = struct {
         if (overload_time == 0) {
             return false;
         }
-        if (0 - overload_time < cool_off_duration_ms) {
+        if ((Time.monotonicNowMilliseconds() -| overload_time) < cool_off_duration_ms) {
             return true;
         }
         self.dropped_recently.store(false, .monotonic);

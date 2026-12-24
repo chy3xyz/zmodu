@@ -181,9 +181,20 @@ pub const DistributedTracer = struct {
         }
 
         pub fn setAttribute(self: *Span, allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
-            const key_copy = try allocator.dupe(u8, key);
             const value_copy = try allocator.dupe(u8, value);
-            try self.attributes.put(key_copy, value_copy);
+            errdefer allocator.free(value_copy);
+            const gop = try self.attributes.getOrPut(key);
+            if (gop.found_existing) {
+                allocator.free(gop.value_ptr.*);
+                gop.value_ptr.* = value_copy;
+                return;
+            }
+            const key_copy = allocator.dupe(u8, key) catch |err| {
+                _ = self.attributes.remove(key);
+                return err;
+            };
+            gop.key_ptr.* = key_copy;
+            gop.value_ptr.* = value_copy;
         }
 
         pub fn setStatus(self: *Span, status: SpanStatus) void {
@@ -203,8 +214,10 @@ pub const DistributedTracer = struct {
         }
 
         pub fn addEvent(self: *Span, allocator: std.mem.Allocator, name: []const u8) !void {
+            const name_copy = try allocator.dupe(u8, name);
+            errdefer allocator.free(name_copy);
             try self.events.append(allocator, .{
-                .name = try allocator.dupe(u8, name),
+                .name = name_copy,
                 .timestamp = Time.monotonicNow(),
                 .timestamp_unix_ns = Time.wallClockNanoseconds(self.io),
                 .attributes = std.StringHashMap([]const u8).init(allocator),
@@ -255,7 +268,9 @@ pub const DistributedTracer = struct {
         const span_id = SpanId.generate();
 
         const span = try self.allocator.create(Span);
+        errdefer self.allocator.destroy(span);
         span.* = try Span.init(self.allocator, self.io, trace_id, span_id, null, span_name, self.decideRootSample());
+        errdefer span.deinit(self.allocator);
 
         try self.active_spans.append(self.allocator, span);
         return span;
@@ -265,7 +280,9 @@ pub const DistributedTracer = struct {
     pub fn startContinued(self: *Self, ctx: PropagatedContext, span_name: []const u8) !*Span {
         const span_id = SpanId.generate();
         const span = try self.allocator.create(Span);
+        errdefer self.allocator.destroy(span);
         span.* = try Span.init(self.allocator, self.io, ctx.trace_id, span_id, ctx.parent_span_id, span_name, ctx.sampled);
+        errdefer span.deinit(self.allocator);
         try self.active_spans.append(self.allocator, span);
         return span;
     }
@@ -275,7 +292,9 @@ pub const DistributedTracer = struct {
         const span_id = SpanId.generate();
 
         const span = try self.allocator.create(Span);
+        errdefer self.allocator.destroy(span);
         span.* = try Span.init(self.allocator, self.io, parent.trace_id, span_id, parent.span_id, span_name, parent.sampled);
+        errdefer span.deinit(self.allocator);
 
         try self.active_spans.append(self.allocator, span);
         return span;
@@ -296,62 +315,72 @@ pub const DistributedTracer = struct {
     /// Export as Jaeger format
     pub fn exportJaeger(_self: *Self, span: *Span, allocator: std.mem.Allocator) ![]const u8 {
         _ = _self;
-        var buf = std.ArrayList(u8).empty;
+        const Tag = struct { key: []const u8, value: []const u8 };
+        const JaegerSpan = struct {
+            traceID: []const u8,
+            spanID: []const u8,
+            parentSpanID: ?[]const u8 = null,
+            operationName: []const u8,
+            startTime: i64,
+            duration: i64,
+            tags: []const Tag,
+        };
 
         const trace_id_str = try span.trace_id.toString(allocator);
         defer allocator.free(trace_id_str);
         const span_id_str = try span.span_id.toString(allocator);
         defer allocator.free(span_id_str);
+        const parent_id_str: ?[]u8 = if (span.parent_span_id) |p| try p.toString(allocator) else null;
+        defer if (parent_id_str) |p| allocator.free(p);
 
-        try buf.appendSlice(allocator, "{");
-        try buf.print(allocator, "\"traceID\":\"{s}\",", .{trace_id_str});
-        try buf.print(allocator, "\"spanID\":\"{s}\",", .{span_id_str});
-        if (span.parent_span_id) |parent| {
-            const parent_id_str = try parent.toString(allocator);
-            defer allocator.free(parent_id_str);
-            try buf.print(allocator, "\"parentSpanID\":\"{s}\",", .{parent_id_str});
-        }
-        try buf.print(allocator, "\"operationName\":\"{s}\",", .{span.name});
-        try buf.print(allocator, "\"startTime\":{d},", .{span.start_time});
-        try buf.print(allocator, "\"duration\":{d},", .{if (span.end_time) |et| et - span.start_time else 0});
-        try buf.appendSlice(allocator, "\"tags\":[");
-
-        var first = true;
+        const tags = try allocator.alloc(Tag, span.attributes.count());
+        defer allocator.free(tags);
+        var idx: usize = 0;
         var iter = span.attributes.iterator();
         while (iter.next()) |entry| {
-            if (!first) try buf.appendSlice(allocator, ",");
-            first = false;
-            try buf.print(allocator, "{{\"key\":\"{s}\",\"value\":\"{s}\"}}", .{ entry.key_ptr.*, entry.value_ptr.* });
+            tags[idx] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
+            idx += 1;
         }
 
-        try buf.appendSlice(allocator, "]}");
-        return buf.toOwnedSlice(allocator);
+        const duration: i64 = if (span.end_time) |et| @max(@as(i64, 0), et -| span.start_time) else 0;
+        return std.json.Stringify.valueAlloc(allocator, JaegerSpan{
+            .traceID = trace_id_str,
+            .spanID = span_id_str,
+            .parentSpanID = parent_id_str,
+            .operationName = span.name,
+            .startTime = span.start_time,
+            .duration = duration,
+            .tags = tags[0..idx],
+        }, .{ .emit_null_optional_fields = false });
     }
 
     /// Export as Zipkin format
     pub fn exportZipkin(self: *Self, span: *Span, allocator: std.mem.Allocator) ![]const u8 {
-        var buf = std.ArrayList(u8).empty;
-        defer buf.deinit(allocator);
+        const Endpoint = struct { serviceName: []const u8 };
+        const ZipkinSpan = struct {
+            traceId: []const u8,
+            id: []const u8,
+            name: []const u8,
+            timestamp: i64,
+            duration: ?i64 = null,
+            localEndpoint: Endpoint,
+        };
 
         const trace_id_str = try span.trace_id.toString(allocator);
         defer allocator.free(trace_id_str);
         const span_id_str = try span.span_id.toString(allocator);
         defer allocator.free(span_id_str);
 
-        try buf.appendSlice(allocator, "[");
-        try buf.appendSlice(allocator, "{");
-        try buf.print(allocator, "\"traceId\":\"{s}\",", .{trace_id_str});
-        try buf.print(allocator, "\"id\":\"{s}\",", .{span_id_str});
-        try buf.print(allocator, "\"name\":\"{s}\",", .{span.name});
-        try buf.print(allocator, "\"timestamp\":{d},", .{@divFloor(span.start_time, 1000)});
-        if (span.end_time) |et| {
-            try buf.print(allocator, "\"duration\":{d},", .{@divFloor(et - span.start_time, 1000)});
-        }
-        try buf.print(allocator, "\"localEndpoint\":{{\"serviceName\":\"{s}\"}}", .{self.service_name});
-        try buf.appendSlice(allocator, "}");
-        try buf.appendSlice(allocator, "]");
-
-        return buf.toOwnedSlice(allocator);
+        const dur_us: ?i64 = if (span.end_time) |et| @divFloor(@max(@as(i64, 0), et -| span.start_time), 1000) else null;
+        const payload = [1]ZipkinSpan{.{
+            .traceId = trace_id_str,
+            .id = span_id_str,
+            .name = span.name,
+            .timestamp = @divFloor(span.start_time, 1000),
+            .duration = dur_us,
+            .localEndpoint = .{ .serviceName = self.service_name },
+        }};
+        return std.json.Stringify.valueAlloc(allocator, payload, .{ .emit_null_optional_fields = false });
     }
 
     /// Propagate context (cross-service calls).
@@ -425,6 +454,10 @@ pub const DistributedTracer = struct {
         // version(2) + '-' + trace(32) + '-' + span(16) + '-' + flags(2) = 55
         if (s.len < 55) return null;
         if (s[2] != '-' or s[35] != '-' or s[52] != '-') return null;
+        const version = std.fmt.parseInt(u8, s[0..2], 16) catch return null;
+        // W3C Trace Context forbids version 0xff; version 00 has exact length 55.
+        if (version == 0xff) return null;
+        if (version == 0x00 and s.len != 55) return null;
         const trace_id = TraceId.parseHex(s[3..35]) orelse return null;
         const parent = SpanId.parseHex(s[36..52]) orelse return null;
         const flags = std.fmt.parseInt(u8, s[53..55], 16) catch return null;
@@ -508,6 +541,19 @@ test "DistributedTracer export formats" {
     const zipkin = try tracer.exportZipkin(span, allocator);
     defer allocator.free(zipkin);
     try std.testing.expect(std.mem.startsWith(u8, zipkin, "["));
+
+    // Overwriting an attribute must not leak, and quotes/newlines must export as valid JSON.
+    try span.setAttribute(allocator, "http.target", "/a\"b\nc");
+    try span.setAttribute(allocator, "http.target", "/x\"y\nz");
+    const jaeger2 = try tracer.exportJaeger(span, allocator);
+    defer allocator.free(jaeger2);
+    var parsed_j = try std.json.parseFromSlice(std.json.Value, allocator, jaeger2, .{});
+    defer parsed_j.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_j.value.object.get("tags").?.array.items.len);
+
+    // Invalid version ff or trailing garbage on v00 must be rejected.
+    try std.testing.expect(DistributedTracer.parseTraceparent("ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") == null);
+    try std.testing.expect(DistributedTracer.parseTraceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra") == null);
 }
 
 test "DistributedTracer context propagation" {

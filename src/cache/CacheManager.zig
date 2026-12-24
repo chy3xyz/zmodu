@@ -26,6 +26,17 @@ pub const CacheManager = struct {
     entries: std.StringHashMap(CacheEntry),
     /// Monotonic counter for O(1) LRU ordering. Higher = more recently used.
     lru_counter: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+
+    pub const CacheStats = struct {
+        entries: usize,
+        max_size: usize,
+        hits: u64,
+        misses: u64,
+        evictions: u64,
+    };
 
     pub const EvictionPolicy = enum { LRU, LFU, FIFO, TTL };
 
@@ -59,6 +70,7 @@ pub const CacheManager = struct {
     }
 
     pub fn set(self: *Self, key: []const u8, value: []const u8) !void {
+        if (self.max_size == 0) return;
         if (self.entries.count() >= self.max_size and self.entries.get(key) == null) {
             try self.evict();
         }
@@ -71,9 +83,10 @@ pub const CacheManager = struct {
         if (self.entries.getPtr(key)) |existing| {
             self.allocator.free(existing.value);
             existing.value = value_copy;
+            existing.created_at = now;
             existing.last_accessed = now;
-            existing.access_count += 1;
-            self.lru_counter += 1;
+            existing.access_count +|= 1;
+            self.lru_counter +|= 1;
             existing.lru_id = self.lru_counter;
             return;
         }
@@ -81,7 +94,7 @@ pub const CacheManager = struct {
         const key_copy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_copy);
 
-        self.lru_counter += 1;
+        self.lru_counter +|= 1;
         try self.entries.put(key_copy, .{
             .value = value_copy,
             .created_at = now,
@@ -94,20 +107,28 @@ pub const CacheManager = struct {
     /// O(1) lookup. LRU promotion is O(1) via lru_counter increment.
     /// Uses cachedNowSeconds() for TTL + last_accessed — ~1s staleness acceptable.
     pub fn get(self: *Self, key: []const u8) ?[]const u8 {
-        const entry = self.entries.getPtr(key) orelse return null;
+        const entry = self.entries.getPtr(key) orelse {
+            self.misses +|= 1;
+            return null;
+        };
         const now = Time.cachedNowSeconds();
 
         if (self.ttl_seconds > 0) {
-            if (@as(u64, @intCast(now - entry.created_at)) > self.ttl_seconds) {
+            const age: u64 = if (now > entry.created_at) @intCast(now -| entry.created_at) else 0;
+            if (age > self.ttl_seconds) {
                 _ = self.remove(key);
+                self.misses +|= 1;
                 return null;
             }
         }
 
+        self.hits +|= 1;
         entry.last_accessed = now;
-        entry.access_count += 1;
-        self.lru_counter += 1;
-        entry.lru_id = self.lru_counter; // O(1) LRU promotion
+        entry.access_count +|= 1;
+        if (self.eviction_policy != .FIFO) {
+            self.lru_counter +|= 1;
+            entry.lru_id = self.lru_counter; // O(1) LRU promotion
+        }
 
         return entry.value;
     }
@@ -125,11 +146,18 @@ pub const CacheManager = struct {
         if (self.entries.count() == 0) return;
 
         var key_to_remove: ?[]const u8 = null;
+        var oldest_key: ?[]const u8 = null;
+        var oldest_lru_id: u64 = std.math.maxInt(u64);
         var min_lru_id: u64 = std.math.maxInt(u64);
         var min_access_count: u64 = std.math.maxInt(u64);
+        const now = Time.cachedNowSeconds();
 
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
+            if (entry.value_ptr.lru_id < oldest_lru_id) {
+                oldest_lru_id = entry.value_ptr.lru_id;
+                oldest_key = entry.key_ptr.*;
+            }
             switch (self.eviction_policy) {
                 .LRU, .FIFO => {
                     if (entry.value_ptr.lru_id < min_lru_id) {
@@ -144,8 +172,8 @@ pub const CacheManager = struct {
                     }
                 },
                 .TTL => {
-                    const now = Time.cachedNowSeconds();
-                    if (@as(u64, @intCast(now - entry.value_ptr.created_at)) > self.ttl_seconds) {
+                    const age: u64 = if (now > entry.value_ptr.created_at) @intCast(now -| entry.value_ptr.created_at) else 0;
+                    if (age > self.ttl_seconds) {
                         key_to_remove = entry.key_ptr.*;
                         break;
                     }
@@ -153,13 +181,25 @@ pub const CacheManager = struct {
             }
         }
 
-        if (key_to_remove) |k| {
-            _ = self.remove(k);
+        // For .TTL when no entry has expired yet, fall back to oldest entry
+        // so the cache never grows past max_size.
+        if (key_to_remove orelse oldest_key) |k| {
+            if (self.remove(k)) self.evictions +|= 1;
         }
     }
 
     pub fn count(self: *Self) usize {
         return self.entries.count();
+    }
+
+    pub fn getStats(self: *const Self) CacheStats {
+        return .{
+            .entries = self.entries.count(),
+            .max_size = self.max_size,
+            .hits = self.hits,
+            .misses = self.misses,
+            .evictions = self.evictions,
+        };
     }
 };
 
@@ -204,4 +244,25 @@ test "CacheManager LFU eviction" {
     try cache.set("c", "3");
     try std.testing.expect(cache.get("a") != null);
     try std.testing.expect(cache.get("b") == null);
+}
+
+test "CacheManager FIFO does not promote on get and TTL respects max_size" {
+    const allocator = std.testing.allocator;
+    var fifo = CacheManager.init(allocator, 2, 0, .FIFO);
+    defer fifo.deinit();
+
+    try fifo.set("a", "1");
+    try fifo.set("b", "2");
+    _ = fifo.get("a"); // Must NOT promote "a" under FIFO
+    try fifo.set("c", "3");
+    try std.testing.expect(fifo.get("a") == null);
+    try std.testing.expect(fifo.get("b") != null);
+    try std.testing.expect(fifo.get("c") != null);
+
+    var ttl = CacheManager.init(allocator, 2, 60, .TTL);
+    defer ttl.deinit();
+    try ttl.set("k1", "v1");
+    try ttl.set("k2", "v2");
+    try ttl.set("k3", "v3"); // Unexpired entries must still respect max_size
+    try std.testing.expectEqual(@as(usize, 2), ttl.count());
 }

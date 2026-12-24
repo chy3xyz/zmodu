@@ -245,6 +245,7 @@ pub const PrometheusMetrics = struct {
             }
             const n = self.count.fetchAdd(1, .monotonic);
 
+            if (self.max_samples == 0) return;
             if (self.values.items.len < self.max_samples) {
                 try self.values.append(value);
             } else {
@@ -268,7 +269,8 @@ pub const PrometheusMetrics = struct {
             if (n == 0) return 0.0;
             if (n == 1) return self.values.items[0];
 
-            const target = @min(@as(usize, @intFromFloat(@as(f64, @floatFromInt(n)) * q)), n - 1);
+            const clamped_q = if (std.math.isNan(q)) 0.0 else std.math.clamp(q, 0.0, 1.0);
+            const target = @min(@as(usize, @intFromFloat(@as(f64, @floatFromInt(n)) * clamped_q)), n - 1);
             const items = self.values.items;
 
             // QuickSelect: O(n) expected time, in-place
@@ -354,6 +356,12 @@ pub const PrometheusMetrics = struct {
     /// cap collapse into a single `__other__` series, so a dynamic label value
     /// can never make a scrape (or memory) unbounded.
     pub const CounterFamily = struct {
+        const fast_slots_cap: usize = 64;
+        const FastSlot = struct {
+            label: []const u8 = "",
+            metric: ?*Counter = null,
+        };
+
         allocator: std.mem.Allocator,
         io: std.Io,
         mutex: std.Io.Mutex = .init,
@@ -364,21 +372,26 @@ pub const PrometheusMetrics = struct {
         series: std.StringHashMap(*Counter),
         overflow: Counter,
         overflow_used: bool = false,
+        /// Append-only release/acquire cache of the first `fast_slots_cap`
+        /// series so steady-state request hot paths never acquire `mutex`.
+        fast_slots: [fast_slots_cap]FastSlot = @splat(.{}),
+        fast_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
         /// Series handle for `label_value` (creates it on first use, up to
         /// `max_series`). Never fails: the cap and allocation pressure both
         /// degrade to the shared overflow counter.
         ///
-        /// The mutex is taken without a cancelation point. `lock`'s only failure
-        /// is `error.Canceled`, and there is no error channel here to report it
-        /// through, so the old `lock(io) catch return &self.overflow` answered a
-        /// canceled caller with the overflow counter: it misattributed the
-        /// sample to `__other__` (which means "this label value could not open a
-        /// series of its own") and, because that path never set `overflow_used`,
-        /// the sample did not even reach the scrape. The critical section is a
-        /// `dupe` + `create` + hash `put` with no io wait inside it, so waiting
-        /// for it uncancelably is bounded by that work.
+        /// Steady-state lookups hit the lock-free `fast_slots` scan first.
+        /// Only cold-path insertion takes `mutex` (without a cancelation point:
+        /// `lock`'s only failure is `error.Canceled`, and there is no error
+        /// channel here to report it through, so the old `lock(io) catch return
+        /// &self.overflow` misattributed canceled callers to `__other__`).
         pub fn get(self: *CounterFamily, label_value: []const u8) *Counter {
+            const n = self.fast_len.load(.acquire);
+            for (self.fast_slots[0..n]) |slot| {
+                if (std.mem.eql(u8, slot.label, label_value)) return slot.metric.?;
+            }
+
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.series.get(label_value)) |c| return c;
@@ -406,6 +419,11 @@ pub const PrometheusMetrics = struct {
                 self.overflow_used = true;
                 return &self.overflow;
             };
+            const cur_len = self.fast_len.load(.monotonic);
+            if (cur_len < fast_slots_cap) {
+                self.fast_slots[cur_len] = .{ .label = key, .metric = counter };
+                self.fast_len.store(cur_len + 1, .release);
+            }
             return counter;
         }
 
@@ -446,6 +464,12 @@ pub const PrometheusMetrics = struct {
     /// Histogram split by one label, with the same bounded-series rule as
     /// `CounterFamily`.
     pub const HistogramFamily = struct {
+        const fast_slots_cap: usize = 64;
+        const FastSlot = struct {
+            label: []const u8 = "",
+            metric: ?*Histogram = null,
+        };
+
         allocator: std.mem.Allocator,
         io: std.Io,
         mutex: std.Io.Mutex = .init,
@@ -457,12 +481,20 @@ pub const PrometheusMetrics = struct {
         series: std.StringHashMap(*Histogram),
         overflow: Histogram,
         overflow_used: bool = false,
+        /// Append-only release/acquire cache of the first `fast_slots_cap`
+        /// series so steady-state request hot paths never acquire `mutex`.
+        fast_slots: [fast_slots_cap]FastSlot = @splat(.{}),
+        fast_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
         /// Series handle for `label_value`; same contract as
-        /// `CounterFamily.get`, including the uncancelable lock (a cancelation
-        /// is not an overflow, and there is no error channel here to report it
-        /// through).
+        /// `CounterFamily.get`, including the lock-free fast path and
+        /// uncancelable cold-path insert.
         pub fn get(self: *HistogramFamily, label_value: []const u8) *Histogram {
+            const n = self.fast_len.load(.acquire);
+            for (self.fast_slots[0..n]) |slot| {
+                if (std.mem.eql(u8, slot.label, label_value)) return slot.metric.?;
+            }
+
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.series.get(label_value)) |h| return h;
@@ -514,6 +546,11 @@ pub const PrometheusMetrics = struct {
                 self.overflow_used = true;
                 return &self.overflow;
             };
+            const cur_len = self.fast_len.load(.monotonic);
+            if (cur_len < fast_slots_cap) {
+                self.fast_slots[cur_len] = .{ .label = key, .metric = hist };
+                self.fast_len.store(cur_len + 1, .release);
+            }
             return hist;
         }
 
@@ -1957,4 +1994,23 @@ test "Summary.getQuantile is correct for every ordering of the sample buffer" {
         try std.testing.expectEqual(@as(f64, 200.0), summary.getQuantile(0.5));
         try std.testing.expectEqual(@as(f64, 300.0), summary.getQuantile(1.0));
     }
+}
+
+test "Summary handles max_samples == 0 and out-of-range/NaN quantiles safely" {
+    const allocator = std.testing.allocator;
+    var m = PrometheusMetrics.init(allocator);
+    defer m.deinit();
+    const s = try m.createSummary("edge_summary", "Edge cases");
+    s.max_samples = 0;
+    try s.observe(42.0);
+    try std.testing.expectEqual(@as(u64, 1), s.totalCount());
+    try std.testing.expectEqual(@as(f64, 0.0), s.getQuantile(0.5));
+
+    s.max_samples = 4;
+    try s.observe(10.0);
+    try s.observe(20.0);
+    try std.testing.expectEqual(@as(f64, 10.0), s.getQuantile(-1.0));
+    try std.testing.expectEqual(@as(f64, 10.0), s.getQuantile(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(f64, 20.0), s.getQuantile(5.0));
+    try std.testing.expectEqual(@as(f64, 20.0), s.getQuantile(std.math.inf(f64)));
 }

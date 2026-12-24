@@ -13,7 +13,6 @@ const SqlxBackend = @import("../persistence/backends/SqlxBackend.zig").SqlxBacke
 const Outbox = @import("OutboxPublisher.zig");
 const PrometheusMetrics = @import("../metrics/PrometheusMetrics.zig").PrometheusMetrics;
 const sqlx = @import("../sqlx/sqlx.zig");
-const Time = @import("../core/Time.zig");
 
 pub const OutboxEntry = Outbox.OutboxEntry;
 
@@ -109,11 +108,16 @@ pub const OutboxConsumer = struct {
         }));
     }
 
-    /// Pending entries (`status IN (0,1)` and retries left). This is the number
-    /// that must not keep growing.
+    /// Pending entries (`status IN (0,1)` and retries left, honoring `topic_filter`).
+    /// This is the number that must not keep growing.
     pub fn pendingCount(self: *Self) !u64 {
         const Sql = struct { n: i64 };
-        var rows = try self.backend.client.queryRows(Sql, "SELECT COUNT(*) AS n FROM event_outbox WHERE status IN (0, 1)", &.{});
+        var arg_buf: [1]sqlx.Value = undefined;
+        const sql = if (self.config.topic_filter != null)
+            "SELECT COUNT(*) AS n FROM event_outbox WHERE status IN (0, 1) AND retry_count < max_retries AND topic = ?"
+        else
+            "SELECT COUNT(*) AS n FROM event_outbox WHERE status IN (0, 1) AND retry_count < max_retries";
+        var rows = try self.backend.client.queryRows(Sql, sql, self.pendingArgs(&arg_buf));
         defer rows.deinit(self.allocator);
         if (rows.items.len == 0) return 0;
         return @intCast(@max(0, rows.items[0].n));
@@ -123,16 +127,16 @@ pub const OutboxConsumer = struct {
     /// hand-rolled cron job; a multi-replica deployment still wants
     /// `DistributedLock` around it). Idempotent.
     pub fn startPolling(self: *Self, io: std.Io, interval_ms: u64) !void {
-        if (self.running.load(.monotonic)) return;
+        if (self.running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+        errdefer self.running.store(false, .release);
         self.io = io;
         self.poll_interval_ms = interval_ms;
-        self.running.store(true, .monotonic);
         self.poll_thread = try std.Thread.spawn(.{}, pollLoop, .{self});
     }
 
     /// Stop the background poller and join it.
     pub fn stopPolling(self: *Self) void {
-        self.running.store(false, .monotonic);
+        self.running.store(false, .release);
         if (self.poll_thread) |t| {
             t.join();
             self.poll_thread = null;
@@ -141,7 +145,7 @@ pub const OutboxConsumer = struct {
 
     fn pollLoop(self: *Self) void {
         const io = self.io orelse return;
-        while (self.running.load(.monotonic)) {
+        while (self.running.load(.acquire)) {
             _ = self.pollOnce() catch |err| {
                 _ = self.consecutive_failures.fetchAdd(1, .monotonic);
                 std.log.err("[outbox] poll failed ({s}); pending delivery stalled", .{@errorName(err)});
@@ -157,56 +161,98 @@ pub const OutboxConsumer = struct {
     /// Poll one batch of pending entries and dispatch them. Returns how many
     /// were selected / delivered / permanently failed.
     pub fn pollOnce(self: *Self) !PollStats {
+        const OwnedEntry = struct {
+            entry: OutboxEntry,
+            error_owned: ?[]const u8,
+
+            fn deinit(e: *@This(), alloc: std.mem.Allocator) void {
+                alloc.free(e.entry.topic);
+                alloc.free(e.entry.payload);
+                if (e.error_owned) |em| alloc.free(em);
+            }
+        };
+        const BadRow = struct {
+            id: ?i64,
+            err_name: []const u8,
+        };
+
         const select = try self.buildSelectPending();
         defer self.allocator.free(select);
 
-        var arg_buf: [1]sqlx.Value = undefined;
-        var cursor = try self.backend.client.queryCursorEx(select, self.pendingArgs(&arg_buf), .{});
-        defer cursor.deinit();
+        var batch = std.ArrayList(OwnedEntry).empty;
+        defer {
+            for (batch.items) |*item| item.deinit(self.allocator);
+            batch.deinit(self.allocator);
+        }
+        var bad_rows = std.ArrayList(BadRow).empty;
+        defer bad_rows.deinit(self.allocator);
+
+        // Drain the bounded batch and close the streaming cursor BEFORE running
+        // any UPDATE or handler: holding a cursor open while executing writes
+        // deadlocks `max_open_conns = 1` pools and trips MySQL `Commands out of sync`.
+        {
+            var arg_buf: [1]sqlx.Value = undefined;
+            var cursor = try self.backend.client.queryCursorEx(select, self.pendingArgs(&arg_buf), .{});
+            defer cursor.deinit();
+
+            while (try cursor.next()) |row| {
+                const entry = self.parseEntry(row) catch |err| {
+                    try bad_rows.append(self.allocator, .{
+                        .id = unparsedId(row),
+                        .err_name = @errorName(err),
+                    });
+                    continue;
+                };
+                const topic_copy = try self.allocator.dupe(u8, entry.topic);
+                errdefer self.allocator.free(topic_copy);
+                const payload_copy = try self.allocator.dupe(u8, entry.payload);
+                errdefer self.allocator.free(payload_copy);
+                const err_copy = if (entry.error_message) |em| try self.allocator.dupe(u8, em) else null;
+                errdefer if (err_copy) |em| self.allocator.free(em);
+
+                var stable_entry = entry;
+                stable_entry.topic = topic_copy;
+                stable_entry.payload = payload_copy;
+                stable_entry.error_message = err_copy;
+                try batch.append(self.allocator, .{ .entry = stable_entry, .error_owned = err_copy });
+            }
+        }
 
         var stats = PollStats{ .selected = 0, .delivered = 0, .failed = 0 };
-        while (try cursor.next()) |row| {
-            const entry = self.parseEntry(row) catch |err| {
-                // A row that cannot be parsed can never be delivered, and
-                // leaving it pending makes it the head of every batch forever:
-                // the poller spins on it while everything behind it stays put
-                // and no counter moves. Dead-letter it instead.
-                stats.selected += 1;
-                stats.failed += 1;
-                try self.quarantine(row, err);
-                continue;
-            };
+
+        for (bad_rows.items) |bad| {
+            // A row that cannot be parsed can never be delivered; dead-letter
+            // it so it does not stall the head of the queue forever.
             stats.selected += 1;
+            stats.failed += 1;
+            try self.quarantineById(bad.id, bad.err_name);
+        }
+
+        for (batch.items) |item| {
+            const stable_entry = item.entry;
+            stats.selected += 1;
+            const now_processing = self.backend.nowSeconds();
             _ = try self.backend.exec("UPDATE event_outbox SET status = 1, updated_at = ? WHERE id = ?", &.{
-                .{ .int = @intCast(entry.created_at) }, .{ .int = entry.id },
+                .{ .int = now_processing }, .{ .int = stable_entry.id },
             });
 
-            // Topic/payload live in the cursor arena; hand the handler stable
-            // copies that survive until the cursor is freed.
-            const topic_copy = try self.allocator.dupe(u8, entry.topic);
-            const payload_copy = try self.allocator.dupe(u8, entry.payload);
-            defer self.allocator.free(topic_copy);
-            defer self.allocator.free(payload_copy);
-            var stable_entry = entry;
-            stable_entry.topic = topic_copy;
-            stable_entry.payload = payload_copy;
-
             const handled = self.handler(self.userdata, self.allocator, stable_entry);
+            const now_done = self.backend.nowSeconds();
             if (handled) |_| {
                 _ = try self.backend.exec("UPDATE event_outbox SET status = 2, updated_at = ? WHERE id = ?", &.{
-                    .{ .int = @intCast(entry.created_at) }, .{ .int = entry.id },
+                    .{ .int = now_done }, .{ .int = stable_entry.id },
                 });
                 stats.delivered += 1;
             } else |err| {
-                const new_retry = entry.retry_count + 1;
-                if (new_retry >= entry.max_retries) {
+                const new_retry = stable_entry.retry_count +| 1;
+                if (new_retry >= stable_entry.max_retries) {
                     _ = try self.backend.exec(
                         "UPDATE event_outbox SET status = 3, retry_count = ?, error_message = ?, updated_at = ? WHERE id = ?",
                         &.{
                             .{ .int = @intCast(new_retry) },
                             .{ .string = @errorName(err) },
-                            .{ .int = @intCast(entry.created_at) },
-                            .{ .int = entry.id },
+                            .{ .int = now_done },
+                            .{ .int = stable_entry.id },
                         },
                     );
                     stats.failed += 1;
@@ -216,8 +262,8 @@ pub const OutboxConsumer = struct {
                         &.{
                             .{ .int = @intCast(new_retry) },
                             .{ .string = @errorName(err) },
-                            .{ .int = @intCast(entry.created_at) },
-                            .{ .int = entry.id },
+                            .{ .int = now_done },
+                            .{ .int = stable_entry.id },
                         },
                     );
                 }
@@ -264,22 +310,18 @@ pub const OutboxConsumer = struct {
     /// disposition a handler failure ends in). Nothing else in this file can
     /// retire such a row, and `OutboxPublisher.buildResubmit` is the existing
     /// way back once the schema or the data is fixed.
-    fn quarantine(self: *Self, row: *sqlx.Row, err: anyerror) !void {
-        // Reported at `warn`: this fires once per bad row (the row is retired
-        // right here), it is counted in `outbox_failed_total`, and the
-        // neighbouring `OutboxPublisher` reports its permanent failures at the
-        // same level.
-        const id = unparsedId(row) orelse {
+    fn quarantineById(self: *Self, maybe_id: ?i64, err_name: []const u8) !void {
+        const id = maybe_id orelse {
             std.log.warn(
                 "[outbox] unparseable entry ({s}) and no usable id column: it cannot be dead-lettered and will be re-selected until the row is fixed",
-                .{@errorName(err)},
+                .{err_name},
             );
             return;
         };
-        std.log.warn("[outbox] unparseable entry id={d} ({s}); dead-lettering it (status = 3)", .{ id, @errorName(err) });
+        std.log.warn("[outbox] unparseable entry id={d} ({s}); dead-lettering it (status = 3)", .{ id, err_name });
         _ = try self.backend.exec("UPDATE event_outbox SET status = 3, error_message = ?, updated_at = ? WHERE id = ?", &.{
-            .{ .string = @errorName(err) },
-            .{ .int = Time.monotonicNowSeconds() },
+            .{ .string = err_name },
+            .{ .int = self.backend.nowSeconds() },
             .{ .int = id },
         });
     }
@@ -297,7 +339,21 @@ pub const OutboxConsumer = struct {
         };
     }
 
-    fn parseEntry(self: *Self, row: *@import("../sqlx/sqlx.zig").Row) !OutboxEntry {
+    fn expectInt(v: sqlx.Value) !i64 {
+        return switch (v) {
+            .int => |i| i,
+            else => error.InvalidColumnType,
+        };
+    }
+
+    fn expectString(v: sqlx.Value) ![]const u8 {
+        return switch (v) {
+            .string => |s| s,
+            else => error.InvalidColumnType,
+        };
+    }
+
+    fn parseEntry(self: *Self, row: *sqlx.Row) !OutboxEntry {
         _ = self;
         const id_v = row.get("id") orelse return error.MissingColumn;
         const topic = row.get("topic") orelse return error.MissingColumn;
@@ -309,16 +365,25 @@ pub const OutboxConsumer = struct {
         const updated_v = row.get("updated_at") orelse return error.MissingColumn;
         const error_v = row.get("error_message");
 
+        const status_raw = std.math.cast(u8, try expectInt(status_v)) orelse return error.InvalidColumnValue;
+        const status = std.enums.fromInt(Outbox.OutboxStatus, status_raw) orelse return error.InvalidColumnValue;
+        const retry_count = std.math.cast(u32, try expectInt(retry_v)) orelse return error.InvalidColumnValue;
+        const max_retries = std.math.cast(u32, try expectInt(max_v)) orelse return error.InvalidColumnValue;
+
         return .{
-            .id = id_v.int,
-            .topic = topic.string,
-            .payload = payload.string,
-            .status = @fromBackingInt(@intCast(@as(u8, @intCast(status_v.int)))),
-            .retry_count = @intCast(retry_v.int),
-            .max_retries = @intCast(max_v.int),
-            .created_at = created_v.int,
-            .updated_at = updated_v.int,
-            .error_message = if (error_v) |ev| ev.string else null,
+            .id = try expectInt(id_v),
+            .topic = try expectString(topic),
+            .payload = try expectString(payload),
+            .status = status,
+            .retry_count = retry_count,
+            .max_retries = max_retries,
+            .created_at = try expectInt(created_v),
+            .updated_at = try expectInt(updated_v),
+            .error_message = if (error_v) |ev| switch (ev) {
+                .string => |s| s,
+                .null => null,
+                else => return error.InvalidColumnType,
+            } else null,
         };
     }
 };
@@ -599,4 +664,62 @@ test "OutboxConsumer binds the topic filter instead of interpolating it" {
     try std.testing.expectEqual(@as(usize, 1), stats.selected);
     try std.testing.expectEqual(@as(usize, 1), stats.delivered);
     try std.testing.expectEqual(@as(usize, 1), State.handled);
+}
+
+test "OutboxConsumer works on max_open_conns=1 pool, updates wall-clock updated_at, scopes pendingCount, and quarantines corrupt status" {
+    const allocator = std.testing.allocator;
+    var client = try sqlx.Client.open(allocator, std.testing.io, .{
+        .driver = .sqlite,
+        .sqlite_path = ":memory:",
+        .max_open_conns = 1,
+        .max_idle_conns = 1,
+    });
+    defer client.deinit();
+    try Outbox.OutboxPublisher.ensureTable(&client);
+
+    // Row 1: valid for topic 't.ok' with old created_at/updated_at = 100
+    // Row 2: exhausted retries (should NOT be counted by pendingCount)
+    // Row 3: different topic (should NOT be counted when topic_filter = 't.ok')
+    // Row 4: corrupt status value (negative retry_count -> must be quarantined without panicking)
+    _ = try client.exec(
+        "INSERT INTO event_outbox (topic, payload, status, retry_count, max_retries, created_at, updated_at) VALUES " ++
+            "('t.ok', '{}', 0, 0, 3, 100, 100), " ++
+            "('t.ok', '{}', 0, 3, 3, 100, 100), " ++
+            "('t.other', '{}', 0, 0, 3, 100, 100), " ++
+            "('t.ok', '{}', 0, -1, 3, 100, 100)",
+        &.{},
+    );
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const Handler = struct {
+        fn call(_: *anyopaque, _: std.mem.Allocator, _: OutboxEntry) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    var consumer = OutboxConsumer.init(
+        allocator,
+        &backend,
+        .{ .batch_size = 10, .topic_filter = "t.ok" },
+        &dummy,
+        Handler.call,
+    );
+
+    // Rows 1 and 4 match status IN (0,1) AND retry_count < max_retries AND topic = 't.ok'
+    try std.testing.expectEqual(@as(u64, 2), try consumer.pendingCount());
+
+    // Previously this deadlocked on max_open_conns = 1 because UPDATE ran while cursor was open!
+    const stats = try consumer.pollOnce();
+    try std.testing.expectEqual(@as(usize, 2), stats.selected);
+    try std.testing.expectEqual(@as(usize, 1), stats.delivered);
+    try std.testing.expectEqual(@as(usize, 1), stats.failed);
+    try std.testing.expectEqual(@as(u64, 0), try consumer.pendingCount());
+
+    // Delivered row's updated_at must be a real wall-clock Unix timestamp (NOT created_at=100!).
+    const RowCheck = struct { id: i64, status: i64, updated_at: i64 };
+    var rows = try client.queryRows(RowCheck, "SELECT id, status, updated_at FROM event_outbox WHERE id IN (1, 4) ORDER BY id", &.{});
+    defer rows.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 2), rows.items[0].status);
+    try std.testing.expect(rows.items[0].updated_at >= 1_700_000_000);
+    try std.testing.expectEqual(@as(i64, 3), rows.items[1].status);
+    try std.testing.expect(rows.items[1].updated_at >= 1_700_000_000);
 }

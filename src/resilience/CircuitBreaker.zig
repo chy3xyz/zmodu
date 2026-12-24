@@ -121,7 +121,7 @@ pub const CircuitBreaker = struct {
                 self.failure_count = 0;
             },
             .HALF_OPEN => {
-                self.success_count += 1;
+                self.success_count +|= 1;
                 if (self.success_count >= self.config.success_threshold) {
                     // Enough probe successes — close the circuit again.
                     std.log.info("Circuit breaker '{s}' closing after {d} successes", .{ self.name, self.success_count });
@@ -137,7 +137,7 @@ pub const CircuitBreaker = struct {
     /// Record a failed call. Public so external callers (e.g. `ModuleRuntime`)
     /// can update breaker state without re-running `canAccept()`.
     pub fn onFailure(self: *Self) void {
-        self.failure_count += 1;
+        self.failure_count +|= 1;
         self.last_failure_time = Time.monotonicNowSeconds();
 
         switch (self.state) {
@@ -162,7 +162,7 @@ pub const CircuitBreaker = struct {
     fn updateState(self: *Self) void {
         if (self.state == .OPEN) {
             const now = Time.monotonicNowSeconds();
-            const elapsed = @as(u64, @intCast(now - self.last_failure_time));
+            const elapsed: u64 = if (now > self.last_failure_time) @intCast(now -| self.last_failure_time) else 0;
 
             if (elapsed >= self.config.timeout_seconds) {
                 // Timeout elapsed — let probe calls through via HALF_OPEN.

@@ -81,12 +81,18 @@ pub const MYSQL_DATA_TRUNCATED: c_int = 101;
 /// mysql_options constants
 pub const MYSQL_OPT_CONNECT_TIMEOUT: c_int = 0;
 pub const MYSQL_OPT_READ_TIMEOUT: c_int = 11;
-pub const MYSQL_OPT_SSL_MODE: c_int = 1053;
+/// Oracle MySQL 8/9 `enum mysql_option::MYSQL_OPT_SSL_MODE` (value 35; NOT valid in MariaDB Connector/C).
+pub const MYSQL_OPT_SSL_MODE: c_int = 35;
+/// MariaDB Connector/C `enum mysql_option` TLS controls (values 21 / 39).
+pub const MYSQL_OPT_SSL_VERIFY_SERVER_CERT: c_int = 21;
+pub const MYSQL_OPT_SSL_ENFORCE: c_int = 39;
 
-/// SSL mode enum values (mysql_options with MYSQL_OPT_SSL_MODE)
+/// SSL mode enum values (Oracle libmysqlclient `MYSQL_OPT_SSL_MODE`)
 pub const SSL_MODE_DISABLED: c_int = 1;
 pub const SSL_MODE_PREFERRED: c_int = 2;
 pub const SSL_MODE_REQUIRED: c_int = 3;
+pub const SSL_MODE_VERIFY_CA: c_int = 4;
+pub const SSL_MODE_VERIFY_IDENTITY: c_int = 5;
 
 /// Prepared-statement bind buffer (MariaDB Connector/C layout).
 pub const MYSQL_BIND = extern struct {
@@ -164,3 +170,5 @@ pub extern "c" fn mysql_stmt_num_rows(stmt: ?*MYSQL_STMT) c_ulonglong;
 pub extern "c" fn mysql_options(mysql: ?*MYSQL, option: c_int, arg: ?*const anyopaque) c_int;
 pub extern "c" fn mysql_set_character_set(mysql: ?*MYSQL, csname: [*c]const u8) c_int;
 pub extern "c" fn mysql_ping(mysql: ?*MYSQL) c_int;
+pub extern "c" fn mysql_get_client_info() [*c]const u8;
+pub extern "c" fn mysql_get_client_version() c_ulong;

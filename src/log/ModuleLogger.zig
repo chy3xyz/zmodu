@@ -101,12 +101,19 @@ const ScopeImpl = struct {
                 fields: [max_fields]Field = empty_fields,
                 field_count: usize = 0,
 
+                fn sanitizeCopy(dst: []u8, src: []const u8) void {
+                    for (src, 0..) |b, i| {
+                        dst[i] = if (b < 0x20 or b == 0x7f) '_' else b;
+                    }
+                }
+
                 /// Binds `key` to `value` — or **overwrites** the value when
                 /// `key` is already bound, keeping the field's original
                 /// position. Silent per-key override, not an error, so a
                 /// handler can rebind a scope it was handed.
                 pub fn withField(self: Bound, key: []const u8, value: []const u8) Bound {
                     var out = self;
+                    out.field_count = @min(out.field_count, max_fields);
                     for (out.fields[0..out.field_count]) |*field| {
                         if (std.mem.eql(u8, field.key, key)) {
                             field.value = value;
@@ -122,16 +129,26 @@ const ScopeImpl = struct {
 
                 /// The `" key=value"` suffix this scope appends to the message.
                 /// Empty when nothing is bound — which is why an unbound scope
-                /// emits exactly the pre-binding line. Values are written
-                /// verbatim, so keep spaces out of a value you intend to parse
-                /// by splitting on spaces.
+                /// emits exactly the pre-binding line. ASCII control bytes
+                /// (`< 0x20` or `0x7f`) are replaced with `'_'` to prevent
+                /// CRLF / ANSI log injection; printable values are otherwise
+                /// written verbatim.
                 pub fn fieldSuffix(self: Bound, buf: []u8) []const u8 {
                     var used: usize = 0;
-                    for (self.fields[0..self.field_count]) |field| {
-                        const written = std.fmt.bufPrint(buf[used..], " {s}={s}", .{
-                            field.key, field.value,
-                        }) catch return buf[0..used];
-                        used += written.len;
+                    const count = @min(self.field_count, max_fields);
+                    for (self.fields[0..count]) |field| {
+                        const avail = buf.len - used;
+                        if (avail < 2 or field.key.len > avail - 2 or field.value.len > avail - 2 - field.key.len) {
+                            return buf[0..used];
+                        }
+                        buf[used] = ' ';
+                        used += 1;
+                        sanitizeCopy(buf[used..][0..field.key.len], field.key);
+                        used += field.key.len;
+                        buf[used] = '=';
+                        used += 1;
+                        sanitizeCopy(buf[used..][0..field.value.len], field.value);
+                        used += field.value.len;
                     }
                     return buf[0..used];
                 }
@@ -249,4 +266,24 @@ test "LogScope without fields emits the historical line" {
 
     unbound.info("unscoped line", .{});
     Scope.info("bare scope line", .{});
+}
+
+test "LogScope.fieldSuffix sanitizes control characters and truncates at whole fields" {
+    const Scope = ModuleLogger.LogScope.scope("auth");
+    var buf: [ModuleLogger.LogScope.suffix_capacity]u8 = undefined;
+
+    const injected = Scope.withField("trace\nid", "abc\r\n[auth] forged=1\x1b[31m\x00\x7f");
+    const rendered = injected.fieldSuffix(&buf);
+    try std.testing.expectEqualStrings(
+        " trace_id=abc__[auth] forged=1_[31m__",
+        rendered,
+    );
+    try std.testing.expect(std.mem.indexOfAny(u8, rendered, "\r\n\x1b\x00\x7f") == null);
+
+    var tiny: [12]u8 = undefined;
+    const two = Scope.withField("a", "1").withField("long_key", "long_value");
+    try std.testing.expectEqualStrings(" a=1", two.fieldSuffix(&tiny));
+
+    const bad: Scope.Bound = .{ .field_count = ModuleLogger.LogScope.max_fields + 10 };
+    _ = bad.fieldSuffix(&buf);
 }

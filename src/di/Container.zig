@@ -82,7 +82,11 @@ pub const Container = struct {
         if (self.frozen) return error.ContainerFrozen;
         const wrapper = try ServiceWrapper.create(T, instance, self.allocator, true);
         errdefer wrapper.destroy(self.allocator);
-        try self.services.put(name, wrapper);
+        const gop = try self.services.getOrPut(name);
+        if (gop.found_existing) {
+            gop.value_ptr.*.destroy(self.allocator);
+        }
+        gop.value_ptr.* = wrapper;
     }
 
     /// Register a borrowed service (stack-allocated or externally owned
@@ -92,7 +96,11 @@ pub const Container = struct {
         if (self.frozen) return error.ContainerFrozen;
         const wrapper = try ServiceWrapper.create(T, instance, self.allocator, false);
         errdefer wrapper.destroy(self.allocator);
-        try self.services.put(name, wrapper);
+        const gop = try self.services.getOrPut(name);
+        if (gop.found_existing) {
+            gop.value_ptr.*.destroy(self.allocator);
+        }
+        gop.value_ptr.* = wrapper;
     }
 
     /// Returns null if deinitialized or service not found.
@@ -128,6 +136,7 @@ pub const Container = struct {
     /// Comptime-optimized get for known service names
     /// Eliminates runtime string comparison when name is comptime-known
     pub fn getComptime(self: *Self, comptime T: type, comptime name: []const u8) ?*T {
+        if (self.deinitialized) return null;
         const wrapper = self.services.get(name) orelse return null;
         const expected_type = @typeName(T);
         // In comptime context, this comparison may be optimized away
@@ -373,4 +382,22 @@ test "ScopedContainer registerBorrowed does not destroy the instance" {
     scoped.remove("n");
     try std.testing.expectEqual(@as(usize, 0), scoped.serviceCount());
     try std.testing.expectEqual(@as(i64, 42), borrowed);
+}
+
+test "Container register overwrite destroys previous owned service without leak" {
+    const allocator = std.testing.allocator;
+    var container = Container.init(allocator);
+    defer container.deinit();
+
+    const Svc = struct { v: i32 };
+    const first = try allocator.create(Svc);
+    first.* = .{ .v = 1 };
+    try container.register(Svc, "svc", first);
+
+    const second = try allocator.create(Svc);
+    second.* = .{ .v = 2 };
+    try container.register(Svc, "svc", second);
+
+    try std.testing.expectEqual(@as(usize, 1), container.serviceCount());
+    try std.testing.expectEqual(@as(i32, 2), container.get(Svc, "svc").?.v);
 }

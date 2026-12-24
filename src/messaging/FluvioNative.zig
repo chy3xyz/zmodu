@@ -13,9 +13,16 @@
 
 const std = @import("std");
 const netdial = @import("../core/netdial.zig");
+const sockread = @import("../core/sockread.zig");
 const Connector = @import("FluvioConnector.zig");
 
 const Record = Connector.Record;
+const max_line_bytes: usize = 1024 * 1024;
+
+fn validateWireField(s: []const u8, allow_tab: bool) !void {
+    const forbidden: []const u8 = if (allow_tab) "\x00\r\n" else "\x00\t\r\n";
+    if (std.mem.indexOfAny(u8, s, forbidden) != null) return error.FluvioInvalidArgument;
+}
 
 pub const NativeTransport = struct {
     const Self = @This();
@@ -45,6 +52,9 @@ pub const NativeTransport = struct {
     }
 
     pub fn produce(self: *Self, topic: []const u8, key: []const u8, value: []const u8) !void {
+        try validateWireField(topic, false);
+        try validateWireField(key, false);
+        try validateWireField(value, true);
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, "PRODUCE ");
@@ -61,6 +71,7 @@ pub const NativeTransport = struct {
     }
 
     pub fn consume(self: *Self, topic: []const u8, offset: i64) ![]Record {
+        try validateWireField(topic, false);
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, "CONSUME ");
@@ -127,6 +138,7 @@ pub const NativeTransport = struct {
     }
 
     pub fn createTopic(self: *Self, name: []const u8, partitions: u16) !void {
+        try validateWireField(name, false);
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, "CREATE ");
@@ -181,7 +193,7 @@ pub const NativeTransport = struct {
     }
 
     fn writeAll(self: *Self, data: []const u8) !void {
-        try @import("../core/sockread.zig").writeFull(self.stream, data);
+        try sockread.writeFull(self.stream, data);
     }
 
     fn readLine(self: *Self) ![]u8 {
@@ -194,7 +206,13 @@ pub const NativeTransport = struct {
             if (ready == 0 or fds[0].revents == 0) return error.Timeout;
             const n = std.posix.read(self.stream.socket.handle, &byte) catch return error.ReadFailed;
             if (n == 0) return error.ConnectionClosed;
-            if (byte[0] == '\n') return buf.toOwnedSlice(self.allocator);
+            if (byte[0] == '\n') {
+                if (buf.items.len > 0 and buf.items[buf.items.len - 1] == '\r') {
+                    _ = buf.pop();
+                }
+                return buf.toOwnedSlice(self.allocator);
+            }
+            if (buf.items.len >= max_line_bytes) return error.LineTooLong;
             try buf.append(self.allocator, byte[0]);
         }
     }
@@ -333,4 +351,11 @@ test "NativeTransport produce/consume/list over loopback" {
     }
     try std.testing.expectEqual(@as(usize, 1), names.len);
     try std.testing.expectEqualStrings("orders", names[0]);
+}
+
+test "FluvioNative validateWireField rejects command smuggling delimiters" {
+    try std.testing.expectError(error.FluvioInvalidArgument, validateWireField("bad\nCREATE pwn", false));
+    try std.testing.expectError(error.FluvioInvalidArgument, validateWireField("bad\ttopic", false));
+    try std.testing.expectError(error.FluvioInvalidArgument, validateWireField("bad\rval", true));
+    try validateWireField("ok\twith\ttab", true);
 }

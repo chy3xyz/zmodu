@@ -91,9 +91,12 @@ pub const OtlpExporter = struct {
             }
         }
         while (i < src.len) : (i += 1) {
+            const name_copy = try allocator.dupe(u8, src[i].name);
+            errdefer allocator.free(name_copy);
+            const val_copy = try allocator.dupe(u8, src[i].value);
             out[i] = .{
-                .name = try allocator.dupe(u8, src[i].name),
-                .value = try allocator.dupe(u8, src[i].value),
+                .name = name_copy,
+                .value = val_copy,
             };
         }
         return out;
@@ -330,13 +333,13 @@ pub const OtlpExporter = struct {
         const client = try self.acquireClient(io, opts.timeout_ms);
 
         var attempt: u32 = 0;
-        const max_attempts = opts.max_retries + 1;
+        const max_attempts: u64 = @as(u64, opts.max_retries) + 1;
         var last_err: anyerror = error.OtlpExportFailed;
 
-        while (attempt < max_attempts) : (attempt += 1) {
+        while (@as(u64, attempt) < max_attempts) : (attempt += 1) {
             var resp = self.postOnce(client, json) catch |err| {
                 last_err = err;
-                if (attempt + 1 >= max_attempts) return err;
+                if (@as(u64, attempt) + 1 >= max_attempts) return err;
                 try sleepBackoff(io, opts.retry_base_ms, attempt);
                 continue;
             };
@@ -345,11 +348,11 @@ pub const OtlpExporter = struct {
             if (resp.isSuccess()) return;
 
             last_err = error.OtlpExportFailed;
-            if (!isRetryableStatus(resp.status_code) or attempt + 1 >= max_attempts) {
+            if (!isRetryableStatus(resp.status_code) or @as(u64, attempt) + 1 >= max_attempts) {
                 std.log.warn("OTLP export failed: HTTP {d} endpoint={s}", .{ resp.status_code, self.endpoint_url });
                 return error.OtlpExportFailed;
             }
-            std.log.warn("OTLP export retryable HTTP {d}, attempt {d}/{d}", .{ resp.status_code, attempt + 1, max_attempts });
+            std.log.warn("OTLP export retryable HTTP {d}, attempt {d}/{d}", .{ resp.status_code, @as(u64, attempt) + 1, max_attempts });
             try sleepBackoff(io, opts.retry_base_ms, attempt);
         }
         return last_err;
@@ -358,8 +361,9 @@ pub const OtlpExporter = struct {
 
 fn sleepBackoff(io: std.Io, base_ms: u64, attempt: u32) !void {
     const shift: u6 = @intCast(@min(attempt, 6));
-    const delay_ms = base_ms * (@as(u64, 1) << shift);
-    try std.Io.sleep(io, .{ .nanoseconds = delay_ms * std.time.ns_per_ms }, .real);
+    const delay_ms = base_ms *| (@as(u64, 1) << shift);
+    const delay_ns = delay_ms *| std.time.ns_per_ms;
+    try std.Io.sleep(io, .{ .nanoseconds = @intCast(delay_ns) }, .real);
 }
 
 test "OtlpExporter JSON serialization" {
@@ -726,4 +730,21 @@ test "OtlpExporter live HTTP export" {
     }
 
     try exporter.exportSpans(io, &.{span.*}, .{ .max_retries = 1, .timeout_ms = 2_000 });
+}
+
+test "OtlpExporter.initWith headers leaks nothing on any allocation failure" {
+    const Scan = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var exporter = try OtlpExporter.initWith(a, .{
+                .service_name = "svc",
+                .endpoint_url = "http://127.0.0.1:4318/v1/traces",
+                .headers = &.{
+                    .{ .name = "Authorization", .value = "Bearer tok" },
+                    .{ .name = "X-Tenant", .value = "t1" },
+                },
+            });
+            exporter.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scan.run, .{});
 }

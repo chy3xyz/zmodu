@@ -129,6 +129,7 @@ pub const AutoInstrumentation = struct {
         defer self.allocator.free(span_name);
         const span = try self.tracer.startTrace(span_name);
         errdefer {
+            self.tracer.endSpan(span);
             span.deinit(self.allocator);
             self.allocator.destroy(span);
         }
@@ -160,6 +161,7 @@ pub const AutoInstrumentation = struct {
             try self.tracer.startTrace(span_name);
 
         errdefer {
+            self.tracer.endSpan(span);
             span.deinit(self.allocator);
             self.allocator.destroy(span);
         }
@@ -204,6 +206,7 @@ pub const AutoInstrumentation = struct {
         defer self.allocator.free(span_name);
         const span = try self.tracer.startTrace(span_name);
         errdefer {
+            self.tracer.endSpan(span);
             span.deinit(self.allocator);
             self.allocator.destroy(span);
         }
@@ -465,13 +468,31 @@ pub const InstrumentedEventListener = struct {
 
         if (span) |s| {
             const key = try allocator.print(consume_key_prefix ++ "{s}:{s}", .{ event_name, module_name });
-            errdefer allocator.free(key);
+            var key_owned = true;
+            errdefer if (key_owned) allocator.free(key);
             const start_key = try allocator.dupe(u8, key);
-            errdefer allocator.free(start_key);
+            var start_key_owned = true;
+            errdefer if (start_key_owned) allocator.free(start_key);
 
-            try self.event_processing_spans.put(key, s);
+            // Reserve space in both maps before mutating either so OOM cannot
+            // leave one map pointing at a freed key or out of sync.
+            try self.event_processing_spans.ensureUnusedCapacity(1);
+            try self.event_start_times.ensureUnusedCapacity(1);
+
+            const span_gop = self.event_processing_spans.getOrPutAssumeCapacity(key);
+            if (span_gop.found_existing) {
+                allocator.free(key);
+            }
+            key_owned = false;
+            span_gop.value_ptr.* = s;
+
+            const time_gop = self.event_start_times.getOrPutAssumeCapacity(start_key);
+            if (time_gop.found_existing) {
+                allocator.free(start_key);
+            }
+            start_key_owned = false;
             // Nanoseconds from the same clock `onEventConsumeEnd` reads.
-            try self.event_start_times.put(start_key, Time.monotonicNow());
+            time_gop.value_ptr.* = Time.monotonicNow();
         }
     }
 
@@ -785,4 +806,35 @@ test "recordApiRequestEnd leaves the span to the caller" {
 
     try testing.expectEqual(@as(u64, 1), instrumentation.api_request_duration.totalCount());
     try testing.expectEqual(@as(u64, 1), instrumentation.api_error_total.get());
+}
+
+test "AutoInstrumentation OOM in span recording and listener start does not dangle or leak" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var metrics = PrometheusMetrics.init(allocator);
+            defer metrics.deinit();
+            var tracer = try DistributedTracer.init(allocator, "t", "svc", std.testing.io);
+            defer tracer.deinit();
+            var inst = try AutoInstrumentation.init(allocator, &metrics, &tracer);
+            var listener = InstrumentedEventListener.init(allocator, &inst);
+            defer listener.deinit();
+            try listener.onEventPublished("e", "m");
+            try listener.onEventConsumeStart("e", "m");
+            _ = try inst.recordApiRequestStart("api", "m");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+
+    // Repeated onEventConsumeStart on the same pair must not leak the replaced key.
+    const allocator = std.testing.allocator;
+    var metrics = PrometheusMetrics.init(allocator);
+    defer metrics.deinit();
+    var tracer = try DistributedTracer.init(allocator, "t", "svc", std.testing.io);
+    defer tracer.deinit();
+    var inst = try AutoInstrumentation.init(allocator, &metrics, &tracer);
+    var listener = InstrumentedEventListener.init(allocator, &inst);
+    defer listener.deinit();
+    try listener.onEventConsumeStart("e", "m");
+    try listener.onEventConsumeStart("e", "m");
+    listener.onEventConsumeEnd("e", "m", true);
 }
