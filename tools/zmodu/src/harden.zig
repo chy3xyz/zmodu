@@ -103,9 +103,9 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
     var identity_types: std.ArrayList([]const u8) = .empty;
     defer freeNames(allocator, &identity_types);
     if (dirExists(io, src)) {
-        try collectIdentityTypes(io, allocator, root, "src", &identity_types);
+        try collectIdentityTypes(io, allocator, root, "src", 0, &identity_types);
         try collectTypeAliases(io, allocator, root, "src", &identity_types);
-        try walk(io, allocator, root, "src", &state, &findings, identity_types.items);
+        try walk(io, allocator, root, "src", 0, &state, &findings, identity_types.items);
     } else {
         try appendOwnedName(allocator, &notes, "n/a: no src/ directory; nothing to scan");
     }
@@ -144,10 +144,19 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
         try appendOwnedName(allocator, &notes, "n/a: src/main.zig was not found; composition-root wiring was read from the files that exist");
     }
 
+    const owned_findings = try findings.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_findings) |f| {
+            allocator.free(f.file);
+            allocator.free(f.message);
+        }
+        allocator.free(owned_findings);
+    }
+    const owned_notes = try notes.toOwnedSlice(allocator);
     return .{
-        .findings = try findings.toOwnedSlice(allocator),
+        .findings = owned_findings,
         .http = state.http,
-        .notes = try notes.toOwnedSlice(allocator),
+        .notes = owned_notes,
     };
 }
 
@@ -181,15 +190,19 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     return if (report.blockingCount() > 0) 1 else 0;
 }
 
+const max_walk_depth: usize = 64;
+
 fn walk(
     io: Io,
     allocator: std.mem.Allocator,
     root: []const u8,
     rel: []const u8,
+    depth: usize,
     state: *ScanState,
     findings: *std.ArrayList(Finding),
     identity_types: []const []const u8,
 ) !void {
+    if (depth >= max_walk_depth) return;
     const abs = try std.fs.path.join(allocator, &.{ root, rel });
     defer allocator.free(abs);
     var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch return;
@@ -200,7 +213,7 @@ fn walk(
             if (skipDir(entry.name)) continue;
             const child = try std.fs.path.join(allocator, &.{ rel, entry.name });
             defer allocator.free(child);
-            try walk(io, allocator, root, child, state, findings, identity_types);
+            try walk(io, allocator, root, child, depth + 1, state, findings, identity_types);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
@@ -209,7 +222,10 @@ fn walk(
         defer allocator.free(file_rel);
         const file_abs = try std.fs.path.join(allocator, &.{ root, file_rel });
         defer allocator.free(file_abs);
-        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch continue;
+        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
         defer allocator.free(content);
         try scanFile(allocator, file_rel, entry.name, content, state, findings, identity_types);
     }
@@ -399,8 +415,10 @@ fn collectIdentityTypes(
     allocator: std.mem.Allocator,
     root: []const u8,
     rel: []const u8,
+    depth: usize,
     names: *std.ArrayList([]const u8),
 ) !void {
+    if (depth >= max_walk_depth) return;
     const abs = try std.fs.path.join(allocator, &.{ root, rel });
     defer allocator.free(abs);
     var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch return;
@@ -411,14 +429,17 @@ fn collectIdentityTypes(
             if (skipDir(entry.name)) continue;
             const child = try std.fs.path.join(allocator, &.{ rel, entry.name });
             defer allocator.free(child);
-            try collectIdentityTypes(io, allocator, root, child, names);
+            try collectIdentityTypes(io, allocator, root, child, depth + 1, names);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
         if (skipFile(rel, entry.name)) continue;
         const file_abs = try std.fs.path.join(allocator, &.{ root, rel, entry.name });
         defer allocator.free(file_abs);
-        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch continue;
+        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
         defer allocator.free(content);
         const code = try stripComments(allocator, content);
         defer allocator.free(code);
@@ -435,7 +456,7 @@ fn collectTypeAliases(
 ) !void {
     var aliases: std.ArrayList(TypeAlias) = .empty;
     defer freeAliases(allocator, &aliases);
-    try rememberAliasesIn(io, allocator, root, rel, &aliases);
+    try rememberAliasesIn(io, allocator, root, rel, 0, &aliases);
     try resolveTypeAliases(allocator, names, aliases.items);
 }
 
@@ -457,8 +478,10 @@ fn rememberAliasesIn(
     allocator: std.mem.Allocator,
     root: []const u8,
     rel: []const u8,
+    depth: usize,
     aliases: *std.ArrayList(TypeAlias),
 ) !void {
+    if (depth >= max_walk_depth) return;
     const abs = try std.fs.path.join(allocator, &.{ root, rel });
     defer allocator.free(abs);
     var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch return;
@@ -469,14 +492,17 @@ fn rememberAliasesIn(
             if (skipDir(entry.name)) continue;
             const child = try std.fs.path.join(allocator, &.{ rel, entry.name });
             defer allocator.free(child);
-            try rememberAliasesIn(io, allocator, root, child, aliases);
+            try rememberAliasesIn(io, allocator, root, child, depth + 1, aliases);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
         if (skipFile(rel, entry.name)) continue;
         const file_abs = try std.fs.path.join(allocator, &.{ root, rel, entry.name });
         defer allocator.free(file_abs);
-        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch continue;
+        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
         defer allocator.free(content);
         const code = try stripComments(allocator, content);
         defer allocator.free(code);
@@ -488,9 +514,13 @@ fn rememberTypeAliases(allocator: std.mem.Allocator, code: []const u8, aliases: 
     var lines = std.mem.splitScalar(u8, code, '\n');
     while (lines.next()) |line| {
         const parsed = typeAliasDecl(std.mem.trim(u8, line, " \t\r")) orelse continue;
+        const owned_name = try allocator.dupe(u8, parsed.name);
+        errdefer allocator.free(owned_name);
+        const owned_target = try allocator.dupe(u8, parsed.target);
+        errdefer allocator.free(owned_target);
         try aliases.append(allocator, .{
-            .name = try allocator.dupe(u8, parsed.name),
-            .target = try allocator.dupe(u8, parsed.target),
+            .name = owned_name,
+            .target = owned_target,
         });
     }
 }
@@ -563,11 +593,39 @@ fn structNameBefore(code: []const u8, struct_at: usize) ?[]const u8 {
 fn matchingBrace(code: []const u8, open: usize) ?usize {
     var depth: i32 = 0;
     var in_string = false;
+    var in_char = false;
     var i = open;
     while (i < code.len) : (i += 1) {
         const c = code[i];
-        if (c == '"' and (i == 0 or code[i - 1] != '\\')) in_string = !in_string;
-        if (in_string) continue;
+        if (c == '\n') {
+            in_string = false;
+            in_char = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\' and i + 1 < code.len and code[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < code.len and code[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
         if (c == '{') depth += 1;
         if (c == '}') {
             depth -= 1;
@@ -731,9 +789,40 @@ fn typeArgStart(code: []const u8, after_name: usize, second: bool) ?usize {
     i += 1;
     if (!second) return i;
     var depth: i32 = 1;
+    var in_string = false;
+    var in_char = false;
     var comma: ?usize = null;
     while (i < code.len) : (i += 1) {
         const c = code[i];
+        if (c == '\n') {
+            in_string = false;
+            in_char = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\' and i + 1 < code.len and code[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < code.len and code[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
         if (c == '(') depth += 1;
         if (c == ')') {
             depth -= 1;
@@ -868,10 +957,38 @@ fn callText(code: []const u8, after_name: usize) ?[]const u8 {
     const start = i;
     var depth: i32 = 0;
     var in_string = false;
+    var in_char = false;
     while (i < code.len) : (i += 1) {
         const c = code[i];
-        if (c == '"' and (i == 0 or code[i - 1] != '\\')) in_string = !in_string;
-        if (in_string) continue;
+        if (c == '\n') {
+            in_string = false;
+            in_char = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\' and i + 1 < code.len and code[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < code.len and code[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
         if (c == '(') depth += 1;
         if (c == ')') {
             depth -= 1;
@@ -950,6 +1067,41 @@ fn classifyRoute(entry: []const u8) RouteClass {
     return .inherited;
 }
 
+fn isInsideLiteral(code: []const u8, pos: usize) bool {
+    const line_start = if (std.mem.lastIndexOfScalar(u8, code[0..pos], '\n')) |nl| nl + 1 else 0;
+    var in_string = false;
+    var in_char = false;
+    var i = line_start;
+    while (i < pos) : (i += 1) {
+        const c = code[i];
+        if (in_string) {
+            if (c == '\\' and i + 1 < pos) {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < pos) {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
+    }
+    return in_string or in_char;
+}
+
 fn routeEntry(code: []const u8, handler_at: usize) ?[]const u8 {
     var depth: i32 = 0;
     var i = handler_at;
@@ -957,8 +1109,8 @@ fn routeEntry(code: []const u8, handler_at: usize) ?[]const u8 {
     while (i > 0) {
         i -= 1;
         const c = code[i];
-        if (c == '}') depth += 1;
-        if (c == '{') {
+        if (c == '}' and !isInsideLiteral(code, i)) depth += 1;
+        if (c == '{' and !isInsideLiteral(code, i)) {
             if (depth == 0) {
                 start = i;
                 break;
@@ -1070,11 +1222,39 @@ fn callCommaCount(call: []const u8) usize {
     var depth: i32 = 0;
     var commas: usize = 0;
     var in_string = false;
+    var in_char = false;
     var i: usize = 0;
     while (i < call.len) : (i += 1) {
         const c = call[i];
-        if (c == '"' and (i == 0 or call[i - 1] != '\\')) in_string = !in_string;
-        if (in_string) continue;
+        if (c == '\n') {
+            in_string = false;
+            in_char = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\' and i + 1 < call.len and call[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < call.len and call[i + 1] != '\n') {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
         if (c == '(' or c == '[' or c == '{') depth += 1;
         if (c == ')' or c == ']' or c == '}') {
             depth -= 1;
@@ -1110,51 +1290,62 @@ fn timeoutDisabled(line: []const u8) bool {
 }
 
 fn assignsZero(line: []const u8, field: []const u8) bool {
-    const at = std.mem.indexOf(u8, line, field) orelse return false;
-    const rest = std.mem.trimStart(u8, line[at + field.len ..], " \t");
-    if (!std.mem.startsWith(u8, rest, "=") or std.mem.startsWith(u8, rest, "==")) return false;
-    const value = std.mem.trimStart(u8, rest[1..], " \t");
-    return rhsIsZero(value);
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, line, from, field)) |at| {
+        from = at + field.len;
+        if (at > 0 and identChar(line[at - 1])) continue;
+        const rest = std.mem.trimStart(u8, line[at + field.len ..], " \t");
+        if (!std.mem.startsWith(u8, rest, "=") or std.mem.startsWith(u8, rest, "==")) continue;
+        const value = std.mem.trimStart(u8, rest[1..], " \t");
+        if (rhsIsZero(value)) return true;
+    }
+    return false;
+}
+
+fn isZeroIntLiteral(tok: []const u8) bool {
+    if (tok.len == 0) return false;
+    const val = std.fmt.parseInt(u64, tok, 0) catch return false;
+    return val == 0;
 }
 
 fn rhsIsZero(value: []const u8) bool {
     if (value.len == 0) return false;
-    if (value[0] == '0' and (value.len == 1 or !std.ascii.isDigit(value[1]))) return true;
+    if (value[0] == '0') {
+        var end: usize = 0;
+        while (end < value.len and (std.ascii.isAlphanumeric(value[end]) or value[end] == '_')) : (end += 1) {}
+        if (end < value.len and value[end] == '.') return false;
+        return isZeroIntLiteral(value[0..end]);
+    }
     if (!std.mem.startsWith(u8, value, "@as(")) return false;
     const comma = std.mem.lastIndexOfScalar(u8, value, ',') orelse return false;
     const tail = std.mem.trim(u8, value[comma + 1 ..], " \t);,");
-    return std.mem.eql(u8, tail, "0");
+    return isZeroIntLiteral(tail);
+}
+
+fn hasWeakIoRandom(line: []const u8) bool {
+    const needle = "std.Io.random";
+    const secure = "std.Io.randomSecure";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, line, from, needle)) |at| {
+        if (std.mem.startsWith(u8, line[at..], secure)) {
+            from = at + secure.len;
+            continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 fn startsEntropy(line: []const u8) bool {
-    var stripped: [2048]u8 = undefined;
-    const text = stripSecureRandom(line, &stripped);
-    return std.mem.indexOf(u8, text, "std.Io.random") != null or
-        std.mem.indexOf(u8, text, "std.crypto.random") != null or
-        weakPrngSeed(text) or
-        std.mem.indexOf(u8, text, "DefaultPrng") != null or
-        std.mem.indexOf(u8, text, "Xoshiro256") != null;
-}
-
-fn stripSecureRandom(line: []const u8, buf: []u8) []const u8 {
-    if (line.len > buf.len) return line;
-    var n: usize = 0;
-    var cursor = line;
-    while (std.mem.indexOf(u8, cursor, "std.Io.randomSecure")) |at| {
-        @memcpy(buf[n..][0..at], cursor[0..at]);
-        n += at;
-        cursor = cursor[at + "std.Io.randomSecure".len ..];
-    }
-    @memcpy(buf[n..][0..cursor.len], cursor);
-    return buf[0 .. n + cursor.len];
+    return hasWeakIoRandom(line) or
+        std.mem.indexOf(u8, line, "std.crypto.random") != null or
+        weakPrngName(line);
 }
 
 fn weakEntropy(line: []const u8) bool {
-    var stripped: [2048]u8 = undefined;
-    const rest = stripSecureRandom(line, &stripped);
-    return std.mem.indexOf(u8, rest, "std.Io.random") != null or
-        std.mem.indexOf(u8, rest, "std.crypto.random") != null or
-        weakPrngSeed(rest);
+    return hasWeakIoRandom(line) or
+        std.mem.indexOf(u8, line, "std.crypto.random") != null or
+        weakPrngSeed(line);
 }
 
 fn weakPrngSeed(line: []const u8) bool {
@@ -1394,11 +1585,34 @@ fn statementWindow(lines: []const []const u8, start: usize, buf: []u8) []const u
 fn hasTerminator(line: []const u8) bool {
     var depth: i32 = 0;
     var in_string = false;
+    var in_char = false;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         const c = line[i];
-        if (c == '"' and (i == 0 or line[i - 1] != '\\')) in_string = !in_string;
-        if (in_string) continue;
+        if (in_string) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
         if (c == '(' or c == '[' or c == '{') depth += 1;
         if (c == ')' or c == ']' or c == '}') depth -= 1;
         if (depth <= 0 and (c == ';' or c == ',')) return true;
@@ -1427,11 +1641,34 @@ fn statementContinues(lines: []const []const u8, i: usize, text: []const u8) boo
 fn scanDepth(line: []const u8, start: i32) i32 {
     var depth = start;
     var in_string = false;
+    var in_char = false;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         const c = line[i];
-        if (c == '"' and (i == 0 or line[i - 1] != '\\')) in_string = !in_string;
-        if (in_string) continue;
+        if (in_string) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
         if (c == '(' or c == '[' or c == '{') depth += 1;
         if (c == ')' or c == ']' or c == '}') depth -= 1;
     }
@@ -1454,6 +1691,16 @@ fn stripComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     var in_char = false;
     var block = false;
     var line_string = false;
+    if (std.mem.startsWith(u8, src, "\xEF\xBB\xBF")) {
+        out[0] = ' ';
+        out[1] = ' ';
+        out[2] = ' ';
+        i = 3;
+    }
+    if (i < src.len) {
+        const rest = std.mem.trimStart(u8, src[i..], " \t");
+        line_string = std.mem.startsWith(u8, rest, "\\\\");
+    }
     while (i < src.len) {
         const c = src[i];
         if (c == '\n') {
@@ -1462,15 +1709,11 @@ fn stripComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
             in_char = false;
             line_string = false;
             i += 1;
-            if (i < src.len) {
+            if (!block and i < src.len) {
                 const rest = std.mem.trimStart(u8, src[i..], " \t");
                 line_string = std.mem.startsWith(u8, rest, "\\\\");
             }
             continue;
-        }
-        if (i == 0) {
-            const rest = std.mem.trimStart(u8, src, " \t");
-            line_string = std.mem.startsWith(u8, rest, "\\\\");
         }
         if (block) {
             out[i] = ' ';
@@ -1483,33 +1726,111 @@ fn stripComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
             i += 1;
             continue;
         }
-        if (!in_string and !in_char and !line_string and c == '/' and i + 1 < src.len and src[i + 1] == '/') {
+        if (line_string) {
+            out[i] = ' ';
+            i += 1;
+            continue;
+        }
+        if (in_string) {
+            out[i] = c;
+            if (c == '\\' and i + 1 < src.len and src[i + 1] != '\n') {
+                out[i + 1] = src[i + 1];
+                i += 2;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            i += 1;
+            continue;
+        }
+        if (in_char) {
+            out[i] = c;
+            if (c == '\\' and i + 1 < src.len and src[i + 1] != '\n') {
+                out[i + 1] = src[i + 1];
+                i += 2;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
             while (i < src.len and src[i] != '\n') : (i += 1) out[i] = ' ';
             continue;
         }
-        if (!in_string and !in_char and !line_string and c == '/' and i + 1 < src.len and src[i + 1] == '*') {
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
             out[i] = ' ';
             out[i + 1] = ' ';
             block = true;
             i += 2;
             continue;
         }
-        if (!in_char and !line_string and c == '"' and (i == 0 or src[i - 1] != '\\')) in_string = !in_string;
-        if (!in_string and !line_string and c == '\'' and (i == 0 or src[i - 1] != '\\')) in_char = !in_char;
+        if (c == '"') in_string = true;
+        if (c == '\'') in_char = true;
         out[i] = c;
         i += 1;
     }
     return out;
 }
 
+fn findLineComment(line: []const u8) ?usize {
+    const start = if (std.mem.startsWith(u8, line, "\xEF\xBB\xBF")) @as(usize, 3) else @as(usize, 0);
+    const lead = std.mem.trimStart(u8, line[start..], " \t");
+    if (std.mem.startsWith(u8, lead, "\\\\")) return null;
+    var in_string = false;
+    var in_char = false;
+    var i: usize = start;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (in_string) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            continue;
+        }
+        if (c == '/' and i + 1 < line.len and line[i + 1] == '/') return i;
+    }
+    return null;
+}
+
+fn hasIgnoreToken(rest: []const u8, token: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, rest, ", \t\r");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, token)) return true;
+    }
+    return false;
+}
+
 fn ignored(line: []const u8, rule: []const u8) bool {
-    if (std.mem.indexOf(u8, line, "harden: ignore ")) |at| {
-        if (std.mem.indexOf(u8, line[at..], rule) != null) return true;
+    const comment_start = findLineComment(line) orelse return false;
+    const comment = line[comment_start..];
+    if (std.mem.indexOf(u8, comment, "harden: ignore ")) |at| {
+        if (hasIgnoreToken(comment[at + "harden: ignore ".len ..], rule)) return true;
     }
     // Demo exemptions already written for audit stay valid here, so a line
     // does not need a second marker to say the same thing.
-    if (std.mem.eql(u8, rule, "tenant-from-query") and std.mem.indexOf(u8, line, "audit: ignore b22") != null) return true;
-    if (std.mem.eql(u8, rule, "weak-entropy") and std.mem.indexOf(u8, line, "audit: ignore b24") != null) return true;
+    if (std.mem.indexOf(u8, comment, "audit: ignore ")) |at| {
+        const rest = comment[at + "audit: ignore ".len ..];
+        if (std.mem.eql(u8, rule, "tenant-from-query") and hasIgnoreToken(rest, "b22")) return true;
+        if (std.mem.eql(u8, rule, "weak-entropy") and hasIgnoreToken(rest, "b24")) return true;
+    }
     return false;
 }
 
@@ -1522,6 +1843,18 @@ fn lineIgnored(content: []const u8, line_no: usize, rule: []const u8) bool {
     return false;
 }
 
+fn writeSanitizedText(w: anytype, s: []const u8) !void {
+    const hex_digits = "0123456789abcdef";
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) {
+            const esc = [4]u8{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] };
+            try w.writeAll(&esc);
+        } else {
+            try w.writeByte(c);
+        }
+    }
+}
+
 fn renderText(io: Io, report: Report) !void {
     var buf: [4096]u8 = undefined;
     var file = Io.File.stdout();
@@ -1532,10 +1865,18 @@ fn renderText(io: Io, report: Report) !void {
         report.blockingCount(),
         report.findings.len,
     });
-    for (report.notes) |n| try w.print("  {s}\n", .{n});
+    for (report.notes) |n| {
+        try w.writeAll("  ");
+        try writeSanitizedText(w, n);
+        try w.writeByte('\n');
+    }
     for (report.findings) |f| {
         const sev = if (f.blocking) "error" else "warn";
-        try w.print("  [{s}] {s} {s}:{d} {s}\n", .{ sev, f.rule, f.file, f.line, f.message });
+        try w.print("  [{s}] {s} ", .{ sev, f.rule });
+        try writeSanitizedText(w, f.file);
+        try w.print(":{d} ", .{f.line});
+        try writeSanitizedText(w, f.message);
+        try w.writeByte('\n');
     }
     try w.flush();
 }
@@ -2860,4 +3201,116 @@ test "harden writeJson escapes quotes and backslashes into valid JSON" {
     try std.testing.expectEqual(false, parsed.value.object.get("pass").?.bool);
     const got_file = parsed.value.object.get("findings").?.array.items[0].object.get("file").?.string;
     try std.testing.expectEqualStrings("src\\auth\\\"login\".zig", got_file);
+}
+
+test "harden stripComments handles escaped backslashes, multiline strings, and UTF-8 BOM" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data = "\xEF\xBB\xBF" ++
+            "pub fn main() void {\n" ++
+            "    const sep = \"\\\\\"; // jwtAuthFromCatalog\n" ++
+            "    const doc =\n" ++
+            "        \\\\jwtAuthFromCatalog\n" ++
+            "        \\\\UploadGuard\n" ++
+            "    ;\n" ++
+            "    _ = sep;\n" ++
+            "    _ = doc;\n" ++
+            "}\n" },
+        .{ .path = "src/modules/x/api.zig", .data = "const meta = .{ .auth = .jwt };\nconst form = try http.extractMultipart(ctx, mp);\n" },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("auth-missing"));
+    try std.testing.expect(report.hasRule("upload-unguarded"));
+}
+
+test "harden matchingBrace handles char literal quotes inside identity structs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/order/model.zig", .data = "pub const Q = struct { q: u8 = '\"', tenant_id: i64 };\n" },
+        .{ .path = "src/modules/order/api.zig", .data = "const q = http.extractQuery(ctx, model.Q) catch return;\n" },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("tenant-from-query"));
+}
+
+test "harden flags multi-line non-default PRNG seeds and ignores long-line randomSecure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const padding = comptime blk: {
+        var p: [2100]u8 = undefined;
+        @memset(&p, ' ');
+        break :blk p;
+    };
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data = "pub fn main() !void {\n" ++
+            "    var p = std.Random.Pcg\n" ++
+            "        .init(seed);\n" ++
+            "    _ = p;\n" ++
+            "    " ++ padding ++ "try std.Io.randomSecure(io, &buf);\n" ++
+            "}\n" },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    var hits: usize = 0;
+    for (report.findings) |f| {
+        if (std.mem.eql(u8, f.rule, "weak-entropy")) {
+            hits += 1;
+            try std.testing.expectEqual(@as(usize, 2), f.line);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "harden timeout-disabled ignores non-zero hex literals and flags second assignment" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data =
+        \\server.header_timeout_ms = 0x1000;
+        \\server.body_timeout_ms = 0b10000;
+        \\if (cfg.request_timeout_ms != 0) server.request_timeout_ms = 0;
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    var hits: usize = 0;
+    for (report.findings) |f| {
+        if (std.mem.eql(u8, f.rule, "timeout-disabled")) {
+            hits += 1;
+            try std.testing.expectEqual(@as(usize, 3), f.line);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "harden ignored requires a real comment and exact rule tokens" {
+    try std.testing.expect(!ignored("const s = \"// harden: ignore weak-entropy\"; std.Io.random(io, &b);", "weak-entropy"));
+    try std.testing.expect(!ignored("const s = ctx.queryParam(\"tenant_id\"); // audit: ignore b220", "tenant-from-query"));
+    try std.testing.expect(ignored("const s = ctx.queryParam(\"tenant_id\"); // audit: ignore b10,b22\r", "tenant-from-query"));
+    try std.testing.expect(ignored("std.Io.random(io, &b); // harden: ignore weak-entropy\r", "weak-entropy"));
+}
+
+test "harden rememberTypeAliases survives injected OOM without leaking" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: std.mem.Allocator) !void {
+            var aliases: std.ArrayList(TypeAlias) = .empty;
+            defer freeAliases(allocator, &aliases);
+            try rememberTypeAliases(allocator, "const A = model.B;\npub const C = A;\n", &aliases);
+            try std.testing.expectEqual(@as(usize, 2), aliases.items.len);
+        }
+    }.check, .{});
 }

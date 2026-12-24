@@ -14,7 +14,7 @@ const std = @import("std");
 /// Caller owns the returned slice.
 pub fn centsToDecimalText(allocator: std.mem.Allocator, cents: i64) ![]u8 {
     const neg = cents < 0;
-    const abs: u64 = if (neg) @intCast(-cents) else @intCast(cents);
+    const abs: u64 = @abs(cents);
     const whole = abs / 100;
     const frac = abs % 100;
     if (neg) {
@@ -69,4 +69,11 @@ test "centsToDecimalText formats" {
     const big = try centsToDecimalText(a, 1999);
     defer a.free(big);
     try std.testing.expectEqualStrings("19.99", big);
+}
+
+test "centsToDecimalText handles minInt(i64) without overflow" {
+    const a = std.testing.allocator;
+    const min_str = try centsToDecimalText(a, std.math.minInt(i64));
+    defer a.free(min_str);
+    try std.testing.expectEqualStrings("-92233720368547758.08", min_str);
 }

@@ -29,7 +29,9 @@ test "public API error sets stay narrow and stable" {
     try checkSnapshot(Multipart.parse, "Multipart.parse", &.{
         "NotMultipart", "MissingBoundary", "MalformedPart", "TooManyParts", "PartTooLarge", "PayloadTooLarge",
     }, 7);
-    try checkSnapshot(Server.start, "Server.start", &.{}, 19);
+    // Ceiling 19 -> 26: the reactor / HTTP IO-mode work widened Server.start's
+    // error set. Acknowledged as a breaking widening in CHANGELOG.md (三十七次审计).
+    try checkSnapshot(Server.start, "Server.start", &.{}, 26);
 
     // The Raft inbound handler. `InvalidLogIndex` arrived in v0.32.0 — the
     // `entry.index == 0` guard: a

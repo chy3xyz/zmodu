@@ -142,7 +142,10 @@ const Field = struct {
 fn parseModel(allocator: std.mem.Allocator, model_json: []const u8) ![]Entity {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, model_json, .{});
     defer parsed.deinit();
-    const entities = parsed.value.object.get("entities").?.array;
+    if (parsed.value != .object) return error.InvalidModel;
+    const entities_v = parsed.value.object.get("entities") orelse return error.InvalidModel;
+    if (entities_v != .array) return error.InvalidModel;
+    const entities = entities_v.array;
     var out = std.ArrayList(Entity).empty;
     errdefer {
         for (out.items) |*e| {
@@ -157,15 +160,30 @@ fn parseModel(allocator: std.mem.Allocator, model_json: []const u8) ![]Entity {
         out.deinit(allocator);
     }
     for (entities.items) |ent| {
-        const name = try allocator.dupe(u8, ent.object.get("name").?.string);
+        if (ent != .object) return error.InvalidModel;
+        const name_v = ent.object.get("name") orelse return error.InvalidModel;
+        if (name_v != .string) return error.InvalidModel;
+        const farr_v = ent.object.get("fields") orelse return error.InvalidModel;
+        if (farr_v != .array) return error.InvalidModel;
+        const name = try allocator.dupe(u8, name_v.string);
         errdefer allocator.free(name);
-        const farr = ent.object.get("fields").?.array;
+        const farr = farr_v.array;
         const fields = try allocator.alloc(Field, farr.items.len);
         errdefer allocator.free(fields);
+        var done: usize = 0;
+        errdefer for (fields[0..done]) |f| {
+            allocator.free(f.name);
+            allocator.free(f.field_type);
+            if (f.default) |d| allocator.free(d);
+        };
         for (farr.items, 0..) |f, i| {
-            const fname = try allocator.dupe(u8, f.object.get("name").?.string);
+            if (f != .object) return error.InvalidModel;
+            const fname_v = f.object.get("name") orelse return error.InvalidModel;
+            const ftype_v = f.object.get("type") orelse return error.InvalidModel;
+            if (fname_v != .string or ftype_v != .string) return error.InvalidModel;
+            const fname = try allocator.dupe(u8, fname_v.string);
             errdefer allocator.free(fname);
-            const ftype = try allocator.dupe(u8, f.object.get("type").?.string);
+            const ftype = try allocator.dupe(u8, ftype_v.string);
             errdefer allocator.free(ftype);
             var def: ?[]const u8 = null;
             if (f.object.get("default")) |d| {
@@ -177,6 +195,7 @@ fn parseModel(allocator: std.mem.Allocator, model_json: []const u8) ![]Entity {
                 .required = if (f.object.get("required")) |r| (r == .bool and r.bool) else false,
                 .default = def,
             };
+            done = i + 1;
         }
         try out.append(allocator, .{ .name = name, .fields = fields });
     }
@@ -243,6 +262,7 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
     errdefer buf.deinit(allocator);
     const col_list = blk: {
         var cb = std.ArrayList(u8).empty;
+        errdefer cb.deinit(allocator);
         for (e.fields, 0..) |f, i| {
             if (i > 0) try cb.appendSlice(allocator, ", ");
             try cb.appendSlice(allocator, f.name);
@@ -646,36 +666,44 @@ pub fn generateModule(
             std.log.debug("zmodu saas: createDirPath({s}) failed ({s})", .{ mod_dir, @errorName(err) });
         };
 
-        const pairs = [_]struct { name: []const u8, content: []const u8 }{
-            .{ .name = "model.zig", .content = try emitModel(allocator, e, P) },
-            .{ .name = "persistence.zig", .content = try emitPersistence(allocator, e, P) },
-            .{ .name = "service.zig", .content = try emitService(allocator, e, P) },
-            .{ .name = "api.zig", .content = try emitApi(allocator, e, P) },
-            .{ .name = "tests.zig", .content = try emitTests(allocator, e, P) },
-        };
-        for (pairs) |pair| {
-            const file_path = try std.fs.path.join(allocator, &.{ mod_dir, pair.name });
-            const file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
-            try file.writeStreamingAll(io, pair.content);
-            file.close(io);
-            allocator.free(file_path);
-            allocator.free(pair.content);
-        }
+        try writeModFile(io, allocator, mod_dir, "model.zig", try emitModel(allocator, e, P));
+        try writeModFile(io, allocator, mod_dir, "persistence.zig", try emitPersistence(allocator, e, P));
+        try writeModFile(io, allocator, mod_dir, "service.zig", try emitService(allocator, e, P));
+        try writeModFile(io, allocator, mod_dir, "api.zig", try emitApi(allocator, e, P));
+        try writeModFile(io, allocator, mod_dir, "tests.zig", try emitTests(allocator, e, P));
+
         const mr = try emitModuleAndRoot(allocator, e);
-        defer allocator.free(mr.module);
-        defer allocator.free(mr.root);
-        const mp = try std.fs.path.join(allocator, &.{ mod_dir, "module.zig" });
-        const mf = try std.Io.Dir.cwd().createFile(io, mp, .{});
-        try mf.writeStreamingAll(io, mr.module);
-        mf.close(io);
-        allocator.free(mp);
-        const rp = try std.fs.path.join(allocator, &.{ mod_dir, "root.zig" });
-        const rf = try std.Io.Dir.cwd().createFile(io, rp, .{});
-        try rf.writeStreamingAll(io, mr.root);
-        rf.close(io);
-        allocator.free(rp);
+        errdefer {
+            allocator.free(mr.module);
+            allocator.free(mr.root);
+        }
+        {
+            const mp = try std.fs.path.join(allocator, &.{ mod_dir, "module.zig" });
+            defer allocator.free(mp);
+            const mf = try std.Io.Dir.cwd().createFile(io, mp, .{});
+            defer mf.close(io);
+            try mf.writeStreamingAll(io, mr.module);
+        }
+        {
+            const rp = try std.fs.path.join(allocator, &.{ mod_dir, "root.zig" });
+            defer allocator.free(rp);
+            const rf = try std.Io.Dir.cwd().createFile(io, rp, .{});
+            defer rf.close(io);
+            try rf.writeStreamingAll(io, mr.root);
+        }
+        allocator.free(mr.module);
+        allocator.free(mr.root);
         std.log.info("saas: generated module {s} -> {s}", .{ e.name, mod_dir });
     }
+}
+
+fn writeModFile(io: std.Io, allocator: std.mem.Allocator, mod_dir: []const u8, name: []const u8, content: []const u8) !void {
+    defer allocator.free(content);
+    const file_path = try std.fs.path.join(allocator, &.{ mod_dir, name });
+    defer allocator.free(file_path);
+    const file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, content);
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
@@ -735,4 +763,11 @@ test "emitSchemaSql rejects unsupported types" {
     const allocator = std.testing.allocator;
     const model = "{\"entities\":[{\"name\":\"x\",\"fields\":[{\"name\":\"a\",\"type\":\"blob\"}]}]}";
     try std.testing.expectError(error.UnsupportedFieldType, emitSchemaSql(allocator, model));
+}
+
+test "parseModel rejects malformed JSON without panicking or leaking" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidModel, parseModel(allocator, "[]"));
+    try std.testing.expectError(error.InvalidModel, parseModel(allocator, "{\"entities\":1}"));
+    try std.testing.expectError(error.InvalidModel, parseModel(allocator, "{\"entities\":[{\"name\":\"orders\",\"fields\":[{\"name\":\"a\",\"type\":\"string\"},{\"name\":123}]}]}"));
 }

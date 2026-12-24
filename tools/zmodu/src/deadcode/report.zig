@@ -22,6 +22,7 @@ const Buf = struct {
 
     fn print(self: Buf, comptime fmt: []const u8, args: anytype) !void {
         const s = try self.alloc.print(fmt, args);
+        defer self.alloc.free(s);
         try self.list.appendSlice(self.alloc, s);
     }
 };

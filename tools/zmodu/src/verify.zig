@@ -59,13 +59,18 @@ pub const usage =
 /// Run all verification checks against a generated project directory.
 pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const u8) !VerifyReport {
     var checks = std.ArrayList(CheckResult).empty;
-    defer checks.deinit(allocator);
+    errdefer {
+        for (checks.items) |c| {
+            if (c.details) |d| allocator.free(d);
+        }
+        checks.deinit(allocator);
+    }
 
     var errs = std.ArrayList([]const u8).empty;
-    defer errs.deinit(allocator);
+    errdefer errs.deinit(allocator);
 
     var warns = std.ArrayList([]const u8).empty;
-    defer warns.deinit(allocator);
+    errdefer warns.deinit(allocator);
 
     // 1. Module integrity
     const integrity = checkModuleIntegrity(allocator, io, project_dir) catch |err| CheckResult{
@@ -73,13 +78,7 @@ pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const 
         .status = .fail,
         .details = try allocator.print("check error: {}", .{err}),
     };
-    try checks.append(allocator, integrity);
-    if (integrity.status == .warn) {
-        if (integrity.details) |d| try warns.append(allocator, d);
-    }
-    if (integrity.status == .fail) {
-        if (integrity.details) |d| try errs.append(allocator, d);
-    }
+    try appendCheck(allocator, &checks, &errs, &warns, integrity);
 
     // 2. Import consistency
     const imports = checkImportConsistency(allocator, io, project_dir) catch |err| CheckResult{
@@ -87,13 +86,7 @@ pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const 
         .status = .fail,
         .details = try allocator.print("check error: {}", .{err}),
     };
-    try checks.append(allocator, imports);
-    if (imports.status == .warn) {
-        if (imports.details) |d| try warns.append(allocator, d);
-    }
-    if (imports.status == .fail) {
-        if (imports.details) |d| try errs.append(allocator, d);
-    }
+    try appendCheck(allocator, &checks, &errs, &warns, imports);
 
     // 3. Compile
     const compile = checkCompile(allocator, io, project_dir) catch |err| CheckResult{
@@ -101,10 +94,7 @@ pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const 
         .status = .fail,
         .details = try allocator.print("check error: {}", .{err}),
     };
-    try checks.append(allocator, compile);
-    if (compile.status == .fail) {
-        if (compile.details) |d| try errs.append(allocator, d);
-    }
+    try appendCheck(allocator, &checks, &errs, &warns, compile);
 
     var all_pass = true;
     for (checks.items) |c| {
@@ -115,21 +105,160 @@ pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const 
     }
 
     const summary_str = if (all_pass) "All checks passed" else "Some checks failed";
+
+    const checks_slice = try checks.toOwnedSlice(allocator);
+    errdefer {
+        for (checks_slice) |c| {
+            if (c.details) |d| allocator.free(d);
+        }
+        allocator.free(checks_slice);
+    }
+    const errs_slice = try errs.toOwnedSlice(allocator);
+    errdefer allocator.free(errs_slice);
+    const warns_slice = try warns.toOwnedSlice(allocator);
+    errdefer allocator.free(warns_slice);
     const summary = try allocator.dupe(u8, summary_str);
 
     return VerifyReport{
         .pass = all_pass,
-        .checks = try checks.toOwnedSlice(allocator),
-        .errors = try errs.toOwnedSlice(allocator),
-        .warnings = try warns.toOwnedSlice(allocator),
+        .checks = checks_slice,
+        .errors = errs_slice,
+        .warnings = warns_slice,
         .summary = summary,
     };
 }
 
-fn moduleDeclaresInfo(allocator: std.mem.Allocator, io: Io, mod_dir: Dir) bool {
-    const src = mod_dir.readFileAlloc(io, "module.zig", allocator, Io.Limit.limited(256 * 1024)) catch return false;
+fn appendCheck(
+    allocator: std.mem.Allocator,
+    checks: *std.ArrayList(CheckResult),
+    errs: *std.ArrayList([]const u8),
+    warns: *std.ArrayList([]const u8),
+    check: CheckResult,
+) !void {
+    {
+        errdefer if (check.details) |d| allocator.free(d);
+        try checks.append(allocator, check);
+    }
+    if (check.status == .warn) {
+        if (check.details) |d| try warns.append(allocator, d);
+    }
+    if (check.status == .fail) {
+        if (check.details) |d| try errs.append(allocator, d);
+    }
+}
+
+fn moduleDeclaresInfo(allocator: std.mem.Allocator, io: Io, mod_dir: Dir) !bool {
+    const src = mod_dir.readFileAlloc(io, "module.zig", allocator, Io.Limit.limited(256 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer allocator.free(src);
-    return std.mem.indexOf(u8, src, "pub const info") != null;
+    return findCodePattern(src, "pub const info", 0) != null;
+}
+
+/// Find the next occurrence of `needle` in Zig source `src` at or after `from`,
+/// skipping `//` comments, `\\` multiline strings, `"..."` string literals, and
+/// `'...'` character literals.
+fn findCodePattern(src: []const u8, needle: []const u8, from: usize) ?usize {
+    if (needle.len == 0 or from >= src.len) return null;
+    var i: usize = from;
+    while (i < src.len) {
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, src, i + 2, '\n') orelse return null;
+            i += 1;
+            continue;
+        }
+        if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\\') {
+            i = std.mem.indexOfScalarPos(u8, src, i + 2, '\n') orelse return null;
+            i += 1;
+            continue;
+        }
+        if (src[i] == '"') {
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    if (i + 1 < src.len) i += 1;
+                    continue;
+                }
+                if (src[i] == '"') {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (src[i] == '\'') {
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    if (i + 1 < src.len) i += 1;
+                    continue;
+                }
+                if (src[i] == '\'') {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (src.len - i >= needle.len and std.mem.eql(u8, src[i..][0..needle.len], needle)) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn findMatchingBrace(src: []const u8, open_brace: usize) ?usize {
+    if (open_brace >= src.len or src[open_brace] != '{') return null;
+    var depth: usize = 0;
+    var i = open_brace;
+    while (i < src.len) {
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, src, i + 2, '\n') orelse return null;
+            i += 1;
+            continue;
+        }
+        if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\\') {
+            i = std.mem.indexOfScalarPos(u8, src, i + 2, '\n') orelse return null;
+            i += 1;
+            continue;
+        }
+        if (src[i] == '"' or src[i] == '\'') {
+            const q = src[i];
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    if (i + 1 < src.len) i += 1;
+                    continue;
+                }
+                if (src[i] == q) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (src[i] == '{') {
+            depth += 1;
+        } else if (src[i] == '}') {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn isSafeRelativeSubpath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return false;
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return false;
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
 }
 
 /// Check every `module.zig` under `src/modules/` and `src/apps/`, including
@@ -231,7 +360,7 @@ fn scanIntegrityRoot(
 
 fn integrityLabel(allocator: std.mem.Allocator, prefix: []const u8, rel: []const u8) ![]u8 {
     const raw = if (std.mem.eql(u8, rel, ".")) "root" else rel;
-    const joined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, raw });
+    const joined = try allocator.print("{s}{s}", .{ prefix, raw });
     for (joined) |*c| {
         if (c.* == '\\') c.* = '/';
     }
@@ -256,22 +385,40 @@ fn checkDomainLayout(
     label: []const u8,
     missing_list: *std.ArrayList(u8),
 ) !bool {
-    const src = mod_dir.readFileAlloc(io, "module.zig", allocator, Io.Limit.limited(256 * 1024)) catch return false;
+    const src = mod_dir.readFileAlloc(io, "module.zig", allocator, Io.Limit.limited(256 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer allocator.free(src);
-    if (std.mem.indexOf(u8, src, ".domains") == null) return false;
+
+    var dom_pos: usize = 0;
+    var block: ?[]const u8 = null;
+    while (findCodePattern(src, ".domains", dom_pos)) |at| {
+        dom_pos = at + ".domains".len;
+        const after = std.mem.trimStart(u8, src[dom_pos..], " \t\r\n");
+        if (after.len == 0 or after[0] != '=') continue;
+        const eq_off = src.len - after.len;
+        const open_brace = findCodePattern(src, "{", eq_off + 1) orelse break;
+        const between = src[eq_off + 1 .. open_brace];
+        if (std.mem.indexOfAny(u8, between, ",;") != null) continue;
+        const close_brace = findMatchingBrace(src, open_brace) orelse break;
+        block = src[open_brace + 1 .. close_brace];
+        break;
+    }
+    const domains_src = block orelse return false;
 
     var found_path = false;
     var search: usize = 0;
-    while (std.mem.indexOfPos(u8, src, search, ".path")) |at| {
+    while (findCodePattern(domains_src, ".path", search)) |at| {
         search = at + ".path".len;
-        const rest = std.mem.trimStart(u8, src[search..], " \t\r\n");
+        const rest = std.mem.trimStart(u8, domains_src[search..], " \t\r\n");
         if (rest.len == 0 or rest[0] != '=') continue;
         const quoted = std.mem.trimStart(u8, rest[1..], " \t\r\n");
         if (quoted.len < 2 or quoted[0] != '"') continue;
         const end = std.mem.indexOfScalar(u8, quoted[1..], '"') orelse break;
         const path = quoted[1 .. 1 + end];
         found_path = true;
-        if (path.len == 0 or std.mem.indexOf(u8, path, "..") != null) {
+        if (!isSafeRelativeSubpath(path)) {
             try missing_list.appendSlice(allocator, label);
             try missing_list.appendSlice(allocator, "/");
             try missing_list.appendSlice(allocator, path);
@@ -308,7 +455,7 @@ fn checkOneModule(
         mod_dir.access(io, "persistence.zig", .{}) catch break :blk false;
         break :blk true;
     };
-    const tableless = !owns_tables and moduleDeclaresInfo(allocator, io, mod_dir);
+    const tableless = !owns_tables and try moduleDeclaresInfo(allocator, io, mod_dir);
     if (tableless) {
         tableless_count.* += 1;
         if (tableless_names.items.len > 0) try tableless_names.appendSlice(allocator, ", ");
@@ -339,7 +486,7 @@ fn checkImportConsistency(allocator: std.mem.Allocator, io: Io, project_dir: []c
     var missing_list = std.ArrayList(u8).empty;
     defer missing_list.deinit(allocator);
 
-    try walkAndCheckImports(allocator, io, src_dir, src_path, &missing_list);
+    try walkAndCheckImports(allocator, io, src_dir, src_path, &missing_list, 0);
 
     if (missing_list.items.len > 0) {
         return CheckResult{
@@ -356,6 +503,15 @@ fn checkImportConsistency(allocator: std.mem.Allocator, io: Io, project_dir: []c
     };
 }
 
+const MAX_IMPORT_WALK_DEPTH: usize = 64;
+
+fn isSkippedImportDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, ".zig-cache") or
+        std.mem.eql(u8, name, "zig-out") or
+        std.mem.eql(u8, name, "node_modules");
+}
+
 /// Recursively walk directories and check `.zig` file imports.
 fn walkAndCheckImports(
     allocator: std.mem.Allocator,
@@ -363,16 +519,19 @@ fn walkAndCheckImports(
     dir: Dir,
     base_path: []const u8,
     missing: *std.ArrayList(u8),
+    depth: usize,
 ) !void {
+    if (depth >= MAX_IMPORT_WALK_DEPTH) return;
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
+        if (entry.kind == .directory and isSkippedImportDir(entry.name)) continue;
         var entry_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const entry_path = std.fmt.bufPrint(&entry_path_buf, "{s}/{s}", .{ base_path, entry.name }) catch continue;
 
         if (entry.kind == .directory) {
             const sub_dir = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
             defer sub_dir.close(io);
-            try walkAndCheckImports(allocator, io, sub_dir, entry_path, missing);
+            try walkAndCheckImports(allocator, io, sub_dir, entry_path, missing, depth + 1);
         } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".zig")) {
             try checkFileImports(allocator, io, dir, entry.name, entry_path, missing);
         }
@@ -388,7 +547,10 @@ fn checkFileImports(
     file_abs_path: []const u8,
     missing: *std.ArrayList(u8),
 ) !void {
-    const content = dir.readFileAlloc(io, file_name, allocator, Io.Limit.limited(1024 * 1024)) catch return;
+    const content = dir.readFileAlloc(io, file_name, allocator, Io.Limit.limited(1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
     defer allocator.free(content);
 
     // Scan for both @import("...") and @embedFile("..."), including spaces,
@@ -409,18 +571,33 @@ fn checkFileImports(
         const import_path = hit.path;
         pos = hit.after;
 
-        // Skip std, builtin, and third-party package imports
-        if (!is_embed and (std.mem.eql(u8, import_path, "std") or
-            std.mem.eql(u8, import_path, "builtin") or
-            std.mem.startsWith(u8, import_path, "zmodu")))
+        // An empty path or bare directory path is never a valid file import.
+        if (import_path.len == 0 or
+            std.mem.eql(u8, import_path, ".") or
+            std.mem.eql(u8, import_path, "..") or
+            import_path[import_path.len - 1] == '/' or
+            import_path[import_path.len - 1] == '\\')
+        {
+            try missing.appendSlice(allocator, file_abs_path);
+            try missing.appendSlice(allocator, " -> ");
+            try missing.appendSlice(allocator, import_path);
+            try missing.appendSlice(allocator, "\n");
+            continue;
+        }
+
+        // Skip std, builtin, and named package imports (no file extension or path separator).
+        if (!is_embed and
+            !std.mem.endsWith(u8, import_path, ".zig") and
+            !std.mem.endsWith(u8, import_path, ".zon") and
+            std.mem.indexOfAny(u8, import_path, "/\\") == null)
         {
             continue;
         }
 
-        // Resolve relative to the file's directory
+        // Resolve and normalize relative to the file's directory
         const file_dir = std.fs.path.dirname(file_abs_path) orelse ".";
-        var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const resolved = std.fmt.bufPrint(&resolved_buf, "{s}/{s}", .{ file_dir, import_path }) catch continue;
+        const resolved = try std.fs.path.resolve(allocator, &.{ file_dir, import_path });
+        defer allocator.free(resolved);
 
         // Check if the resolved file exists
         Dir.cwd().access(io, resolved, .{}) catch {
@@ -449,6 +626,8 @@ fn checkCompileWith(
     const result = std.process.run(allocator, io, .{
         .argv = &.{ zig_exe, "build" },
         .cwd = .{ .path = project_dir },
+        .stdout_limit = .limited(8 * 1024 * 1024),
+        .stderr_limit = .limited(8 * 1024 * 1024),
     }) catch |err| {
         const msg = if (err == error.FileNotFound)
             try allocator.print("zig compiler not found in PATH (or project dir {s} missing): {s}", .{ project_dir, @errorName(err) })
@@ -754,4 +933,78 @@ test "checkCompile reports a missing zig binary as an owned string" {
     const details = result.details.?;
     try std.testing.expect(std.mem.indexOf(u8, details, "not found in PATH") != null);
     try std.testing.expect(std.mem.indexOf(u8, details, project_dir) != null);
+}
+
+test "checkDomainLayout ignores commented .domains, unrelated .path, and rejects absolute paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Commented `.domains` must NOT exempt a module from the flat 6-file check.
+    try tmp.dir.createDirPath(io, "src/modules/plain");
+    try writeModuleFile(&tmp, "src/modules/plain/module.zig", "// see .domains for big modules\n// pub const info = .{};\n");
+    try writeModuleFile(&tmp, "src/modules/plain/api.zig", "// placeholder");
+    try writeModuleFile(&tmp, "src/modules/plain/root.zig", "// placeholder");
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..path_len];
+
+    const plain_res = try checkModuleIntegrity(allocator, io, root);
+    defer if (plain_res.details) |d| allocator.free(d);
+    try std.testing.expect(plain_res.status == .fail);
+    try std.testing.expect(std.mem.indexOf(u8, plain_res.details.?, "plain/persistence.zig") != null);
+
+    // Real `.domains` ignores unrelated `.path` outside `.domains` and rejects absolute paths.
+    try tmp.dir.deleteTree(io, "src/modules/plain");
+    try tmp.dir.createDirPath(io, "src/modules/shop/catalog");
+    try writeModuleFile(&tmp, "src/modules/shop/module.zig",
+        \\pub const info = .{ .name = "shop", .domains = &.{
+        \\    .{ .name = "catalog", .path = "catalog" },
+        \\} };
+        \\pub const extra = .{ .path = "/nonexistent/route" };
+        \\
+    );
+    const scoped = try checkModuleIntegrity(allocator, io, root);
+    defer if (scoped.details) |d| allocator.free(d);
+    try std.testing.expect(scoped.status == .pass);
+
+    try writeModuleFile(&tmp, "src/modules/shop/module.zig",
+        \\pub const info = .{ .name = "shop", .domains = &.{
+        \\    .{ .name = "escape", .path = "/tmp" },
+        \\} };
+        \\
+    );
+    const abs_res = try checkModuleIntegrity(allocator, io, root);
+    defer if (abs_res.details) |d| allocator.free(d);
+    try std.testing.expect(abs_res.status == .fail);
+    try std.testing.expect(std.mem.indexOf(u8, abs_res.details.?, "shop//tmp") != null);
+}
+
+test "checkImportConsistency flags empty import path and skips named packages" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/sub");
+    try writeModuleFile(&tmp, "src/shared.zig", "pub const ok = true;\n");
+    try writeModuleFile(&tmp, "src/sub/a.zig",
+        \\const zent = @import("zent");
+        \\const shared = @import("../shared.zig");
+        \\const bad = @import("");
+        \\_ = .{ zent, shared, bad };
+        \\
+    );
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const res = try checkImportConsistency(allocator, io, path_buf[0..path_len]);
+    defer if (res.details) |d| allocator.free(d);
+    try std.testing.expect(res.status == .warn);
+    try std.testing.expect(std.mem.indexOf(u8, res.details.?, "-> \n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.details.?, "zent") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.details.?, "shared.zig") == null);
 }

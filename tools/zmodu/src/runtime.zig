@@ -619,11 +619,15 @@ fn analyzeSource(
                 },
             };
             const value = codeToken(content, value_at) orelse continue;
+            const expr_copy = try allocator.dupe(u8, value);
+            errdefer allocator.free(expr_copy);
+            const file_copy = try allocator.dupe(u8, rel);
+            errdefer allocator.free(file_copy);
             try out.pools.append(allocator, .{
                 .form = n.form,
-                .expr = try allocator.dupe(u8, value),
+                .expr = expr_copy,
                 .count = resolveCapacity(allocator, sources, index, value),
-                .file = try allocator.dupe(u8, rel),
+                .file = file_copy,
                 .line = lineOf(content, at),
             });
         }
@@ -647,12 +651,18 @@ fn analyzeSource(
             const type_name = std.mem.trim(u8, args[0], " \t\r\n");
             if (!isTypePath(type_name)) continue; // the declaration `pub fn Mailbox(comptime T: type, …)`
             const cap_expr: ?[]const u8 = if (argc >= 2) std.mem.trim(u8, args[1], " \t\r\n") else null;
+            const type_copy = try allocator.dupe(u8, type_name);
+            errdefer allocator.free(type_copy);
+            const cap_expr_copy = if (cap_expr) |e| try allocator.dupe(u8, e) else null;
+            errdefer if (cap_expr_copy) |e| allocator.free(e);
+            const file_copy = try allocator.dupe(u8, rel);
+            errdefer allocator.free(file_copy);
             try out.primitives.append(allocator, .{
                 .kind = n.kind,
-                .type_name = try allocator.dupe(u8, type_name),
-                .capacity_expr = if (cap_expr) |e| try allocator.dupe(u8, e) else null,
+                .type_name = type_copy,
+                .capacity_expr = cap_expr_copy,
                 .capacity = if (cap_expr) |e| resolveCapacity(allocator, sources, index, e) else null,
-                .file = try allocator.dupe(u8, rel),
+                .file = file_copy,
                 .line = lineOf(content, at),
             });
         }
@@ -668,9 +678,11 @@ fn analyzeSource(
         var i: usize = 0;
         while (indexOfCode(content, n.needle, i)) |at| {
             i = at + n.needle.len;
+            const file_copy = try allocator.dupe(u8, rel);
+            errdefer allocator.free(file_copy);
             try out.timers.append(allocator, .{
                 .kind = n.kind,
-                .file = try allocator.dupe(u8, rel),
+                .file = file_copy,
                 .line = lineOf(content, at),
             });
         }
@@ -687,9 +699,11 @@ fn analyzeSource(
             // `attachRecorder(` contains `Recorder(`; only a `Recorder(` that
             // starts a word is the primitive reference we report.
             if (!startsWord(content, at)) continue;
+            const file_copy = try allocator.dupe(u8, rel);
+            errdefer allocator.free(file_copy);
             try out.recording.append(allocator, .{
                 .kind = n.kind,
-                .file = try allocator.dupe(u8, rel),
+                .file = file_copy,
                 .line = lineOf(content, at),
             });
         }
@@ -704,9 +718,11 @@ fn analyzeSource(
         var i: usize = 0;
         while (indexOfCode(content, n.needle, i)) |at| {
             i = at + n.needle.len;
+            const file_copy = try allocator.dupe(u8, rel);
+            errdefer allocator.free(file_copy);
             try out.tracing.append(allocator, .{
                 .kind = n.kind,
-                .file = try allocator.dupe(u8, rel),
+                .file = file_copy,
                 .line = lineOf(content, at),
             });
         }
@@ -722,9 +738,11 @@ fn analyzeSource(
         var i: usize = 0;
         while (indexOfCode(content, n.needle, i)) |at| {
             i = at + n.needle.len;
+            const file_copy = try allocator.dupe(u8, rel);
+            errdefer allocator.free(file_copy);
             try out.clocks.append(allocator, .{
                 .kind = n.kind,
-                .file = try allocator.dupe(u8, rel),
+                .file = file_copy,
                 .line = lineOf(content, at),
             });
         }
@@ -1343,8 +1361,14 @@ test "analyzeSource hands every record to its Report at every allocation point (
     const allocator = std.testing.allocator;
     const src =
         \\pub fn init() !void {
+        \\    var app = try b.withMaxPooledWorkers(2).build(.{});
         \\    risk = try rt.spawn(Risk, .{}, 256);
         \\    audit = try rt.spawnActor(Audit, .{}, 64, .{ .max_errors = 3 });
+        \\    bus = runtime.HotBus(Delta, 4).init();
+        \\    _ = try h.after(200, .{});
+        \\    try bus.attachRecorder(&rec);
+        \\    _ = ctx.traceId();
+        \\    const clk: runtime.Clock = .monotonic;
         \\}
     ;
     const Scan = struct {

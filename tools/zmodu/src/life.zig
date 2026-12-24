@@ -7,6 +7,7 @@
 //! Exit codes: 0 ok / 1 runtime error / 2 usage.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const life_core = @import("life_core");
 
 const model = life_core.model;
@@ -39,7 +40,7 @@ pub fn runAt(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8,
 }
 
 fn nowSeconds(io: std.Io) i64 {
-    if (@import("builtin").os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         const li = std.os.windows.ntdll.RtlGetSystemTimePrecise();
         const t: u64 = @bitCast(li);
         return @intCast(t / 10000000 -| 11644473600);
@@ -60,7 +61,7 @@ fn printOut(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     // production concern; the tests assert exit codes and file state, so
     // dropping the print in test builds keeps both honest. stderr is a
     // separate pipe in listen mode and stays live for diagnostics.
-    if (@import("builtin").is_test) return;
+    if (builtin.is_test) return;
     var buf: [4096]u8 = undefined;
     var out_file = std.Io.File.stdout();
     var out_writer = out_file.writer(io, &buf);
@@ -147,7 +148,38 @@ pub fn recordCi(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, resul
 // `.life/releases/<version>.md` — same frontmatter discipline as issues;
 // items_json rides as an escaped quoted frontmatter value.
 
+const max_frontmatter_lines: usize = 256;
+
+fn stripUtf8Bom(text: []const u8) []const u8 {
+    if (text.len >= 3 and text[0] == 0xEF and text[1] == 0xBB and text[2] == 0xBF) {
+        return text[3..];
+    }
+    return text;
+}
+
+fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return error.NoSpaceLeft;
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+        errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch |err| {
+            std.log.debug("life: cleanup tmp {s} failed ({s})", .{ tmp_path, @errorName(err) });
+        };
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    }
+    const cwd = std.Io.Dir.cwd();
+    try std.Io.Dir.rename(cwd, tmp_path, cwd, path, io);
+}
+
 fn releasePath(buf: []u8, dir: []const u8, version: []const u8) ![]const u8 {
+    if (version.len == 0 or std.mem.eql(u8, version, ".") or std.mem.eql(u8, version, "..")) {
+        return error.InvalidVersion;
+    }
+    if (std.mem.indexOf(u8, version, "..") != null) return error.InvalidVersion;
+    for (version) |ch| {
+        if (ch == '/' or ch == '\\' or ch < 0x20 or ch == 0x7f) return error.InvalidVersion;
+    }
     return std.fmt.bufPrint(buf, "{s}/.life/releases/{s}.md", .{ dir, version }) catch return error.NoSpaceLeft;
 }
 
@@ -185,10 +217,11 @@ fn formatRelease(alloc: std.mem.Allocator, rel: *const model.Release) ![]u8 {
 
 fn parseRelease(alloc: std.mem.Allocator, text: []const u8) !model.Release {
     var rel = model.Release{ .version = "", .title = "" };
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = std.mem.splitScalar(u8, stripUtf8Bom(text), '\n');
     const first = lines.next() orelse return error.BadReleaseFile;
     if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, "\r"), "---")) return error.BadReleaseFile;
     var in_frontmatter = true;
+    var fm_lines: usize = 0;
     var summary = std.ArrayList(u8).empty;
     while (lines.next()) |line_raw| {
         const line = std.mem.trimEnd(u8, line_raw, "\r");
@@ -197,6 +230,8 @@ fn parseRelease(alloc: std.mem.Allocator, text: []const u8) !model.Release {
                 in_frontmatter = false;
                 continue;
             }
+            fm_lines += 1;
+            if (fm_lines > max_frontmatter_lines) return error.BadReleaseFile;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadReleaseFile;
             const key = std.mem.trim(u8, line[0..colon], " \t");
             const raw = line[colon + 1 ..];
@@ -248,9 +283,7 @@ fn saveRelease(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, rel: *cons
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try releasePath(&pbuf, dir, rel.version);
     const text = try formatRelease(alloc, rel);
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, text);
+    try writeFileAtomic(io, path, text);
 }
 
 fn listReleases(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) ![]model.Release {
@@ -328,10 +361,11 @@ fn renderFeedJson(alloc: std.mem.Allocator, releases: []const model.Release) ![]
         if (rel.status != .published) continue;
         if (!first_item) try out.appendSlice(alloc, ",");
         first_item = false;
+        const v = try jsonEscape(alloc, rel.version);
         const t = try jsonEscape(alloc, rel.title);
         const s = try jsonEscape(alloc, rel.summary);
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "{{\"version\":\"{s}\",\"title\":\"{s}\",\"summary\":\"{s}\",\"published_at\":\"{s}\"}}", .{
-            rel.version, t, s, epochToIsoUtc(&tbuf, rel.published_at),
+            v, t, s, epochToIsoUtc(&tbuf, rel.published_at),
         }));
     }
     try out.appendSlice(alloc, "]}");
@@ -341,14 +375,16 @@ fn renderFeedJson(alloc: std.mem.Allocator, releases: []const model.Release) ![]
 fn renderFeedAtom(alloc: std.mem.Allocator, releases: []const model.Release, base_url: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     var tbuf: [20]u8 = undefined;
+    const esc_base = try xmlEscape(alloc, base_url);
     try out.appendSlice(alloc, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>Release notes</title>\n");
-    try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "<id>{s}/</id>\n<link href=\"{s}/\"/>\n", .{ base_url, base_url }));
+    try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "<id>{s}/</id>\n<link href=\"{s}/\"/>\n", .{ esc_base, esc_base }));
     for (releases) |rel| {
         if (rel.status != .published) continue;
+        const v = try xmlEscape(alloc, rel.version);
         const t = try xmlEscape(alloc, rel.title);
         const s = try xmlEscape(alloc, rel.summary);
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "<entry><title>{s}</title><id>{s}/{s}</id><updated>{s}</updated><content type=\"html\">{s}</content></entry>\n", .{
-            t, base_url, rel.version, epochToIsoUtc(&tbuf, rel.published_at), s,
+            t, esc_base, v, epochToIsoUtc(&tbuf, rel.published_at), s,
         }));
     }
     try out.appendSlice(alloc, "</feed>\n");
@@ -362,6 +398,8 @@ fn xmlEscape(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
             '&' => try out.appendSlice(alloc, "&amp;"),
             '<' => try out.appendSlice(alloc, "&lt;"),
             '>' => try out.appendSlice(alloc, "&gt;"),
+            '"' => try out.appendSlice(alloc, "&quot;"),
+            '\'' => try out.appendSlice(alloc, "&apos;"),
             else => try out.append(alloc, ch),
         }
     }
@@ -869,6 +907,7 @@ fn cmdIssueShow(io: std.Io, allocator: std.mem.Allocator, args: []const []const 
         return 1;
     };
     var tbuf: [20]u8 = undefined;
+    var tbuf2: [20]u8 = undefined;
     printOut(io, "LI-{d:0>4} [{s}] ({s}, {s}, {s})", .{
         iss.seq, model.statusToString(iss.status), model.priorityToString(iss.priority), model.sourceToString(iss.source), model.categoryToString(iss.category),
     });
@@ -877,7 +916,7 @@ fn cmdIssueShow(io: std.Io, allocator: std.mem.Allocator, args: []const []const 
     if (iss.reporter.len > 0) printOut(io, "  reporter: {s}", .{iss.reporter});
     if (iss.fix_ref.len > 0) printOut(io, "  fix_ref: {s}  resolution: {s}", .{ iss.fix_ref, iss.resolution });
     if (iss.fingerprint.len > 0) printOut(io, "  fingerprint: {s}", .{iss.fingerprint});
-    printOut(io, "  created: {s}  updated: {s}", .{ epochToIsoUtc(&tbuf, iss.created_at), epochToIsoUtc(&tbuf, iss.updated_at) });
+    printOut(io, "  created: {s}  updated: {s}", .{ epochToIsoUtc(&tbuf, iss.created_at), epochToIsoUtc(&tbuf2, iss.updated_at) });
     if (iss.body.len > 0) printOut(io, "\n{s}", .{iss.body});
     if (iss.repro_lines.len > 0) printOut(io, "\n## Repro\n{s}", .{iss.repro_lines});
     for (iss.comments) |c| {
@@ -1018,6 +1057,7 @@ fn quoteValue(out: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) 
             '"' => try out.appendSlice(alloc, "\\\""),
             '\\' => try out.appendSlice(alloc, "\\\\"),
             '\n' => try out.appendSlice(alloc, "\\n"),
+            '\r' => try out.appendSlice(alloc, "\\r"),
             else => try out.append(alloc, ch),
         }
     }
@@ -1034,6 +1074,7 @@ fn unquoteValue(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
             i += 1;
             switch (t[i]) {
                 'n' => try out.append(alloc, '\n'),
+                'r' => try out.append(alloc, '\r'),
                 else => try out.append(alloc, t[i]),
             }
         } else try out.append(alloc, t[i]);
@@ -1050,6 +1091,11 @@ pub fn jsonEscape(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
             '\n' => try out.appendSlice(alloc, "\\n"),
             '\r' => try out.appendSlice(alloc, "\\r"),
             '\t' => try out.appendSlice(alloc, "\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
+                var ubuf: [6]u8 = undefined;
+                const esc = std.fmt.bufPrint(&ubuf, "\\u{x:0>4}", .{ch}) catch return error.NoSpaceLeft;
+                try out.appendSlice(alloc, esc);
+            },
             else => try out.append(alloc, ch),
         }
     }
@@ -1134,10 +1180,11 @@ pub fn formatIssue(alloc: std.mem.Allocator, issue: *const model.Issue) ![]u8 {
 
 pub fn parseIssue(alloc: std.mem.Allocator, text: []const u8) !model.Issue {
     var issue = model.Issue{ .seq = 0, .title = "" };
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = std.mem.splitScalar(u8, stripUtf8Bom(text), '\n');
     const first = lines.next() orelse return error.BadIssueFile;
     if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, "\r"), "---")) return error.BadIssueFile;
     var in_frontmatter = true;
+    var fm_lines: usize = 0;
     var body = std.ArrayList(u8).empty;
     var repro = std.ArrayList(u8).empty;
     var comments = std.ArrayList(model.Comment).empty;
@@ -1149,6 +1196,8 @@ pub fn parseIssue(alloc: std.mem.Allocator, text: []const u8) !model.Issue {
                 in_frontmatter = false;
                 continue;
             }
+            fm_lines += 1;
+            if (fm_lines > max_frontmatter_lines) return error.BadIssueFile;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadIssueFile;
             const key = std.mem.trim(u8, line[0..colon], " \t");
             const raw = line[colon + 1 ..];
@@ -1245,9 +1294,7 @@ fn saveIssue(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, issue: *cons
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try issuePath(&pbuf, dir, issue.seq);
     const text = try formatIssue(alloc, issue);
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, text);
+    try writeFileAtomic(io, path, text);
 }
 
 fn issueSeqFromName(name: []const u8) ?u32 {
@@ -1553,4 +1600,25 @@ test "changelogSection extracts heading and stops at next section" {
     const v100 = (try changelogSection(alloc, io, cl_path, "1.0.0")).?;
     try std.testing.expect(std.mem.indexOf(u8, v100, "first release") != null);
     try std.testing.expect((try changelogSection(alloc, io, cl_path, "9.9.9")) == null);
+}
+
+test "releasePath rejects path traversal and control chars" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectError(error.InvalidVersion, releasePath(&buf, ".", "../evil"));
+    try std.testing.expectError(error.InvalidVersion, releasePath(&buf, ".", "a/b"));
+    try std.testing.expectError(error.InvalidVersion, releasePath(&buf, ".", ""));
+}
+
+test "parseIssue handles UTF-8 BOM + CRLF and jsonEscape escapes control chars" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bom_crlf = "\xEF\xBB\xBF---\r\nid: LI-0001\r\ntitle: \"hi\"\r\n---\r\n\r\nbody\r\n";
+    const iss = try parseIssue(alloc, bom_crlf);
+    try std.testing.expectEqual(@as(u32, 1), iss.seq);
+    try std.testing.expectEqualStrings("hi", iss.title);
+    try std.testing.expectEqualStrings("body", iss.body);
+
+    const esc = try jsonEscape(alloc, "\x00\x1f");
+    try std.testing.expectEqualStrings("\\u0000\\u001f", esc);
 }

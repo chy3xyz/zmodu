@@ -75,6 +75,7 @@ pub fn exportSkills(io: std.Io, allocator: std.mem.Allocator, out_path: ?[]const
         var w = out_file.writer(io, &out_buf);
         try w.interface.writeAll(json);
         try w.interface.writeAll("\n");
+        try w.interface.flush();
     }
 }
 
@@ -92,6 +93,7 @@ pub fn openapi(io: std.Io, allocator: std.mem.Allocator, in_path: []const u8, ou
         var w = out_file.writer(io, &out_buf);
         try w.interface.writeAll(doc);
         try w.interface.writeAll("\n");
+        try w.interface.flush();
     }
 }
 
@@ -115,7 +117,9 @@ fn renderSkillsJson(allocator: std.mem.Allocator) ![]u8 {
 fn renderOpenApi(allocator: std.mem.Allocator, catalog_json: []const u8) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, catalog_json, .{});
     defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidCatalog;
     const skills = parsed.value.object.get("skills") orelse return error.MissingSkills;
+    if (skills != .array) return error.InvalidCatalog;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -130,10 +134,15 @@ fn renderOpenApi(allocator: std.mem.Allocator, catalog_json: []const u8) ![]u8 {
     var paths = std.json.ObjectMap{};
 
     for (skills.array.items) |item| {
+        if (item != .object) return error.InvalidCatalog;
         const obj = item.object;
-        const name = obj.get("name").?.string;
-        const description = if (obj.get("description")) |d| d.string else "";
-        const params = obj.get("parameters").?.array;
+        const name_v = obj.get("name") orelse return error.InvalidCatalog;
+        if (name_v != .string) return error.InvalidCatalog;
+        const name = name_v.string;
+        const description = if (obj.get("description")) |d| (if (d == .string) d.string else return error.InvalidCatalog) else "";
+        const params_v = obj.get("parameters") orelse return error.InvalidCatalog;
+        if (params_v != .array) return error.InvalidCatalog;
+        const params = params_v.array;
 
         var op = std.json.ObjectMap{};
         try putString(&op, a, "summary", description);
@@ -141,13 +150,19 @@ fn renderOpenApi(allocator: std.mem.Allocator, catalog_json: []const u8) ![]u8 {
         var props = std.json.ObjectMap{};
         var required = std.json.Array.init(a);
         for (params.items) |p| {
+            if (p != .object) return error.InvalidCatalog;
             const po = p.object;
+            const ptype_v = po.get("type") orelse return error.InvalidCatalog;
+            const pname_v = po.get("name") orelse return error.InvalidCatalog;
+            if (ptype_v != .string or pname_v != .string) return error.InvalidCatalog;
+            const pdesc = if (po.get("description")) |d| (if (d == .string) d.string else return error.InvalidCatalog) else "";
             var ps = std.json.ObjectMap{};
-            try putString(&ps, a, "type", po.get("type").?.string);
-            try putString(&ps, a, "description", if (po.get("description")) |d| d.string else "");
-            try props.put(a, try a.dupe(u8, po.get("name").?.string), .{ .object = ps });
+            try putString(&ps, a, "type", ptype_v.string);
+            try putString(&ps, a, "description", pdesc);
+            try props.put(a, try a.dupe(u8, pname_v.string), .{ .object = ps });
             if (po.get("required")) |r| {
-                if (r.bool) try required.append(.{ .string = try a.dupe(u8, po.get("name").?.string) });
+                if (r != .bool) return error.InvalidCatalog;
+                if (r.bool) try required.append(.{ .string = try a.dupe(u8, pname_v.string) });
             }
         }
         var schema = std.json.ObjectMap{};
@@ -223,4 +238,12 @@ test "renderOpenApi is arena-bounded at every allocation point (OOM scan)" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{catalog});
+}
+
+test "renderOpenApi rejects malformed catalog without panicking" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidCatalog, renderOpenApi(allocator, "[]"));
+    try std.testing.expectError(error.InvalidCatalog, renderOpenApi(allocator, "{\"skills\":123}"));
+    try std.testing.expectError(error.InvalidCatalog, renderOpenApi(allocator, "{\"skills\":[{\"name\":1,\"parameters\":[]}]}"));
+    try std.testing.expectError(error.InvalidCatalog, renderOpenApi(allocator, "{\"skills\":[{\"name\":\"a\",\"parameters\":[{\"name\":\"p\",\"type\":1}]}]}"));
 }

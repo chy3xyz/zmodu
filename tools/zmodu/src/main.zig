@@ -15,6 +15,7 @@
 
 // zmodu - Code generation tool for zmodu
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 /// Framework version from build.zig.zon, injected via build_options so the CLI
@@ -268,11 +269,44 @@ fn pathContainsDotDot(path: []const u8) bool {
     return false;
 }
 
-/// `--module` must be one path segment (no `/`, `\`, or `..`).
+/// `--module` must be one path segment (no `/`, `\`, `.`, or `..`).
 fn isSafeModuleDirName(name: []const u8) bool {
     if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".")) return false;
     if (std.mem.indexOfAny(u8, name, "/\\") != null) return false;
     if (pathContainsDotDot(name)) return false;
+    return true;
+}
+
+/// Relative module path (`order` or subsystem `shop/order`): non-empty, no `\`,
+/// no empty segments, no `.` or `..`.
+fn isSafeModulePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (!isSafeModuleDirName(seg)) return false;
+    }
+    return true;
+}
+
+/// SQL table/column identifier safe for generated SQL and Zig identifiers.
+fn isSafeSqlIdent(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    const c0 = name[0];
+    if (!((c0 >= 'A' and c0 <= 'Z') or (c0 >= 'a' and c0 <= 'z') or c0 == '_')) return false;
+    for (name[1..]) |c| {
+        if (!((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_')) return false;
+    }
+    return true;
+}
+
+/// Config key safe to interpolate inside a double-quoted Zig string literal.
+fn isSafeConfigKey(key: []const u8) bool {
+    if (key.len == 0 or key.len > 128) return false;
+    for (key) |c| {
+        if (c == '"' or c == '\\' or c < 0x20 or c == 0x7f) return false;
+    }
     return true;
 }
 
@@ -425,6 +459,7 @@ fn runCommand(io: std.Io, allocator: std.mem.Allocator, command: Command, cmd_ar
 
 fn toPascalCase(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
     var result = try allocator.alloc(u8, input.len);
+    errdefer allocator.free(result);
     var i: usize = 0;
     var j: usize = 0;
     var capitalize = true;
@@ -446,6 +481,7 @@ fn toPascalCase(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
 
 fn toCamelCase(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
     var result = try allocator.alloc(u8, input.len);
+    errdefer allocator.free(result);
     var i: usize = 0;
     var j: usize = 0;
     var capitalize = false;
@@ -467,6 +503,7 @@ fn toCamelCase(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
 
 fn toSnakeCase(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
     var result = try allocator.alloc(u8, input.len);
+    errdefer allocator.free(result);
     var j: usize = 0;
     for (input) |c| {
         if (c == '-') {
@@ -641,7 +678,10 @@ fn cmdUpgrade(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8
         };
         for (candidates) |c| {
             const p = try allocator.print("{s}/{s}", .{ home, c });
-            const git_head = try allocator.print("{s}/.git/HEAD", .{p});
+            const git_head = allocator.print("{s}/.git/HEAD", .{p}) catch |err| {
+                allocator.free(p);
+                return err;
+            };
             defer allocator.free(git_head);
             const found = std.Io.Dir.cwd().readFileAlloc(io, git_head, allocator, std.Io.Limit.limited(64));
             if (found) |content| {
@@ -829,7 +869,6 @@ fn dotFromModules(allocator: std.mem.Allocator, modules: []const audit_mod.Modul
     const nodes = try allocator.alloc(graph_mod.Node, modules.len);
     defer allocator.free(nodes);
     var filled: usize = 0;
-    errdefer for (nodes[0..filled]) |n| allocator.free(n.dependencies);
     defer for (nodes[0..filled]) |n| allocator.free(n.dependencies);
 
     var edges = std.ArrayList([]const u8).empty;
@@ -853,12 +892,16 @@ fn dotFromModules(allocator: std.mem.Allocator, modules: []const audit_mod.Modul
         filled += 1;
     }
 
-    var buf = std.ArrayList(u8).empty;
-    var writer = std.Io.Writer.Allocating.fromArrayList(allocator, &buf);
+    var writer = std.Io.Writer.Allocating.init(allocator);
     errdefer writer.deinit();
-    try graph_mod.renderDot(.{ .nodes = nodes }, &writer.writer);
-    var list = writer.toArrayList();
-    return list.toOwnedSlice(allocator);
+    graph_mod.renderDot(.{ .nodes = nodes }, &writer.writer) catch |err| switch (err) {
+        // `Writer.Allocating` only fails by allocation; std surfaces that as
+        // `WriteFailed`, so map it back to the real cause for callers. Exhaustive
+        // on purpose: a new renderDot error forces a review here.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    // Keeps ownership in `writer` on failure, so the errdefer above frees it.
+    return writer.toOwnedSlice();
 }
 
 fn cmdDoctor(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) void {
@@ -937,6 +980,14 @@ fn cmdSaas(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !
             std.log.err("Unknown option for `zmodu saas`: {s}. Usage: zmodu saas <model.json> [--out <dir>] [--tenant-column <col>] [--dialect <sqlite|postgres|mysql>] [--dry-run] [--force]", .{args[i]});
             return error.CliUsage;
         }
+    }
+    if (pathContainsDotDot(out_dir)) {
+        std.log.err("Output directory must not contain '..': {s}", .{out_dir});
+        return error.CliUsage;
+    }
+    if (!isSafeTenantColumnIdent(tenant_col)) {
+        std.log.err("Invalid --tenant-column identifier: {s}", .{tenant_col});
+        return error.CliUsage;
     }
     const model_json = Io.Dir.cwd().readFileAlloc(io, model_path, allocator, Io.Limit.limited(4 * 1024 * 1024)) catch |err| {
         std.log.err("Cannot read model '{s}': {s}", .{ model_path, @errorName(err) });
@@ -1197,6 +1248,14 @@ fn cmdDiff(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !
     try stdout.flush();
 
     if (migration_name) |name| {
+        if (!isSafeModuleDirName(name)) {
+            std.log.err("Invalid migration name (must be a single safe path segment): {s}", .{name});
+            return error.CliUsage;
+        }
+        if (pathContainsDotDot(migrations_dir)) {
+            std.log.err("Migration directory must not contain '..': {s}", .{migrations_dir});
+            return error.CliUsage;
+        }
         const sql = try renderMigrationSql(allocator, old_tables, new_tables, diffs);
         defer allocator.free(sql);
         if (sql.len == 0) {
@@ -1231,6 +1290,10 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
     const project_name = args[0];
     if (std.mem.startsWith(u8, project_name, "-")) {
         std.log.err("Project name must not look like an option: {s}", .{project_name});
+        return error.CliUsage;
+    }
+    if (!isSafeModuleDirName(project_name)) {
+        std.log.err("Invalid project name (must not contain '/', '\\', '.', or '..'): {s}", .{project_name});
         return error.CliUsage;
     }
 
@@ -1483,6 +1546,10 @@ fn cmdEvent(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) 
         std.log.err("Expected event name, got option-like token: {s}", .{event_name});
         return error.CliUsage;
     }
+    if (!isSafeModuleDirName(event_name)) {
+        std.log.err("Invalid event name (must be a single safe path segment): {s}", .{event_name});
+        return error.CliUsage;
+    }
 
     std.log.info("Generating event: {s}", .{event_name});
 
@@ -1490,6 +1557,7 @@ fn cmdEvent(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) 
     const event_code = try generateEvent(allocator, event_name);
     defer allocator.free(event_code);
 
+    try std.Io.Dir.cwd().createDirPath(io, "src/events");
     const event_path = try allocator.print("src/events/{s}.zig", .{event_name});
     defer allocator.free(event_path);
 
@@ -1509,6 +1577,10 @@ fn cmdApi(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
         std.log.err("Expected API name, got option-like token: {s}", .{api_name});
         return error.CliUsage;
     }
+    if (!isSafeModuleDirName(api_name)) {
+        std.log.err("Invalid API name (must be a single safe path segment): {s}", .{api_name});
+        return error.CliUsage;
+    }
 
     var target_module: ?[]const u8 = null;
 
@@ -1518,6 +1590,10 @@ fn cmdApi(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
     }
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--module")) {
         target_module = args[2];
+        if (!isSafeModuleDirName(args[2])) {
+            std.log.err("Invalid --module name (must be a single safe path segment): {s}", .{args[2]});
+            return error.CliUsage;
+        }
         if (args.len > 3) {
             std.log.err("Unexpected argument after --module <name>: {s}", .{args[3]});
             return error.CliUsage;
@@ -1545,6 +1621,8 @@ fn cmdApi(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
         const dir_path = try allocator.print("src/modules/{s}", .{mod_name});
         defer allocator.free(dir_path);
         try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    } else {
+        try std.Io.Dir.cwd().createDirPath(io, "src/api");
     }
 
     try writeFile(io, api_path, api_code);
@@ -1757,6 +1835,7 @@ fn finalizeBuildZigZonFingerprint(io: std.Io, allocator: std.mem.Allocator, proj
 
 fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
     try buf.print(allocator, "# AGENTS.md — AI Development Guide\n\n## Project: {s}\n## Framework: zmodu v{s} (Zig 0.17.1)\n\n", .{ project_name, ZMODU_VERSION });
     try buf.appendSlice(allocator,
         \\## Quick Commands
@@ -2243,7 +2322,7 @@ const module_api_tpl =
     \\
     \\        fn ping(ctx: *http.Context, self: *State) !void {
     \\            _ = self;
-    \\            try ctx.json(200, .{ .ok = true });
+    \\            try ctx.jsonStruct(200, .{ .ok = true });
     \\        }
     \\    };
     \\}
@@ -2470,7 +2549,11 @@ fn skipWhitespaceAndComments(text: []const u8, i: *usize) void {
         if (text[i.*] == '/' and i.* + 1 < text.len and text[i.* + 1] == '*') {
             i.* += 2;
             while (i.* + 1 < text.len and !(text[i.*] == '*' and text[i.* + 1] == '/')) i.* += 1;
-            i.* += 2;
+            if (i.* + 1 < text.len) {
+                i.* += 2;
+            } else {
+                i.* = text.len;
+            }
             continue;
         }
         break;
@@ -2650,9 +2733,10 @@ fn parseColumns(allocator: std.mem.Allocator, text: []const u8, i: *usize) ![]Co
                     if (i.* > start) {
                         const col = try parseColumnDef(allocator, text[start..i.*]);
                         if (col.name.len == 0) {
-                            allocator.free(col.name);
+                            freeColumnDef(allocator, col);
                         } else {
                             errdefer freeColumnDef(allocator, col);
+                            if (!isSafeSqlIdent(col.name)) return error.InvalidSqlIdentifier;
                             try cols.append(allocator, col);
                         }
                     }
@@ -2667,9 +2751,10 @@ fn parseColumns(allocator: std.mem.Allocator, text: []const u8, i: *usize) ![]Co
             if (c == ',' and depth == 0) {
                 const col = try parseColumnDef(allocator, text[start..i.*]);
                 if (col.name.len == 0) {
-                    allocator.free(col.name);
+                    freeColumnDef(allocator, col);
                 } else {
                     errdefer freeColumnDef(allocator, col);
+                    if (!isSafeSqlIdent(col.name)) return error.InvalidSqlIdentifier;
                     try cols.append(allocator, col);
                 }
                 i.* += 1;
@@ -2732,6 +2817,7 @@ pub fn parseSqlSchema(allocator: std.mem.Allocator, sql: []const u8) ![]TableDef
                 errdefer allocator.free(table_name);
                 skipWhitespaceAndComments(sql, &i);
                 if (i < sql.len and sql[i] == '(') {
+                    if (!isSafeSqlIdent(table_name)) return error.InvalidSqlIdentifier;
                     i += 1;
                     const body_start = i;
                     const columns = try parseColumns(allocator, sql, &i);
@@ -2859,99 +2945,95 @@ const DbConnection = struct {
 
 /// Parse a DSN string: sqlite:///path, postgresql://user:pass@host:port/db, mysql://user:pass@host:port/db
 fn parseDsn(allocator: std.mem.Allocator, dsn: []const u8) !DbConnection {
-    var driver: []const u8 = "sqlite";
-    var host: []const u8 = default_host;
-    var port: u16 = 5432;
-    var user: []const u8 = "";
-    var pass: []const u8 = "";
-    var database: []const u8 = "";
-    var sqlite_path: []const u8 = "";
+    var conn: DbConnection = .{
+        .driver = "sqlite",
+        .host = default_host,
+        .port = 5432,
+        .user = "",
+        .pass = "",
+        .database = "",
+        .sqlite_path = "",
+    };
+    errdefer conn.deinit(allocator);
 
     if (std.mem.startsWith(u8, dsn, "postgresql://") or std.mem.startsWith(u8, dsn, "postgres://")) {
-        driver = "postgresql";
-        port = 5432;
+        conn.driver = "postgresql";
+        conn.port = 5432;
         const rest = dsn[std.mem.indexOf(u8, dsn, "://").? + 3 ..];
         // user:pass@host:port/dbname
         if (std.mem.indexOf(u8, rest, "@")) |at_pos| {
             const userpass = rest[0..at_pos];
             if (std.mem.indexOf(u8, userpass, ":")) |colon| {
-                user = try allocator.dupe(u8, userpass[0..colon]);
-                pass = try allocator.dupe(u8, userpass[colon + 1 ..]);
+                conn.user = try allocator.dupe(u8, userpass[0..colon]);
+                conn.pass = try allocator.dupe(u8, userpass[colon + 1 ..]);
             } else {
-                user = try allocator.dupe(u8, userpass);
-                pass = "";
+                conn.user = try allocator.dupe(u8, userpass);
+                conn.pass = "";
             }
             const hostdb = rest[at_pos + 1 ..];
             if (std.mem.indexOf(u8, hostdb, ":")) |port_colon| {
-                host = try allocator.dupe(u8, hostdb[0..port_colon]);
+                conn.host = try allocator.dupe(u8, hostdb[0..port_colon]);
                 const portdb = hostdb[port_colon + 1 ..];
                 if (std.mem.indexOf(u8, portdb, "/")) |slash| {
-                    port = std.fmt.parseInt(u16, portdb[0..slash], 10) catch 5432;
-                    database = try allocator.dupe(u8, portdb[slash + 1 ..]);
+                    conn.port = std.fmt.parseInt(u16, portdb[0..slash], 10) catch 5432;
+                    conn.database = try allocator.dupe(u8, portdb[slash + 1 ..]);
                 }
             } else if (std.mem.indexOf(u8, hostdb, "/")) |slash| {
-                host = try allocator.dupe(u8, hostdb[0..slash]);
-                database = try allocator.dupe(u8, hostdb[slash + 1 ..]);
+                conn.host = try allocator.dupe(u8, hostdb[0..slash]);
+                conn.database = try allocator.dupe(u8, hostdb[slash + 1 ..]);
             }
         } else if (std.mem.indexOf(u8, rest, "/")) |slash| {
-            user = try allocator.dupe(u8, rest[0..slash]);
-            database = try allocator.dupe(u8, rest[slash + 1 ..]);
+            conn.user = try allocator.dupe(u8, rest[0..slash]);
+            conn.database = try allocator.dupe(u8, rest[slash + 1 ..]);
         }
     } else if (std.mem.startsWith(u8, dsn, "mysql://")) {
-        driver = "mysql";
-        port = 3306;
+        conn.driver = "mysql";
+        conn.port = 3306;
         const rest = dsn["mysql://".len..];
         if (std.mem.indexOf(u8, rest, "@")) |at_pos| {
             const userpass = rest[0..at_pos];
             if (std.mem.indexOf(u8, userpass, ":")) |colon| {
-                user = try allocator.dupe(u8, userpass[0..colon]);
-                pass = try allocator.dupe(u8, userpass[colon + 1 ..]);
+                conn.user = try allocator.dupe(u8, userpass[0..colon]);
+                conn.pass = try allocator.dupe(u8, userpass[colon + 1 ..]);
             } else {
-                user = try allocator.dupe(u8, userpass);
-                pass = "";
+                conn.user = try allocator.dupe(u8, userpass);
+                conn.pass = "";
             }
             const hostdb = rest[at_pos + 1 ..];
             if (std.mem.indexOf(u8, hostdb, ":")) |port_colon| {
-                host = try allocator.dupe(u8, hostdb[0..port_colon]);
+                conn.host = try allocator.dupe(u8, hostdb[0..port_colon]);
                 const portdb = hostdb[port_colon + 1 ..];
                 if (std.mem.indexOf(u8, portdb, "/")) |slash| {
-                    port = std.fmt.parseInt(u16, portdb[0..slash], 10) catch 3306;
-                    database = try allocator.dupe(u8, portdb[slash + 1 ..]);
+                    conn.port = std.fmt.parseInt(u16, portdb[0..slash], 10) catch 3306;
+                    conn.database = try allocator.dupe(u8, portdb[slash + 1 ..]);
                 }
             } else if (std.mem.indexOf(u8, hostdb, "/")) |slash| {
-                host = try allocator.dupe(u8, hostdb[0..slash]);
-                database = try allocator.dupe(u8, hostdb[slash + 1 ..]);
+                conn.host = try allocator.dupe(u8, hostdb[0..slash]);
+                conn.database = try allocator.dupe(u8, hostdb[slash + 1 ..]);
             }
         } else if (std.mem.indexOf(u8, rest, "/")) |slash| {
-            user = try allocator.dupe(u8, rest[0..slash]);
-            database = try allocator.dupe(u8, rest[slash + 1 ..]);
+            conn.user = try allocator.dupe(u8, rest[0..slash]);
+            conn.database = try allocator.dupe(u8, rest[slash + 1 ..]);
         }
     } else if (std.mem.startsWith(u8, dsn, "sqlite:///")) {
-        driver = "sqlite";
-        sqlite_path = try allocator.dupe(u8, dsn["sqlite:///".len..]);
-        database = sqlite_path;
+        conn.driver = "sqlite";
+        conn.sqlite_path = try allocator.dupe(u8, dsn["sqlite:///".len..]);
+        conn.database = conn.sqlite_path;
     } else if (std.mem.endsWith(u8, dsn, ".db") or std.mem.endsWith(u8, dsn, ".sqlite") or std.mem.endsWith(u8, dsn, ".sqlite3")) {
-        driver = "sqlite";
-        sqlite_path = try allocator.dupe(u8, dsn);
-        database = sqlite_path;
+        conn.driver = "sqlite";
+        conn.sqlite_path = try allocator.dupe(u8, dsn);
+        conn.database = conn.sqlite_path;
     } else {
         return error.InvalidDsn;
     }
 
-    return DbConnection{
-        .driver = driver,
-        .host = host,
-        .port = port,
-        .user = user,
-        .pass = pass,
-        .database = database,
-        .sqlite_path = sqlite_path,
-    };
+    return conn;
 }
 
 /// Write SQL content to a temp file and return the path.
 fn writeTempSql(io: std.Io, allocator: std.mem.Allocator, sql: []const u8) ![]const u8 {
     const tmp_path = try allocator.dupe(u8, "/tmp/zmodu_import.sql");
+    errdefer allocator.free(tmp_path);
     const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, sql);
@@ -2967,40 +3049,26 @@ fn importSqlToDatabase(io: std.Io, allocator: std.mem.Allocator, dsn: []const u8
 /// parameters so a test can aim a branch at a stub on disk: `argv[0]` is
 /// resolved against the PATH the io instance captured (once), which a test
 /// cannot override — so on POSIX the only injection point is an explicit path
-/// here. (The sqlite branch has no such handle: its client is named inside the
-/// `sh -c` string, not in `argv[0]`.)
+/// here.
 fn importSqlToDatabaseWith(io: std.Io, allocator: std.mem.Allocator, dsn: []const u8, sql: []const u8, mysql_program: []const u8, psql_program: []const u8) !void {
     const db = try parseDsn(allocator, dsn);
     defer db.deinit(allocator);
 
-    const tmp_file = try writeTempSql(io, allocator, sql);
-    defer {
-        // Best-effort temp cleanup: the import has already run, and failing to
-        // unlink a temp file is not a reason to fail the command.
-        std.Io.Dir.cwd().deleteFile(io, tmp_file) catch |err| {
-            std.log.debug("zmodu import-sql: removing temp file {s} failed ({s})", .{ tmp_file, @errorName(err) });
-        };
-        allocator.free(tmp_file);
-    }
-
     if (std.mem.eql(u8, db.driver, "sqlite")) {
-        // Built inline in the slice literal this leaked on *every* call — the
-        // same defect class `buildMysqlArgv` was extracted for, one the
-        // inline-alloc gate cannot see (it only watches append/put arguments,
-        // not `&.{...}` literals).
-        const shell_cmd = try allocator.print("sqlite3 '{s}' < '{s}'", .{ db.sqlite_path, tmp_file });
-        defer allocator.free(shell_cmd);
-        const result = try std.process.run(allocator, io, .{
-            .argv = &.{ "sh", "-c", shell_cmd },
-        });
-        defer allocator.free(result.stdout);
-        defer allocator.free(result.stderr);
-        if (result.term != .exited or result.term.exited != 0) {
-            std.log.err("sqlite3 import failed: {s}", .{result.stderr});
-            return error.DatabaseError;
-        }
+        // Feed SQL over stdin directly to sqlite3 without invoking `sh -c`,
+        // preventing shell command injection via `db.sqlite_path`.
+        try runCliWithStdin(allocator, io, &.{ "sqlite3", db.sqlite_path }, sql);
         std.log.info("SQL imported to SQLite: {s}", .{db.sqlite_path});
     } else if (std.mem.eql(u8, db.driver, "postgresql")) {
+        const tmp_file = try writeTempSql(io, allocator, sql);
+        defer {
+            // Best-effort temp cleanup: the import has already run, and failing to
+            // unlink a temp file is not a reason to fail the command.
+            std.Io.Dir.cwd().deleteFile(io, tmp_file) catch |err| {
+                std.log.debug("zmodu import-sql: removing temp file {s} failed ({s})", .{ tmp_file, @errorName(err) });
+            };
+            allocator.free(tmp_file);
+        }
         const port_str = try allocator.print("{d}", .{db.port});
         defer allocator.free(port_str);
         const result = try std.process.run(allocator, io, .{
@@ -3127,6 +3195,10 @@ fn introspectDatabaseSqlite(io: std.Io, allocator: std.mem.Allocator, db_path: [
     }
 
     for (table_names.items) |tname| {
+        if (!isSafeSqlIdent(tname)) {
+            std.log.warn("SQLite introspection: skipping table with unsafe identifier '{s}'", .{tname});
+            continue;
+        }
         // PRAGMA table_info for columns
         var pragma_sql: [256]u8 = undefined;
         const psql = try std.fmt.bufPrint(&pragma_sql, "PRAGMA table_info({s});", .{tname});
@@ -3544,6 +3616,10 @@ fn introspectDatabaseMysql(io: std.Io, allocator: std.mem.Allocator, host: []con
     }
 
     for (table_names.items) |tname| {
+        if (!isSafeSqlIdent(tname)) {
+            std.log.warn("MySQL introspection: skipping table with unsafe identifier '{s}'", .{tname});
+            continue;
+        }
         // SHOW COLUMNS
         var argv_col = try argv.clone(allocator);
         defer argv_col.deinit(allocator);
@@ -3872,6 +3948,10 @@ fn extractForeignKeys(allocator: std.mem.Allocator, sql: []const u8, body_start:
 /// Maps referenced table names → module names using the same prefix-stripping logic.
 fn inferModuleDependencies(allocator: std.mem.Allocator, tables: []const TableDef, module_name: []const u8, strip_prefix_len: usize) ![]const u8 {
     var deps: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty;
+    defer {
+        for (deps.items) |d| allocator.free(d);
+        deps.deinit(allocator);
+    }
     var seen: std.StringHashMap(void) = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
 
@@ -3882,13 +3962,11 @@ fn inferModuleDependencies(allocator: std.mem.Allocator, tables: []const TableDe
             const is_self = std.mem.eql(u8, ref_module, module_name) or
                 (module_name.len > 0 and ref_module.len == module_name.len + 1 and std.mem.startsWith(u8, ref_module, module_name) and ref_module[ref_module.len - 1] == 's') or
                 (ref_module.len > 0 and module_name.len == ref_module.len + 1 and std.mem.startsWith(u8, module_name, ref_module) and module_name[module_name.len - 1] == 's');
-            if (!is_self) {
-                if (!seen.contains(ref_module)) {
-                    try seen.put(ref_module, {});
-                    try deps.append(allocator, ref_module);
-                } else {
-                    allocator.free(ref_module);
-                }
+            if (!is_self and !seen.contains(ref_module)) {
+                errdefer allocator.free(ref_module);
+                try seen.put(ref_module, {});
+                errdefer _ = seen.remove(ref_module);
+                try deps.append(allocator, ref_module);
             } else {
                 allocator.free(ref_module);
             }
@@ -3899,14 +3977,13 @@ fn inferModuleDependencies(allocator: std.mem.Allocator, tables: []const TableDe
 
     // Build the dependencies literal: &.{ "dep1", "dep2" }
     var buf: std.ArrayList(u8) = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
     try buf.appendSlice(allocator, "&.{ ");
     for (deps.items, 0..) |dep, idx| {
         if (idx > 0) try buf.appendSlice(allocator, ", ");
         try buf.print(allocator, "\"{s}\"", .{dep});
-        allocator.free(dep);
     }
     try buf.appendSlice(allocator, " }");
-    deps.deinit(allocator);
     return buf.toOwnedSlice(allocator);
 }
 
@@ -3967,6 +4044,10 @@ fn groupTablesByModule(allocator: std.mem.Allocator, tables: []const TableDef) !
 
     // Post-process: merge singular/plural splits (e.g. orders → order)
     var merge_keys = std.ArrayList([]const u8).empty;
+    defer {
+        for (merge_keys.items) |k| allocator.free(k);
+        merge_keys.deinit(allocator);
+    }
     var kit = module_map.keyIterator();
     while (kit.next()) |k| {
         const key = k.*;
@@ -3984,12 +4065,13 @@ fn groupTablesByModule(allocator: std.mem.Allocator, tables: []const TableDef) !
         if (module_map.getPtr(key)) |src| {
             var target = module_map.getPtr(singular).?;
             for (src.items) |t| try target.append(allocator, t);
-            src.deinit(allocator);
         }
-        _ = module_map.remove(key);
+        if (module_map.fetchRemove(key)) |removed| {
+            allocator.free(removed.key);
+            var src_val = removed.value;
+            src_val.deinit(allocator);
+        }
     }
-    for (merge_keys.items) |k| allocator.free(k);
-    merge_keys.deinit(allocator);
 
     return module_map;
 }
@@ -4821,6 +4903,7 @@ fn generateModuleZig(allocator: std.mem.Allocator, module_name: []const u8, depe
 }
 
 fn replaceAllStr(allocator: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]const u8 {
+    if (needle.len == 0) return allocator.dupe(u8, haystack);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
@@ -4849,6 +4932,7 @@ fn replaceChar(allocator: std.mem.Allocator, s: []const u8, from: u8, to: u8) ![
 /// Generate AI context index file (_ai.zig) for a module.
 /// Provides machine-readable metadata: dependencies, tables, API surface, extension points.
 fn writeModuleFiles(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, module_name: []const u8, tables: []const TableDef, opts: GenOptions, strip_prefix_len: usize) !void {
+    if (!isSafeModulePath(module_name)) return error.InvalidModulePath;
     const module_dir = try allocator.print("{s}/{s}", .{ out_dir, module_name });
     defer allocator.free(module_dir);
     try ensureDirGen(io, module_dir, opts);
@@ -5071,6 +5155,7 @@ fn generateZentClient(allocator: std.mem.Allocator, module_name: []const u8, tab
 }
 
 fn writeModuleFilesZent(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, module_name: []const u8, tables: []const TableDef, opts: GenOptions) !void {
+    if (!isSafeModulePath(module_name)) return error.InvalidModulePath;
     const module_dir = try allocator.print("{s}/{s}", .{ out_dir, module_name });
     defer allocator.free(module_dir);
     try ensureDirGen(io, module_dir, opts);
@@ -5319,6 +5404,10 @@ fn cmdLife(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !
     }
     if (std.mem.eql(u8, args[0], "evolve")) {
         const version = if (args.len > 1) args[1] else "v0.2.0";
+        if (!isSafeModuleDirName(version)) {
+            std.log.err("Invalid version name (must be a single safe path segment): {s}", .{version});
+            return error.CliUsage;
+        }
         const msg = if (args.len > 2) args[2] else "evolution step";
         // Pre-existing defect: scaffold creates .life/tree, but a bare repo
         // running evolve first crashed on the missing directory — create it.
@@ -5414,14 +5503,6 @@ fn cmdMigration(io: std.Io, allocator: std.mem.Allocator, args: []const []const 
     const filepath = try std.fs.path.join(allocator, &.{ dir, filename });
     defer allocator.free(filepath);
 
-    // Check if file exists (never overwrite migration files)
-    _ = std.Io.Dir.cwd().createFile(io, filepath, .{ .exclusive = true }) catch |err| {
-        if (err == error.PathAlreadyExists) {
-            std.log.err("Migration file already exists: {s}", .{filepath});
-            return error.RefuseOverwrite;
-        }
-        return err;
-    };
     const content = try allocator.print(
         \\-- version: {d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}
         \\-- description: {s}
@@ -5432,7 +5513,16 @@ fn cmdMigration(io: std.Io, allocator: std.mem.Allocator, args: []const []const 
     , .{ stamp[0], stamp[1], stamp[2], stamp[3], stamp[4], stamp[5], description });
     defer allocator.free(content);
 
-    try writeFile(io, filepath, content);
+    // Exclusive create prevents TOCTOU race and never overwrites migration files
+    const file = std.Io.Dir.cwd().createFile(io, filepath, .{ .exclusive = true }) catch |err| {
+        if (err == error.PathAlreadyExists) {
+            std.log.err("Migration file already exists: {s}", .{filepath});
+            return error.RefuseOverwrite;
+        }
+        return err;
+    };
+    defer file.close(io);
+    try file.writeStreamingAll(io, content);
 
     std.log.info("Created migration: {s}", .{filepath});
 }
@@ -5474,7 +5564,7 @@ fn migrationStamp(epoch_seconds: u64) [6]u64 {
 
 /// Current wall-clock epoch seconds (REALTIME; Windows via FILETIME).
 fn wallClockSeconds() u64 {
-    if (@import("builtin").os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         // RtlGetSystemTimePrecise returns a LARGE_INTEGER in 100ns units
         // since 1601-01-01 (FILETIME epoch), same as GetSystemTimeAsFileTime
         // (which was removed from std.os.windows in this Zig version).
@@ -5628,6 +5718,12 @@ fn cmdHealth(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
         std.log.err("Output directory must not contain '..': {s}", .{out_dir});
         return error.CliUsage;
     }
+    if (module_name) |mn| {
+        if (!isSafeModuleDirName(mn)) {
+            std.log.err("Invalid --module name (must be a single safe path segment): {s}", .{mn});
+            return error.CliUsage;
+        }
+    }
     const target_dir = if (module_name) |mn|
         try std.fs.path.join(allocator, &.{ out_dir, mn })
     else
@@ -5671,14 +5767,15 @@ fn cmdHealth(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
     ;
 
     // Exclusive create prevents TOCTOU race
-    _ = std.Io.Dir.cwd().createFile(io, filepath, .{ .exclusive = true }) catch |err| {
+    const file = std.Io.Dir.cwd().createFile(io, filepath, .{ .exclusive = true }) catch |err| {
         if (err == error.PathAlreadyExists) {
             std.log.err("File already exists: {s} (use --force to overwrite)", .{filepath});
             return error.RefuseOverwrite;
         }
         return err;
     };
-    try writeFile(io, filepath, content);
+    defer file.close(io);
+    try file.writeStreamingAll(io, content);
 
     std.log.info("Created health check: {s}", .{filepath});
 }
@@ -5742,6 +5839,10 @@ fn cmdConfig(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
         while (key_iter.next()) |key| {
             const trimmed = std.mem.trim(u8, key, " ");
             if (trimmed.len > 0) {
+                if (!isSafeConfigKey(trimmed)) {
+                    std.log.err("Invalid config key (must not contain quotes, backslashes, or control chars): {s}", .{trimmed});
+                    return error.CliUsage;
+                }
                 try buf.print(allocator, "    \"{s}\",\n", .{trimmed});
             }
         }
@@ -5768,14 +5869,15 @@ fn cmdConfig(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
     );
 
     // Exclusive create prevents TOCTOU race
-    _ = std.Io.Dir.cwd().createFile(io, filepath, .{ .exclusive = true }) catch |err| {
+    const file = std.Io.Dir.cwd().createFile(io, filepath, .{ .exclusive = true }) catch |err| {
         if (err == error.PathAlreadyExists) {
             std.log.err("File already exists: {s} (use --force to overwrite)", .{filepath});
             return error.RefuseOverwrite;
         }
         return err;
     };
-    try writeFile(io, filepath, buf.items);
+    defer file.close(io);
+    try file.writeStreamingAll(io, buf.items);
 
     std.log.info("Created config validator: {s}", .{filepath});
 }
@@ -5870,6 +5972,14 @@ fn cmdTest(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !
     };
     const module_name = parsed.module_name;
     const out_dir = parsed.out_dir;
+    if (!isSafeModuleDirName(module_name)) {
+        std.log.err("Invalid module name (must be a single safe path segment): {s}", .{module_name});
+        return error.CliUsage;
+    }
+    if (pathContainsDotDot(out_dir)) {
+        std.log.err("Output directory must not contain '..': {s}", .{out_dir});
+        return error.CliUsage;
+    }
 
     const mod_dir = try allocator.print("{s}/{s}", .{ out_dir, module_name });
     defer allocator.free(mod_dir);
@@ -5881,11 +5991,6 @@ fn cmdTest(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !
     };
     const fp = try allocator.print("{s}/test.zig", .{mod_dir});
     defer allocator.free(fp);
-
-    if (std.Io.Dir.cwd().openFile(io, fp, .{})) |_| {
-        std.log.err("File already exists: {s}", .{fp});
-        return error.RefuseOverwrite;
-    } else |_| {}
 
     const pascal_mod = try toPascalCase(allocator, module_name);
     defer allocator.free(pascal_mod);
@@ -5916,7 +6021,15 @@ fn cmdTest(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !
         \\
     , .{ module_name, module_name, module_name });
 
-    try writeFile(io, fp, buf.items);
+    const file = std.Io.Dir.cwd().createFile(io, fp, .{ .exclusive = true }) catch |err| {
+        if (err == error.PathAlreadyExists) {
+            std.log.err("File already exists: {s}", .{fp});
+            return error.RefuseOverwrite;
+        }
+        return err;
+    };
+    defer file.close(io);
+    try file.writeStreamingAll(io, buf.items);
     std.log.info("Created test scaffold: {s}", .{fp});
 }
 
@@ -6071,6 +6184,14 @@ fn parseScaffoldArgs(allocator: std.mem.Allocator, args: []const []const u8) !Sc
         std.log.err("scaffold requires --name <project-name>", .{});
         return error.CliUsage;
     }
+    if (!isSafeModuleDirName(project_name.?)) {
+        std.log.err("Invalid --name (must be a single safe path segment): {s}", .{project_name.?});
+        return error.CliUsage;
+    }
+    if (pathContainsDotDot(out_dir)) {
+        std.log.err("Output directory must not contain '..': {s}", .{out_dir});
+        return error.CliUsage;
+    }
     return ScaffoldOpts{
         .sql_path = sql_path,
         .project_name = project_name.?,
@@ -6135,6 +6256,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         std.log.err("No schema source: pass --sql <file> or --from-db <dsn>.", .{});
         return error.CliUsage;
     }
+    defer freeTableDefs(allocator, tables);
 
     // --diff mode: compare with old SQL and report changes
     if (sopts.diff_old_sql) |old_sql_path| {
@@ -6151,46 +6273,29 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         };
         defer freeTableDefs(allocator, old_tables);
 
-        const table_diffs = sql_diff.diffTables(allocator, old_tables, tables) catch {
-            std.log.warn("Diff failed, proceeding with full scaffold", .{});
-            return;
-        };
-        defer {
-            for (table_diffs) |d| if (d.column_changes.len > 0) allocator.free(d.column_changes);
-            allocator.free(table_diffs);
-        }
+        if (sql_diff.diffTables(allocator, old_tables, tables)) |table_diffs| {
+            defer {
+                for (table_diffs) |d| if (d.column_changes.len > 0) allocator.free(d.column_changes);
+                allocator.free(table_diffs);
+            }
 
-        std.log.info("--diff: {d} tables changed", .{table_diffs.len});
-        for (table_diffs) |d| {
-            const change_str = switch (d.change_type) {
-                .added => "added",
-                .removed => "removed",
-                .modified => "modified",
-            };
-            if (d.change_type == .modified and d.column_changes.len > 0) {
-                std.log.info("  {s} {s} ({d} column changes)", .{ change_str, d.table_name, d.column_changes.len });
-            } else {
-                std.log.info("  {s} {s}", .{ change_str, d.table_name });
+            std.log.info("--diff: {d} tables changed", .{table_diffs.len});
+            for (table_diffs) |d| {
+                const change_str = switch (d.change_type) {
+                    .added => "added",
+                    .removed => "removed",
+                    .modified => "modified",
+                };
+                if (d.change_type == .modified and d.column_changes.len > 0) {
+                    std.log.info("  {s} {s} ({d} column changes)", .{ change_str, d.table_name, d.column_changes.len });
+                } else {
+                    std.log.info("  {s} {s}", .{ change_str, d.table_name });
+                }
             }
+            std.log.info("Note: hash tracking will protect AI-modified files from overwrites", .{});
+        } else |_| {
+            std.log.warn("Diff failed, proceeding with full scaffold", .{});
         }
-        std.log.info("Note: hash tracking will protect AI-modified files from overwrites", .{});
-    }
-    defer {
-        for (tables) |t| {
-            allocator.free(t.name);
-            for (t.columns) |c| {
-                allocator.free(c.name);
-                if (c.comment) |com| allocator.free(com);
-            }
-            allocator.free(t.columns);
-            for (t.foreign_keys) |fk| {
-                allocator.free(fk.column_name);
-                allocator.free(fk.ref_table);
-                allocator.free(fk.ref_column);
-            }
-            allocator.free(t.foreign_keys);
-        }
-        allocator.free(tables);
     }
 
     if (tables.len == 0) {
@@ -6624,7 +6729,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
     // response body verbatim and produce JSON no parser accepts (the three
     // helpers above escape them because they *are* format strings).
     try shared_buf.appendSlice(allocator, "pub fn wrapSuccess(ctx: *http.Context) !void {\n    try ctx.json(200, \"{\\\"code\\\":0,\\\"msg\\\":\\\"\\\",\\\"data\\\":null}\");\n}\n\n");
-    try shared_buf.appendSlice(allocator, "pub fn wrapErr(ctx: *http.Context, code: BizCode, errmsg: []const u8) !void {\n    const json = try ctx.allocator.print( \"{{\\\"code\\\":{d},\\\"msg\\\":\\\"{s}\\\",\\\"data\\\":null}}\", .{ @backingInt(code), errmsg });\n    defer ctx.allocator.free(json);\n    try ctx.json(200, json);\n}\n");
+    try shared_buf.appendSlice(allocator, "pub fn wrapErr(ctx: *http.Context, code: BizCode, errmsg: []const u8) !void {\n    const msg_json = try std.json.Stringify.valueAlloc(ctx.allocator, errmsg, .{});\n    defer ctx.allocator.free(msg_json);\n    const json = try ctx.allocator.print(\"{{\\\"code\\\":{d},\\\"msg\\\":{s},\\\"data\\\":null}}\", .{ @backingInt(code), msg_json });\n    defer ctx.allocator.free(json);\n    try ctx.json(200, json);\n}\n");
     const shared_response = try shared_buf.toOwnedSlice(allocator);
     defer allocator.free(shared_response);
     const shared_response_path = try allocator.print("{s}/response.zig", .{shared_dir});
@@ -6683,7 +6788,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         \\HTTP_REQUEST_TIMEOUT_MS=30000
         \\WS_WRITE_TIMEOUT_MS=0
         \\HTTP_SOCKET_BUFFER_BYTES=2048
-        \\JWT_SECRET=changeme-in-production
+        \\JWT_SECRET=                      # required with --with-auth; generate 32+ random bytes (e.g. openssl rand -hex 32)
         \\
         \\# Cluster (ClusterBootstrap — leave CLUSTER_NODE_ID empty to disable)
         \\# CLUSTER_NODE_ID=n1
@@ -7019,7 +7124,10 @@ fn generateAiChatModule(io: std.Io, allocator: std.mem.Allocator, project_dir: [
         \\            history.deinit(self.allocator);
         \\        }
         \\        var memories = std.ArrayList([]const u8).empty;
-        \\        defer memories.deinit(self.allocator);
+        \\        defer {
+        \\            for (memories.items) |m| self.allocator.free(m);
+        \\            memories.deinit(self.allocator);
+        \\        }
         \\        if (self.memory) |mem| {
         \\            var recalled = try mem.recall(self.allocator, "user:pref", 0, 0);
         \\            defer {
@@ -7027,7 +7135,9 @@ fn generateAiChatModule(io: std.Io, allocator: std.mem.Allocator, project_dir: [
         \\                recalled.deinit(self.allocator);
         \\            }
         \\            for (recalled.items) |e| {
-        \\                try memories.append(self.allocator, e.value);
+        \\                const val_copy = try self.allocator.dupe(u8, e.value);
+        \\                errdefer self.allocator.free(val_copy);
+        \\                try memories.append(self.allocator, val_copy);
         \\            }
         \\        }
         \\        const msgs = try provider_mod.AiProvider.buildMessages(
@@ -7076,14 +7186,23 @@ fn generateAiChatModule(io: std.Io, allocator: std.mem.Allocator, project_dir: [
         \\    /// Override for filtered DB query in production.
         \\    pub fn getContext(self: *AiChatService, conv_id: i64) !std.ArrayList(provider_mod.ChatMsg) {
         \\        var list = std.ArrayList(provider_mod.ChatMsg).empty;
+        \\        errdefer {
+        \\            for (list.items) |h| { self.allocator.free(h.role); self.allocator.free(h.content); }
+        \\            list.deinit(self.allocator);
+        \\        }
         \\        var repo = self.persistence.msgRepo();
         \\        // Load recent messages. Override with filtered query for large datasets.
-        \\        const page = try repo.findPage(0, self.max_context);
+        \\        var page = try repo.findPage(0, self.max_context);
+        \\        defer page.deinit(self.persistence.backend.allocator);
         \\        for (page.items) |msg| {
         \\            if (msg.conversation_id == conv_id) {
+        \\                const role = try self.allocator.dupe(u8, msg.role);
+        \\                errdefer self.allocator.free(role);
+        \\                const content = try self.allocator.dupe(u8, msg.content);
+        \\                errdefer self.allocator.free(content);
         \\                try list.append(self.allocator, .{
-        \\                    .role = try self.allocator.dupe(u8, msg.role),
-        \\                    .content = try self.allocator.dupe(u8, msg.content),
+        \\                    .role = role,
+        \\                    .content = content,
         \\                });
         \\            }
         \\        }
@@ -7092,8 +7211,10 @@ fn generateAiChatModule(io: std.Io, allocator: std.mem.Allocator, project_dir: [
         \\    /// Summarize conversation history when over token budget.
         \\    pub fn summarizeHistory(self: *AiChatService, conv_id: i64) ![]const u8 {
         \\        var repo = self.persistence.msgRepo();
-        \\        const page = try repo.findPage(0, 50);
+        \\        var page = try repo.findPage(0, 50);
+        \\        defer page.deinit(self.persistence.backend.allocator);
         \\        var buf = std.ArrayList(u8).empty;
+        \\        errdefer buf.deinit(self.allocator);
         \\        try buf.appendSlice(self.allocator, "Summary of conversation: ");
         \\        for (page.items) |item| {
         \\            if (item.conversation_id != conv_id) continue;
@@ -7182,14 +7303,16 @@ fn generateAiChatModule(io: std.Io, allocator: std.mem.Allocator, project_dir: [
         \\    fn listConversations(ctx: *http.Context, self: *State) !void {
         \\        const page = ctx.queryInt(usize, "pageNo", 1);
         \\        const size = ctx.queryInt(usize, "pageSize", 10);
-        \\        const r = try self.service.getConversations(page, size);
+        \\        var r = try self.service.getConversations(page, size);
+        \\        defer r.deinit(self.service.persistence.backend.allocator);
         \\        try R.wrapList(ctx, r);
         \\    }
         \\    fn listMessages(ctx: *http.Context, self: *State) !void {
         \\        const cid = ctx.queryInt(i64, "conversationId", 0);
         \\        const page = ctx.queryInt(usize, "pageNo", 1);
         \\        const size = ctx.queryInt(usize, "pageSize", 20);
-        \\        const r = try self.service.getHistory(cid, page, size);
+        \\        var r = try self.service.getHistory(cid, page, size);
+        \\        defer r.deinit(self.service.persistence.backend.allocator);
         \\        try R.wrapList(ctx, r);
         \\    }
         \\    fn createConversation(ctx: *http.Context, self: *State) !void {
@@ -7320,6 +7443,7 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
     defer allocator.free(model_path);
     try safeWrite(io, allocator, model_path,
         \\pub const AgentRun = struct { pub const sql_table_name: []const u8 = "ai_agent_run";
+        \\    pub const sql_tenant_column: ?[]const u8 = "tenant_id";
         \\    id: ?i64 = null, tenant_id: i64, user_id: i64, goal: []const u8, status: []const u8 = "pending",
         \\    model: []const u8 = "deepseek-v4-flash", steps: i64 = 0, max_steps: i64 = 10,
         \\    result: ?[]const u8 = null, error_msg: ?[]const u8 = null, created_at: i64, updated_at: i64,
@@ -7409,7 +7533,7 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\            .quota = self.quota,
         \\        };
         \\        const result = agent.run(allocator, goal, ctx, 10) catch |err| {
-        \\            _ = run_repo.insert(.{
+        \\            _ = run_repo.insertUnscoped(.{
         \\                .id = null,
         \\                .tenant_id = ctx.tenant_id orelse 0,
         \\                .user_id = ctx.user_id orelse 0,
@@ -7423,7 +7547,7 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\            };
         \\            return err;
         \\        };
-        \\        _ = run_repo.insert(.{
+        \\        _ = run_repo.insertUnscoped(.{
         \\            .id = null,
         \\            .tenant_id = ctx.tenant_id orelse 0,
         \\            .user_id = ctx.user_id orelse 0,
@@ -7440,11 +7564,11 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\    }
         \\    pub fn getRuns(self: *AiAgentService, tenant_id: i64, page: usize, size: usize) !zmodu.data.orm.PageResult(model.AgentRun) {
         \\        var repo = self.persistence.runRepo();
-        \\        return try repo.findPageFiltered(self.persistence.backend.allocator, "WHERE tenant_id = ?", &.{zmodu.data.sqlx.Value{ .int = tenant_id }}, page, size);
+        \\        return try repo.findPageForTenant("tenant_id", tenant_id, page, size);
         \\    }
-        \\    pub fn getRun(self: *AiAgentService, id: i64) !?model.AgentRun {
+        \\    pub fn getRun(self: *AiAgentService, tenant_id: i64, id: i64) !?model.AgentRun {
         \\        var repo = self.persistence.runRepo();
-        \\        return try repo.findById(id);
+        \\        return try repo.findByIdForTenant("tenant_id", tenant_id, id);
         \\    }
         \\};
     , gen_opts);
@@ -7456,6 +7580,7 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\const std = @import("std");
         \\const zmodu = @import("zmodu");
         \\const http = zmodu.http;
+        \\const model = @import("model.zig");
         \\const service = @import("service.zig");
         \\const R = @import("../../../shared/response.zig");
         \\pub const AiAgentApi = struct {
@@ -7468,10 +7593,16 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\    pub fn init(s: *service.AiAgentService) AiAgentApi { return .{ .service = s }; }
         \\
         \\    /// Tenant from the JWT/tenant middleware attr — never from a query
-        \\    /// parameter, which the client can set to another tenant's id.
-        \\    fn tenantId(ctx: *http.Context) i64 {
-        \\        const raw = ctx.tenantId() orelse return 0;
-        \\        return std.fmt.parseInt(i64, raw, 10) catch 0;
+        \\    /// parameter, and fail-closed (never fall back to 0 = "any").
+        \\    fn requireTenant(ctx: *http.Context) !?i64 {
+        \\        const raw = ctx.tenantId() orelse {
+        \\            try R.wrapErr(ctx, .unauthorized, "tenant required");
+        \\            return null;
+        \\        };
+        \\        return std.fmt.parseInt(i64, raw, 10) catch {
+        \\            try R.wrapErr(ctx, .unauthorized, "tenant required");
+        \\            return null;
+        \\        };
         \\    }
         \\
         \\    pub const routes = [_]http.RouteSpec(State){
@@ -7481,13 +7612,14 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\    };
         \\
         \\    fn runAgent(ctx: *http.Context, self: *State) !void {
+        \\        const tid = (try requireTenant(ctx)) orelse return;
         \\        const goal = ctx.queryStr("goal", "");
         \\        if (goal.len == 0) { try R.wrapErr(ctx, .validation_failed, "missing goal"); return; }
         \\        // Identity rides on the run: memory recall and the audit trail are
         \\        // tenant+user scoped, and 0 means "any" to both.
         \\        var skill_ctx = zmodu.ai.SkillContext{
         \\            .allocator = ctx.allocator,
-        \\            .tenant_id = tenantId(ctx),
+        \\            .tenant_id = tid,
         \\            .user_id = ctx.userIdInt(i64),
         \\        };
         \\        var result = self.service.run(ctx.allocator, goal, &skill_ctx) catch { try R.wrapErr(ctx, .server_error, "agent error"); return; };
@@ -7495,14 +7627,18 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\        try R.wrapOk(ctx, .{ .answer = result.answer, .steps = result.steps });
         \\    }
         \\    fn listRuns(ctx: *http.Context, self: *State) !void {
+        \\        const tid = (try requireTenant(ctx)) orelse return;
         \\        const page = ctx.queryInt(usize, "pageNo", 1);
         \\        const size = ctx.queryInt(usize, "pageSize", 10);
-        \\        const r = try self.service.getRuns(tenantId(ctx), page, size);
+        \\        var r = try self.service.getRuns(tid, page, size);
+        \\        defer r.deinit(self.service.persistence.backend.allocator);
         \\        try R.wrapList(ctx, r);
         \\    }
         \\    fn getRun(ctx: *http.Context, self: *State) !void {
+        \\        const tid = (try requireTenant(ctx)) orelse return;
         \\        const id = ctx.queryInt(i64, "id", 0);
-        \\        if (try self.service.getRun(id)) |run| {
+        \\        if (try self.service.getRun(tid, id)) |run| {
+        \\            defer zmodu.data.sqlx.freeScanned(self.service.persistence.backend.allocator, model.AgentRun, run);
         \\            try R.wrapOk(ctx, run);
         \\        } else {
         \\            try R.wrapErr(ctx, .not_found, "not found");
@@ -7640,17 +7776,29 @@ fn generateWeb4Module(io: std.Io, allocator: std.mem.Allocator, project_dir: []c
         \\    pub fn init(p: *persistence.Web4Persistence, a: std.mem.Allocator, i: std.Io) Web4Service { return .{ .persistence = p, .allocator = a, .io = i }; }
         \\    pub fn createIdentity(self: *Web4Service, tenant_id: i64, user_id: i64) !model.Web4Identity {
         \\        var did_key = try zmodu.web4.DidKey.generate(self.allocator, self.io);
-        \\        const doc = try did_key.document(self.allocator); defer self.allocator.free(doc);
+        \\        errdefer self.allocator.free(did_key.did);
+        \\        const doc = try did_key.document(self.allocator);
+        \\        errdefer self.allocator.free(doc);
         \\        var repo = self.persistence.identityRepo();
         \\        // tenant_id rides in from the verified JWT attr, so the
         \\        // explicit Unscoped insert is the sanctioned shape (same
         \\        // contract as the SQL scaffold's createXByTenant).
         \\        return try repo.insertUnscoped(.{ .id = null, .tenant_id = tenant_id, .user_id = user_id, .did = did_key.did, .did_doc = doc, .public_key = "ed25519", .created_at = 0 });
         \\    }
+        \\    pub fn freeIdentity(self: *Web4Service, ident: model.Web4Identity) void {
+        \\        self.allocator.free(ident.did);
+        \\        self.allocator.free(ident.did_doc);
+        \\    }
         \\    pub fn createInvoice(self: *Web4Service, tenant_id: i64, amount: i64, currency: []const u8, payee_did: []const u8) !model.Web4Invoice {
         \\        var repo = self.persistence.invoiceRepo();
-        \\        const inv_id = try self.allocator.print( "inv-{d}", .{@as(i64, @intCast(@intFromPtr(self)))}); defer self.allocator.free(inv_id);
+        \\        var rand_bytes: [16]u8 = undefined;
+        \\        try std.Io.randomSecure(self.io, &rand_bytes);
+        \\        const inv_id = try self.allocator.print("inv-{s}", .{std.fmt.bytesToHex(rand_bytes, .lower)});
+        \\        errdefer self.allocator.free(inv_id);
         \\        return try repo.insertUnscoped(.{ .id = null, .tenant_id = tenant_id, .invoice_id = inv_id, .payee_did = payee_did, .amount = amount, .currency = currency, .created_at = 0 });
+        \\    }
+        \\    pub fn freeInvoice(self: *Web4Service, inv: model.Web4Invoice) void {
+        \\        self.allocator.free(inv.invoice_id);
         \\    }
         \\    pub fn getIdentity(self: *Web4Service, tenant_id: i64, user_id: i64) !?model.Web4Identity { var repo = self.persistence.identityRepo(); return try repo.findByIdForTenant("tenant_id", tenant_id, user_id); }
         \\    pub fn getInvoices(self: *Web4Service, tenant_id: i64, page: usize, size: usize) !zmodu.data.orm.PageResult(model.Web4Invoice) { var repo = self.persistence.invoiceRepo(); return try repo.findPageForTenant("tenant_id", tenant_id, page, size); }
@@ -7690,6 +7838,7 @@ fn generateWeb4Module(io: std.Io, allocator: std.mem.Allocator, project_dir: []c
         \\            return;
         \\        };
         \\        const ident = self.service.createIdentity(tid, uid) catch { try R.wrapErr(ctx, .server_error, "DID creation failed"); return; };
+        \\        defer self.service.freeIdentity(ident);
         \\        try R.wrapOk(ctx, ident);
         \\    }
         \\    fn getIdentity(ctx: *http.Context, self: *State) !void {
@@ -7699,6 +7848,7 @@ fn generateWeb4Module(io: std.Io, allocator: std.mem.Allocator, project_dir: []c
         \\            return;
         \\        };
         \\        if (try self.service.getIdentity(tid, uid)) |i| {
+        \\            defer zmodu.data.sqlx.freeScanned(self.service.persistence.backend.allocator, model.Web4Identity, i);
         \\            try R.wrapOk(ctx, i);
         \\        } else {
         \\            try R.wrapErr(ctx, .not_found, "not found");
@@ -7709,13 +7859,15 @@ fn generateWeb4Module(io: std.Io, allocator: std.mem.Allocator, project_dir: []c
         \\        const amt = ctx.queryInt(i64, "amount", 0);
         \\        const cur = ctx.queryStr("currency", "usdc");
         \\        const inv = self.service.createInvoice(tid, amt, cur, "did:key:z...") catch { try R.wrapErr(ctx, .server_error, "invoice failed"); return; };
+        \\        defer self.service.freeInvoice(inv);
         \\        try R.wrapOk(ctx, inv);
         \\    }
         \\    fn listInvoices(ctx: *http.Context, self: *State) !void {
         \\        const tid = (try requireTenant(ctx)) orelse return;
         \\        const page = ctx.queryInt(usize, "pageNo", 1);
         \\        const size = ctx.queryInt(usize, "pageSize", 10);
-        \\        const r = try self.service.getInvoices(tid, page, size);
+        \\        var r = try self.service.getInvoices(tid, page, size);
+        \\        defer r.deinit(self.service.persistence.backend.allocator);
         \\        try R.wrapList(ctx, r);
         \\    }
         \\
@@ -8309,7 +8461,9 @@ fn generateImModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []con
     try safeWrite(io, allocator, api_path,
         \\//! @initialized by zmodu — AI may modify
         \\const std = @import("std");
-        \\const http = @import("zmodu").http;
+        \\const zmodu = @import("zmodu");
+        \\const http = zmodu.http;
+        \\const sqlx = zmodu.data.sqlx;
         \\const service = @import("service.zig");
         \\const model = @import("model.zig");
         \\const gateway = @import("gateway.zig");
@@ -8363,7 +8517,8 @@ fn generateImModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []con
         \\        // string: `?userId=` is attacker-controlled, so reading it would let any
         \\        // signed-in user list anyone's conversations (docs/reference/RUNTIME.md §12.14).
         \\        const user_id = try ctx.requireUserIdInt(i64);
-        \\        const result = try self.service.getConversations(user_id, page, size);
+        \\        var result = try self.service.getConversations(user_id, page, size);
+        \\        defer result.deinit(self.service.persistence.backend.allocator);
         \\        try R.wrapList(ctx, result);
         \\    }
         \\
@@ -8371,15 +8526,20 @@ fn generateImModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []con
         \\        const conv_id = ctx.queryInt(i64, "conversationId", 0);
         \\        const page = ctx.queryInt(usize, "pageNo", 1);
         \\        const size = ctx.queryInt(usize, "pageSize", 20);
-        \\        const result = try self.service.getMessages(conv_id, page, size);
+        \\        var result = try self.service.getMessages(conv_id, page, size);
+        \\        defer result.deinit(self.service.persistence.backend.allocator);
         \\        try R.wrapList(ctx, result);
         \\    }
         \\
         \\    fn sendMessage(ctx: *http.Context, self: *State) !void {
-        \\        const msg = ctx.bindJson(model.Message) catch {
+        \\        const user_id = try ctx.requireUserIdInt(u64);
+        \\        var msg = ctx.bindJson(model.Message) catch {
         \\            try R.wrapErr(ctx, .validation_failed, "invalid body");
         \\            return;
         \\        };
+        \\        defer sqlx.freeScanned(ctx.allocator, model.Message, msg);
+        \\        // Bind sender from the verified JWT subject so clients cannot spoof `from_user_id`.
+        \\        msg.from_user_id = user_id;
         \\        self.service.validateMessage(msg) catch {
         \\            try R.wrapErr(ctx, .validation_failed, "validation failed");
         \\            return;
@@ -8480,7 +8640,7 @@ fn generateImModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []con
         \\    /// Prefer ComptimeRouter `ImApi.ws_routes`; kept for manual runtime-scope wiring.
         \\    pub fn register(self: *ImGateway, group: anytype, allocator: std.mem.Allocator) !void {
         \\        _ = allocator;
-        \\        try group.ws("/im/ws", onConnect, onMessage, onClose, @ptrCast(@alignCast(self)));
+        \\        try group.ws("im/ws", onConnect, onMessage, onClose, @ptrCast(@alignCast(self)));
         \\    }
         \\    pub fn cleanup(self: *ImGateway) usize { return self.registry.tickAndCleanup(3); }
         \\
@@ -9622,7 +9782,7 @@ fn cmdAdd(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
             \\const zmodu = @import("zmodu");
             \\const svc = @import("../service.zig");
             \\pub const {s}ServiceExt = struct {{
-            \\    svc: *svc.{s}Service;
+            \\    svc: *svc.{s}Service,
             \\    pub fn init(s: *svc.{s}Service) @This() {{ return .{{ .svc = s }}; }}
             \\}};
         , .{ mod_name, pascal_mod, pascal_mod, pascal_mod });
@@ -9637,7 +9797,7 @@ fn cmdAdd(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
             \\const zmodu = @import("zmodu");
             \\const ext_svc = @import("service.zig");
             \\pub const {s}ApiExt = struct {{
-            \\    ext: *ext_svc.{s}ServiceExt;
+            \\    ext: *ext_svc.{s}ServiceExt,
             \\    pub const State = @This();
             \\    pub const routes = [_]zmodu.http.RouteSpec(State){{}};
             \\    pub fn init(e: *ext_svc.{s}ServiceExt) @This() {{ return .{{ .ext = e }}; }}
@@ -9882,6 +10042,11 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         }
     }
 
+    if (sopts.with_websocket) try buf.appendSlice(allocator, "const im = @import(\"modules/im/module.zig\");\n");
+    if (sopts.with_aichat) try buf.appendSlice(allocator, "const ai_chat = @import(\"modules/ai/chat/module.zig\");\n");
+    if (sopts.with_agent) try buf.appendSlice(allocator, "const ai_agent = @import(\"modules/ai/agent/module.zig\");\n");
+    if (sopts.with_web4) try buf.appendSlice(allocator, "const web4 = @import(\"modules/web4/module.zig\");\n");
+
     try buf.appendSlice(allocator, "\n");
 
     if (sopts.with_auth and sopts.with_websocket) {
@@ -9893,6 +10058,7 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
             \\fn wsBearerVerify(sec_ptr: *anyopaque, token: []const u8) ?u64 {
             \\    const sec: *zmodu.security.AppSecurity = @ptrCast(@alignCast(sec_ptr));
             \\    const claims = sec.module.verifyToken(token) catch return null;
+            \\    defer sec.module.freePayload(claims);
             \\    return std.fmt.parseInt(u64, claims.sub, 10) catch null;
             \\}
             \\
@@ -9998,7 +10164,6 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         try buf.appendSlice(allocator,
             \\
             \\    // ── IM (HTTP + WS via ComptimeRouter ws_routes) ──
-            \\    const im = @import("modules/im/module.zig");
             \\    var im_p = im.persistence.ImPersistence.init(backend);
             \\    var im_svc = im.service.ImService.init(&im_p);
             \\    var im_gw = im.gateway.ImGateway.init(allocator, init.io);
@@ -10020,11 +10185,10 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
     if (sopts.with_aichat) {
         try buf.appendSlice(allocator,
             \\    // ── AI Chat (zmodu.ai.AiProvider + optional SSE) ──
-            \\    const ai_chat = @import("modules/ai/chat/module.zig");
             \\    var ai_chat_http = zmodu.http.HttpClient.init(allocator, init.io, 8, 60_000);
             \\    defer ai_chat_http.deinit();
             \\    const ai_chat_endpoint = env.get("AI_ENDPOINT") orelse "https://api.deepseek.com/v1/chat/completions";
-            \\    const ai_chat_key = env.get("AI_API_KEY") orelse "Bearer sk-change-me";
+            \\    const ai_chat_key = env.get("AI_API_KEY") orelse "";
             \\    const ai_chat_model = env.get("AI_MODEL") orelse "deepseek-v4-flash";
             \\    var ai_chat_provider = zmodu.ai.AiProvider.init(allocator, &ai_chat_http, ai_chat_endpoint, ai_chat_key, ai_chat_model);
             \\    defer ai_chat_provider.deinit();
@@ -10039,13 +10203,12 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
     if (sopts.with_agent) {
         try buf.appendSlice(allocator,
             \\    // ── AI Agent (zmodu.ai.Agent + SkillRegistry) ──
-            \\    const ai_agent = @import("modules/ai/agent/module.zig");
             \\    var skill_registry = zmodu.ai.SkillRegistry.init(allocator, init.io);
             \\    defer skill_registry.deinit();
             \\    var agent_http = zmodu.http.HttpClient.init(allocator, init.io, 8, 60_000);
             \\    defer agent_http.deinit();
             \\    const agent_endpoint = env.get("AI_ENDPOINT") orelse "https://api.deepseek.com/v1/chat/completions";
-            \\    const agent_key = env.get("AI_API_KEY") orelse "Bearer sk-change-me";
+            \\    const agent_key = env.get("AI_API_KEY") orelse "";
             \\    const agent_model = env.get("AI_MODEL") orelse "deepseek-v4-flash";
             \\    var agent_provider = zmodu.ai.AiProvider.init(allocator, &agent_http, agent_endpoint, agent_key, agent_model);
             \\    defer agent_provider.deinit();
@@ -10064,7 +10227,6 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
     if (sopts.with_web4) {
         try buf.appendSlice(allocator,
             \\    // ── Web4: DID + x402 ──
-            \\    const web4 = @import("modules/web4/module.zig");
             \\    var web4_p = web4.persistence.Web4Persistence.init(backend);
             \\    var web4_svc = web4.service.Web4Service.init(&web4_p, allocator, init.io);
             \\    var web4_api = web4.api.Web4Api.init(&web4_svc);
@@ -10096,8 +10258,9 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\    try ext.watch(.{ .interval_ms = 1000 });
         \\    defer ext.stopWatching();
         \\    server.withGracefulDrain(zmodu.getInFlightCounter());
-        \\    // CORS (allow all origins in dev)
-        \\    try server.addMiddleware(try zmodu.http.http_middleware.cors(.{}));
+        \\    // CORS (set CORS_ORIGIN in production; never wildcard '*' with auth)
+        \\    const cors_origins = [_][]const u8{env.get("CORS_ORIGIN") orelse "http://localhost:3000"};
+        \\    try server.addMiddleware(try zmodu.http.http_middleware.cors(.{ .allow_origins = &cors_origins }));
         \\
         \\    // -- Health Checks --
         \\    var health_endpoint = zmodu.HealthEndpoint.init(allocator);
@@ -10118,6 +10281,10 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
             \\    // Prefer catalog JWT+RBAC; legacy rbacJwtMiddleware also keeps user_data (auth_info only).
             \\    // Replace role_perms with security.CatalogPermDb.loaderFromClient(&db) in production.
             \\    const jwt_secret = settings.jwt.secret;
+            \\    if (jwt_secret.len == 0 or std.mem.eql(u8, jwt_secret, "changeme-in-production")) {
+            \\        std.log.err("JWT_SECRET must be set to a strong non-placeholder secret", .{});
+            \\        return error.MissingJwtSecret;
+            \\    }
             \\    var app_sec = zmodu.security.AppSecurity.init(allocator, init.io, .{ .jwt_secret = jwt_secret, .token_expiry_seconds = 3600 });
             \\    defer app_sec.module.deinit();
             \\    const role_perms = zmodu.security.Rbac.RolePermissionTable{ .rows = &.{
@@ -10268,7 +10435,17 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
     }
 
     if (sopts.with_cluster) {
-        try buf.appendSlice(allocator, "\n    // -- Cluster --\n    const node_id = try allocator.print(\"node-{d}\", .{@as(u64, @intCast(std.time.epoch.unix))});\n    var dist_bus = try zmodu.DistributedEventBus.init(allocator, init.io, node_id);\n    defer dist_bus.deinit();\n    try dist_bus.start(9091);\n");
+        try buf.appendSlice(allocator,
+            \\
+            \\    // -- Cluster --
+            \\    const node_id_buf = try allocator.print("node-{d}", .{@as(u64, @intCast(@max(zmodu.Time.wallClockSeconds(init.io), 0)))});
+            \\    defer allocator.free(node_id_buf);
+            \\    const node_id = env.get("CLUSTER_NODE_ID") orelse node_id_buf;
+            \\    var dist_bus = try zmodu.DistributedEventBus.init(allocator, init.io, node_id);
+            \\    defer dist_bus.deinit();
+            \\    try dist_bus.start(9091);
+            \\
+        );
     }
     if (sopts.with_metrics) {
         try buf.appendSlice(allocator, "\n    // -- Prometheus /metrics --\n    var metrics = zmodu.observability.PrometheusMetrics.init(allocator);\n    defer metrics.deinit();\n    try metrics.registerMetricsRoute(&server);\n");
@@ -11257,7 +11434,7 @@ test "extractForeignKeys strands no column name when a FOREIGN KEY has no REFERE
 /// instead. Windows keeps a different block representation, and none of the
 /// paths gated here run there.
 fn testEnvVar(name: []const u8) ?[]const u8 {
-    if (@import("builtin").os.tag == .windows) return null;
+    if (builtin.target.os.tag == .windows) return null;
     const value = std.process.Environ.getPosix(std.testing.environ, name) orelse return null;
     return if (value.len == 0) null else value;
 }
@@ -11437,7 +11614,7 @@ test "introspectDatabaseSqlite: real database round-trip (sqlite3 CLI)" {
 // the PATH the io instance captured once, so PATH injection is not available to
 // a test — see `importSqlToDatabaseWith`.
 test "importSqlToDatabase: mysql gets --database= on argv and the SQL on stdin" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -11485,7 +11662,7 @@ test "importSqlToDatabase: mysql gets --database= on argv and the SQL on stdin" 
 // `std.testing.allocator` is what turns a missing `free` on the formatted
 // `-p` port string into a red — the defect this test's subject line fixes.
 test "importSqlToDatabase: psql gets the script via -f and leaks nothing" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -11541,7 +11718,7 @@ test "importSqlToDatabase: psql gets the script via -f and leaks nothing" {
 // EXISTS zm_introspect_probe'". The stub records argv; the pin is the whole
 // list, ending in exactly one `-e` whose argument is the query.
 test "runMysqlQueryWith: exactly one -e, and the query is its argument" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -11859,4 +12036,240 @@ test "generateClaudeSkills writes current coding skills to agent roots" {
             try std.testing.expect(std.mem.indexOf(u8, body, "admin.mount") != null);
         }
     }
+}
+
+test "skipWhitespaceAndComments: unterminated block comment does not panic" {
+    const allocator = std.testing.allocator;
+    const tables = try parseSqlSchema(allocator, "/* unterminated comment");
+    defer freeTableDefs(allocator, tables);
+    try std.testing.expectEqual(@as(usize, 0), tables.len);
+
+    var i: usize = 0;
+    skipWhitespaceAndComments("/*", &i);
+    try std.testing.expectEqual(@as(usize, 2), i);
+}
+
+test "parseSqlSchema: rejects unsafe table and column identifiers" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(
+        error.InvalidSqlIdentifier,
+        parseSqlSchema(allocator, "CREATE TABLE `../../evil` (id INT PRIMARY KEY);"),
+    );
+    try std.testing.expectError(
+        error.InvalidSqlIdentifier,
+        parseSqlSchema(allocator, "CREATE TABLE safe_tbl (`bad\"; //` INT PRIMARY KEY);"),
+    );
+}
+
+test "groupTablesByModule: singular/plural merge frees removed key and survives OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: std.mem.Allocator) !void {
+            const sql =
+                \\CREATE TABLE `order` (id INT PRIMARY KEY);
+                \\CREATE TABLE orders (id INT PRIMARY KEY);
+            ;
+            const tables = try parseSqlSchema(allocator, sql);
+            defer freeTableDefs(allocator, tables);
+            var map = try groupTablesByModule(allocator, tables);
+            defer freeModuleMap(allocator, &map);
+            try std.testing.expectEqual(@as(usize, 1), map.count());
+            try std.testing.expectEqual(@as(usize, 2), map.get("order").?.items.len);
+        }
+    }.check, .{});
+}
+
+test "parseDsn: OOM cleans up partial allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: std.mem.Allocator) !void {
+            const pg = try parseDsn(allocator, "postgresql://alice:s3cret@db.internal:5432/shop");
+            defer pg.deinit(allocator);
+            const my = try parseDsn(allocator, "mysql://bob:pw@127.0.0.1:3306/app");
+            defer my.deinit(allocator);
+        }
+    }.check, .{});
+}
+
+test "inferModuleDependencies: OOM cleans up without leaking" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: std.mem.Allocator) !void {
+            const sql =
+                \\CREATE TABLE orders (
+                \\    id INT PRIMARY KEY,
+                \\    user_id INT REFERENCES users(id),
+                \\    product_id INT REFERENCES products(id)
+                \\);
+            ;
+            const tables = try parseSqlSchema(allocator, sql);
+            defer freeTableDefs(allocator, tables);
+            const deps = try inferModuleDependencies(allocator, tables, "orders", 0);
+            defer allocator.free(deps);
+            try std.testing.expect(std.mem.indexOf(u8, deps, "\"users\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, deps, "\"products\"") != null);
+        }
+    }.check, .{});
+}
+
+test "dotFromModules: OOM does not double-free dependencies" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: std.mem.Allocator) !void {
+            const a_deps = [_][]const u8{"b"};
+            const b_deps = [_][]const u8{};
+            const mods = [_]audit_mod.ModuleRec{
+                .{ .name = "a", .description = "A", .deps = &a_deps, .file = "a.zig", .info_line = 1, .is_internal = false },
+                .{ .name = "b", .description = "B", .deps = &b_deps, .file = "b.zig", .info_line = 1, .is_internal = false },
+            };
+            const dot = try dotFromModules(allocator, &mods);
+            defer allocator.free(dot);
+            try std.testing.expect(std.mem.indexOf(u8, dot, "\"a\" -> \"b\"") != null);
+        }
+    }.check, .{});
+}
+
+test "generateScaffoldMainZig: top-level imports, valid cluster clock, no placeholder keys, freePayload" {
+    const allocator = std.testing.allocator;
+    const sopts = ScaffoldOpts{
+        .sql_path = null,
+        .project_name = "demo",
+        .out_dir = "demo",
+        .force = false,
+        .dry_run = true,
+        .with_auth = true,
+        .with_websocket = true,
+        .with_aichat = true,
+        .with_agent = true,
+        .with_web4 = true,
+        .with_cluster = true,
+    };
+    const code = try generateScaffoldMainZig(allocator, "demo", &.{"order"}, sopts);
+    defer allocator.free(code);
+
+    // Plugin imports must be at top-level (before `pub fn main`), not inline inside `main`.
+    const main_pos = std.mem.indexOf(u8, code, "pub fn main(").?;
+    try std.testing.expect(std.mem.indexOf(u8, code, "const im = @import(\"modules/im/module.zig\");").? < main_pos);
+    try std.testing.expect(std.mem.indexOf(u8, code, "const ai_chat = @import(\"modules/ai/chat/module.zig\");").? < main_pos);
+    try std.testing.expect(std.mem.indexOf(u8, code, "const ai_agent = @import(\"modules/ai/agent/module.zig\");").? < main_pos);
+    try std.testing.expect(std.mem.indexOf(u8, code, "const web4 = @import(\"modules/web4/module.zig\");").? < main_pos);
+
+    // No broken Zig API, no placeholder AI key, no wildcard CORS, JWT payload freed.
+    try std.testing.expect(std.mem.indexOf(u8, code, "std.time.epoch.unix") == null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "zmodu.Time.wallClockSeconds(init.io)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "sk-change-me") == null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "cors(.{})") == null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "defer sec.module.freePayload(claims);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "return error.MissingJwtSecret;") != null);
+}
+
+test "generateAgentModule: enforces tenant_id isolation and fail-closed requireTenant" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    try generateAgentModule(io, allocator, root, .{ .force = true });
+
+    const mod_code = try tmp.dir.readFileAlloc(io, "src/modules/ai/agent/model.zig", allocator, .limited(1 << 20));
+    defer allocator.free(mod_code);
+    try std.testing.expect(std.mem.indexOf(u8, mod_code, "pub const sql_tenant_column: ?[]const u8 = \"tenant_id\";") != null);
+
+    const svc_code = try tmp.dir.readFileAlloc(io, "src/modules/ai/agent/service.zig", allocator, .limited(1 << 20));
+    defer allocator.free(svc_code);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "findByIdForTenant(\"tenant_id\", tenant_id, id)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "findPageForTenant(\"tenant_id\", tenant_id, page, size)") != null);
+
+    const api_code = try tmp.dir.readFileAlloc(io, "src/modules/ai/agent/api.zig", allocator, .limited(1 << 20));
+    defer allocator.free(api_code);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "fn requireTenant(ctx: *http.Context) !?i64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "defer r.deinit(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "freeScanned(") != null);
+}
+
+test "generateWeb4Module: CSPRNG invoice id and no use-after-free" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    try generateWeb4Module(io, allocator, root, .{ .force = true });
+
+    const svc_code = try tmp.dir.readFileAlloc(io, "src/modules/web4/service.zig", allocator, .limited(1 << 20));
+    defer allocator.free(svc_code);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "std.Io.randomSecure(self.io, &rand_bytes)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "@intFromPtr(self)") == null);
+    // Anchor with leading indentation: a bare "defer self.allocator.free(doc);"
+    // also matches the correct "errdefer ..." line as a substring.
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "        defer self.allocator.free(doc);") == null);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "        defer self.allocator.free(inv_id);") == null);
+
+    const api_code = try tmp.dir.readFileAlloc(io, "src/modules/web4/api.zig", allocator, .limited(1 << 20));
+    defer allocator.free(api_code);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "defer self.service.freeIdentity(ident);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "defer self.service.freeInvoice(inv);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "defer r.deinit(") != null);
+}
+
+test "generateAiChatModule: dupes recalled memories and frees PageResult" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    try generateAiChatModule(io, allocator, root, .{ .force = true });
+
+    const svc_code = try tmp.dir.readFileAlloc(io, "src/modules/ai/chat/service.zig", allocator, .limited(1 << 20));
+    defer allocator.free(svc_code);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "const val_copy = try self.allocator.dupe(u8, e.value);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svc_code, "defer page.deinit(self.persistence.backend.allocator);") != null);
+
+    const api_code = try tmp.dir.readFileAlloc(io, "src/modules/ai/chat/api.zig", allocator, .limited(1 << 20));
+    defer allocator.free(api_code);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "defer r.deinit(self.service.persistence.backend.allocator);") != null);
+}
+
+test "generateImModule: binds from_user_id from JWT and frees PageResult" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    try generateImModule(io, allocator, root, .{ .force = true });
+
+    const api_code = try tmp.dir.readFileAlloc(io, "src/modules/im/api.zig", allocator, .limited(1 << 20));
+    defer allocator.free(api_code);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "msg.from_user_id = user_id;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api_code, "defer result.deinit(self.service.persistence.backend.allocator);") != null);
+
+    const gw_code = try tmp.dir.readFileAlloc(io, "src/modules/im/gateway.zig", allocator, .limited(1 << 20));
+    defer allocator.free(gw_code);
+    try std.testing.expect(std.mem.indexOf(u8, gw_code, "group.ws(\"im/ws\"") != null);
+}
+
+test "safety predicates: reject traversal, dot, unsafe SQL idents and config keys" {
+    try std.testing.expect(!isSafeModuleDirName("."));
+    try std.testing.expect(!isSafeModuleDirName(".."));
+    try std.testing.expect(isSafeModulePath("shop/order"));
+    try std.testing.expect(!isSafeModulePath("../evil"));
+    try std.testing.expect(!isSafeModulePath("/abs"));
+    try std.testing.expect(!isSafeModulePath("a//b"));
+    try std.testing.expect(isSafeSqlIdent("orders_2026"));
+    try std.testing.expect(!isSafeSqlIdent("1bad"));
+    try std.testing.expect(!isSafeSqlIdent("a; DROP TABLE x"));
+    try std.testing.expect(isSafeConfigKey("DB_HOST"));
+    try std.testing.expect(!isSafeConfigKey("KEY\"; @panic(\"x\")"));
+    try std.testing.expect(std.mem.indexOf(u8, module_api_tpl, "ctx.jsonStruct(200, .{ .ok = true })") != null);
 }

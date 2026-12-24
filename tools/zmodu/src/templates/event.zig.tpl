@@ -10,6 +10,6 @@ pub const {{PASCAL_NAME}}Event = struct {
 };
 
 pub fn handle{{PASCAL_NAME}}(event: {{PASCAL_NAME}}Event) void {
-    std.log.info("Handling {{EVENT_NAME}} event: id={}", .{event.id});
+    std.log.info("Handling {{EVENT_NAME}} event: id={d}", .{event.id});
     // TODO: Add event handling logic
 }

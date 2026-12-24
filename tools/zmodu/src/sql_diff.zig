@@ -22,7 +22,12 @@ pub const TableDiff = struct {
 /// Caller owns the returned slice.
 pub fn diffTables(allocator: std.mem.Allocator, old_tables: []const main_mod.TableDef, new_tables: []const main_mod.TableDef) ![]TableDiff {
     var diffs = std.ArrayList(TableDiff).empty;
-    errdefer diffs.deinit(allocator);
+    errdefer {
+        for (diffs.items) |d| {
+            if (d.column_changes.len > 0) allocator.free(d.column_changes);
+        }
+        diffs.deinit(allocator);
+    }
 
     // Build lookup maps (old by name)
     var old_map = std.StringHashMap(*const main_mod.TableDef).init(allocator);
@@ -42,11 +47,14 @@ pub fn diffTables(allocator: std.mem.Allocator, old_tables: []const main_mod.Tab
         if (old_map.get(new_t.name)) |old_t| {
             const changes = try diffColumns(allocator, old_t.columns, new_t.columns);
             if (changes.len > 0) {
+                errdefer allocator.free(changes);
                 try diffs.append(allocator, .{
                     .table_name = new_t.name,
                     .change_type = .modified,
                     .column_changes = changes,
                 });
+            } else {
+                allocator.free(changes);
             }
         } else {
             try diffs.append(allocator, .{
@@ -255,4 +263,42 @@ test "diffTables no changes produces empty diff" {
     const diffs = try diffTables(allocator, &tables, &tables);
     defer allocator.free(diffs);
     try std.testing.expectEqual(@as(usize, 0), diffs.len);
+}
+
+test "diffTables frees all column_changes on OOM at any allocation point" {
+    const allocator = std.testing.allocator;
+    var old_a = [_]main_mod.ColumnDef{
+        .{ .name = "id", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null },
+    };
+    var new_a = [_]main_mod.ColumnDef{
+        .{ .name = "id", .col_type = .string, .nullable = true, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null },
+    };
+    var old_b = [_]main_mod.ColumnDef{
+        .{ .name = "k", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null },
+    };
+    var new_b = [_]main_mod.ColumnDef{
+        .{ .name = "k", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = true, .comment = null },
+    };
+    const old_tables = [_]main_mod.TableDef{
+        .{ .name = "a", .columns = &old_a, .foreign_keys = &.{} },
+        .{ .name = "b", .columns = &old_b, .foreign_keys = &.{} },
+        .{ .name = "gone", .columns = &.{}, .foreign_keys = &.{} },
+    };
+    const new_tables = [_]main_mod.TableDef{
+        .{ .name = "a", .columns = &new_a, .foreign_keys = &.{} },
+        .{ .name = "b", .columns = &new_b, .foreign_keys = &.{} },
+        .{ .name = "added", .columns = &.{}, .foreign_keys = &.{} },
+    };
+
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, ot: []const main_mod.TableDef, nt: []const main_mod.TableDef) !void {
+            const diffs = try diffTables(a, ot, nt);
+            defer {
+                for (diffs) |d| if (d.column_changes.len > 0) a.free(d.column_changes);
+                a.free(diffs);
+            }
+            try std.testing.expectEqual(@as(usize, 4), diffs.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ old_tables[0..], new_tables[0..] });
 }

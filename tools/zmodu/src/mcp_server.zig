@@ -27,6 +27,19 @@ pub fn start(io: Io, allocator: std.mem.Allocator) !void {
         var line_dest = Io.Writer.fixed(&line_buf);
         const n = stdin_reader.interface.streamDelimiter(&line_dest, '\n') catch |err| {
             if (err == error.EndOfStream) break;
+            if (err == error.WriteFailed) {
+                // Drain the rest of the oversized line so the next request starts clean.
+                while (true) {
+                    const b = stdin_reader.interface.takeByte() catch break;
+                    if (b == '\n') break;
+                }
+                const resp = try mcp_types.errorResponse(allocator, null, -32600, "Request line too large");
+                defer allocator.free(resp);
+                try stdout.writeAll(resp);
+                try stdout.writeAll("\n");
+                try stdout.flush();
+                continue;
+            }
             return err;
         };
         // Best-effort: swallow the delimiter itself. A final line without a
@@ -63,14 +76,19 @@ pub fn handleMessage(io: Io, allocator: std.mem.Allocator, line: []const u8) ![]
     };
     defer parsed.deinit();
 
+    if (parsed.value != .object) {
+        return mcp_types.errorResponse(allocator, null, -32600, "Invalid Request");
+    }
     const root = parsed.value.object;
-    const method = root.get("method") orelse return mcp_types.errorResponse(allocator, null, -32600, "Missing method");
-    const method_str = method.string;
     const id_val = root.get("id");
     const id: ?i64 = if (id_val) |v| switch (v) {
         .integer => |i| i,
         else => null,
     } else null;
+
+    const method = root.get("method") orelse return mcp_types.errorResponse(allocator, id, -32600, "Missing method");
+    if (method != .string) return mcp_types.errorResponse(allocator, id, -32600, "Invalid method");
+    const method_str = method.string;
 
     // Use arena for building JSON response, then copy result to caller's allocator
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -144,13 +162,22 @@ fn buildToolsList(allocator: std.mem.Allocator, id: ?i64) !std.json.Value {
 }
 
 fn buildToolsCallResponse(io: Io, allocator: std.mem.Allocator, id: ?i64, params: ?std.json.Value) !std.json.Value {
-    if (params == null) {
-        return buildErrorResponseValue(allocator, id, -32602, "Missing params");
+    const params_val = params orelse return buildErrorResponseValue(allocator, id, -32602, "Missing params");
+    if (params_val != .object) {
+        return buildErrorResponseValue(allocator, id, -32602, "Invalid params");
     }
-    const p = params.?.object;
+    const p = params_val.object;
     const tool_name_val = p.get("name") orelse return buildErrorResponseValue(allocator, id, -32602, "Missing tool name");
+    if (tool_name_val != .string) {
+        return buildErrorResponseValue(allocator, id, -32602, "Invalid tool name");
+    }
     const tool_name = tool_name_val.string;
     const arguments = p.get("arguments");
+    if (arguments) |a| {
+        if (a != .object and a != .null) {
+            return buildErrorResponseValue(allocator, id, -32602, "Invalid arguments");
+        }
+    }
 
     const result_text = if (std.mem.eql(u8, tool_name, "zmodu_version"))
         try callVersion(allocator)
@@ -204,21 +231,76 @@ fn callStub(allocator: std.mem.Allocator, message: []const u8) ![]const u8 {
     return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = obj }, .{});
 }
 
+fn getStringArg(arguments: ?std.json.Value, key: []const u8) !?[]const u8 {
+    const args_val = arguments orelse return null;
+    if (args_val == .null) return null;
+    if (args_val != .object) return error.InvalidArgumentType;
+    const v = args_val.object.get(key) orelse return null;
+    if (v != .string) return error.InvalidArgumentType;
+    return v.string;
+}
+
+/// Validate a tool path argument against path traversal (`..`), NUL bytes,
+/// and symlink/absolute escapes outside the current working directory.
+fn validateSafePath(io: Io, path: []const u8) !void {
+    if (path.len == 0) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    var segs = std.mem.tokenizeAny(u8, path, "/\\");
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return error.PathTraversal;
+    }
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = Io.Dir.cwd().realPath(io, &cwd_buf) catch return error.PathResolutionFailed;
+    const cwd_real = cwd_buf[0..cwd_len];
+
+    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (Io.Dir.cwd().realPathFile(io, path, &target_buf)) |target_len| {
+        const target_real = target_buf[0..target_len];
+        if (!isWithinBase(target_real, cwd_real)) return error.PathOutsideWorkspace;
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            if (std.fs.path.isAbsolute(path) and !isWithinBase(path, cwd_real)) {
+                return error.PathOutsideWorkspace;
+            }
+        },
+        else => return error.PathResolutionFailed,
+    }
+}
+
+fn isWithinBase(target: []const u8, base: []const u8) bool {
+    if (std.mem.eql(u8, target, base)) return true;
+    if (target.len > base.len and std.mem.startsWith(u8, target, base)) {
+        const sep = target[base.len];
+        return sep == '/' or sep == '\\';
+    }
+    return false;
+}
+
+fn extractProjectDir(io: Io, arguments: ?std.json.Value) ![]const u8 {
+    const dir = (try getStringArg(arguments, "project_dir")) orelse ".";
+    try validateSafePath(io, dir);
+    return dir;
+}
+
 fn callScaffold(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    if (arguments == null) return callStub(allocator, "Missing arguments");
-    const a = arguments.?.object;
-    const sql_path = a.get("sql_path") orelse return callStub(allocator, "Missing sql_path");
-    const output_dir = a.get("output_dir") orelse return callStub(allocator, "Missing output_dir");
+    const sql_path = (getStringArg(arguments, "sql_path") catch return callStub(allocator, "Invalid sql_path")) orelse
+        return callStub(allocator, "Missing sql_path");
+    const output_dir = (getStringArg(arguments, "output_dir") catch return callStub(allocator, "Invalid output_dir")) orelse
+        return callStub(allocator, "Missing output_dir");
+    validateSafePath(io, sql_path) catch return callStub(allocator, "Invalid sql_path: outside workspace");
+    validateSafePath(io, output_dir) catch return callStub(allocator, "Invalid output_dir: outside workspace");
 
     // Build CLI args for cmdScaffold
     var args = std.ArrayList([]const u8).empty;
     defer args.deinit(allocator);
-    try args.appendSlice(allocator, &.{ "--sql", sql_path.string, "--out", output_dir.string, "--name", "app" });
-    if (a.get("diff_old_sql")) |diff_old| {
-        try args.appendSlice(allocator, &.{ "--diff", diff_old.string });
+    try args.appendSlice(allocator, &.{ "--sql", sql_path, "--out", output_dir, "--name", "app" });
+    if (getStringArg(arguments, "diff_old_sql") catch return callStub(allocator, "Invalid diff_old_sql")) |diff_old| {
+        validateSafePath(io, diff_old) catch return callStub(allocator, "Invalid diff_old_sql: outside workspace");
+        try args.appendSlice(allocator, &.{ "--diff", diff_old });
     }
-    if (a.get("orm_backend")) |backend| {
-        if (std.mem.eql(u8, backend.string, "zent")) {
+    if (getStringArg(arguments, "orm_backend") catch return callStub(allocator, "Invalid orm_backend")) |backend| {
+        if (std.mem.eql(u8, backend, "zent")) {
             // Zent not supported via this path yet
         }
     }
@@ -230,27 +312,23 @@ fn callScaffold(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value
 }
 
 fn callModuleCmd(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    if (arguments == null) return callStub(allocator, "Missing arguments");
-    const a = arguments.?.object;
-    const name = a.get("name") orelse return callStub(allocator, "Missing name");
+    const name = (getStringArg(arguments, "name") catch return callStub(allocator, "Invalid name")) orelse
+        return callStub(allocator, "Missing name");
 
     var args = std.ArrayList([]const u8).empty;
     defer args.deinit(allocator);
-    try args.append(allocator, name.string);
+    try args.append(allocator, name);
 
     main_mod.cmdModule(io, allocator, args.items) catch |err| {
         return allocator.print("{{\"error\":\"module failed: {}\"}}", .{err});
     };
-    return allocator.print("{{\"success\":true,\"module\":\"{s}\"}}", .{name.string});
+    const esc_name = try jsonEscape(allocator, name);
+    defer allocator.free(esc_name);
+    return allocator.print("{{\"success\":true,\"module\":\"{s}\"}}", .{esc_name});
 }
 
 fn callVerify(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    var project_dir: []const u8 = ".";
-    if (arguments) |a| {
-        if (a.object.get("project_dir")) |v| {
-            project_dir = v.string;
-        }
-    }
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
 
     const report = verify_mod.verifyProject(allocator, io, project_dir) catch |err| {
         return allocator.print("{{\"error\":\"verify failed: {}\"}}", .{err});
@@ -325,24 +403,14 @@ fn callVerify(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) 
 }
 
 fn callAudit(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    var project_dir: []const u8 = ".";
-    if (arguments) |a| {
-        if (a.object.get("project_dir")) |v| {
-            project_dir = v.string;
-        }
-    }
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
     return audit_mod.auditJsonFor(io, allocator, project_dir) catch |err| {
         return allocator.print("{{\"error\":\"audit failed: {}\"}}", .{err});
     };
 }
 
 fn callGraph(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    var project_dir: []const u8 = ".";
-    if (arguments) |a| {
-        if (a.object.get("project_dir")) |v| {
-            project_dir = v.string;
-        }
-    }
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
     const mermaid = audit_mod.renderMermaid(io, allocator, project_dir) catch |err| {
         return allocator.print("{{\"error\":\"graph failed: {}\"}}", .{err});
     };
@@ -353,40 +421,32 @@ fn callGraph(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) !
 }
 
 fn callDoctor(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    var project_dir: []const u8 = ".";
-    if (arguments) |a| {
-        if (a.object.get("project_dir")) |v| {
-            project_dir = v.string;
-        }
-    }
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
     return doctor_mod.doctorJsonFor(io, allocator, project_dir) catch |err| {
         return allocator.print("{{\"error\":\"doctor failed: {}\"}}", .{err});
     };
 }
 
 fn callHarden(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    var project_dir: []const u8 = ".";
-    if (arguments) |a| {
-        if (a.object.get("project_dir")) |v| {
-            project_dir = v.string;
-        }
-    }
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
     return harden_mod.hardenJsonFor(io, allocator, project_dir) catch |err| {
         return allocator.print("{{\"error\":\"harden failed: {}\"}}", .{err});
     };
 }
 
 fn callDiff(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
-    if (arguments == null) return callStub(allocator, "Missing arguments");
-    const a = arguments.?.object;
-    const old_sql_path = a.get("old_sql") orelse return callStub(allocator, "Missing old_sql");
-    const new_sql_path = a.get("new_sql") orelse return callStub(allocator, "Missing new_sql");
+    const old_sql_path = (getStringArg(arguments, "old_sql") catch return callStub(allocator, "Invalid old_sql")) orelse
+        return callStub(allocator, "Missing old_sql");
+    const new_sql_path = (getStringArg(arguments, "new_sql") catch return callStub(allocator, "Invalid new_sql")) orelse
+        return callStub(allocator, "Missing new_sql");
+    validateSafePath(io, old_sql_path) catch return callStub(allocator, "Invalid old_sql: outside workspace");
+    validateSafePath(io, new_sql_path) catch return callStub(allocator, "Invalid new_sql: outside workspace");
 
-    const old_sql = Io.Dir.cwd().readFileAlloc(io, old_sql_path.string, allocator, Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
+    const old_sql = Io.Dir.cwd().readFileAlloc(io, old_sql_path, allocator, Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
         return allocator.print("{{\"error\":\"cannot read old_sql: {}\"}}", .{err});
     };
     defer allocator.free(old_sql);
-    const new_sql = Io.Dir.cwd().readFileAlloc(io, new_sql_path.string, allocator, Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
+    const new_sql = Io.Dir.cwd().readFileAlloc(io, new_sql_path, allocator, Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
         return allocator.print("{{\"error\":\"cannot read new_sql: {}\"}}", .{err});
     };
     defer allocator.free(new_sql);
@@ -648,4 +708,40 @@ test "handleMessage returns error for tools/call with unknown tool" {
     const resp = try handleMessage(std.testing.io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\",\"arguments\":{}}}");
     defer allocator.free(resp);
     try std.testing.expect(std.mem.indexOf(u8, resp, "Unknown tool") != null);
+}
+
+test "handleMessage rejects non-object root, wrong-typed fields, and echoes id" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const r1 = try handleMessage(io, allocator, "123");
+    defer allocator.free(r1);
+    try std.testing.expect(std.mem.indexOf(u8, r1, "Invalid Request") != null);
+
+    const r2 = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":42}");
+    defer allocator.free(r2);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"id\":77") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "Invalid method") != null);
+
+    const r3 = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"tools/call\",\"params\":[]}");
+    defer allocator.free(r3);
+    try std.testing.expect(std.mem.indexOf(u8, r3, "\"id\":78") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r3, "Invalid params") != null);
+
+    const r4 = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":79,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_doctor\",\"arguments\":{\"project_dir\":123}}}");
+    defer allocator.free(r4);
+    try std.testing.expect(std.mem.indexOf(u8, r4, "Invalid project_dir") != null);
+}
+
+test "handleMessage rejects path traversal and paths outside workspace" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const r1 = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_doctor\",\"arguments\":{\"project_dir\":\"../..\"}}}");
+    defer allocator.free(r1);
+    try std.testing.expect(std.mem.indexOf(u8, r1, "Invalid project_dir") != null);
+
+    const r2 = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_harden\",\"arguments\":{\"project_dir\":\"/etc\"}}}");
+    defer allocator.free(r2);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "Invalid project_dir") != null);
 }

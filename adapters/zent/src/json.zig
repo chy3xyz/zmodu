@@ -29,8 +29,8 @@ pub fn maskedArrayJson(
     return try buf.toOwnedSlice(allocator);
 }
 
-/// Respond with a single masked entity body. Allocates on `ctx.allocator`
-/// (request arena); no free needed by the caller.
+/// Respond with a single masked entity body. Serializes onto `ctx.allocator`
+/// and frees the temporary buffer once `ctx.json` has copied it.
 pub fn respondMasked(
     ctx: *http.Context,
     status: u16,
@@ -39,6 +39,7 @@ pub fn respondMasked(
     entity: zent.codegen.entity(infos, info),
 ) !void {
     const body = try zent.codegen.toMaskedJson(ctx.allocator, infos, info, entity);
+    defer ctx.allocator.free(body);
     try ctx.json(status, body);
 }
 
@@ -58,4 +59,33 @@ test "maskedArrayJson empty slice" {
     const out = try maskedArrayJson(std.testing.allocator, G.types, G.types[0], empty);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("[]", out);
+}
+
+test "respondMasked masks sensitive field without leaking on GPA" {
+    const G = comptime blk: {
+        const field = zent.core.field;
+        const Schema = zent.core.schema.Schema;
+        const Item = Schema("JsonMaskedItem", .{
+            .fields = &.{
+                field.String("name"),
+                field.String("api_key").Sensitive(),
+            },
+        });
+        break :blk zent.codegen.graph.buildGraph(&.{Item});
+    };
+    const Entity = zent.codegen.entity(G.types, G.types[0]);
+    const item = Entity{
+        .id = 1,
+        .name = "alice",
+        .api_key = "super-secret-key",
+    };
+
+    const allocator = std.testing.allocator;
+    var ctx = try http.Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+
+    try respondMasked(&ctx, 200, G.types, G.types[0], item);
+    try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.response_body.items, "\"***\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.response_body.items, "super-secret-key") == null);
 }

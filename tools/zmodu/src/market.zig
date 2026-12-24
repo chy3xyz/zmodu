@@ -276,28 +276,36 @@ fn parseCatalog(allocator: std.mem.Allocator, content: []const u8) !Catalog {
 /// this function, so none of them can outlive the hand-over to
 /// `catalog.entries`; a value left in the caller's argument list would be
 /// stranded by a later copy or by the append.
+fn requiredString(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {
+    const v = obj.get(key) orelse return error.InvalidCatalog;
+    if (v != .string) return error.InvalidCatalog;
+    return v.string;
+}
+
 fn buildEntry(allocator: std.mem.Allocator, ev: std.json.Value) !Entry {
     const tags_v = ev.object.get("tags") orelse return error.InvalidCatalog;
+    if (tags_v != .array) return error.InvalidCatalog;
     const tags = try allocator.alloc([]const u8, tags_v.array.items.len);
     errdefer allocator.free(tags);
     var done: usize = 0;
     errdefer for (tags[0..done]) |t| allocator.free(t);
     for (tags_v.array.items, 0..) |t, i| {
+        if (t != .string) return error.InvalidCatalog;
         tags[i] = try allocator.dupe(u8, t.string);
         done = i + 1;
     }
 
-    const id = try allocator.dupe(u8, ev.object.get("id").?.string);
+    const id = try allocator.dupe(u8, try requiredString(ev.object, "id"));
     errdefer allocator.free(id);
-    const name = try allocator.dupe(u8, ev.object.get("name").?.string);
+    const name = try allocator.dupe(u8, try requiredString(ev.object, "name"));
     errdefer allocator.free(name);
-    const kind = try allocator.dupe(u8, ev.object.get("kind").?.string);
+    const kind = try allocator.dupe(u8, try requiredString(ev.object, "kind"));
     errdefer allocator.free(kind);
     const path = if (ev.object.get("path")) |p| (if (p == .string) try allocator.dupe(u8, p.string) else null) else null;
     errdefer if (path) |p| allocator.free(p);
-    const summary = try allocator.dupe(u8, ev.object.get("summary").?.string);
+    const summary = try allocator.dupe(u8, try requiredString(ev.object, "summary"));
     errdefer allocator.free(summary);
-    const min_version = try allocator.dupe(u8, ev.object.get("min_version").?.string);
+    const min_version = try allocator.dupe(u8, try requiredString(ev.object, "min_version"));
     errdefer allocator.free(min_version);
     const doc = if (ev.object.get("doc")) |d| (if (d == .string) try allocator.dupe(u8, d.string) else null) else null;
     errdefer if (doc) |d| allocator.free(d);
@@ -500,21 +508,54 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     return 2;
 }
 
+fn writeJsonString(stdout: anytype, s: []const u8) !void {
+    try stdout.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try stdout.writeAll("\\\""),
+            '\\' => try stdout.writeAll("\\\\"),
+            '\n' => try stdout.writeAll("\\n"),
+            '\r' => try stdout.writeAll("\\r"),
+            '\t' => try stdout.writeAll("\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try stdout.print("\\u{x:0>4}", .{c}),
+            else => try stdout.writeByte(c),
+        }
+    }
+    try stdout.writeByte('"');
+}
+
 fn printEntries(stdout: anytype, entries: []const Entry, query: ?[]const u8, json: bool) !void {
     if (json) {
         try stdout.writeAll("{\"schema_version\":1,\"entries\":[");
         for (entries, 0..) |e, idx| {
             if (idx > 0) try stdout.writeAll(",");
-            try stdout.print("{{\"id\":\"{s}\",\"name\":\"{s}\",\"kind\":\"{s}\"", .{ e.id, e.name, e.kind });
-            if (e.path) |p| try stdout.print(",\"path\":\"{s}\"", .{p});
-            try stdout.print(",\"summary\":\"{s}\",\"tags\":[", .{e.summary});
+            try stdout.writeAll("{\"id\":");
+            try writeJsonString(stdout, e.id);
+            try stdout.writeAll(",\"name\":");
+            try writeJsonString(stdout, e.name);
+            try stdout.writeAll(",\"kind\":");
+            try writeJsonString(stdout, e.kind);
+            if (e.path) |p| {
+                try stdout.writeAll(",\"path\":");
+                try writeJsonString(stdout, p);
+            }
+            try stdout.writeAll(",\"summary\":");
+            try writeJsonString(stdout, e.summary);
+            try stdout.writeAll(",\"tags\":[");
             for (e.tags, 0..) |t, ti| {
                 if (ti > 0) try stdout.writeAll(",");
-                try stdout.print("\"{s}\"", .{t});
+                try writeJsonString(stdout, t);
             }
-            try stdout.print("],\"min_version\":\"{s}\"", .{e.min_version});
-            if (e.doc) |d| try stdout.print(",\"doc\":\"{s}\"", .{d});
-            if (e.status) |s| try stdout.print(",\"status\":\"{s}\"", .{s});
+            try stdout.writeAll("],\"min_version\":");
+            try writeJsonString(stdout, e.min_version);
+            if (e.doc) |d| {
+                try stdout.writeAll(",\"doc\":");
+                try writeJsonString(stdout, d);
+            }
+            if (e.status) |s| {
+                try stdout.writeAll(",\"status\":");
+                try writeJsonString(stdout, s);
+            }
             try stdout.writeAll("}");
         }
         try stdout.writeAll("]}\n");
@@ -718,4 +759,34 @@ test "market copyTree copies files and skips junk dirs" {
     defer allocator.free(skipped);
     try std.testing.expect(fileExists(io, copied));
     try std.testing.expect(!dirExists(io, skipped));
+}
+
+test "parseCatalog rejects malformed entries without panicking or leaking" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidCatalog, parseCatalog(allocator, "{\"entries\":[{\"tags\":123}]}"));
+    try std.testing.expectError(error.InvalidCatalog, parseCatalog(allocator, "{\"entries\":[{\"tags\":[\"ok\", 42]}]}"));
+    try std.testing.expectError(error.InvalidCatalog, parseCatalog(allocator, "{\"entries\":[{\"tags\":[\"ok\"],\"id\":1}]}"));
+}
+
+test "printEntries escapes JSON strings" {
+    const allocator = std.testing.allocator;
+    const entries = [_]Entry{.{
+        .id = "a/\"b",
+        .name = "n\\m",
+        .kind = "module",
+        .path = null,
+        .summary = "line1\nline2",
+        .tags = &.{"t\"1"},
+        .min_version = "0.1.0",
+        .doc = null,
+        .status = null,
+    }};
+    var buf: [1024]u8 = undefined;
+    var stream = std.Io.Writer.fixed(&buf);
+    try printEntries(&stream, &entries, null, true);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, stream.buffered(), .{});
+    defer parsed.deinit();
+    const got = parsed.value.object.get("entries").?.array.items[0].object;
+    try std.testing.expectEqualStrings("a/\"b", got.get("id").?.string);
+    try std.testing.expectEqualStrings("line1\nline2", got.get("summary").?.string);
 }

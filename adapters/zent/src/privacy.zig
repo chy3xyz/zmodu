@@ -27,9 +27,9 @@ pub fn privacyFromCtx(ctx: *http.Context, opts: PrivacyFromCtxOpts) !zent.runtim
     var out: zent.runtime.privacy.PrivacyContext = .{};
 
     if (ctx.getAttr(opts.tenant_attr)) |s| {
-        out.tenant_id = std.fmt.parseInt(i64, s, 10) catch {
+        out.tenant_id = std.fmt.parseInt(i64, s, 10) catch blk: {
             if (opts.require_tenant) return error.Unauthorized;
-            return out;
+            break :blk null;
         };
     } else if (opts.require_tenant) {
         return error.Unauthorized;
@@ -83,4 +83,27 @@ test "privacyFromCtx require_tenant" {
     var ctx = try http.Context.init(allocator, .GET, "/");
     defer ctx.deinit();
     try std.testing.expectError(error.Unauthorized, privacyFromCtx(&ctx, .{}));
+}
+
+test "privacyFromCtx unparseable optional tenant still enforces require_user and reads role" {
+    const allocator = std.testing.allocator;
+    var ctx = try http.Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+
+    try ctx.setAttr("tenant_id", "not-a-number");
+    try std.testing.expectError(
+        error.Unauthorized,
+        privacyFromCtx(&ctx, .{ .require_tenant = false, .require_user = true }),
+    );
+
+    try ctx.setAttr("user_id", "9");
+    try ctx.setAttr("roles", "portal:admin");
+    const pc = try privacyFromCtx(&ctx, .{
+        .require_tenant = false,
+        .require_user = true,
+        .role_attr = "roles",
+    });
+    try std.testing.expect(pc.tenant_id == null);
+    try std.testing.expectEqual(@as(i64, 9), pc.user_id.?);
+    try std.testing.expectEqualStrings("portal:admin", pc.role.?);
 }

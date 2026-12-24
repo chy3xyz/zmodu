@@ -265,22 +265,14 @@ fn scanEntanglements(
             };
             defer allocator.free(content);
 
-            var line_no: usize = 0;
-            var lines = std.mem.splitScalar(u8, content, '\n');
-            while (lines.next()) |line| {
-                line_no += 1;
-                const trimmed = std.mem.trim(u8, line, " \t");
-                if (std.mem.startsWith(u8, trimmed, "//")) continue;
-                const at = std.mem.indexOf(u8, line, "@import(") orelse continue;
-                const rest = line[at + "@import(".len ..];
-                if (rest.len == 0 or rest[0] != '"') continue;
-                const end = std.mem.indexOfScalar(u8, rest[1..], '"') orelse continue;
-                const target = rest[1 .. 1 + end];
+            var pos: usize = 0;
+            while (modulith.nextImportLiteral(content, &pos)) |hit| {
+                if (isCommented(content, hit.at)) continue;
+                const target = hit.path;
 
                 // Only relative file imports cross modules; package imports
                 // ("zmodu", "std") are not a boundary question.
-                if (target.len == 0 or target[0] == '/') continue;
-                if (std.mem.indexOf(u8, target, "..") == null) continue;
+                if (target.len == 0 or target[0] == '/' or target[0] == '\\') continue;
 
                 const target_module = moduleOfImport(target) orelse continue;
                 if (std.mem.eql(u8, target_module, mod.name)) continue; // same module: fine
@@ -305,33 +297,35 @@ fn scanEntanglements(
                     .from_module = from_module,
                     .to_module = to_module,
                     .file = file,
-                    .line = line_no,
+                    .line = lineOf(content, hit.at),
                 });
             }
         }
     }
 }
 
-/// Candidate module name behind a relative import: strip the leading `..` run and
-/// take the first real segment (`../../billing/x.zig` → `billing`, for any number
-/// of `..`). The caller then checks it against the project's module list, so a
-/// relative import into a non-module directory (`../../shared/util.zig`) simply
-/// does not match and is ignored.
+/// Candidate module name behind a relative import: normalize `.` and `..`
+/// segments across both `/` and `\` separators, and once the path steps above
+/// the importing directory (`depth < 0`), return the first real segment
+/// (`../../billing/x.zig` → `billing`). The caller then checks it against the
+/// project's module list, so a relative import into a non-module directory
+/// (`../../shared/util.zig`) simply does not match and is ignored.
 ///
-/// Counting `..` against the importing file's depth would be the "correct" way and
-/// is what an earlier version did — it also rejected every import written from a
-/// module **root** file, which is the common case. Matching the module list is both
-/// simpler and harder to get wrong.
-///
-/// A package import (`std`, `zmodu`) crosses no module boundary and returns null:
-/// the name is only meaningful once the import has stepped out of its own directory.
+/// A package import (`std`, `zmodu`) or a path that never climbs out of the
+/// current directory (`sub/../local.zig`, `foo/..bar/x.zig`) returns null.
 fn moduleOfImport(target: []const u8) ?[]const u8 {
-    if (std.mem.indexOf(u8, target, "..") == null) return null;
-    var it = std.mem.splitScalar(u8, target, '/');
+    var depth: isize = 0;
+    var climbed = false;
+    var it = std.mem.splitAny(u8, target, "/\\");
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (std.mem.eql(u8, seg, "..")) continue; // pop whatever came before; we do not need the count
-        return seg;
+        if (std.mem.eql(u8, seg, "..")) {
+            depth -= 1;
+            if (depth < 0) climbed = true;
+            continue;
+        }
+        if (climbed) return seg;
+        depth += 1;
     }
     return null;
 }
@@ -446,7 +440,10 @@ fn scanWiring(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, out
                     if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
                     const rel = try std.fs.path.join(allocator, &.{ "src", entry.path });
                     defer allocator.free(rel);
-                    const content = entry.dir.readFileAlloc(io, entry.basename, allocator, Io.Limit.limited(1 << 20)) catch continue;
+                    const content = entry.dir.readFileAlloc(io, entry.basename, allocator, Io.Limit.limited(1 << 20)) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => continue,
+                    };
                     defer allocator.free(content);
                     try scanWiringSource(io, allocator, project_dir, rel, content, out);
                 },
@@ -467,7 +464,10 @@ fn scanWiring(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, out
             if (std.mem.startsWith(u8, entry.name, "build")) continue;
             const full = try std.fs.path.join(allocator, &.{ project_dir, entry.name });
             defer allocator.free(full);
-            const content = Dir.cwd().readFileAlloc(io, full, allocator, Io.Limit.limited(1 << 20)) catch continue;
+            const content = Dir.cwd().readFileAlloc(io, full, allocator, Io.Limit.limited(1 << 20)) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
             defer allocator.free(content);
             try scanWiringSource(io, allocator, project_dir, entry.name, content, out);
         }
@@ -490,9 +490,9 @@ fn scanWiringSource(io: Io, allocator: std.mem.Allocator, project_dir: []const u
     const module = try moduleNameForWiring(io, allocator, project_dir, rel_file);
     defer allocator.free(module);
 
-    const publishes = std.mem.indexOf(u8, content, ".publish(") != null;
-    const subscribes = std.mem.indexOf(u8, content, ".subscribe(") != null;
-    if (std.mem.indexOf(u8, content, "eventBus(") == null) {
+    const publishes = indexOfUncommented(content, ".publish(", 0) != null;
+    const subscribes = indexOfUncommented(content, ".subscribe(", 0) != null;
+    if (indexOfUncommented(content, "eventBus(", 0) == null) {
         out.blind_bus_calls += busCallSites(content);
     }
 
@@ -566,7 +566,16 @@ fn scanWiringSource(io: Io, allocator: std.mem.Allocator, project_dir: []const u
 /// app-level wiring. When the tree is not on disk, fall back to the first
 /// segment after `modules`.
 fn moduleNameForWiring(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, rel_file: []const u8) ![]const u8 {
-    var dir = std.fs.path.dirname(rel_file);
+    var normalized_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const norm_rel: []const u8 = if (rel_file.len < normalized_buf.len) blk: {
+        @memcpy(normalized_buf[0..rel_file.len], rel_file);
+        for (normalized_buf[0..rel_file.len]) |*c| {
+            if (c.* == '\\') c.* = '/';
+        }
+        break :blk normalized_buf[0..rel_file.len];
+    } else rel_file;
+
+    var dir = std.fs.path.dirname(norm_rel);
     while (dir) |current| {
         const under_modules = std.mem.eql(u8, current, "src/modules") or std.mem.startsWith(u8, current, "src/modules/");
         const under_apps = std.mem.eql(u8, current, "src/apps") or std.mem.startsWith(u8, current, "src/apps/");
@@ -582,7 +591,7 @@ fn moduleNameForWiring(io: Io, allocator: std.mem.Allocator, project_dir: []cons
         }
         dir = std.fs.path.dirname(current);
     }
-    return moduleDirOfPath(allocator, rel_file);
+    return moduleDirOfPath(allocator, norm_rel);
 }
 
 /// `src/modules/<module>/…` → `<module>`; anything else is app-level wiring.
@@ -653,8 +662,29 @@ fn indexOfUncommented(content: []const u8, needle: []const u8, from: usize) ?usi
 fn isCommented(content: []const u8, index: usize) bool {
     var start = index;
     while (start > 0 and content[start - 1] != '\n') start -= 1;
-    const line = std.mem.trim(u8, content[start..index], " \t");
-    return std.mem.startsWith(u8, line, "//");
+    const prefix = content[start..index];
+    const trimmed = std.mem.trimStart(u8, prefix, " \t\r");
+    if (std.mem.startsWith(u8, trimmed, "//") or std.mem.startsWith(u8, trimmed, "\\\\")) return true;
+
+    var in_quote: u8 = 0;
+    var i: usize = 0;
+    while (i < prefix.len) : (i += 1) {
+        const c = prefix[i];
+        if (in_quote != 0) {
+            if (c == '\\') {
+                if (i + 1 < prefix.len) i += 1;
+                continue;
+            }
+            if (c == in_quote) in_quote = 0;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_quote = c;
+            continue;
+        }
+        if (c == '/' and i + 1 < prefix.len and prefix[i + 1] == '/') return true;
+    }
+    return in_quote != 0;
 }
 
 fn lineOf(content: []const u8, index: usize) usize {
@@ -665,25 +695,54 @@ fn lineOf(content: []const u8, index: usize) usize {
     return line;
 }
 
-/// First `"…"` literal inside the call whose `(` follows `call_index`, or null
-/// when the argument is not a literal (a variable, a const, an expression) —
-/// those are reported as unresolvable rather than guessed at. Multi-line calls
-/// are handled; nested calls just move the paren depth, so the *outer* literal
-/// wins.
+/// First `"…"` literal at the top level (`depth == 1`) inside the call whose
+/// `(` follows `call_index`, or null when the argument is not a literal (a
+/// variable, a const, an expression) — those are reported as unresolvable
+/// rather than guessed at. Multi-line calls, comments, and nested calls (e.g.
+/// `ctx.service(@import("db.zig").Db, "db")`) are handled so the *outer*
+/// literal wins.
 fn stringArgAt(content: []const u8, call_index: usize) ?[]const u8 {
     const open = std.mem.indexOfScalarPos(u8, content, call_index, '(') orelse return null;
     var depth: usize = 0;
     var i = open;
     while (i < content.len) : (i += 1) {
-        switch (content[i]) {
+        const c = content[i];
+        if (c == '/' and i + 1 < content.len and content[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, content, i + 2, '\n') orelse return null;
+            continue;
+        }
+        if (c == '\'') {
+            i += 1;
+            while (i < content.len) : (i += 1) {
+                if (content[i] == '\\') {
+                    if (i + 1 < content.len) i += 1;
+                    continue;
+                }
+                if (content[i] == '\'') break;
+            }
+            continue;
+        }
+        switch (c) {
             '(' => depth += 1,
             ')' => {
+                if (depth == 0) return null;
                 depth -= 1;
                 if (depth == 0) return null;
             },
             '"' => {
-                const end = std.mem.indexOfScalarPos(u8, content, i + 1, '"') orelse return null;
-                return content[i + 1 .. end];
+                const lit_start = i + 1;
+                i += 1;
+                while (i < content.len) : (i += 1) {
+                    if (content[i] == '\\') {
+                        if (i + 1 < content.len) i += 1;
+                        continue;
+                    }
+                    if (content[i] == '"') {
+                        if (depth == 1) return content[lit_start..i];
+                        break;
+                    }
+                }
+                if (i >= content.len) return null;
             },
             else => {},
         }
@@ -701,9 +760,27 @@ fn typeArgAt(content: []const u8, call_index: usize) ?[]const u8 {
     var i = open;
     var close: ?usize = null;
     while (i < content.len) : (i += 1) {
-        switch (content[i]) {
+        const c = content[i];
+        if (c == '/' and i + 1 < content.len and content[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, content, i + 2, '\n') orelse return null;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            const q = c;
+            i += 1;
+            while (i < content.len) : (i += 1) {
+                if (content[i] == '\\') {
+                    if (i + 1 < content.len) i += 1;
+                    continue;
+                }
+                if (content[i] == q) break;
+            }
+            continue;
+        }
+        switch (c) {
             '(' => depth += 1,
             ')' => {
+                if (depth == 0) return null;
                 depth -= 1;
                 if (depth == 0) {
                     close = i;
@@ -1211,4 +1288,74 @@ test "doctorJsonFor sets ok=false on blocking boundary findings and emits valid 
     const boundaries = parsed.value.object.get("boundaries").?.array;
     try std.testing.expect(boundaries.items.len >= 1);
     try std.testing.expectEqualStrings("module-private-file", boundaries.items[0].object.get("kind").?.string);
+}
+
+test "scanEntanglements catches spaced, multiline, commented, and multi-per-line imports" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const project_dir = path_buf[0..dir_len];
+
+    try tmp.dir.createDirPath(io, "src/modules/alpha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/alpha/service.zig",
+        .data =
+        \\const std = @import("std"); const b1 = @import( "../beta/service.zig" );
+        \\const b2 = @import // comment
+        \\    (
+        \\    "../gamma/api.zig"
+        \\);
+        \\// const ignored = @import("../beta/ignored.zig");
+        \\const str = "@import(\"../beta/in_string.zig\")";
+        \\
+        ,
+    });
+
+    const modules = [_]audit.ModuleRec{
+        .{ .name = "alpha", .description = "", .deps = &.{}, .file = "src/modules/alpha/module.zig", .info_line = 1 },
+        .{ .name = "beta", .description = "", .deps = &.{}, .file = "src/modules/beta/module.zig", .info_line = 1 },
+        .{ .name = "gamma", .description = "", .deps = &.{}, .file = "src/modules/gamma/module.zig", .info_line = 1 },
+    };
+
+    var out = std.ArrayList(Entanglement).empty;
+    defer {
+        for (out.items) |e| {
+            allocator.free(e.from_module);
+            allocator.free(e.to_module);
+            allocator.free(e.file);
+        }
+        out.deinit(allocator);
+    }
+    try scanEntanglements(io, allocator, project_dir, &modules, &out, &.{});
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    try std.testing.expectEqualStrings("beta", out.items[0].to_module);
+    try std.testing.expectEqualStrings("gamma", out.items[1].to_module);
+}
+
+test "moduleOfImport handles mixed separators and ignores non-escaping paths" {
+    try std.testing.expectEqualStrings("billing", moduleOfImport("..\\billing\\service.zig").?);
+    try std.testing.expectEqualStrings("billing", moduleOfImport("sub/../../billing/x.zig").?);
+    try std.testing.expect(moduleOfImport("sub/../local.zig") == null);
+    try std.testing.expect(moduleOfImport("foo/..bar/x.zig") == null);
+}
+
+test "stringArgAt skips nested call literals and isCommented ignores inline comments and strings" {
+    const src =
+        \\const a = ctx.service(@import("db.zig").Db, "db");
+        \\const b = ctx.service(
+        \\    // e.g. "commented"
+        \\    Cache,
+        \\    "cache",
+        \\);
+        \\const c = 1; // ctx.service(Db, "ignored")
+        \\const d = "ctx.service(Db, \"also_ignored\")";
+    ;
+    const first = indexOfUncommented(src, "ctx.service(", 0).?;
+    try std.testing.expectEqualStrings("db", stringArgAt(src, first).?);
+    const second = indexOfUncommented(src, "ctx.service(", first + 1).?;
+    try std.testing.expectEqualStrings("cache", stringArgAt(src, second).?);
+    try std.testing.expect(indexOfUncommented(src, "ctx.service(", second + 1) == null);
 }

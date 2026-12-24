@@ -49,23 +49,16 @@ pub fn saveManifest(allocator: std.mem.Allocator, io: Io, project_dir: []const u
     const path = try allocator.print("{s}/{s}", .{ project_dir, HASH_FILE_NAME });
     defer allocator.free(path);
 
-    // Build JSON manually
+    // Build JSON manually with full RFC 8259 string escaping.
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "{\n  \"generated_at\": \"2026-01-01T00:00:00Z\",\n  \"zmodu_version\": \"");
-    try buf.appendSlice(allocator, version);
+    try appendJsonEscaped(allocator, &buf, version);
     try buf.appendSlice(allocator, "\",\n  \"files\": {\n");
     for (entries, 0..) |entry, i| {
         try buf.appendSlice(allocator, "    \"");
-        // Escape path for JSON safety
-        for (entry.path) |c| {
-            switch (c) {
-                '\\' => try buf.appendSlice(allocator, "\\\\"),
-                '"' => try buf.appendSlice(allocator, "\\\""),
-                else => try buf.append(allocator, c),
-            }
-        }
+        try appendJsonEscaped(allocator, &buf, entry.path);
         try buf.appendSlice(allocator, "\": \"");
         try buf.appendSlice(allocator, &entry.hash);
         try buf.appendSlice(allocator, "\"");
@@ -74,9 +67,48 @@ pub fn saveManifest(allocator: std.mem.Allocator, io: Io, project_dir: []const u
     }
     try buf.appendSlice(allocator, "  }\n}\n");
 
-    const file = try Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, buf.items);
+    // Atomic write: write to a unique temp file in `.zmodu/` then rename so a
+    // crash or concurrent writer never leaves a half-written manifest on disk.
+    var nonce: [8]u8 = undefined;
+    try std.Io.randomSecure(io, &nonce);
+    var nonce_hex: [16]u8 = undefined;
+    const hex_chars = "0123456789abcdef";
+    for (nonce, 0..) |b, i| {
+        nonce_hex[i * 2] = hex_chars[b >> 4];
+        nonce_hex[i * 2 + 1] = hex_chars[b & 0x0f];
+    }
+    const tmp_path = try allocator.print("{s}.tmp.{s}", .{ path, &nonce_hex });
+    defer allocator.free(tmp_path);
+
+    const cwd = Io.Dir.cwd();
+    errdefer cwd.deleteFile(io, tmp_path) catch |err| {
+        std.log.debug("incremental: failed to remove temp manifest '{s}': {s}", .{ tmp_path, @errorName(err) });
+    };
+    {
+        const file = try cwd.createFile(io, tmp_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, buf.items);
+    }
+    try Io.Dir.rename(cwd, tmp_path, cwd, path, io);
+}
+
+fn appendJsonEscaped(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
+    const hex_chars = "0123456789abcdef";
+    for (s) |c| {
+        switch (c) {
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => if (c < 0x20) {
+                const esc = [6]u8{ '\\', 'u', '0', '0', hex_chars[c >> 4], hex_chars[c & 0x0f] };
+                try buf.appendSlice(allocator, &esc);
+            } else {
+                try buf.append(allocator, c);
+            },
+        }
+    }
 }
 
 /// Load hash manifest from disk. Returns an empty map if the file doesn't exist.
@@ -111,59 +143,52 @@ pub fn freeManifest(allocator: std.mem.Allocator, map: *std.StringHashMap([64]u8
     map.deinit();
 }
 
-/// Read `"path": "<64 hex>"` pairs out of a manifest body. `saveManifest` writes
-/// a flat object, so a pair-at-a-time scan suffices; members whose value is not
-/// a 64-char string (`generated_at`, `zmodu_version`, or the `files` object
-/// itself) are skipped.
-fn parseManifest(allocator: std.mem.Allocator, content: []const u8, map: *std.StringHashMap([64]u8)) !void {
-    var pos: usize = 0;
-    while (nextJsonString(content, &pos)) |key| {
-        var probe = pos;
-        skipWhitespace(content, &probe);
-        if (probe >= content.len or content[probe] != ':') continue;
-        probe += 1;
-        skipWhitespace(content, &probe);
-        // `"files": {` opens the object holding the pairs — not a pair itself.
-        if (probe >= content.len or content[probe] != '"') continue;
-        pos = probe;
+/// Parse the `"files"` object out of a manifest JSON body.
+/// Only entries inside `"files"` whose value is a valid 64-character hex string
+/// are loaded; malformed/truncated JSON returns an error so callers treat the
+/// manifest as empty rather than partially trusting corrupted data.
+fn parseManifest(allocator: std.mem.Allocator, raw_content: []const u8, map: *std.StringHashMap([64]u8)) !void {
+    const content = if (std.mem.startsWith(u8, raw_content, "\xef\xbb\xbf"))
+        raw_content[3..]
+    else
+        raw_content;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+    defer parsed.deinit();
 
-        const value = nextJsonString(content, &pos) orelse break;
-        if (value.len != 64) continue;
+    if (parsed.value != .object) return error.InvalidManifest;
+    const files_val = parsed.value.object.get("files") orelse return error.InvalidManifest;
+    if (files_val != .object) return error.InvalidManifest;
+
+    var it = files_val.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .string) continue;
+        const value = entry.value_ptr.string;
+        if (!isValidSha256Hex(value)) continue;
 
         var hash: [64]u8 = undefined;
         @memcpy(&hash, value);
+
+        const key = entry.key_ptr.*;
+        if (map.getPtr(key)) |existing| {
+            existing.* = hash;
+            continue;
+        }
         // The key copy is built before the `put` instead of inside its argument
         // list: `map` holds its keys as separate allocations, so a `put` that
         // refuses the entry would strand the copy. The guard is scoped to this
         // iteration and disarms at the hand-over.
         const owned = try allocator.dupe(u8, key);
         errdefer allocator.free(owned);
-        try map.put(owned, hash);
+        try map.putNoClobber(owned, hash);
     }
 }
 
-/// Read the JSON string starting at `pos` (skipping anything before its opening
-/// quote) and advance `pos` past its closing quote. Backslash escapes are kept
-/// verbatim — hashes never contain one, and a path that does will simply not
-/// match a manifest key.
-fn nextJsonString(content: []const u8, pos: *usize) ?[]const u8 {
-    const open = std.mem.indexOfScalarPos(u8, content, pos.*, '"') orelse return null;
-    var i = open + 1;
-    while (i < content.len) : (i += 1) {
-        if (content[i] == '\\') {
-            i += 1;
-            continue;
-        }
-        if (content[i] == '"') {
-            pos.* = i + 1;
-            return content[open + 1 .. i];
-        }
+fn isValidSha256Hex(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
     }
-    return null;
-}
-
-fn skipWhitespace(content: []const u8, pos: *usize) void {
-    while (pos.* < content.len and std.ascii.isWhitespace(content[pos.*])) pos.* += 1;
+    return true;
 }
 
 // ── Tests ──
@@ -297,4 +322,60 @@ test "isUnchanged tells our file from an edited one" {
     // Hand edit → no longer ours.
     try tmp.dir.writeFile(io, .{ .sub_path = "model.zig", .data = "// mine\n" ++ original });
     try std.testing.expect(!isUnchanged(allocator, io, dir, "model.zig", &manifest));
+}
+
+test "manifest escapes version and control chars and round-trips escaped paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+
+    const entries = [_]HashEntry{
+        .{ .path = "src\\win\\file.zig", .hash = sha256Hex("win") },
+        .{ .path = "weird\"name\t\x01.zig", .hash = sha256Hex("ctrl") },
+    };
+    try saveManifest(allocator, io, dir, &entries, "v\"1\n2");
+
+    var manifest = loadManifest(allocator, io, dir);
+    defer freeManifest(allocator, &manifest);
+
+    try std.testing.expectEqual(@as(usize, 2), manifest.count());
+    try std.testing.expectEqualDeep(entries[0].hash, manifest.get("src\\win\\file.zig").?);
+    try std.testing.expectEqualDeep(entries[1].hash, manifest.get("weird\"name\t\x01.zig").?);
+}
+
+test "loadManifest ignores non-files 64-char strings, non-hex hashes, and corrupt JSON" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+
+    try tmp.dir.createDirPath(io, ".zmodu");
+    const good_hash = sha256Hex("ok");
+    const bad_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    const json_with_bom = try allocator.print(
+        "\xef\xbb\xbf{{\"zmodu_version\":\"{s}\",\"files\":{{\"a.zig\":\"{s}\",\"b.zig\":\"{s}\"}}}}\n",
+        .{ &good_hash, &good_hash, bad_hex },
+    );
+    defer allocator.free(json_with_bom);
+    try tmp.dir.writeFile(io, .{ .sub_path = HASH_FILE_NAME, .data = json_with_bom });
+
+    var m1 = loadManifest(allocator, io, dir);
+    defer freeManifest(allocator, &m1);
+    try std.testing.expectEqual(@as(usize, 1), m1.count());
+    try std.testing.expect(m1.get("a.zig") != null);
+    try std.testing.expect(m1.get("b.zig") == null);
+    try std.testing.expect(m1.get("zmodu_version") == null);
+
+    // Truncated / corrupt JSON returns an empty manifest without leaking.
+    try tmp.dir.writeFile(io, .{ .sub_path = HASH_FILE_NAME, .data = "{\"files\":{\"a.zig\":\"" });
+    var m2 = loadManifest(allocator, io, dir);
+    defer freeManifest(allocator, &m2);
+    try std.testing.expectEqual(@as(usize, 0), m2.count());
 }

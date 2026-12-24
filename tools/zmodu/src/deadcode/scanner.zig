@@ -33,7 +33,11 @@ pub const Gitignore = struct {
         self.rules.deinit(self.alloc);
     }
 
-    pub fn addContent(self: *Gitignore, base_rel: []const u8, content: []const u8) !void {
+    pub fn addContent(self: *Gitignore, base_rel: []const u8, raw_content: []const u8) !void {
+        const content = if (std.mem.startsWith(u8, raw_content, "\xef\xbb\xbf"))
+            raw_content[3..]
+        else
+            raw_content;
         var lines = std.mem.splitScalar(u8, content, '\n');
         while (lines.next()) |raw_line| {
             const line = std.mem.trim(u8, raw_line, " \t\r");
@@ -72,7 +76,7 @@ pub const Gitignore = struct {
             else
                 stripBase(r.base, rel_path) orelse continue;
             const matched = if (!r.anchored and !r.has_slash)
-                basenameMatches(r.pattern, rel_path)
+                basenameMatches(r.pattern, rel_from_base)
             else if (r.anchored and !r.has_slash)
                 // `/name` matches the entry `name` relative to the
                 // .gitignore's directory (which also ignores its contents).
@@ -106,23 +110,32 @@ fn basenameMatches(pattern: []const u8, rel_path: []const u8) bool {
 }
 
 /// Minimal glob: `*` matches any run of characters (including `/`), `?` one
-/// character. `**` is treated like `*`.
+/// character. `**` is treated like `*`. Iterative two-pointer match runs in
+/// O(n * m) worst-case time with O(1) stack space (no exponential backtracking).
 pub fn globMatch(pattern: []const u8, s: []const u8) bool {
-    if (pattern.len == 0) return s.len == 0;
-    switch (pattern[0]) {
-        '*' => {
-            var i: usize = 1;
-            while (i < pattern.len and pattern[i] == '*') i += 1;
-            if (i == pattern.len) return true;
-            var j: usize = 0;
-            while (j <= s.len) : (j += 1) {
-                if (globMatch(pattern[i..], s[j..])) return true;
-            }
+    var pi: usize = 0;
+    var si: usize = 0;
+    var star_pi: ?usize = null;
+    var star_si: usize = 0;
+
+    while (si < s.len) {
+        if (pi < pattern.len and pattern[pi] == '*') {
+            while (pi < pattern.len and pattern[pi] == '*') pi += 1;
+            star_pi = pi;
+            star_si = si;
+        } else if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == s[si])) {
+            pi += 1;
+            si += 1;
+        } else if (star_pi) |sp| {
+            star_si += 1;
+            si = star_si;
+            pi = sp;
+        } else {
             return false;
-        },
-        '?' => return s.len > 0 and globMatch(pattern[1..], s[1..]),
-        else => return s.len > 0 and pattern[0] == s[0] and globMatch(pattern[1..], s[1..]),
+        }
     }
+    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
+    return pi == pattern.len;
 }
 
 const WalkContext = struct {
@@ -158,9 +171,6 @@ pub fn scan(
     };
     defer ctx.ignore.deinit();
 
-    var list: std.ArrayList([]const u8) = .empty;
-    defer list.deinit(alloc);
-
     const targets = if (args.len == 0) &[_][]const u8{"."} else args;
     for (targets) |arg| {
         const abs = std.fs.path.resolve(alloc, &.{ cwd_path, arg }) catch |err| {
@@ -172,7 +182,8 @@ pub fn scan(
         if (maybe_dir) |dir| {
             defer dir.close(io);
             ctx.root_abs = abs;
-            try walkDir(&ctx, dir, "");
+            ctx.ignore.rules.clearRetainingCapacity();
+            try walkDir(&ctx, dir, "", 0);
         } else |err| {
             if (err == error.NotDir) {
                 if (!std.mem.endsWith(u8, abs, ".zig")) continue;
@@ -201,7 +212,10 @@ pub fn scan(
     return files;
 }
 
-fn walkDir(ctx: *WalkContext, dir: Dir, rel: []const u8) !void {
+const MAX_WALK_DEPTH: usize = 64;
+
+fn walkDir(ctx: *WalkContext, dir: Dir, rel: []const u8, depth: usize) !void {
+    if (depth >= MAX_WALK_DEPTH) return;
     if (ctx.gitignore_enabled and rel.len == 0) {
         // Root-level `.gitignore` only, applied to the whole tree.
         if (readGitignore(ctx, dir, "")) |content| {
@@ -216,14 +230,17 @@ fn walkDir(ctx: *WalkContext, dir: Dir, rel: []const u8) !void {
         const full_rel = if (rel.len == 0)
             try ctx.alloc.dupe(u8, name)
         else
-            try std.fs.path.join(ctx.alloc, &.{ rel, name });
+            try ctx.alloc.print("{s}/{s}", .{ rel, name });
 
         switch (entry.kind) {
             .directory => {
                 if (ctx.ignore.isIgnored(full_rel, true)) continue;
-                const sub = try dir.openDir(ctx.io, name, .{ .iterate = true });
+                const sub = dir.openDir(ctx.io, name, .{ .iterate = true }) catch |err| {
+                    std.debug.print("zdeadcode: cannot open {s}: {s}\n", .{ full_rel, @errorName(err) });
+                    continue;
+                };
                 defer sub.close(ctx.io);
-                try walkDir(ctx, sub, full_rel);
+                try walkDir(ctx, sub, full_rel, depth + 1);
             },
             .file => {
                 if (!std.mem.endsWith(u8, name, ".zig")) continue;
@@ -246,7 +263,7 @@ fn isAlwaysSkipped(name: []const u8) bool {
 
 fn readGitignore(ctx: *WalkContext, dir: Dir, base_rel: []const u8) ![]const u8 {
     _ = base_rel;
-    return dir.readFileAlloc(ctx.io, ".gitignore", ctx.alloc, .unlimited);
+    return dir.readFileAlloc(ctx.io, ".gitignore", ctx.alloc, std.Io.Limit.limited(1024 * 1024));
 }
 
 fn addFile(ctx: *WalkContext, abs: []const u8) !void {
@@ -301,4 +318,22 @@ test "gitignore negation with base directory" {
     try std.testing.expect(ignore.isIgnored("sub/ignored.zig", false));
     try std.testing.expect(!ignore.isIgnored("sub/keep.zig", false));
     try std.testing.expect(!ignore.isIgnored("other/ignored.zig", false));
+}
+
+test "globMatch avoids exponential backtracking on pathological patterns" {
+    const pat = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+    const text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try std.testing.expect(!globMatch(pat, text));
+    try std.testing.expect(globMatch(pat, text ++ "b"));
+}
+
+test "gitignore strips UTF-8 BOM and scopes unanchored rules below base" {
+    var ignore = Gitignore{ .alloc = std.testing.allocator };
+    defer ignore.deinit();
+    try ignore.addContent("sub", "\xef\xbb\xbfsub\n*.tmp\n");
+
+    // `sub` inside `sub/.gitignore` must not match the ancestor `sub` segment itself.
+    try std.testing.expect(!ignore.isIgnored("sub/keep.zig", false));
+    try std.testing.expect(ignore.isIgnored("sub/sub", false));
+    try std.testing.expect(ignore.isIgnored("sub/a.tmp", false));
 }

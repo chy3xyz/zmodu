@@ -91,10 +91,18 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) u
     const alloc = arena.allocator();
 
     var cli: Cli = .{};
+    var end_of_flags = false;
     for (args) |arg| {
-        if (!applyFlag(&cli, arg)) {
-            cli.paths.append(alloc, arg) catch return fail("out of memory", .{});
+        if (!end_of_flags and std.mem.eql(u8, arg, "--")) {
+            end_of_flags = true;
+            continue;
         }
+        if (!end_of_flags and applyFlag(&cli, arg)) continue;
+        if (!end_of_flags and arg.len > 1 and arg[0] == '-') {
+            std.debug.print("zmodu deadcode: unknown option: {s}\n", .{arg});
+            return 2;
+        }
+        cli.paths.append(alloc, arg) catch return fail("out of memory", .{});
     }
 
     if (cli.help) {
@@ -117,13 +125,15 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) u
         return 2;
     }
 
+    const max_source_bytes: usize = 16 * 1024 * 1024;
     var sources: std.ArrayList(analyze.File) = .empty;
     var root_paths: std.ArrayList([]const u8) = .empty;
     for (files) |f| {
-        const content = std.Io.Dir.cwd().readFileAlloc(io, f.path, alloc, .unlimited) catch |err| {
+        const content = std.Io.Dir.cwd().readFileAlloc(io, f.path, allocator, std.Io.Limit.limited(max_source_bytes)) catch |err| {
             std.debug.print("zmodu deadcode: cannot read {s}: {s}\n", .{ f.display, @errorName(err) });
             continue;
         };
+        defer allocator.free(content);
         const source: [:0]u8 = alloc.allocSentinel(u8, content.len, 0) catch |err| {
             return fail("out of memory: {s}", .{@errorName(err)});
         };

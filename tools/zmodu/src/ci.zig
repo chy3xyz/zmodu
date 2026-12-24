@@ -68,6 +68,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     }) catch |err| {
         recordStep(allocator, &results, &owned, "compile", false, @errorName(err));
         stdout.print("[compile] ERROR: cannot run `zig build`: {s}\n", .{@errorName(err)}) catch return 1;
+        flushLife(io, allocator, dir, life_enabled, results.items, stdout) catch return 1;
         stdout.flush() catch return 1;
         return 1;
     };
@@ -108,6 +109,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         }) catch |err| {
             recordStep(allocator, &results, &owned, "fmt", false, @errorName(err));
             stdout.print("[fmt] ERROR: cannot run `zig fmt --check`: {s}\n", .{@errorName(err)}) catch return 1;
+            flushLife(io, allocator, dir, life_enabled, results.items, stdout) catch return 1;
             stdout.flush() catch return 1;
             return 1;
         };
@@ -133,6 +135,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const report = verify_mod.verifyProject(allocator, io, dir) catch |err| {
         recordStep(allocator, &results, &owned, "verify", false, @errorName(err));
         stdout.print("[verify] ERROR: {s}\n", .{@errorName(err)}) catch return 1;
+        flushLife(io, allocator, dir, life_enabled, results.items, stdout) catch return 1;
         stdout.flush() catch return 1;
         return 1;
     };
@@ -162,6 +165,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const audit_json = audit_mod.auditJsonFor(io, allocator, dir) catch |err| {
         recordStep(allocator, &results, &owned, "audit", false, @errorName(err));
         stdout.print("[audit] ERROR: {s}\n", .{@errorName(err)}) catch return 1;
+        flushLife(io, allocator, dir, life_enabled, results.items, stdout) catch return 1;
         stdout.flush() catch return 1;
         return 1;
     };
@@ -188,13 +192,17 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     for ([_][]const u8{ "src", "tools" }) |sub| {
         const abs = std.fs.path.resolve(allocator, &.{ dir, sub }) catch continue;
         if (dirExists(io, abs)) {
-            dc_owned.append(allocator, abs) catch return 1;
+            dc_owned.append(allocator, abs) catch {
+                allocator.free(abs);
+                return 1;
+            };
             dc_paths.append(allocator, abs) catch return 1;
         } else {
             allocator.free(abs);
         }
     }
     if (dc_paths.items.len > 1) {
+        stdout.flush() catch return 1;
         const dc_code = deadcode_mod.run(io, allocator, dc_paths.items);
         if (dc_code == 0) {
             recordStep(allocator, &results, &owned, "deadcode", true, "deadcode");
@@ -213,8 +221,9 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     // 6. doctor — architecture health (cycles + source-level entanglement). CI
     // already runs exactly this per example app, so folding it in means an app
     // author gets the same gate from one command. In-process: doctor prints its own
-    // report, and exits 1 on blocking findings.
+    // report, and exits 1 on blocking findings (2 on scan/IO error — fail-closed).
     {
+        stdout.flush() catch return 1;
         const doc_code = doctor_mod.run(io, allocator, &.{dir});
         if (doc_code == 0) {
             recordStep(allocator, &results, &owned, "doctor", true, "doctor");
@@ -224,13 +233,16 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
             recordStep(allocator, &results, &owned, "doctor", false, "architecture health");
             stdout.print("[doctor] FAIL (architecture health)\n", .{}) catch return 1;
         } else {
-            stdout.print("[doctor] SKIP ({d})\n", .{doc_code}) catch return 1;
+            failed = true;
+            recordStep(allocator, &results, &owned, "doctor", false, "doctor execution error");
+            stdout.print("[doctor] ERROR (exit {d})\n", .{doc_code}) catch return 1;
         }
     }
 
     // 7. harden — static performance and security scan. Advisory findings print
-    // and do not fail the gate; blocking findings exit 1.
+    // and do not fail the gate; blocking findings exit 1 (2 on scan/IO error — fail-closed).
     {
+        stdout.flush() catch return 1;
         const harden_code = harden_mod.run(io, allocator, &.{dir});
         if (harden_code == 0) {
             recordStep(allocator, &results, &owned, "harden", true, "harden");
@@ -240,26 +252,15 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
             recordStep(allocator, &results, &owned, "harden", false, "performance or security");
             stdout.print("[harden] FAIL (performance or security)\n", .{}) catch return 1;
         } else {
-            stdout.print("[harden] SKIP ({d})\n", .{harden_code}) catch return 1;
+            failed = true;
+            recordStep(allocator, &results, &owned, "harden", false, "harden execution error");
+            stdout.print("[harden] ERROR (exit {d})\n", .{harden_code}) catch return 1;
         }
     }
 
     // --life: failing gates become life issues (dedup'd by fingerprint). This
     // is a side-channel record — it must never change ci's own exit code.
-    if (life_enabled) {
-        var any_failed = false;
-        for (results.items) |r| {
-            if (!r.ok) {
-                any_failed = true;
-                break;
-            }
-        }
-        if (any_failed) {
-            life_mod.recordCi(io, allocator, dir, results.items) catch {
-                stdout.print("[life] ERROR: failed to record life issues\n", .{}) catch return 1;
-            };
-        }
-    }
+    flushLife(io, allocator, dir, life_enabled, results.items, stdout) catch return 1;
 
     if (failed) {
         stdout.print("summary: FAIL\n", .{}) catch return 1;
@@ -268,6 +269,29 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     }
     stdout.flush() catch return 1;
     return if (failed) 1 else 0;
+}
+
+fn flushLife(
+    io: Io,
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    life_enabled: bool,
+    results: []const life_mod.StepResult,
+    stdout: anytype,
+) !void {
+    if (!life_enabled) return;
+    var any_failed = false;
+    for (results) |r| {
+        if (!r.ok) {
+            any_failed = true;
+            break;
+        }
+    }
+    if (any_failed) {
+        life_mod.recordCi(io, allocator, dir, results) catch {
+            try stdout.print("[life] ERROR: failed to record life issues\n", .{});
+        };
+    }
 }
 
 fn writeOut(io: Io, s: []const u8) !void {

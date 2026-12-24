@@ -45,6 +45,8 @@ pub const zent_error_map = [_]http.ErrorMapping{
     .{ .err = error.PoolExhausted, .status = 503 },
     .{ .err = error.PoolWaitTimeout, .status = 503 },
     .{ .err = error.PoolClosed, .status = 503 },
+    .{ .err = error.ReplicaUnavailable, .status = 503 },
+    .{ .err = error.ShardUnavailable, .status = 503 },
     .{ .err = error.DeadlockDetected, .status = 503 },
     .{ .err = error.SerializationFailure, .status = 503 },
     .{ .err = error.LockTimeout, .status = 503 },
@@ -106,6 +108,8 @@ test "zent error map covers privacy and constraints" {
     try std.testing.expectEqual(@as(?u16, 409), statusFor(error.UniqueViolation));
     try std.testing.expectEqual(@as(?u16, 409), statusFor(error.NotSingular));
     try std.testing.expectEqual(@as(?u16, 503), statusFor(error.PoolExhausted));
+    try std.testing.expectEqual(@as(?u16, 503), statusFor(error.ReplicaUnavailable));
+    try std.testing.expectEqual(@as(?u16, 503), statusFor(error.ShardUnavailable));
     try std.testing.expectEqual(@as(?u16, 500), statusFor(error.AggregateRequiresScan));
     try std.testing.expectEqual(@as(?u16, 500), statusFor(error.ModifyRemovedPredicates));
     try std.testing.expect(statusFor(error.NotFound) == null); // built-in respondErr

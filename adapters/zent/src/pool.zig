@@ -13,14 +13,16 @@ pub const SQLiteDriver = zent.sql_sqlite.SQLiteDriver;
 /// When `pool.production_preset` is true and `base` has `productionRecommended`,
 /// start from that preset then overlay env sizes.
 pub fn optionsFromZentPool(comptime Options: type, pool: zmodu.app_settings.ZentPool) Options {
+    const max_conns = @max(pool.max_connections, 1);
+    const min_conns = @min(@max(pool.min_connections, 1), max_conns);
     var opts: Options = if (pool.production_preset and @hasDecl(Options, "productionRecommended"))
         Options.productionRecommended()
     else
         .{};
     if (@hasDecl(Options, "with")) {
         opts = opts.with(.{
-            .min_connections = pool.min_connections,
-            .max_connections = pool.max_connections,
+            .min_connections = min_conns,
+            .max_connections = max_conns,
             .max_wait_ms = pool.max_wait_ms,
             .max_idle_secs = pool.max_idle_secs,
             .max_lifetime_secs = pool.max_lifetime_secs,
@@ -28,8 +30,8 @@ pub fn optionsFromZentPool(comptime Options: type, pool: zmodu.app_settings.Zent
             .query_timeout_ms = pool.query_timeout_ms,
         });
     } else {
-        opts.min_connections = pool.min_connections;
-        opts.max_connections = pool.max_connections;
+        opts.min_connections = min_conns;
+        opts.max_connections = max_conns;
         opts.max_wait_ms = pool.max_wait_ms;
         opts.max_idle_secs = pool.max_idle_secs;
         opts.max_lifetime_secs = pool.max_lifetime_secs;
@@ -44,9 +46,13 @@ pub fn optionsFromSettings(comptime Options: type, settings: zmodu.AppSettings) 
     return optionsFromZentPool(Options, settings.zent_pool);
 }
 
-/// Refuse `:memory:` before constructing `PooledEnv` (each pool conn = separate DB).
+/// Refuse `:memory:`, empty temporary paths, and non-shared `file::memory:` URIs
+/// before constructing `PooledEnv` (each pool conn = separate DB).
 pub fn requireFileSqlite(path: []const u8) error{MemorySqliteNeedsStoreEnv}!void {
-    if (zmodu.app_settings.isMemorySqlite(path)) return error.MemorySqliteNeedsStoreEnv;
+    if (path.len == 0 or zmodu.app_settings.isMemorySqlite(path)) return error.MemorySqliteNeedsStoreEnv;
+    if (std.mem.startsWith(u8, path, "file::memory:") and std.mem.indexOf(u8, path, "cache=shared") == null) {
+        return error.MemorySqliteNeedsStoreEnv;
+    }
 }
 
 /// Open file-backed SQLite with `PooledEnv` sized from `ZentPool`.
@@ -62,9 +68,11 @@ pub fn openPooledSqlite(
     pool_cfg: zmodu.app_settings.ZentPool,
 ) !PooledEnv(SQLiteDriver, Infos) {
     try requireFileSqlite(path);
+    const max_conns = @max(pool_cfg.max_connections, 1);
+    const min_conns = @min(@max(pool_cfg.min_connections, 1), max_conns);
     return PooledEnv(SQLiteDriver, Infos).open(allocator, path, .{
-        .min_connections = pool_cfg.min_connections,
-        .max_connections = pool_cfg.max_connections,
+        .min_connections = min_conns,
+        .max_connections = max_conns,
     });
 }
 
@@ -123,4 +131,50 @@ test "optionsFromZentPool production preset shape" {
 test "requireFileSqlite rejects memory path" {
     try std.testing.expectError(error.MemorySqliteNeedsStoreEnv, requireFileSqlite(":memory:"));
     try requireFileSqlite("app.db");
+}
+
+test "optionsFromZentPool clamps zero and inverted pool bounds" {
+    const Options = struct {
+        min_connections: usize = 1,
+        max_connections: usize = 8,
+        max_wait_ms: u32 = 0,
+        max_idle_secs: u32 = 300,
+        max_lifetime_secs: u32 = 3600,
+        health_check_on_borrow: bool = true,
+        query_timeout_ms: ?u32 = null,
+    };
+    const zero_pool = zmodu.app_settings.ZentPool{
+        .min_connections = 0,
+        .max_connections = 0,
+        .max_wait_ms = 0,
+        .max_idle_secs = 300,
+        .max_lifetime_secs = 3600,
+        .query_timeout_ms = null,
+        .health_check_on_borrow = true,
+        .production_preset = false,
+    };
+    const opts_zero = optionsFromZentPool(Options, zero_pool);
+    try std.testing.expectEqual(@as(usize, 1), opts_zero.min_connections);
+    try std.testing.expectEqual(@as(usize, 1), opts_zero.max_connections);
+
+    const inverted_pool = zmodu.app_settings.ZentPool{
+        .min_connections = 10,
+        .max_connections = 4,
+        .max_wait_ms = 0,
+        .max_idle_secs = 300,
+        .max_lifetime_secs = 3600,
+        .query_timeout_ms = null,
+        .health_check_on_borrow = true,
+        .production_preset = false,
+    };
+    const opts_inv = optionsFromZentPool(Options, inverted_pool);
+    try std.testing.expectEqual(@as(usize, 4), opts_inv.min_connections);
+    try std.testing.expectEqual(@as(usize, 4), opts_inv.max_connections);
+}
+
+test "requireFileSqlite rejects empty and unshared memory URI" {
+    try std.testing.expectError(error.MemorySqliteNeedsStoreEnv, requireFileSqlite(""));
+    try std.testing.expectError(error.MemorySqliteNeedsStoreEnv, requireFileSqlite("file::memory:"));
+    try std.testing.expectError(error.MemorySqliteNeedsStoreEnv, requireFileSqlite("file::memory:?mode=memory"));
+    try requireFileSqlite("file::memory:?cache=shared");
 }

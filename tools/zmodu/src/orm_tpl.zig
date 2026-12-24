@@ -41,11 +41,12 @@ pub const zent_root_zig = @embedFile("templates/orm/zent/root.zig.tpl");
 pub const zent_module_zig = @embedFile("templates/orm/zent/module.zig.tpl");
 
 fn replaceAll(allocator: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]const u8 {
+    if (needle.len == 0) return allocator.dupe(u8, haystack);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < haystack.len) {
-        if (i + needle.len <= haystack.len and std.mem.eql(u8, haystack[i..][0..needle.len], needle)) {
+        if (haystack.len - i >= needle.len and std.mem.eql(u8, haystack[i..][0..needle.len], needle)) {
             try out.appendSlice(allocator, replacement);
             i += needle.len;
         } else {
@@ -86,17 +87,15 @@ pub fn expandOrmTest(
 
 /// Replace `{{KEY}}` placeholders with values. Keys and values are paired in order.
 pub fn expandTemplate(allocator: std.mem.Allocator, template: []const u8, keys: []const []const u8, values: []const []const u8) ![]const u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(allocator, template);
+    if (keys.len != values.len) return error.MismatchedTemplateArgs;
+    var cur: []const u8 = try allocator.dupe(u8, template);
+    errdefer allocator.free(cur);
     for (keys, values) |key, value| {
-        const cur = try buf.toOwnedSlice(allocator);
         const next = try replaceAll(allocator, cur, key, value);
         allocator.free(cur);
-        buf = .empty;
-        try buf.appendSlice(allocator, next);
-        allocator.free(next);
+        cur = next;
     }
-    return buf.toOwnedSlice(allocator);
+    return cur;
 }
 
 // ── Tests ──
@@ -187,4 +186,29 @@ test "embedded templates are non-empty" {
 
 test "sqlx_model_header contains MODULE_NAME placeholder" {
     try std.testing.expect(std.mem.indexOf(u8, sqlx_model_header, "<<MODULE_NAME>>") != null);
+}
+
+test "replaceAll empty needle returns copy without hanging" {
+    const allocator = std.testing.allocator;
+    const result = try replaceAll(allocator, "hello", "", "X");
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings("hello", result);
+}
+
+test "expandTemplate handles OOM without leaks and rejects mismatched lengths" {
+    const allocator = std.testing.allocator;
+    const keys = [_][]const u8{ "{{A}}", "{{B}}" };
+    const vals = [_][]const u8{ "alpha", "beta" };
+    const short_vals = [_][]const u8{"only_one"};
+
+    try std.testing.expectError(error.MismatchedTemplateArgs, expandTemplate(allocator, "{{A}} {{B}}", &keys, &short_vals));
+
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, ks: []const []const u8, vs: []const []const u8) !void {
+            const out = try expandTemplate(a, "{{A}}-{{B}}-{{A}}", ks, vs);
+            defer a.free(out);
+            try std.testing.expectEqualStrings("alpha-beta-alpha", out);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Runner.run, .{ keys[0..], vals[0..] });
 }

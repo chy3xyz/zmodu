@@ -188,18 +188,33 @@ pub fn analyze(
     options: Options,
 ) !Result {
     const arena = try backing_alloc.create(std.heap.ArenaAllocator);
+    errdefer backing_alloc.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(backing_alloc);
     errdefer arena.deinit();
     const alloc = arena.allocator();
+
+    const asts = try alloc.alloc(Ast, files.len);
+    const parsed = try alloc.alloc(bool, files.len);
+    @memset(parsed, false);
+    const file_maps = try alloc.alloc(FileMaps, files.len);
+    for (file_maps) |*fm| {
+        fm.* = .{
+            .decl_sites = std.AutoHashMap(u32, usize).init(alloc),
+            .name_map = std.StringHashMap(usize).init(alloc),
+            .aliases = std.StringHashMap(AliasInfo).init(alloc),
+            .line_starts = .empty,
+            .decl_indices = .empty,
+        };
+    }
 
     var an = Analyzer{
         .alloc = alloc,
         .opts = options,
         .files = files,
-        .asts = try alloc.alloc(Ast, files.len),
-        .parsed = try alloc.alloc(bool, files.len),
+        .asts = asts,
+        .parsed = parsed,
         .file_by_path = std.StringHashMap(usize).init(alloc),
-        .file_maps = try alloc.alloc(FileMaps, files.len),
+        .file_maps = file_maps,
         .decls = .empty,
         .adj = .empty,
         .root_refs = .empty,
@@ -214,20 +229,13 @@ pub fn analyze(
 
     for (files, 0..) |f, i| {
         try an.file_by_path.put(f.path, i);
-        an.parsed[i] = false;
-        an.file_maps[i] = .{
-            .decl_sites = std.AutoHashMap(u32, usize).init(alloc),
-            .name_map = std.StringHashMap(usize).init(alloc),
-            .aliases = std.StringHashMap(AliasInfo).init(alloc),
-            .line_starts = .empty,
-            .decl_indices = .empty,
-        };
         try buildLineStarts(&an, i);
     }
 
     // Parse.
     for (files, 0..) |f, i| {
         var ast = Ast.parse(alloc, f.source, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
             an.summary.parse_errors += 1;
             std.debug.print("zdeadcode: failed to parse {s}: {s}\n", .{ f.display_path, @errorName(err) });
             continue;
@@ -377,14 +385,17 @@ fn fileAst(an: *Analyzer, fi: usize) Ast {
 // Declaration collection
 // ---------------------------------------------------------------------------
 
+const MAX_DECL_DEPTH: usize = 128;
+
 fn collectFile(an: *Analyzer, fi: usize) Allocator.Error!void {
     const ast = fileAst(an, fi);
     for (ast.rootDecls()) |node| {
-        try collectDecl(an, fi, node, null);
+        try collectDecl(an, fi, node, null, 0);
     }
 }
 
-fn collectDecl(an: *Analyzer, fi: usize, node: Ast.Node.Index, parent: ?usize) Allocator.Error!void {
+fn collectDecl(an: *Analyzer, fi: usize, node: Ast.Node.Index, parent: ?usize, depth: usize) Allocator.Error!void {
+    if (depth >= MAX_DECL_DEPTH) return;
     const ast = fileAst(an, fi);
     switch (ast.nodeTag(node)) {
         .fn_decl, .fn_proto => {
@@ -403,6 +414,7 @@ fn collectDecl(an: *Analyzer, fi: usize, node: Ast.Node.Index, parent: ?usize) A
             // In 0.17, `mut_token` is the `const`/`var` keyword itself; the
             // declaration name is the identifier that follows it.
             const name_tok = vd.ast.mut_token + 1;
+            if (name_tok >= ast.tokens.len) return;
             const name = ast.tokenSlice(name_tok);
             const is_export = vd.extern_export_token != null and
                 ast.tokenTag(vd.extern_export_token.?) == .keyword_export;
@@ -416,20 +428,21 @@ fn collectDecl(an: *Analyzer, fi: usize, node: Ast.Node.Index, parent: ?usize) A
             if (init_node) |init| {
                 if (containerKind(an, fi, init)) |ck| {
                     an.decls.items[d].kind = ck;
-                    try collectMembers(an, fi, init, d);
+                    try collectMembers(an, fi, init, d, depth + 1);
                 } else if (ast.nodeTag(init) == .error_set_decl) {
                     an.decls.items[d].kind = .error_set_decl;
                     try collectErrorSetMembers(an, fi, init, d);
                 }
 
                 // `const X = @This();` marks a file-as-container module.
-                if (parent == null and importPathOf(an, fi, init) == null and
+                const imported_file = try importPathOf(an, fi, init);
+                if (parent == null and imported_file == null and
                     isThisCall(an, fi, init))
                 {
                     an.file_maps[fi].self_decl = d;
                 }
 
-                if (importPathOf(an, fi, init)) |target_file| {
+                if (imported_file) |target_file| {
                     try an.file_maps[fi].aliases.put(name, .{ .file = target_file, .decl = d });
                 }
             }
@@ -445,7 +458,7 @@ fn collectDecl(an: *Analyzer, fi: usize, node: Ast.Node.Index, parent: ?usize) A
         },
         .test_decl => {
             const main_tok = ast.nodeMainToken(node);
-            const name: []const u8 = if (ast.tokenTag(main_tok + 1) == .string_literal)
+            const name: []const u8 = if (main_tok + 1 < ast.tokens.len and ast.tokenTag(main_tok + 1) == .string_literal)
                 try unquoteString(an, ast.tokenSlice(main_tok + 1))
             else
                 "<anonymous>";
@@ -512,12 +525,12 @@ fn addDecl(
     return idx;
 }
 
-fn collectMembers(an: *Analyzer, fi: usize, container_node: Ast.Node.Index, parent: usize) Allocator.Error!void {
+fn collectMembers(an: *Analyzer, fi: usize, container_node: Ast.Node.Index, parent: usize, depth: usize) Allocator.Error!void {
     const ast = fileAst(an, fi);
     var buf: [2]Ast.Node.Index = undefined;
     const cd = ast.fullContainerDecl(&buf, container_node) orelse return;
     for (cd.ast.members) |m| {
-        try collectDecl(an, fi, m, parent);
+        try collectDecl(an, fi, m, parent, depth);
     }
 }
 
@@ -597,7 +610,8 @@ fn scanFile(an: *Analyzer, fi: usize) !void {
 }
 
 fn declStartLessThan(decls: []Decl, a: usize, b: usize) bool {
-    return decls[a].start_tok < decls[b].start_tok;
+    if (decls[a].start_tok != decls[b].start_tok) return decls[a].start_tok < decls[b].start_tok;
+    return decls[a].end_tok > decls[b].end_tok;
 }
 
 fn prevNonDoc(ast: Ast, t: u32) ?u32 {
@@ -656,10 +670,11 @@ fn scanIdent(an: *Analyzer, fi: usize, t: u32, origin: ?usize) !void {
     // Chain base: `name.member...`
     if (next != null and ast.tokenTag(next.?) == .period) {
         if (fm.aliases.get(name)) |ai| {
-            const seg2_tok: u32 = next.? + 1;
-            if (seg2_tok < ast.tokens.len and ast.tokenTag(seg2_tok) == .identifier) {
-                if (resolveDeclInFile(an, ai.file, ast.tokenSlice(seg2_tok))) |td| {
-                    try addRef(an, origin, td);
+            if (nextNonDoc(ast, next.?)) |seg2_tok| {
+                if (ast.tokenTag(seg2_tok) == .identifier) {
+                    if (resolveDeclInFile(an, ai.file, ast.tokenSlice(seg2_tok))) |td| {
+                        try addRef(an, origin, td);
+                    }
                 }
             }
         }
@@ -677,29 +692,56 @@ fn scanBuiltin(an: *Analyzer, fi: usize, t: u32, origin: ?usize) !void {
     const bname = ast.tokenSlice(t);
 
     if (std.mem.eql(u8, bname, "@import")) {
-        var i: u32 = t + 1;
+        const lparen = nextNonDoc(ast, t) orelse return;
+        if (ast.tokenTag(lparen) != .l_paren) return;
+        var depth: usize = 1;
+        var i: u32 = lparen + 1;
         var import_path: ?[]const u8 = null;
+        var non_literal_arg = false;
         var rparen: ?u32 = null;
         while (i < ast.tokens.len) : (i += 1) {
             const tag = ast.tokenTag(i);
-            if (tag == .string_literal and import_path == null) {
-                import_path = try unquoteString(an, ast.tokenSlice(i));
-            } else if (tag == .r_paren) {
-                rparen = i;
-                break;
+            switch (tag) {
+                .l_paren => {
+                    depth += 1;
+                    if (depth == 2) non_literal_arg = true;
+                },
+                .r_paren => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        rparen = i;
+                        break;
+                    }
+                },
+                .string_literal => {
+                    if (depth == 1 and !non_literal_arg and import_path == null) {
+                        import_path = try unquoteString(an, ast.tokenSlice(i));
+                    } else if (depth == 1) {
+                        non_literal_arg = true;
+                    }
+                },
+                .comma, .doc_comment => {},
+                else => {
+                    if (depth == 1) non_literal_arg = true;
+                },
             }
         }
-        if (import_path) |raw_path| {
-            if (resolveImportPath(an, fi, raw_path)) |target_fi| {
-                try an.imported_files.put(target_fi, {});
-                an.summary.imports += 1;
-                if (rparen) |rp| {
-                    const j = rp + 1;
-                    if (j + 1 < ast.tokens.len and ast.tokenTag(j) == .period and
-                        ast.tokenTag(j + 1) == .identifier)
-                    {
-                        if (resolveDeclInFile(an, target_fi, ast.tokenSlice(j + 1))) |td| {
-                            try addRef(an, origin, td);
+        if (!non_literal_arg) {
+            if (import_path) |raw_path| {
+                if (try resolveImportPath(an, fi, raw_path)) |target_fi| {
+                    try an.imported_files.put(target_fi, {});
+                    an.summary.imports += 1;
+                    if (rparen) |rp| {
+                        if (nextNonDoc(ast, rp)) |dot_tok| {
+                            if (ast.tokenTag(dot_tok) == .period) {
+                                if (nextNonDoc(ast, dot_tok)) |ident_tok| {
+                                    if (ast.tokenTag(ident_tok) == .identifier) {
+                                        if (resolveDeclInFile(an, target_fi, ast.tokenSlice(ident_tok))) |td| {
+                                            try addRef(an, origin, td);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -742,7 +784,7 @@ fn resolveDeclInFile(an: *Analyzer, fi: usize, name: []const u8) ?usize {
     return an.file_maps[fi].name_map.get(name);
 }
 
-fn resolveImportPath(an: *Analyzer, fi: usize, raw_path: []const u8) ?usize {
+fn resolveImportPath(an: *Analyzer, fi: usize, raw_path: []const u8) Allocator.Error!?usize {
     // Skip package imports and exotic paths.
     if (std.mem.startsWith(u8, raw_path, "@")) return null;
     if (std.mem.indexOfScalar(u8, raw_path, '\\') != null) return null;
@@ -750,12 +792,12 @@ fn resolveImportPath(an: *Analyzer, fi: usize, raw_path: []const u8) ?usize {
 
     const file_path = an.files[fi].path;
     const dir = std.fs.path.dirname(file_path) orelse return null;
-    const joined = std.fs.path.resolve(an.alloc, &.{ dir, raw_path }) catch return null;
+    const joined = try std.fs.path.resolve(an.alloc, &.{ dir, raw_path });
     defer an.alloc.free(joined);
     return an.file_by_path.get(joined);
 }
 
-fn importPathOf(an: *Analyzer, fi: usize, node: Ast.Node.Index) ?usize {
+fn importPathOf(an: *Analyzer, fi: usize, node: Ast.Node.Index) Allocator.Error!?usize {
     const ast = fileAst(an, fi);
     const tag = ast.nodeTag(node);
     if (tag != .builtin_call and tag != .builtin_call_comma and
@@ -770,7 +812,7 @@ fn importPathOf(an: *Analyzer, fi: usize, node: Ast.Node.Index) ?usize {
     const params = ast.builtinCallParams(&buf, node) orelse return null;
     if (params.len == 0) return null;
     if (ast.nodeTag(params[0]) != .string_literal) return null;
-    const raw = unquoteString(an, ast.tokenSlice(ast.nodeMainToken(params[0]))) catch return null;
+    const raw = try unquoteString(an, ast.tokenSlice(ast.nodeMainToken(params[0])));
     return resolveImportPath(an, fi, raw);
 }
 
@@ -1131,4 +1173,47 @@ test "file-as-container (@This) member references" {
 
     try std.testing.expectEqual(@as(usize, 1), result.findings.len);
     try std.testing.expectEqualStrings("deadFn", result.findings[0].name);
+}
+
+test "analyze handles OOM at every allocation point without leaks or UB" {
+    const files = [_]File{
+        .{ .path = "/proj/a.zig", .display_path = "a.zig", .source =
+        \\const b = @import("b.zig");
+        \\pub fn main() void { b.used(); }
+        \\fn dead() void {}
+        \\
+        },
+        .{ .path = "/proj/b.zig", .display_path = "b.zig", .source =
+        \\pub fn used() void {}
+        \\
+        },
+    };
+    const Runner = struct {
+        fn run(a: std.mem.Allocator, fs: []const File) !void {
+            var res = try analyze(a, fs, .{});
+            defer res.deinit();
+            try std.testing.expectEqual(@as(usize, 1), res.findings.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{files[0..]});
+}
+
+test "scanBuiltin ignores nested string literals inside non-literal @import" {
+    const files = [_]File{
+        .{ .path = "/proj/main.zig", .display_path = "main.zig", .source =
+        \\fn pick(comptime p: []const u8) []const u8 { return p; }
+        \\pub fn main() void {
+        \\    _ = @import(pick("orphan.zig"));
+        \\}
+        \\
+        },
+        .{ .path = "/proj/orphan.zig", .display_path = "orphan.zig", .source =
+        \\pub fn foo() void {}
+        \\
+        },
+    };
+    var result = try analyze(std.testing.allocator, &files, .{ .binary = true });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.unused_files.len);
+    try std.testing.expectEqual(@as(usize, 1), result.unused_files[0]);
 }
