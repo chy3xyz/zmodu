@@ -27,7 +27,7 @@ pub const Clock = union(enum) {
     pub fn nowMs(self: Clock) i64 {
         return switch (self) {
             .monotonic => Time.monotonicNowMilliseconds(),
-            .manual => |m| m.now_ms,
+            .manual => |m| @atomicLoad(i64, &m.now_ms, .acquire),
         };
     }
 
@@ -36,11 +36,15 @@ pub const Clock = union(enum) {
         now_ms: i64 = 0,
 
         pub fn advance(self: *Manual, ms: i64) void {
-            self.now_ms += ms;
+            var cur = @atomicLoad(i64, &self.now_ms, .monotonic);
+            while (true) {
+                const next = cur +| ms;
+                cur = @cmpxchgWeak(i64, &self.now_ms, cur, next, .acq_rel, .monotonic) orelse return;
+            }
         }
 
         pub fn set(self: *Manual, ms: i64) void {
-            self.now_ms = ms;
+            @atomicStore(i64, &self.now_ms, ms, .release);
         }
 
         pub fn clock(self: *Manual) Clock {
@@ -61,4 +65,26 @@ test "Clock: monotonic advances, manual only when told" {
     try std.testing.expectEqual(@as(i64, 1_500), c.nowMs());
     manual.set(0);
     try std.testing.expectEqual(@as(i64, 0), c.nowMs());
+}
+
+test "Clock.Manual: advance saturates on i64 overflow and stays atomic across threads" {
+    var manual = Clock.Manual{ .now_ms = std.math.maxInt(i64) - 10 };
+    manual.advance(100);
+    try std.testing.expectEqual(std.math.maxInt(i64), manual.clock().nowMs());
+
+    manual.set(std.math.minInt(i64) + 10);
+    manual.advance(-100);
+    try std.testing.expectEqual(std.math.minInt(i64), manual.clock().nowMs());
+
+    manual.set(0);
+    const c = manual.clock();
+    const Reader = struct {
+        fn run(clk: Clock, target: i64) void {
+            while (clk.nowMs() < target) std.atomic.spinLoopHint();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ c, 500 });
+    for (0..500) |_| manual.advance(1);
+    t.join();
+    try std.testing.expectEqual(@as(i64, 500), c.nowMs());
 }

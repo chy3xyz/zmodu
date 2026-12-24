@@ -624,7 +624,9 @@ pub const Scheduler = struct {
         // consumer in the dequeue window (see `push`). The floor of two is the
         // ring's own minimum (a 1-slot ring cannot tell "free" from "not read
         // yet"), and it rounds *up*, never down.
-        const capacity = @max(std.math.ceilPowerOfTwo(usize, config.max_pooled_workers + threads_n) catch
+        const required = std.math.add(usize, config.max_pooled_workers, threads_n) catch
+            return error.PoolTooLarge;
+        const capacity = @max(std.math.ceilPowerOfTwo(usize, required) catch
             return error.PoolTooLarge, 2);
         const self = try allocator.create(Self);
         errdefer allocator.destroy(self);
@@ -1052,9 +1054,10 @@ pub const Scheduler = struct {
 
         const now = self.clock.nowMs();
         // A monotonic clock cannot go backwards, but a *manual* one (or a clock
-        // that wrapped) can produce a negative gap. Counting that as a wait would
-        // poison `wait_max_ms` with a huge unsigned value, so it is dropped.
-        const waited = now - then;
+        // that wrapped) can produce a negative or overflowing gap. Counting that
+        // as a wait would poison `wait_max_ms` with a huge unsigned value, so it
+        // is dropped.
+        const waited = std.math.sub(i64, now, then) catch return;
         if (waited < 0) return;
         const w: u64 = @intCast(waited);
 

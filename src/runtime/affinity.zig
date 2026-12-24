@@ -102,7 +102,8 @@ pub const PinError = error{
 pub fn pinCurrentThread(cpu_index: usize) PinError!void {
     switch (builtin.target.os.tag) {
         .linux => {
-            if (cpu_index >= std.os.linux.CPU_SETSIZE) return error.PinFailed;
+            const max_cpus = @bitSizeOf(std.os.linux.cpu_set_t);
+            if (cpu_index >= max_cpus) return error.PinFailed;
             var set: std.os.linux.cpu_set_t = @splat(0);
             set[cpu_index / @bitSizeOf(usize)] =
                 @as(usize, 1) << @intCast(cpu_index % @bitSizeOf(usize));
@@ -125,12 +126,13 @@ test "affinity: pinCurrentThread pins where it can and refuses to pretend elsewh
 
             // Pin to a CPU the process is *already* allowed to run on, so a
             // failure here cannot mean anything but a real bug.
+            const max_cpus = @bitSizeOf(linux.cpu_set_t);
             var cpu: usize = 0;
-            while (cpu < linux.CPU_SETSIZE) : (cpu += 1) {
+            while (cpu < max_cpus) : (cpu += 1) {
                 const mask = @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
                 if (before[cpu / @bitSizeOf(usize)] & mask != 0) break;
             }
-            try std.testing.expect(cpu < linux.CPU_SETSIZE);
+            try std.testing.expect(cpu < max_cpus);
 
             // The test runner's thread keeps running after this test, so leave
             // the original set behind — a thread stuck on one core would skew
@@ -160,6 +162,20 @@ test "affinity: pinCurrentThread pins where it can and refuses to pretend elsewh
             try std.testing.expect(!supported);
             try std.testing.expectError(error.Unsupported, pinCurrentThread(0));
             try std.testing.expectError(error.Unsupported, pinCurrentThread(7));
+        },
+    }
+}
+
+test "affinity: pinCurrentThread rejects out-of-range cpu_index without panic" {
+    switch (builtin.target.os.tag) {
+        .linux => {
+            const max_cpus = @bitSizeOf(std.os.linux.cpu_set_t);
+            try std.testing.expectEqual(@as(usize, std.os.linux.CPU_SETSIZE * 8), max_cpus);
+            try std.testing.expectError(error.PinFailed, pinCurrentThread(max_cpus));
+            try std.testing.expectError(error.PinFailed, pinCurrentThread(std.math.maxInt(usize)));
+        },
+        else => {
+            try std.testing.expectError(error.Unsupported, pinCurrentThread(std.math.maxInt(usize)));
         },
     }
 }

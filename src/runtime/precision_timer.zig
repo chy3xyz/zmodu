@@ -298,7 +298,7 @@ pub const PrecisionTimer = struct {
         return .{
             .buffer = buffer,
             .spin_window_ns = @max(options.spin_window_ns, 0),
-            .max_sleep_chunk_ns = if (options.max_sleep_chunk_ns < 0) std.math.maxInt(i64) else options.max_sleep_chunk_ns,
+            .max_sleep_chunk_ns = if (options.max_sleep_chunk_ns <= 0) std.math.maxInt(i64) else options.max_sleep_chunk_ns,
         };
     }
 
@@ -386,7 +386,7 @@ pub const PrecisionTimer = struct {
     /// propagated rather than absorbed.
     pub fn waitUntil(self: *PrecisionTimer, io: std.Io, deadline_ns: i64) error{Canceled}!void {
         while (true) {
-            const remaining = deadline_ns - nowNs();
+            const remaining = deadline_ns -| nowNs();
             if (remaining <= 0) return;
             if (remaining > self.spin_window_ns) {
                 // Two bounds on one sleep, and each is load-bearing:
@@ -461,7 +461,7 @@ pub const PrecisionTimer = struct {
         var rounds: u64 = 0;
         while (nowNs() < deadline_ns) : (rounds += 1) std.atomic.spinLoopHint();
         self.spin_rounds += rounds;
-        self.spun_ns += @intCast(nowNs() - start);
+        self.spun_ns += @intCast(@max(nowNs() -| start, 0));
     }
 
     /// Min-heap by `(deadline_ns, token)`. The tie order is part of the
@@ -1208,4 +1208,10 @@ fn waitForDeliveries(done: *std.atomic.Value(usize), target: usize) bool {
         };
     }
     return false;
+}
+
+test "precision-timer: zero max_sleep_chunk_ns normalizes to uncapped" {
+    var queue: [4]PrecisionTimer.Entry = undefined;
+    const t = PrecisionTimer.init(&queue, .{ .max_sleep_chunk_ns = 0 });
+    try std.testing.expectEqual(std.math.maxInt(i64), t.max_sleep_chunk_ns);
 }

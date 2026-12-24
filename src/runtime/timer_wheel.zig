@@ -590,7 +590,11 @@ pub fn Wheel(comptime Payload: type) type {
                     var it = self.slots[l][s];
                     self.slots[l][s] = null;
                     self.tails[l][s] = null;
-                    while (it) |node| : (it = node.next) {
+                    while (it) |node| {
+                        // Capture `next` BEFORE clearing `node.next` (and before
+                        // any OOM `destroy(node)`), otherwise every node after
+                        // the first in a slot is silently dropped and leaked.
+                        it = node.next;
                         node.next = null;
                         node.prev = null;
                         still_pending.append(self.allocator, node) catch {
@@ -971,6 +975,23 @@ test "Wheel survives a long stall and fires everything due" {
     _ = try wheel.schedule(120_100, 4);
     _ = wheel.advance(120_200, &rec, Recorder(u32).on_fire);
     try std.testing.expectEqual(@as(u32, 4), rec.fired.items[rec.fired.items.len - 1]);
+}
+
+test "Wheel advanceCoarse fires all timers sharing the same slot without dropping or leaking" {
+    var wheel = Wheel(u32).init(std.testing.allocator, 0);
+    defer wheel.deinit();
+    var rec = Recorder(u32){};
+    defer rec.deinit();
+
+    // All three land in the same fine slot (100ms). Previously advanceCoarse
+    // nulled `node.next` before its `: (it = node.next)` continue expr, dropping
+    // timers 2 and 3 permanently and leaking their nodes.
+    _ = try wheel.schedule(100, 1);
+    _ = try wheel.schedule(100, 2);
+    _ = try wheel.schedule(100, 3);
+    try std.testing.expectEqual(@as(usize, 3), wheel.advance(10_000, &rec, Recorder(u32).on_fire));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, rec.fired.items);
+    try std.testing.expectEqual(@as(usize, 0), wheel.pendingCount());
 }
 
 test "Wheel keeps long timers pending across many fine advances" {

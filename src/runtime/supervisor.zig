@@ -152,8 +152,9 @@ pub const Group = struct {
     }
 
     pub fn addSubgroup(self: *Group, allocator: std.mem.Allocator, child: *Group) !usize {
+        const idx = try self.add(allocator, .{ .group = child });
         child.parent = self;
-        return self.add(allocator, .{ .group = child });
+        return idx;
     }
 
     pub fn deinit(self: *Group, allocator: std.mem.Allocator) void {
@@ -191,7 +192,9 @@ pub const Group = struct {
         return self.members.items.len;
     }
 
-    fn indexOfGroup(self: *const Group, child: *const Group) ?usize {
+    fn indexOfGroup(self: *Group, child: *const Group) ?usize {
+        self.lock.acquire();
+        defer self.lock.release();
         for (self.members.items, 0..) |m, i| switch (m) {
             .group => |g| if (g == child) return i,
             .worker => {},
@@ -230,9 +233,9 @@ pub const Group = struct {
 
         switch (self.policy) {
             .stop_group => unreachable, // handled above
-            .one_for_one => self.restartMembers(index, index + 1),
-            .one_for_all => self.restartMembers(0, self.members.items.len),
-            .rest_for_one => self.restartMembers(index, self.members.items.len),
+            .one_for_one => self.restartMembers(index, index +| 1),
+            .one_for_all => self.restartMembers(0, std.math.maxInt(usize)),
+            .rest_for_one => self.restartMembers(index, std.math.maxInt(usize)),
         }
         return .rebuild;
     }
@@ -244,7 +247,7 @@ pub const Group = struct {
     fn charge(self: *Group, now_ms: i64) Charge {
         self.lock.acquire();
         defer self.lock.release();
-        if (self.intensity.window_ms > 0 and now_ms - self.window_start_ms > self.intensity.window_ms) {
+        if (self.intensity.window_ms > 0 and now_ms -| self.window_start_ms > self.intensity.window_ms) {
             self.window_start_ms = now_ms;
             self.restarts_in_window = 0;
         }
@@ -264,7 +267,8 @@ pub const Group = struct {
         self.lock.acquire();
         defer self.lock.release();
         const hi = @min(end, self.members.items.len);
-        for (self.members.items[start..hi]) |m| switch (m) {
+        const lo = @min(start, hi);
+        for (self.members.items[lo..hi]) |m| switch (m) {
             .worker => |w| w.request_restart(w.ptr),
             // A child group asked to rebuild resets its own budget too: the
             // parent rebuilding a subtree is a fresh start for that subtree's
@@ -278,7 +282,7 @@ pub const Group = struct {
     /// restarts this group as one of its members.
     pub fn restartSubtree(self: *Group) void {
         self.resetBudget();
-        self.restartMembers(0, self.members.items.len);
+        self.restartMembers(0, std.math.maxInt(usize));
     }
 
     /// Take the whole subtree down. Each member's own thread does its own stop,
@@ -504,4 +508,24 @@ test "Supervisor: stop_group does not escalate — the declaration is the answer
     // subtree stops and says so, rather than handing the decision upward.
     try std.testing.expectEqual(@as(u32, 0), mate.stops.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), mate.restarts.load(.monotonic));
+}
+
+test "Supervisor: restartMembers clamps out-of-range start and addSubgroup OOM keeps parent null" {
+    const a = std.testing.allocator;
+    var parent = Group.init(.one_for_all, .{ .max_restarts = 2, .window_ms = 1000 });
+    defer parent.deinit(a);
+    var child = Group.init(.one_for_one, .{});
+    defer child.deinit(a);
+
+    // Out-of-range start must be a safe no-op rather than slicing start > hi.
+    parent.restartMembers(99, 100);
+
+    // OOM on addSubgroup must not leave a dangling parent pointer on child.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parent.addSubgroup(failing.allocator(), &child));
+    try std.testing.expect(child.parent == null);
+
+    // Extreme negative window_start_ms must not overflow i64 subtraction in charge().
+    parent.window_start_ms = std.math.minInt(i64);
+    try std.testing.expectEqual(SelfAction.rebuild, parent.onMemberDown(0, 10));
 }

@@ -81,10 +81,12 @@ pub fn Pool(comptime T: type) type {
             // Pre-create min idle connections
             var i: u32 = 0;
             // Every connection this loop builds is owned by `pool` only once it is
-            // in `idle_conns`; a failure part-way (the `append` above running out
-            // of memory) returned an error to a caller that never got a `pool`, so
-            // each created connection and the list's buffer leaked.
-            errdefer pool.idle_conns.deinit(allocator);
+            // in `idle_conns`; a failure part-way (the `append` below running out
+            // of memory) must destroy every already-queued connection too.
+            errdefer {
+                for (pool.idle_conns.items) |node| destroyFn(node.conn);
+                pool.idle_conns.deinit(allocator);
+            }
             while (i < config.min_idle) : (i += 1) {
                 const conn = createFn() catch continue;
                 errdefer destroyFn(conn);
@@ -136,12 +138,15 @@ pub fn Pool(comptime T: type) type {
                 }
             }
 
-            // Check if we can create a new connection
+            // Reserve a creation slot while still holding the mutex so
+            // concurrent callers cannot all observe `active < max_active` and
+            // overshoot `max_active`.
             const current_active = self.active_count.load(.monotonic);
             if (current_active < self.max_active) {
-                self.mutex.unlock(self.io);
-                const conn = try self.createFn();
                 _ = self.active_count.fetchAdd(1, .monotonic);
+                self.mutex.unlock(self.io);
+                errdefer _ = self.active_count.fetchSub(1, .monotonic);
+                const conn = try self.createFn();
                 _ = self.creation_count.fetchAdd(1, .monotonic);
                 return conn;
             }
@@ -155,7 +160,7 @@ pub fn Pool(comptime T: type) type {
             // `sqlx.ConnPool.acquire`.)
             const start_ms = Time.monotonicNowMilliseconds();
             while (self.idle_conns.items.len == 0) {
-                if (self.closed.load(.monotonic)) break;
+                if (self.closed.load(.acquire)) break;
                 if (Time.monotonicNowMilliseconds() - start_ms >= @as(i64, self.max_wait_ms)) break;
                 if (self.cond.waitTimeout(self.io, &self.mutex, .{
                     .duration = .{ .raw = .{ .nanoseconds = 50_000_000 }, .clock = .awake },
@@ -165,13 +170,25 @@ pub fn Pool(comptime T: type) type {
                     error.Canceled => break,
                 }
             }
-            const waited: u32 = @intCast(@max(Time.monotonicNowMilliseconds() - start_ms, 0));
+            const waited: u64 = @intCast(@max(Time.monotonicNowMilliseconds() - start_ms, 0));
             _ = self.total_wait_time_ms.fetchAdd(waited, .monotonic);
 
-            if (self.idle_conns.items.len > 0) {
-                const node = self.idle_conns.pop();
+            if (self.closed.load(.acquire)) {
                 self.mutex.unlock(self.io);
-                if (node) |n| return n.conn;
+                return error.ServerError;
+            }
+
+            while (self.idle_conns.items.len > 0) {
+                const node = self.idle_conns.pop();
+                if (node) |n| {
+                    if (self.validateFn(n.conn)) {
+                        self.mutex.unlock(self.io);
+                        return n.conn;
+                    }
+                    self.destroyFn(n.conn);
+                    _ = self.active_count.fetchSub(1, .monotonic);
+                    _ = self.eviction_count.fetchAdd(1, .monotonic);
+                }
             }
 
             _ = self.timeout_count.fetchAdd(1, .monotonic);
@@ -181,7 +198,7 @@ pub fn Pool(comptime T: type) type {
 
         /// Return a connection to the pool
         pub fn release(self: *Self, conn: *T) void {
-            if (self.closed.load(.monotonic)) {
+            if (self.closed.load(.acquire)) {
                 self.destroyFn(conn);
                 _ = self.active_count.fetchSub(1, .monotonic);
                 return;
@@ -197,6 +214,12 @@ pub fn Pool(comptime T: type) type {
             // no reason. Same choice as `sqlx.ConnPool.release`, which also
             // takes this mutex with `lockUncancelable`.
             self.mutex.lockUncancelable(self.io);
+            if (self.closed.load(.acquire)) {
+                self.mutex.unlock(self.io);
+                self.destroyFn(conn);
+                _ = self.active_count.fetchSub(1, .monotonic);
+                return;
+            }
             self.idle_conns.append(self.allocator, .{
                 .conn = conn,
                 .last_used = 0,

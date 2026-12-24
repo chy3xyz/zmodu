@@ -36,6 +36,10 @@ pub fn ObjectPool(comptime T: type) type {
         slots: []T,
         /// Intrusive free list: index of the next free slot, or `null`.
         next_free: []?usize,
+        /// Explicit occupancy flag per slot so releasing the free-list tail
+        /// (whose `next_free` is `null` and which is not `free_head`) is still
+        /// detected as a double-release instead of corrupting the free list.
+        allocated: []bool,
         free_head: ?usize = null,
         lock: SpinLock = .{},
         in_use: usize = 0,
@@ -54,12 +58,16 @@ pub fn ObjectPool(comptime T: type) type {
             errdefer allocator.free(slots);
             const next_free = try allocator.alloc(?usize, slot_count);
             errdefer allocator.free(next_free);
+            const allocated = try allocator.alloc(bool, slot_count);
+            errdefer allocator.free(allocated);
+            @memset(allocated, false);
 
             for (next_free, 0..) |*link, i| link.* = if (i + 1 < slot_count) i + 1 else null;
             return .{
                 .allocator = allocator,
                 .slots = slots,
                 .next_free = next_free,
+                .allocated = allocated,
                 .free_head = if (slot_count == 0) null else 0,
                 .reset = reset,
             };
@@ -68,6 +76,7 @@ pub fn ObjectPool(comptime T: type) type {
         pub fn deinit(self: *Self) void {
             self.allocator.free(self.slots);
             self.allocator.free(self.next_free);
+            self.allocator.free(self.allocated);
             self.* = undefined;
         }
 
@@ -83,6 +92,7 @@ pub fn ObjectPool(comptime T: type) type {
             };
             self.free_head = self.next_free[index];
             self.next_free[index] = null;
+            self.allocated[index] = true;
             self.in_use += 1;
             self.acquires += 1;
             if (self.in_use > self.high_water) self.high_water = self.in_use;
@@ -92,6 +102,7 @@ pub fn ObjectPool(comptime T: type) type {
         /// Return a slot obtained from `acquire`. `reset` (if set) runs before the
         /// object re-enters the free list.
         pub fn release(self: *Self, object: *T) bool {
+            if (@sizeOf(T) == 0 or self.slots.len == 0) return false;
             const base = @intFromPtr(self.slots.ptr);
             const addr = @intFromPtr(object);
             if (addr < base or addr >= base + self.slots.len * @sizeOf(T)) return false;
@@ -102,8 +113,9 @@ pub fn ObjectPool(comptime T: type) type {
             self.lock.lock();
             defer self.lock.unlock();
 
-            if (self.next_free[index] != null or self.free_head == index) return false; // double release
+            if (!self.allocated[index]) return false; // double release (including free-list tail)
             if (self.reset) |r| r(object);
+            self.allocated[index] = false;
             self.next_free[index] = self.free_head;
             self.free_head = index;
             self.in_use -= 1;
@@ -199,6 +211,17 @@ test "ObjectPool refuses foreign pointers and double release" {
     try std.testing.expect(!pool.release(obj)); // double release
     try std.testing.expectEqual(@as(usize, 0), pool.stats().in_use);
     try std.testing.expectEqual(@as(u64, 1), pool.stats().releases);
+
+    // Multi-slot tail double-release: `a` sits at the tail of the free list
+    // (`next_free[a] == null` and `free_head == b`), which the old check missed.
+    var pool2 = try ObjectPool(Probe).init(std.testing.allocator, 2, null);
+    defer pool2.deinit();
+    const a = pool2.acquire().?;
+    const b = pool2.acquire().?;
+    try std.testing.expect(pool2.release(a));
+    try std.testing.expect(pool2.release(b));
+    try std.testing.expect(!pool2.release(a));
+    try std.testing.expectEqual(@as(usize, 0), pool2.stats().in_use);
 }
 
 test "ObjectPool survives concurrent acquire/release" {

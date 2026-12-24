@@ -71,7 +71,7 @@ pub fn HotBus(comptime E: type, comptime max_subscribers: usize) type {
 
         subscribers: [max_subscribers]Sink = undefined,
         count: usize = 0,
-        frozen: bool = false,
+        frozen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         /// Opt-in delivery log. `null` (the default) means `publish` behaves
         /// exactly as it did before recorders existed — one null check.
         recorder_ctx: ?*anyopaque = null,
@@ -108,7 +108,7 @@ pub fn HotBus(comptime E: type, comptime max_subscribers: usize) type {
         /// Subscribe anything that can take an event — for sinks that are not
         /// runtime workers (a metrics collector, a test recorder).
         pub fn subscribeSink(self: *Self, sink: Sink) Error!void {
-            if (self.frozen) return Error.Frozen;
+            if (self.frozen.load(.acquire)) return Error.Frozen;
             if (self.count == max_subscribers) return Error.TooManySubscribers;
             self.subscribers[self.count] = sink;
             self.count += 1;
@@ -116,11 +116,11 @@ pub fn HotBus(comptime E: type, comptime max_subscribers: usize) type {
 
         /// Freeze the wiring. After this, `publish` is lock-free and allocation-free.
         pub fn freeze(self: *Self) void {
-            self.frozen = true;
+            self.frozen.store(true, .release);
         }
 
         pub fn isFrozen(self: *const Self) bool {
-            return self.frozen;
+            return self.frozen.load(.acquire);
         }
 
         /// Attach a `runtime.Recorder(E, capacity)` (see `recorder.zig`): every
@@ -141,7 +141,7 @@ pub fn HotBus(comptime E: type, comptime max_subscribers: usize) type {
                 @compileError("HotBus.attachRecorder expects a *runtime.Recorder(E, capacity) from src/runtime/recorder.zig");
             if (R.Event != E) @compileError("HotBus(" ++ @typeName(E) ++ ").attachRecorder got a Recorder for " ++ @typeName(R.Event) ++
                 " — the bus event type and the recorder's must match");
-            if (self.frozen) return Error.Frozen;
+            if (self.frozen.load(.acquire)) return Error.Frozen;
             self.recorder_ctx = @ptrCast(rec);
             self.recorder_record = struct {
                 fn record(ctx: *anyopaque, event: E) bool {
@@ -165,7 +165,7 @@ pub fn HotBus(comptime E: type, comptime max_subscribers: usize) type {
         /// That refusal is counted in `stats().record_dropped`; the recorder's
         /// own `hasOverflowed()` stays true for the rest of its life.
         pub fn publish(self: *Self, event: E) Error!bool {
-            if (!self.frozen) return Error.NotFrozen;
+            if (!self.frozen.load(.acquire)) return Error.NotFrozen;
             _ = self.published.fetchAdd(1, .monotonic);
 
             // Before the fan-out, not as a subscriber: see `attachRecorder`.

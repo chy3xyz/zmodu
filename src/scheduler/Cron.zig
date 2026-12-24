@@ -46,6 +46,7 @@ pub const Expression = struct {
 
     /// Check if current time matches expression
     pub fn matches(self: Expression, tm: i64) bool {
+        if (tm < 0) return false;
         const secs: u64 = @intCast(tm);
         const days = secs / 86400;
         const day_secs = secs % 86400;
@@ -328,7 +329,9 @@ pub const Scheduler = struct {
 
     fn runLoop(self: *Scheduler) void {
         while (self.running.load(.monotonic)) {
-            self.tick(Time.monotonicNowSeconds());
+            // Cron expressions ("0 9 * * *") evaluate calendar wall-clock UTC,
+            // not monotonic uptime since boot.
+            self.tick(Time.wallClockSeconds(self.io));
             std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(@intCast(self.tick_interval_ms)), .real) catch |sleep_err| std.log.debug("[cron] tick sleep interrupted ({s})", .{@errorName(sleep_err)});
         }
     }

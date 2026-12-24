@@ -1008,7 +1008,7 @@ pub const DeliveryLog = struct {
         var holes: u64 = self.skipped_entries;
         for (self.tracks.items) |track| {
             const claims = track.claims(track);
-            if (claims.claimed > claims.slots) holes += claims.claimed - claims.slots;
+            if (claims.claimed > claims.slots) holes +|= claims.claimed - claims.slots;
         }
         return holes;
     }
@@ -1024,7 +1024,7 @@ pub const DeliveryLog = struct {
             const slot = track.drained_slots;
             if (slot >= track.len(track)) continue;
             const seq = track.entry(track, slot).seq;
-            if (seq < next_seq) {
+            if (next == null or seq < next_seq) {
                 next_seq = seq;
                 next = track;
             }
@@ -1355,7 +1355,7 @@ pub const Replayer = struct {
             for (self.log.tracks.items) |track| {
                 if (track.cursor >= track.len(track)) continue;
                 const seq = track.entry(track, track.cursor).seq;
-                if (seq < next_seq) {
+                if (next == null or seq < next_seq) {
                     next_seq = seq;
                     next = track;
                 }
@@ -1755,7 +1755,7 @@ pub const ReplayFromLog = struct {
                         continue;
                     }
                     if (record.seq > last + 1) {
-                        self.pending_holes += record.seq - last - 1;
+                        self.pending_holes +|= record.seq - last - 1;
                         if (self.pending_first == null) self.pending_first = last + 1;
                         if (self.first_hole_seq == null) self.first_hole_seq = last + 1;
                     }
@@ -1819,7 +1819,7 @@ pub const ReplayFromLog = struct {
 
             self.cursor += 1;
             self.last_seq = record.seq;
-            self.crossed_holes += self.pending_holes;
+            self.crossed_holes +|= self.pending_holes;
             self.pending_holes = 0;
             self.pending_first = null;
             self.arrival_folded = false;
@@ -1957,7 +1957,7 @@ pub const ReplayFromLog = struct {
     /// is invisible here: nothing in the file says the run continued
     /// (`drainTo`'s report is where that end-of-file hole is named).
     pub fn holesSeen(self: *const Self) u64 {
-        return self.crossed_holes + self.pending_holes;
+        return self.crossed_holes +| self.pending_holes;
     }
 
     /// The share of `holesSeen` behind the cursor — what the reader really stepped

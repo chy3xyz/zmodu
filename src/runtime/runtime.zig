@@ -609,6 +609,11 @@ pub fn Handle(comptime W: type, comptime capacity: usize) type {
         /// keeps the pair from drifting.
         thread_live: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         joined: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        /// Serialises concurrent `join()` calls (e.g. a caller joining a handle
+        /// while `Runtime.shutdown()` joins it too) so `std.Thread.join` is never
+        /// invoked twice on the same handle (`EINVAL` → abort) and no caller
+        /// returns while the worker thread is still running.
+        join_mu: std.Io.Mutex = .init,
         /// Set for `.pooled` workers only: the scheduler that runs this worker,
         /// plus the bits it shares with it (`claimed`/`queued`). Null for a
         /// dedicated worker, whose readiness the mailbox's own condition
@@ -690,15 +695,15 @@ pub fn Handle(comptime W: type, comptime capacity: usize) type {
                 try self.mailbox.send(envelope);
                 return;
             };
-            // Stamped at the top of the critical section: what a replay needs is
-            // "when this delivery was handed over", and a producer descheduled
-            // between the send and the record would otherwise stamp "when the
-            // scheduler got back to it" — with a manual clock moved by another
-            // thread, arbitrarily late (the §13.4 test caught a timer delivery
-            // stamped 5 s past its fire from exactly that window).
-            const stamp = self.runtime.clock.nowMs();
+            // Stamped at the top of the critical section (under `record_mutex`):
+            // what a replay needs is "when this delivery was handed over", and
+            // reading the clock inside the lock keeps concurrent producers'
+            // stamps ordered with their mailbox/sequence order (while still
+            // preceding `send`, so descheduling between `send` and `record_at`
+            // cannot stamp a moved clock).
             self.record_mutex.lockUncancelable(self.runtime.io);
             defer self.record_mutex.unlock(self.runtime.io);
+            const stamp = self.runtime.clock.nowMs();
             try self.mailbox.send(envelope);
             self.noteDeliveryAt(track, envelope.message, kind, stamp);
         }
@@ -715,9 +720,9 @@ pub fn Handle(comptime W: type, comptime capacity: usize) type {
                 try self.mailbox.sendBlocking(envelope, timeout_ms);
                 return;
             };
-            const stamp = self.runtime.clock.nowMs();
             self.record_mutex.lockUncancelable(self.runtime.io);
             defer self.record_mutex.unlock(self.runtime.io);
+            const stamp = self.runtime.clock.nowMs();
             try self.mailbox.sendBlocking(envelope, timeout_ms);
             self.noteDeliveryAt(track, envelope.message, kind, stamp);
         }
@@ -901,12 +906,20 @@ pub fn Handle(comptime W: type, comptime capacity: usize) type {
         /// `received` means "a worker pulled this out to handle it".
         fn countAbandoned(self: *Self) void {
             const left = self.mailbox.len();
-            const counted = self.counted_at_stop.load(.monotonic);
-            if (left <= counted) return;
-            self.counted_at_stop.store(left, .monotonic);
-            const increase = left - counted;
-            _ = self.discarded_on_stop.fetchAdd(increase, .monotonic);
-            _ = self.runtime.messages_discarded_on_stop.fetchAdd(increase, .monotonic);
+            var counted = self.counted_at_stop.load(.acquire);
+            while (left > counted) {
+                counted = self.counted_at_stop.cmpxchgWeak(
+                    counted,
+                    left,
+                    .acq_rel,
+                    .acquire,
+                ) orelse {
+                    const increase = left - counted;
+                    _ = self.discarded_on_stop.fetchAdd(increase, .monotonic);
+                    _ = self.runtime.messages_discarded_on_stop.fetchAdd(increase, .monotonic);
+                    return;
+                };
+            }
         }
 
         pub fn stats(self: *Self) WorkerStats {
@@ -971,11 +984,12 @@ pub fn Handle(comptime W: type, comptime capacity: usize) type {
         }
 
         pub fn join(self: *Self) void {
-            // Idempotent, and called concurrently (`shutdown` is documented as
-            // re-entrant): the load is the reason the early return is not a race
-            // either — with two callers, both may pass it, but the body below is
-            // written to be safe for the one that gets there first (`shutdown`
-            // serialises on its own mutex today).
+            // Fast path once joined; concurrent callers serialize on `join_mu`
+            // so `std.Thread.join` is invoked at most once and no caller returns
+            // before the join has actually completed.
+            if (self.joined.load(.acquire)) return;
+            self.join_mu.lockUncancelable(self.runtime.io);
+            defer self.join_mu.unlock(self.runtime.io);
             if (self.joined.load(.acquire)) return;
             if (self.thread) |t| {
                 t.join();
@@ -1175,6 +1189,10 @@ pub const Runtime = struct {
     /// interfere with the ticker's own `mu`/`idle` sleep.
     cmd_mu: std.Io.Mutex = .init,
     cmd_idle: std.Io.Condition = .init,
+    /// Serialises mutations and `stats()` reads of `workers` so a concurrent
+    /// `/metrics` scrape cannot read a reallocated slice or dereference a handle
+    /// that `shutdown()` is destroying.
+    workers_mu: std.Io.Mutex = .init,
     /// One entry per spawned worker (type-erased), plus its destroy thunk.
     workers: std.ArrayList(Entry) = .empty,
     /// Supervision groups (§14), owned by the runtime because they outlive any
@@ -1400,6 +1418,19 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Self) void {
         self.shutdown();
+        // Release any `.arm` payloads that raced past `alive` and landed after
+        // `shutdown`'s `abandonTimerCommands`. Do not dereference `.cancel`
+        // pointers: their waiters may have returned once `timer_commands_abandoned`
+        // was published.
+        while (self.timer_commands.tryPop()) |cmd| {
+            switch (cmd) {
+                .arm => |arm| {
+                    arm.action.drop(arm.action.ctx, self.allocator);
+                    _ = self.timers_discarded.fetchAdd(1, .monotonic);
+                },
+                .cancel => {},
+            }
+        }
         self.wheel.deinit();
         self.workers.deinit(self.allocator);
         // `shutdown` already freed the groups themselves; this frees the list
@@ -1466,7 +1497,15 @@ pub const Runtime = struct {
     /// (`Scheduler.start`), which is what keeps "is the pool deployed" one fact
     /// rather than a count that N spawns race each other to widen.
     pub fn start(self: *Self) !void {
-        if (self.ticker_running.swap(true, .acquire)) return; // already started
+        // Serialise with `shutdown()` so `start()` cannot spawn an orphan ticker
+        // thread after teardown has begun, and reset `ticker_running` on spawn
+        // failure so a retry is not silently ignored.
+        try self.shutdown_mu.lock(self.io);
+        defer self.shutdown_mu.unlock(self.io);
+        if (!self.alive.load(.acquire)) return error.RuntimeStopped;
+        if (self.ticker_running.load(.acquire)) return; // already started
+        self.ticker_running.store(true, .release);
+        errdefer self.ticker_running.store(false, .release);
         self.ticker = try std.Thread.spawn(.{}, tickerMain, .{self});
     }
 
@@ -1568,8 +1607,19 @@ pub const Runtime = struct {
         // `countAbandoned` takes only the increase, so running it for a
         // dedicated worker that already counted at its loop exit changes nothing.
         for (self.workers.items) |entry| entry.abandon(entry.ptr);
-        for (self.workers.items) |entry| entry.destroy(entry.ptr, self.allocator);
-        self.workers.clearRetainingCapacity();
+        // Detach `workers` under `workers_mu` before destroying handles so a
+        // concurrent `stats()` / `/metrics` scrape either finishes reading live
+        // handles before this swap or sees an empty list after it — never a
+        // freed pointer.
+        var to_destroy: std.ArrayList(Entry) = .empty;
+        {
+            self.workers_mu.lockUncancelable(self.io);
+            defer self.workers_mu.unlock(self.io);
+            to_destroy = self.workers;
+            self.workers = .empty;
+        }
+        defer to_destroy.deinit(self.allocator);
+        for (to_destroy.items) |entry| entry.destroy(entry.ptr, self.allocator);
 
         // Groups last, and only now: a group exists to act on members, so it must
         // not outlive them through a moment where `stopSubtree` could reach a
@@ -1634,6 +1684,7 @@ pub const Runtime = struct {
         policy: supervisor_mod.Policy,
         intensity: supervisor_mod.Intensity,
     ) !*supervisor_mod.Group {
+        if (!self.alive.load(.acquire)) return error.RuntimeStopped;
         const group = try self.allocator.create(supervisor_mod.Group);
         errdefer self.allocator.destroy(group);
         group.* = supervisor_mod.Group.init(policy, intensity);
@@ -1749,6 +1800,8 @@ pub const Runtime = struct {
         // runtime check, because the mode is a construction-time choice rather
         // than a comptime one — comptime pruning keeps it free when the branch
         // is unreachable.
+        if (!self.alive.load(.acquire)) return error.RuntimeStopped;
+
         if (self.det != null) {
             if (comptime !pooled) return error.DeterministicViolation;
             if (comptime execution_class == .blocking) return error.DeterministicViolation;
@@ -1834,7 +1887,7 @@ pub const Runtime = struct {
             };
         }
 
-        try self.workers.append(self.allocator, .{
+        const entry: Entry = .{
             .ptr = @ptrCast(handle),
             .name = @typeName(W),
             .request_stop = stopThunk(H),
@@ -1876,19 +1929,40 @@ pub const Runtime = struct {
                 }
             }.f,
             .request_restart = restartThunk(H),
-        });
+        };
+        {
+            self.workers_mu.lockUncancelable(self.io);
+            defer self.workers_mu.unlock(self.io);
+            if (!self.alive.load(.acquire)) return error.RuntimeStopped;
+            try self.workers.append(self.allocator, entry);
+        }
         // From here the spawn owns a slot, an entry and a handle; every failure
         // path below gives all three back. (Keeping the cleanup in `errdefer`
         // rather than in each `catch` is what makes them run exactly once: a
         // `catch` that frees the handle *and* returns an error would free it
         // again here.)
-        errdefer _ = self.workers.pop();
+        errdefer {
+            self.workers_mu.lockUncancelable(self.io);
+            defer self.workers_mu.unlock(self.io);
+            const target: *anyopaque = @ptrCast(handle);
+            for (self.workers.items, 0..) |item, idx| {
+                if (item.ptr == target) {
+                    _ = self.workers.swapRemove(idx);
+                    break;
+                }
+            }
+        }
 
         // Join the supervision group, if one was named (§14). After the entry
         // exists (a group acts on members through exactly this shape) and before
         // the member can run (it has no thread yet), so a failure can never
         // arrive at a group that does not know about it — and a failed spawn can
-        // always take itself back out.
+        // always take itself back out. The `errdefer` lives at function scope so
+        // it still runs if `s.start()` or `std.Thread.spawn()` fails below (an
+        // `errdefer` inside the `if` block would expire on block exit and leave
+        // a dangling handle pointer inside `group`).
+        var joined_membership: ?supervisor_mod.Member = null;
+        errdefer if (joined_membership) |m| supervision.group.?.removeLast(m);
         if (supervision.group) |group| {
             const membership: supervisor_mod.Member = .{ .worker = .{
                 .ptr = @ptrCast(handle),
@@ -1897,10 +1971,7 @@ pub const Runtime = struct {
                 .request_stop = groupStopThunk(H),
             } };
             handle.group_index = try group.add(self.allocator, membership);
-            // Only the tail can be removed: the member just appended *is* the
-            // tail, and a hole in the middle would renumber `rest_for_one`'s
-            // ordering. See `Group.removeLast`.
-            errdefer group.removeLast(membership);
+            joined_membership = membership;
         }
 
         if (sched) |s| {
@@ -1926,11 +1997,13 @@ pub const Runtime = struct {
     /// drains this command). `error.Full` when the hand-off queue is saturated —
     /// the caller drops, coalesces or backs off, exactly as with a full mailbox.
     pub fn scheduleAction(self: *Self, delay_ms: i64, action_in: TimerAction) !u64 {
+        if (!self.alive.load(.acquire)) return error.RuntimeStopped;
         var action = action_in;
         // Both of these belong to the *producer*: the deadline so `after(50)`
         // keeps meaning "50 ms from the call", the id so `after` can return
-        // before the ticker has seen anything.
-        action.deadline_ms = self.clock.nowMs() + delay_ms;
+        // before the ticker has seen anything. Saturating add avoids signed
+        // overflow panics on extreme delays (e.g. `maxInt(i64)`).
+        action.deadline_ms = self.clock.nowMs() +| delay_ms;
         const id = self.timer_ids.next();
         const accepted = self.timer_commands.tryPush(.{ .arm = .{
             .id = id,
@@ -1951,6 +2024,7 @@ pub const Runtime = struct {
     /// The payload is released by the owner — with the same `drop` the fire path
     /// calls, so cancelling cannot leak what firing would have freed.
     pub fn requestCancelTimer(self: *Self, id: u64) !void {
+        if (!self.alive.load(.acquire)) return error.RuntimeStopped;
         const accepted = self.timer_commands.tryPush(.{ .cancel = .{ .id = id } });
         if (!accepted) return error.Full;
     }
@@ -1966,15 +2040,15 @@ pub const Runtime = struct {
     /// Returns `error.Full` if the request could not be queued, and
     /// `error.RuntimeStopped` if the runtime is torn down while waiting.
     pub fn cancelTimerSync(self: *Self, id: u64) !bool {
-        if (self.wheel.ownerThread() == std.Thread.getCurrentId()) {
-            _ = self.drainTimerCommands();
-            return self.wheel.cancelWith(id, self, onTimerCancel);
-        }
-
         // Checked *before* queueing: a command that goes in after the shutdown
         // drain would never be answered, and a queued command carries pointers
         // into this frame (see the wait loop).
         if (!self.alive.load(.acquire)) return error.RuntimeStopped;
+
+        if (self.wheel.ownerThread() == std.Thread.getCurrentId()) {
+            if (self.drainTimerCommands() > 0) self.wakeTimerWaiters();
+            return self.wheel.cancelWith(id, self, onTimerCancel);
+        }
 
         var done = std.atomic.Value(bool).init(false);
         var result = std.atomic.Value(bool).init(false);
@@ -1985,10 +2059,10 @@ pub const Runtime = struct {
         } });
         if (!accepted) return error.Full;
 
-        _ = self.timer_waiters.fetchAdd(1, .monotonic);
-        defer _ = self.timer_waiters.fetchSub(1, .monotonic);
+        _ = self.timer_waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.timer_waiters.fetchSub(1, .seq_cst);
         var stopped = false;
-        while (!done.load(.acquire)) {
+        while (!done.load(.seq_cst)) {
             // The command above carries `&done`/`&result` from *this* frame and the
             // owner writes through them: the ticker's drain, or the shutdown path
             // (`abandonTimerCommands`). So this loop may leave only when somebody has
@@ -1999,21 +2073,23 @@ pub const Runtime = struct {
             // wait on cancellation — the command was already in the queue.
             if (!self.alive.load(.acquire)) {
                 stopped = true;
-                if (self.timer_commands_abandoned.load(.acquire)) return error.RuntimeStopped;
+                if (self.timer_commands_abandoned.load(.seq_cst)) return error.RuntimeStopped;
             }
             // Uncancelable: a canceled waiter cannot drop a command that is already
             // queued — somebody has to answer it before this frame may go away.
             self.cmd_mu.lockUncancelable(self.io);
-            // Waiting on the condition (rather than spinning) keeps the caller
-            // off the CPU during the up-to-one-tick wait; the timeout is the
-            // safety net, the owner's signal after a drain is the fast path.
-            self.cmd_idle.waitTimeout(self.io, &self.cmd_mu, .{
-                .duration = clock_mod.duration(tick_interval_ms),
-            }) catch |err| switch (err) {
-                // Expected: the timeout *is* the poll.
-                error.Timeout => {},
-                else => {},
-            };
+            if (!done.load(.acquire) and !self.timer_commands_abandoned.load(.acquire)) {
+                // Waiting on the condition (rather than spinning) keeps the caller
+                // off the CPU during the up-to-one-tick wait; the timeout is the
+                // safety net, the owner's signal after a drain is the fast path.
+                self.cmd_idle.waitTimeout(self.io, &self.cmd_mu, .{
+                    .duration = clock_mod.duration(tick_interval_ms),
+                }) catch |err| switch (err) {
+                    // Expected: the timeout *is* the poll.
+                    error.Timeout => {},
+                    else => {},
+                };
+            }
             self.cmd_mu.unlock(self.io);
         }
         if (stopped) return error.RuntimeStopped;
@@ -2029,26 +2105,32 @@ pub const Runtime = struct {
     /// be the one driver, and mixing them is a bug the wheel reports.
     pub fn tick(self: *Self) usize {
         self.wheel.claimOwner();
-        _ = self.drainTimerCommands();
+        if (self.drainTimerCommands() > 0) self.wakeTimerWaiters();
         return self.wheel.advance(self.clock.nowMs(), self, onTimerFire);
     }
 
     pub fn stats(self: *Self) RuntimeStats {
+        var worker_count: usize = 0;
         var sent: u64 = 0;
         var received: u64 = 0;
         var dropped: u64 = 0;
         var errors: u64 = 0;
         var running_count: usize = 0;
-        for (self.workers.items) |entry| {
-            const s = entry.stats(entry.ptr);
-            sent += s.sent;
-            received += s.received;
-            dropped += s.dropped_full;
-            errors += s.handler_errors;
-            if (s.running) running_count += 1;
+        {
+            self.workers_mu.lockUncancelable(self.io);
+            defer self.workers_mu.unlock(self.io);
+            worker_count = self.workers.items.len;
+            for (self.workers.items) |entry| {
+                const s = entry.stats(entry.ptr);
+                sent +|= s.sent;
+                received +|= s.received;
+                dropped +|= s.dropped_full;
+                errors +|= s.handler_errors;
+                if (s.running) running_count += 1;
+            }
         }
         return .{
-            .workers = self.workers.items.len,
+            .workers = worker_count,
             .running = running_count,
             .messages_sent = sent,
             .messages_received = received,
@@ -2327,16 +2409,17 @@ pub const Runtime = struct {
                     self.wheel.scheduleWithId(arm.id, arm.deadline_ms, arm.action) catch |err| {
                         // The wheel could not allocate its node, so this timer can
                         // never fire. Losing it silently is not an option: name the
-                        // error and release the payload the caller handed us.
+                        // error, count it, and release the payload the caller handed us.
                         std.log.err("[runtime] timer arm dropped (id={d}): {s}", .{ arm.id, @errorName(err) });
                         arm.action.drop(arm.action.ctx, self.allocator);
+                        _ = self.timers_discarded.fetchAdd(1, .monotonic);
                     };
                     applied += 1;
                 },
                 .cancel => |cancel| {
                     const removed = self.wheel.cancelWith(cancel.id, self, onTimerCancel);
                     if (cancel.result) |result| result.store(removed, .monotonic);
-                    if (cancel.done) |done| done.store(true, .release);
+                    if (cancel.done) |done| done.store(true, .seq_cst);
                     applied += 1;
                 },
             }
@@ -2360,7 +2443,7 @@ pub const Runtime = struct {
                 },
                 .cancel => |cancel| {
                     if (cancel.result) |result| result.store(false, .monotonic);
-                    if (cancel.done) |done| done.store(true, .release);
+                    if (cancel.done) |done| done.store(true, .seq_cst);
                 },
             }
         }
@@ -2368,7 +2451,7 @@ pub const Runtime = struct {
         // unowned can now stop waiting for an answer nobody will ever write (see
         // `cancelTimerSync`). The ticker has been joined by the time this runs, so
         // there is no later writer of a queued command's answer.
-        self.timer_commands_abandoned.store(true, .release);
+        self.timer_commands_abandoned.store(true, .seq_cst);
     }
 
     /// Release every timer still pending in the wheel, and count them.
@@ -2415,8 +2498,8 @@ pub const Runtime = struct {
     /// Wake everyone parked in `cancelTimerSync`. Only called when somebody is
     /// actually waiting, so the drain path's cost does not depend on it.
     fn wakeTimerWaiters(self: *Self) void {
-        if (self.timer_waiters.load(.monotonic) == 0) return;
-        self.cmd_mu.lock(self.io) catch return;
+        if (self.timer_waiters.load(.seq_cst) == 0) return;
+        self.cmd_mu.lockUncancelable(self.io);
         self.cmd_idle.broadcast(self.io);
         self.cmd_mu.unlock(self.io);
     }
@@ -2452,7 +2535,7 @@ pub const Runtime = struct {
         // value — a counter that lags its own effect is a race, not a metric.
         _ = self.timer_fires.fetchAdd(1, .monotonic);
 
-        const lag = self.clock.nowMs() - action.deadline_ms;
+        const lag = self.clock.nowMs() -| action.deadline_ms;
         if (lag > 0) {
             var observed = self.timer_lag_max_ms.load(.monotonic);
             while (lag > observed) {
@@ -2539,13 +2622,16 @@ fn restartThunk(comptime H: type) *const fn (*anyopaque) void {
     return struct {
         fn f(p: *anyopaque) void {
             const h: *H = @ptrCast(@alignCast(p));
+            // Stop wins, and never announce into a pool whose runtime is already
+            // tearing down.
+            if (h.stop_requested.load(.acquire) or !h.runtime.alive.load(.acquire)) return;
             h.restart_requested.store(true, .release);
-            // The flag alone is not enough: a member parked in `recv` has no
-            // message to wake it (this request comes from a group-mate's thread,
-            // not from a producer), and `stop()`'s trick — closing the mailbox —
-            // is the opposite of what a rebuild wants. `wake` is the third
-            // reason a receiver may come back (§14.4).
+            // The flag alone is not enough: a dedicated member parked in `recv`
+            // wakes via `mailbox.wake()`, while an idle `.pooled` member has no
+            // thread parked in `recv` and needs a ready-ring token via
+            // `announceReady()` so a pool thread claims and rebuilds it (§14.4).
             h.mailbox.wake();
+            h.announceReady();
         }
     }.f;
 }
@@ -2578,79 +2664,80 @@ fn workerMain(comptime W: type, comptime capacity: usize) fn (*Handle(W, capacit
             // answer (0 = not this worker) even while `init` runs.
             handle.context.owner.store(std.Thread.getCurrentId(), .release);
 
-            // An `init` failure is already fatal here: `startWorker` closes the
-            // mailbox, so the loop below exits without running a message. There
-            // is no half-started state to hand to a group (§14.4), so the answer
-            // is deliberately not read.
-            _ = startWorker(W, H, handle);
-
-            if (@hasDecl(W, "Message") and @hasDecl(W, "handle")) {
-                // Message-driven: the runtime owns the receive loop.
-                //
-                // A supervisor's stop (fail-fast, or the error budget) is where
-                // `stop_policy` decides: `.immediate` — what `.dedicated` has
-                // always done — ends the loop here and hands the queue behind it to
-                // `countAbandoned` below; `.drain` keeps pulling until the mailbox
-                // is empty, which is what a pooled worker does on every stop
-                // (docs/reference/RUNTIME.md §12.10). An external `stop()` drains the queue
-                // under either policy: the check at the top of the loop only breaks
-                // when nothing is left.
-                while (true) {
-                    // A rebuild request is read here, between messages — the same
-                    // moment `stop_requested` is read, and for the same reason: a
-                    // member is never interrupted mid-message. `stop` wins when
-                    // both are set (§14.4) — a thing on its way down must not be
-                    // built back up.
+            // An `init` failure is fatal here: `startWorker` closes the mailbox
+            // and marks `stop_requested`, and we must not enter the message loop
+            // or `W.run` on uninitialized state (queued messages already in the
+            // mailbox are counted by `countAbandoned` below, and `W.deinit` still
+            // runs).
+            if (startWorker(W, H, handle)) {
+                if (@hasDecl(W, "Message") and @hasDecl(W, "handle")) {
+                    // Message-driven: the runtime owns the receive loop.
                     //
-                    // A group member reads the epoch *before* the flag, so a
-                    // request that lands in between is still noticed: the wait
-                    // below compares against this value and returns early. A
-                    // worker in no group reads `0` and takes the plain `recv(0)`
-                    // it always did — no epoch load, no extra branch on the
-                    // message path.
-                    const in_group = handle.group_index != null;
-                    const wake_from = if (in_group) handle.mailbox.wakeEpoch() else 0;
-                    if (handle.restart_requested.load(.acquire) and !handle.stop_requested.load(.acquire)) {
-                        rebuildWorker(W, H, handle);
-                        if (handle.stopped_by_supervisor.load(.monotonic)) break;
-                        continue;
-                    }
-                    if (handle.stop_requested.load(.acquire) and handle.mailbox.len() == 0) break;
-                    const arrived = if (in_group)
-                        handle.mailbox.recvWakeable(0, wake_from)
-                    else
-                        handle.mailbox.recv(0);
-                    const envelope = arrived orelse {
-                        if (handle.mailbox.isClosed()) break;
-                        continue;
-                    };
-                    switch (deliver(W, H, handle, envelope)) {
-                        .keep => {},
-                        .rebuild => {
+                    // A supervisor's stop (fail-fast, or the error budget) is where
+                    // `stop_policy` decides: `.immediate` — what `.dedicated` has
+                    // always done — ends the loop here and hands the queue behind it to
+                    // `countAbandoned` below; `.drain` keeps pulling until the mailbox
+                    // is empty, which is what a pooled worker does on every stop
+                    // (docs/reference/RUNTIME.md §12.10). An external `stop()` drains the queue
+                    // under either policy: the check at the top of the loop only breaks
+                    // when nothing is left.
+                    while (true) {
+                        // A rebuild request is read here, between messages — the same
+                        // moment `stop_requested` is read, and for the same reason: a
+                        // member is never interrupted mid-message. `stop` wins when
+                        // both are set (§14.4) — a thing on its way down must not be
+                        // built back up.
+                        //
+                        // A group member reads the epoch *before* the flag, so a
+                        // request that lands in between is still noticed: the wait
+                        // below compares against this value and returns early. A
+                        // worker in no group reads `0` and takes the plain `recv(0)`
+                        // it always did — no epoch load, no extra branch on the
+                        // message path.
+                        const in_group = handle.group_index != null;
+                        const wake_from = if (in_group) handle.mailbox.wakeEpoch() else 0;
+                        if (handle.restart_requested.load(.acquire) and !handle.stop_requested.load(.acquire)) {
                             rebuildWorker(W, H, handle);
                             if (handle.stopped_by_supervisor.load(.monotonic)) break;
-                        },
-                        // A supervisor's stop. `.immediate` is what a dedicated
-                        // worker has always done and `.drain` is what a pooled one
-                        // has always done; both are now declarable rather than
-                        // implied by the execution mode. Under `.drain` the loop
-                        // simply keeps going: `stop_requested` is set, so it exits
-                        // on its own once the tail is empty — the loop-top check is
-                        // that drain.
-                        .stop => if (handle.stop_policy == .immediate) break,
+                            continue;
+                        }
+                        if (handle.stop_requested.load(.acquire) and handle.mailbox.len() == 0) break;
+                        const arrived = if (in_group)
+                            handle.mailbox.recvWakeable(0, wake_from)
+                        else
+                            handle.mailbox.recv(0);
+                        const envelope = arrived orelse {
+                            if (handle.mailbox.isClosed()) break;
+                            continue;
+                        };
+                        switch (deliver(W, H, handle, envelope)) {
+                            .keep => {},
+                            .rebuild => {
+                                rebuildWorker(W, H, handle);
+                                if (handle.stopped_by_supervisor.load(.monotonic)) break;
+                            },
+                            // A supervisor's stop. `.immediate` is what a dedicated
+                            // worker has always done and `.drain` is what a pooled one
+                            // has always done; both are now declarable rather than
+                            // implied by the execution mode. Under `.drain` the loop
+                            // simply keeps going: `stop_requested` is set, so it exits
+                            // on its own once the tail is empty — the loop-top check is
+                            // that drain.
+                            .stop => if (handle.stop_policy == .immediate) break,
+                        }
                     }
+                } else if (@hasDecl(W, "run")) {
+                    // Loop-owned: the worker decides when to finish. There is no
+                    // rebuild path here — the runtime cannot reach into a loop it
+                    // does not own, which is why one of these in a rebuilding group
+                    // is refused at spawn rather than accepted and ignored (§14.4).
+                    W.run(&handle.state, &handle.context) catch |err| {
+                        _ = supervise(W, H, handle, err);
+                    };
+                } else {
+                    @compileError("worker " ++ @typeName(W) ++ " declares neither " ++
+                        "`pub const Message` + `pub fn handle(self, msg, ctx)` nor `pub fn run(self, ctx)`");
                 }
-            } else if (@hasDecl(W, "run")) {
-                // Loop-owned: the worker decides when to finish. There is no
-                // rebuild path here — the runtime cannot reach into a loop it
-                // does not own, which is why one of these in a rebuilding group
-                // is refused at spawn rather than accepted and ignored (§14.4).
-                W.run(&handle.state, &handle.context) catch |err| {
-                    _ = supervise(W, H, handle, err);
-                };
-            } else {
-                @compileError("worker " ++ @typeName(W) ++ " declares neither " ++
-                    "`pub const Message` + `pub fn handle(self, msg, ctx)` nor `pub fn run(self, ctx)`");
             }
 
             // Anything still in the mailbox at this point is work that was
@@ -2687,7 +2774,7 @@ fn startWorker(comptime W: type, comptime H: type, handle: *H) bool {
         // No message is being handled yet, so the tag is always empty here —
         // carried anyway so every runtime error line has the same shape and the
         // same grep.
-        std.log.err("[runtime] {s}.init failed{s}: {s}", .{
+        std.log.warn("[runtime] {s}.init failed{s}: {s}", .{
             @typeName(W), traceTag(handle.context.traceId(), &tag_buf), @errorName(err),
         });
         _ = handle.handler_errors.fetchAdd(1, .monotonic);
@@ -2727,6 +2814,15 @@ fn pooledDispatch(comptime W: type, comptime H: type) *const fn (*anyopaque, usi
         fn run(ctx: *anyopaque, max: usize) bool {
             const handle: *H = @ptrCast(@alignCast(ctx));
 
+            // A producer racing `send()` -> `announceReady()` across an
+            // `.immediate` stop (or a failed `init`) can enqueue one more token
+            // after `abandoned` was published. Never execute `W.handle` again on
+            // an abandoned worker; only account for any message that slipped in.
+            if (handle.abandoned.load(.acquire)) {
+                handle.countAbandoned();
+                return true;
+            }
+
             // docs/reference/RUNTIME.md §4's owner contract, pooled flavour: *this* thread owns the worker
             // while it runs it. That is the answer `Handle.after`'s trace
             // inheritance needs ("am I the worker's thread?"), and 0 afterwards
@@ -2743,9 +2839,12 @@ fn pooledDispatch(comptime W: type, comptime H: type) *const fn (*anyopaque, usi
             // here as `workerMain`'s rebuild is on a dedicated thread.
             //
             // `stop` wins, as it does everywhere else: a member on its way down
-            // is not built back up.
-            if (handle.restart_requested.load(.acquire) and !handle.stop_requested.load(.acquire)) {
-                if (handle.started) {
+            // is not built back up, and the flag is cleared so it cannot re-arm
+            // the worker in `pooledPending`.
+            if (handle.restart_requested.load(.acquire)) {
+                if (handle.stop_requested.load(.acquire)) {
+                    handle.restart_requested.store(false, .release);
+                } else if (handle.started) {
                     // `rebuildWorker` clears the flag, which is load-bearing on
                     // this path: a rebuild that left it set would be *re-read by
                     // the next claim*, so every failure would rebuild twice. The
@@ -2755,13 +2854,21 @@ fn pooledDispatch(comptime W: type, comptime H: type) *const fn (*anyopaque, usi
                     // `started` stays true across the rebuild — the destroy path
                     // reads it to decide whether a `deinit` is owed, and one is.
                     rebuildWorker(W, H, handle);
-                    if (handle.stopped_by_supervisor.load(.monotonic)) return false;
+                    if (handle.stopped_by_supervisor.load(.monotonic)) {
+                        // `init` failed after `deinit`: state is uninitialized,
+                        // so abandon any queued work rather than handing it to
+                        // `W.handle` on a subsequent claim.
+                        handle.abandoned.store(true, .release);
+                        handle.countAbandoned();
+                        return true;
+                    }
                 } else {
                     // Asked for before the first claim: there is no generation to
-                    // tear down, so this is a no-op rather than a rebuild — but
-                    // the flag still has to go, or the claim below would keep
-                    // re-reading it.
+                    // tear down, so this is a no-op rather than a rebuild — clear
+                    // the flag, and do not spuriously run `init` if no message is
+                    // queued yet.
                     handle.restart_requested.store(false, .release);
+                    if (handle.mailbox.len() == 0) return true;
                 }
             }
 
@@ -2772,7 +2879,14 @@ fn pooledDispatch(comptime W: type, comptime H: type) *const fn (*anyopaque, usi
                 // Set before the hook, so a failed `init` still gets its
                 // `deinit` — the pairing `workerMain` has.
                 handle.started = true;
-                if (startWorker(W, H, handle)) handle.window_start_ms = handle.runtime.clock.nowMs();
+                if (!startWorker(W, H, handle)) {
+                    // `init` failed: never deliver queued messages to
+                    // uninitialized state; abandon and count them instead.
+                    handle.abandoned.store(true, .release);
+                    handle.countAbandoned();
+                    return true;
+                }
+                handle.window_start_ms = handle.runtime.clock.nowMs();
             }
 
             var ran: usize = 0;
@@ -2788,7 +2902,11 @@ fn pooledDispatch(comptime W: type, comptime H: type) *const fn (*anyopaque, usi
                     // provoked (`pooledPending`) just to come back.
                     .rebuild => {
                         rebuildWorker(W, H, handle);
-                        if (handle.stopped_by_supervisor.load(.monotonic)) return false;
+                        if (handle.stopped_by_supervisor.load(.monotonic)) {
+                            handle.abandoned.store(true, .release);
+                            handle.countAbandoned();
+                            return true;
+                        }
                     },
                     // A supervisor's stop. `.drain` (the pooled default) is what
                     // the pool has always done: end the *batch* and let the
@@ -2824,7 +2942,9 @@ fn pooledDispatch(comptime W: type, comptime H: type) *const fn (*anyopaque, usi
 /// while its mailbox is empty has nothing left to drain, so a length-only answer
 /// would let the pool hand it back and never claim it again — the request would
 /// sit unread for the rest of the run. Reporting 1 is what gets it claimed one
-/// more time, and that claim is what rebuilds it.
+/// more time, and that claim is what rebuilds it (only while `!stop_requested`,
+/// because stop wins and otherwise a stopped `.drain` worker would re-arm
+/// itself forever).
 ///
 /// A worker stopped for good under `.immediate` reports 0 even with a non-empty
 /// mailbox: its tail was counted by the batch that stopped (`abandoned`), and
@@ -2836,7 +2956,7 @@ fn pooledPending(comptime H: type) *const fn (*anyopaque) usize {
         fn count(ctx: *anyopaque) usize {
             const handle: *H = @ptrCast(@alignCast(ctx));
             if (handle.abandoned.load(.acquire)) return 0;
-            if (handle.restart_requested.load(.acquire)) return 1;
+            if (handle.restart_requested.load(.acquire) and !handle.stop_requested.load(.acquire)) return 1;
             return handle.mailbox.len();
         }
     }.count;
@@ -2853,7 +2973,7 @@ fn supervise(comptime W: type, comptime H: type, handle: *H, err: anyerror) Outc
 
     // Windowed budget: reset the window when it has elapsed.
     const now = handle.runtime.clock.nowMs();
-    if (handle.supervision.window_ms > 0 and now - handle.window_start_ms > handle.supervision.window_ms) {
+    if (handle.supervision.window_ms > 0 and now -| handle.window_start_ms > handle.supervision.window_ms) {
         handle.window_start_ms = now;
         handle.errors_in_window.store(0, .monotonic);
     }
@@ -3562,6 +3682,7 @@ fn requestCancelRetry(rt: *Runtime, id: u64) !void {
                 std.atomic.spinLoopHint();
                 continue;
             },
+            error.RuntimeStopped => return err,
         };
         return;
     }
@@ -8662,4 +8783,268 @@ test "Pooled (§12.17): a saturated high/normal/low mix — shares and the laten
         try std.testing.expect(pool.wait_max_ms[c] <= @as(u64, @intCast(scheduler_mod.starvation_threshold_ms)));
         try std.testing.expectEqual(@as(u64, 0), pool.starvation_events[c]);
     }
+}
+
+test "Runtime audit: one_for_all rebuilds an idle pooled group-mate and stop cancels pending restart" {
+    var a_inits = std.atomic.Value(u32).init(0);
+    var a_handled = std.atomic.Value(u32).init(0);
+    var b_inits = std.atomic.Value(u32).init(0);
+    var b_handled = std.atomic.Value(u32).init(0);
+
+    var rt = try Runtime.initWithOptions(std.testing.allocator, std.testing.io, .{
+        .scheduler = .{ .max_pooled_workers = 4, .pool_threads = 1 },
+    });
+    defer rt.deinit();
+
+    const group = try rt.spawnGroup(.one_for_all);
+    const a = try rt.spawnActor(AlwaysBoom, .{ .inits = &a_inits, .handled = &a_handled }, .{
+        .capacity = 8,
+        .mode = .pooled,
+    }, .{ .max_errors = 1, .window_ms = 60_000, .group = group });
+    const b = try rt.spawnActor(EveryOtherBoom, .{ .inits = &b_inits, .handled = &b_handled }, .{
+        .capacity = 8,
+        .mode = .pooled,
+    }, .{ .max_errors = 0, .group = group });
+
+    // Start `b` with one benign message so it becomes an idle, started pooled member.
+    try b.send(1);
+    try waitUntil(Published(@TypeOf(b_handled), u32){ .value = &b_handled, .want = 1 }, observation_budget_ms);
+    try waitUntil(Published(@TypeOf(b_inits), u32){ .value = &b_inits, .want = 1 }, observation_budget_ms);
+
+    // Failing `a` must rebuild idle pooled mate `b` without any new message sent to `b`.
+    try a.send(1);
+    try a.send(2);
+    try waitUntil(Published(@TypeOf(a_inits), u32){ .value = &a_inits, .want = 2 }, observation_budget_ms);
+    try waitUntil(Published(@TypeOf(b.group_restarts), u64){ .value = &b.group_restarts, .want = 1 }, observation_budget_ms);
+    try waitUntil(Published(@TypeOf(b_inits), u32){ .value = &b_inits, .want = 2 }, observation_budget_ms);
+    try std.testing.expectEqual(@as(u32, 1), b_handled.load(.acquire));
+
+    // Stopping a `.drain` pooled worker with `restart_requested` set must clear the
+    // flag and settle without livelocking `pooledPending`.
+    b.restart_requested.store(true, .release);
+    b.stop();
+    b.announceReady();
+    try waitUntil(Cleared(@TypeOf(b.restart_requested)){ .value = &b.restart_requested }, observation_budget_ms);
+    b.join();
+    try std.testing.expectEqual(@as(usize, 0), rt.poolStats().?.ready_len);
+    rt.shutdown();
+}
+
+test "Runtime audit: failed init never invokes handle or run (dedicated, pooled, and rebuild)" {
+    const FailMsgWorker = struct {
+        pub const Message = u32;
+        handled: *std.atomic.Value(u32),
+        deinits: *std.atomic.Value(u32),
+
+        pub fn init(_: *@This(), _: anytype) !void {
+            return error.InitFailed;
+        }
+        pub fn deinit(self: *@This()) void {
+            _ = self.deinits.fetchAdd(1, .acq_rel);
+        }
+        pub fn handle(self: *@This(), _: u32, _: anytype) !void {
+            _ = self.handled.fetchAdd(1, .acq_rel);
+        }
+    };
+    const FailRunWorker = struct {
+        ran: *std.atomic.Value(u32),
+        deinits: *std.atomic.Value(u32),
+
+        pub fn init(_: *@This(), _: anytype) !void {
+            return error.InitFailed;
+        }
+        pub fn deinit(self: *@This()) void {
+            _ = self.deinits.fetchAdd(1, .acq_rel);
+        }
+        pub fn run(self: *@This(), _: anytype) !void {
+            _ = self.ran.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    // 1. Dedicated message-driven and run-owned workers whose `init` fails.
+    {
+        var ded_handled = std.atomic.Value(u32).init(0);
+        var ded_deinits = std.atomic.Value(u32).init(0);
+        var run_ran = std.atomic.Value(u32).init(0);
+        var run_deinits = std.atomic.Value(u32).init(0);
+
+        var rt = Runtime.init(std.testing.allocator, std.testing.io, .monotonic);
+        defer rt.deinit();
+
+        const msg_h = try rt.spawn(FailMsgWorker, .{ .handled = &ded_handled, .deinits = &ded_deinits }, 8);
+        msg_h.send(1) catch |err| switch (err) {
+            error.Closed => {},
+            else => return err,
+        };
+        const run_h = try rt.spawn(FailRunWorker, .{ .ran = &run_ran, .deinits = &run_deinits }, 4);
+        msg_h.join();
+        run_h.join();
+
+        try std.testing.expectEqual(@as(u32, 0), ded_handled.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), ded_deinits.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), run_ran.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), run_deinits.load(.acquire));
+    }
+
+    // 2. Pooled worker whose initial `init` fails must abandon queued messages, never call `handle`.
+    {
+        var pooled_handled = std.atomic.Value(u32).init(0);
+        var pooled_deinits = std.atomic.Value(u32).init(0);
+
+        var rt = try Runtime.initWithOptions(std.testing.allocator, std.testing.io, .{
+            .scheduler = .{ .max_pooled_workers = 2, .pool_threads = 1 },
+        });
+        defer rt.deinit();
+
+        const h = try rt.spawn(FailMsgWorker, .{ .handled = &pooled_handled, .deinits = &pooled_deinits }, .{
+            .capacity = 8,
+            .mode = .pooled,
+        });
+        try h.send(1);
+        try waitUntil(Published(@TypeOf(h.handler_errors), u64){ .value = &h.handler_errors, .want = 1 }, observation_budget_ms);
+        h.join();
+        rt.shutdown();
+
+        try std.testing.expectEqual(@as(u32, 0), pooled_handled.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), pooled_deinits.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), rt.stats().messages_discarded_on_stop);
+    }
+
+    // 3. Pooled worker whose `init` fails during `rebuildWorker` must abandon remaining queued messages.
+    {
+        const FailRebuildWorker = struct {
+            pub const Message = u32;
+            inits: *std.atomic.Value(u32),
+            handled: *std.atomic.Value(u32),
+            entered: *std.atomic.Value(bool),
+            released: *const std.atomic.Value(bool),
+
+            pub fn init(self: *@This(), _: anytype) !void {
+                const n = self.inits.fetchAdd(1, .acq_rel) + 1;
+                if (n >= 2) return error.InitFailed;
+            }
+            pub fn handle(self: *@This(), msg: u32, _: anytype) !void {
+                if (msg == 0) {
+                    self.entered.store(true, .release);
+                    var spins: usize = 0;
+                    while (!self.released.load(.acquire) and spins < 800_000_000) : (spins += 1) {
+                        std.atomic.spinLoopHint();
+                    }
+                }
+                _ = self.handled.fetchAdd(1, .acq_rel);
+                return error.Boom;
+            }
+        };
+
+        var inits = std.atomic.Value(u32).init(0);
+        var handled = std.atomic.Value(u32).init(0);
+        var entered = std.atomic.Value(bool).init(false);
+        var released = std.atomic.Value(bool).init(false);
+
+        var rt = try Runtime.initWithOptions(std.testing.allocator, std.testing.io, .{
+            .scheduler = .{ .max_pooled_workers = 2, .pool_threads = 1 },
+        });
+        defer rt.deinit();
+
+        const group = try rt.spawnGroup(.one_for_one);
+        const h = try rt.spawnActor(FailRebuildWorker, .{
+            .inits = &inits,
+            .handled = &handled,
+            .entered = &entered,
+            .released = &released,
+        }, .{ .capacity = 8, .mode = .pooled }, .{
+            .max_errors = 1,
+            .window_ms = 60_000,
+            .group = group,
+        });
+
+        try h.send(0);
+        while (!entered.load(.acquire)) std.atomic.spinLoopHint();
+        try h.send(1);
+        try h.send(2);
+        released.store(true, .release);
+
+        try waitUntil(Published(@TypeOf(inits), u32){ .value = &inits, .want = 2 }, observation_budget_ms);
+        while (!h.abandoned.load(.acquire)) std.atomic.spinLoopHint();
+        h.join();
+        rt.shutdown();
+
+        try std.testing.expectEqual(@as(u32, 2), handled.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), rt.stats().messages_discarded_on_stop);
+    }
+}
+
+test "Runtime audit: post-shutdown lifecycle calls are refused without leaking and timer delay saturates" {
+    const Noop = struct {
+        fn post(_: *anyopaque) void {}
+        fn drop(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+            const p: *u64 = @ptrCast(@alignCast(ctx));
+            allocator.destroy(p);
+        }
+    };
+
+    var clk = Clock.Manual{ .now_ms = 1_000 };
+    var rt = Runtime.init(std.testing.allocator, std.testing.io, clk.clock());
+    defer rt.deinit();
+
+    // Extreme delay must saturate rather than panic on i64 overflow.
+    const box = try std.testing.allocator.create(u64);
+    box.* = 99;
+    _ = try rt.scheduleAction(std.math.maxInt(i64), .{
+        .ctx = @ptrCast(box),
+        .post = Noop.post,
+        .drop = Noop.drop,
+    });
+    rt.shutdown();
+    try std.testing.expectEqual(@as(u64, 1), rt.stats().timers_discarded);
+
+    try std.testing.expectError(error.RuntimeStopped, rt.start());
+    try std.testing.expectError(error.RuntimeStopped, rt.spawn(CounterWorker, .{}, 4));
+    try std.testing.expectError(error.RuntimeStopped, rt.spawnGroup(.one_for_one));
+    var dummy: u64 = 0;
+    try std.testing.expectError(error.RuntimeStopped, rt.scheduleAction(10, .{
+        .ctx = @ptrCast(&dummy),
+        .post = Noop.post,
+        .drop = Noop.drop,
+    }));
+    try std.testing.expectError(error.RuntimeStopped, rt.requestCancelTimer(1));
+}
+
+test "Runtime audit: concurrent stats scrape during shutdown and concurrent Handle.join are safe" {
+    var rt = Runtime.init(std.testing.allocator, std.testing.io, .monotonic);
+    defer rt.deinit();
+
+    const h = try rt.spawn(CounterWorker, .{}, 16);
+    try h.send(7);
+    h.stop();
+
+    const Joiner = struct {
+        fn run(handle: *Handle(CounterWorker, 16), gate: *std.atomic.Value(u32)) void {
+            _ = gate.fetchAdd(1, .acq_rel);
+            while (gate.load(.acquire) < 2) std.atomic.spinLoopHint();
+            handle.join();
+        }
+    };
+    var join_gate = std.atomic.Value(u32).init(0);
+    const j1 = try std.Thread.spawn(.{}, Joiner.run, .{ h, &join_gate });
+    const j2 = try std.Thread.spawn(.{}, Joiner.run, .{ h, &join_gate });
+    j1.join();
+    j2.join();
+
+    _ = try rt.spawn(CounterWorker, .{}, 16);
+    _ = try rt.spawn(CounterWorker, .{}, 16);
+
+    var stop_scraping = std.atomic.Value(bool).init(false);
+    const Scraper = struct {
+        fn run(r: *Runtime, done: *const std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) {
+                _ = r.stats();
+            }
+        }
+    };
+    const scraper = try std.Thread.spawn(.{}, Scraper.run, .{ &rt, &stop_scraping });
+    rt.shutdown();
+    stop_scraping.store(true, .release);
+    scraper.join();
+    try std.testing.expectEqual(@as(usize, 0), rt.stats().workers);
 }

@@ -449,7 +449,7 @@ pub const Writer = struct {
         // Rotate *before* writing, so the ceiling is never crossed in the middle
         // of a frame. `current_records > 0` keeps an oversized record from
         // rotating into an empty segment and rotating again, forever.
-        if (self.current_records > 0 and self.current_size + frame_len > self.config.max_segment_bytes) {
+        if (self.current_records > 0 and self.current_size +| frame_len > self.config.max_segment_bytes) {
             try self.rotate();
         }
 
@@ -534,10 +534,13 @@ pub const Writer = struct {
             return error.LogDamaged;
         }
 
+        const next_id = try std.math.add(u64, id, 1);
         self.file = file;
         self.current_size = size;
-        self.current_records = 0;
-        self.next_id = id + 1;
+        // Reopening a non-empty segment must remember that it already holds at
+        // least one record so the very next append honours `max_segment_bytes`.
+        self.current_records = if (size > FILE_HEADER_LEN) 1 else 0;
+        self.next_id = next_id;
     }
 };
 
@@ -1804,4 +1807,37 @@ test "delivery-log: the ceiling bounds a frame, and a refused record leaves noth
     const bytes = try readSegmentBytes(allocator, io, dir_path, 0);
     defer allocator.free(bytes);
     try std.testing.expectEqual(@as(usize, FILE_HEADER_LEN + 64), bytes.len);
+}
+
+test "delivery-log: reopening a full segment rotates before exceeding max_segment_bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var t = TestDir.init();
+    defer t.deinit();
+    const dir_path = try t.path();
+
+    const frame_len = RECORD_HEADER_LEN + 2 + 16; // track "tx" + 16-byte payload
+    const config = testConfig(dir_path, FILE_HEADER_LEN + frame_len, 1024, .none);
+    const payload: [16]u8 = @splat(0x5a);
+
+    {
+        var w1 = try Writer.open(allocator, io, config);
+        defer w1.deinit();
+        try w1.append(.{ .seq = 0, .track_id = "tx", .kind = .message, .recorded_ns = 1, .payload = &payload });
+    }
+
+    // Reopen the already-full segment and append one more record: it must
+    // rotate to segment 1 instead of overflowing segment 0.
+    {
+        var w2 = try Writer.open(allocator, io, config);
+        defer w2.deinit();
+        try w2.append(.{ .seq = 1, .track_id = "tx", .kind = .message, .recorded_ns = 2, .payload = &payload });
+    }
+
+    const seg0 = try readSegmentBytes(allocator, io, dir_path, 0);
+    defer allocator.free(seg0);
+    const seg1 = try readSegmentBytes(allocator, io, dir_path, 1);
+    defer allocator.free(seg1);
+    try std.testing.expectEqual(@as(usize, FILE_HEADER_LEN + frame_len), seg0.len);
+    try std.testing.expectEqual(@as(usize, FILE_HEADER_LEN + frame_len), seg1.len);
 }
