@@ -97,6 +97,8 @@ pub const ConsistentHashPartitioner = struct {
     ///
     /// Adds virtual nodes spread across the ring.
     pub fn addNode(self: *Self, node_id: []const u8) !void {
+        if (self.nodes.contains(node_id)) return;
+
         // Track physical node (dupe key for ownership). The `catch` frees the
         // dupe only when the map refused it: an `errdefer` would still be live
         // after a *successful* `put` and would then free a key the map owns —
@@ -151,14 +153,18 @@ pub const ConsistentHashPartitioner = struct {
             self.allocator.free(kv.key);
         }
 
-        // Remove all entries for this node
+        // Remove all entries belonging strictly to this node (exact physical id
+        // or "<node_id>#<vnode_idx>"), never prefix-colliding peers like
+        // "node-10" when removing "node-1".
         var i: usize = 0;
         while (i < self.ring.items.len) {
             const entry = self.ring.items[i];
-            // Check if this entry belongs to the node being removed
-            const starts_with = std.mem.startsWith(u8, entry.node_id, node_id);
+            const belongs = std.mem.eql(u8, entry.node_id, node_id) or
+                (entry.node_id.len > node_id.len and
+                    std.mem.startsWith(u8, entry.node_id, node_id) and
+                    entry.node_id[node_id.len] == '#');
 
-            if (starts_with) {
+            if (belongs) {
                 self.allocator.free(entry.node_id);
                 _ = self.ring.orderedRemove(i);
             } else {
@@ -221,10 +227,11 @@ pub const ConsistentHashPartitioner = struct {
             backups.deinit(self.allocator);
         }
 
-        // Find next N different nodes.
+        // Find next N different nodes. Wrap `findEntry(hash)` immediately: when
+        // `hash` is larger than every ring entry, `findEntry` returns `ring_len`.
         var found: usize = 0;
         var scanned: usize = 0;
-        var idx = self.findEntry(hash);
+        var idx = self.findEntry(hash) % ring_len;
 
         // Walk from the key's own position and wrap: stopping at the end of the
         // ring returned fewer backups than were asked for whenever the key
@@ -614,4 +621,36 @@ test "ConsistentHashPartitioner getNodes owns its slice, not the node names" {
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, tight.getNodes());
     try std.testing.expectEqual(@as(usize, 1), tight.nodeCount());
+}
+
+test "ConsistentHashPartitioner removeNode does not clobber prefix-sharing peers and addNode is idempotent" {
+    const allocator = std.testing.allocator;
+    var p = ConsistentHashPartitioner.init(allocator, .{ .virtual_nodes_per_node = 4 });
+    defer p.deinit();
+
+    try p.addNode("node-1");
+    try p.addNode("node-1"); // duplicate must be a no-op, no leak or extra ring entries
+    try p.addNode("node-10");
+    try std.testing.expectEqual(@as(usize, 2), p.nodeCount());
+    try std.testing.expectEqual(@as(usize, 10), p.ringSize());
+
+    p.removeNode("node-1");
+    try std.testing.expectEqual(@as(usize, 1), p.nodeCount());
+    // All 5 entries of "node-10" (1 physical + 4 virtual) must survive.
+    try std.testing.expectEqual(@as(usize, 5), p.ringSize());
+    try std.testing.expectEqualStrings("node-10", p.route("any-key").?);
+
+    // Exercise routeWithBackups across many keys (including keys that hash past
+    // the last ring entry, where findEntry returns ring.items.len).
+    try p.addNode("node-20");
+    for (0..64) |k| {
+        var kbuf: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&kbuf, "wrap-key-{d}", .{k}) catch unreachable;
+        const res = try p.routeWithBackups(key, 1);
+        defer {
+            for (res.backup_nodes) |b| allocator.free(b);
+            allocator.free(res.backup_nodes);
+        }
+        try std.testing.expectEqual(@as(usize, 1), res.backup_nodes.len);
+    }
 }

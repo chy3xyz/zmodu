@@ -31,6 +31,7 @@ pub const ClusterAuth = struct {
     }
 
     pub fn deinit(self: *ClusterAuth) void {
+        std.crypto.secureZero(u8, &self.pre_shared_key);
         self.allocator.free(self.node_id);
         self.* = undefined;
     }
@@ -125,7 +126,7 @@ pub const AuthFailLogLimiter = struct {
     /// later ones inside the window are counted in `suppressed` instead.
     pub fn allow(self: *AuthFailLogLimiter, now_ms: i64) bool {
         const last = self.last_log_ms.load(.monotonic);
-        if (last != 0 and now_ms - last < interval_ms) {
+        if (last != 0 and (now_ms -| last) < interval_ms) {
             _ = self.suppressed.fetchAdd(1, .monotonic);
             return false;
         }

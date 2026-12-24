@@ -118,10 +118,7 @@ pub const DistributedTransactionManager = struct {
             step.action() catch |err| {
                 std.log.warn("Step '{s}' failed in transaction '{s}': {s}", .{ step.name, tx_id, @errorName(err) });
 
-                // Mark failed steps
-                tx.steps.items[i].executed = true;
-
-                // Execute compensation
+                // Execute compensation for previously completed steps (0..i)
                 try self.compensate(tx_id, i);
                 return error.TransactionFailed;
             };
@@ -131,7 +128,7 @@ pub const DistributedTransactionManager = struct {
         }
 
         tx.status = .COMPLETED;
-        tx.end_time = 0;
+        tx.end_time = Time.monotonicNowSeconds();
         std.log.info("Transaction '{s}' completed successfully", .{tx_id});
     }
 
@@ -161,7 +158,7 @@ pub const DistributedTransactionManager = struct {
         }
 
         tx.status = .COMPENSATED;
-        tx.end_time = 0;
+        tx.end_time = Time.monotonicNowSeconds();
         std.log.info("Compensation completed for transaction: {s}", .{tx_id});
     }
 
@@ -262,6 +259,9 @@ pub const TwoPhaseCommit = struct {
 
     /// Create coordinator
     pub fn createCoordinator(self: *Self, tx_id: []const u8) !void {
+        if (self.coordinators.contains(tx_id)) {
+            self.dropCoordinator(tx_id);
+        }
         const id_copy = try self.allocator.dupe(u8, tx_id);
         self.coordinators.put(id_copy, .{
             .tx_id = id_copy,
@@ -300,8 +300,10 @@ pub const TwoPhaseCommit = struct {
             try self.journalRecord(tx_id, .begun, ids.items);
         }
 
+        const pid_copy = try self.allocator.dupe(u8, participant_id);
+        errdefer self.allocator.free(pid_copy);
         try coord.participants.append(self.allocator, .{
-            .id = try self.allocator.dupe(u8, participant_id),
+            .id = pid_copy,
             .prepare = prepare,
             .commit = commit,
             .rollback = rollback,
@@ -487,23 +489,48 @@ pub const TransactionLog = struct {
         self.* = undefined;
     }
 
+    fn freeEvent(allocator: std.mem.Allocator, event: Event) void {
+        switch (event) {
+            .begin => |id| allocator.free(id),
+            .step_added => |s| {
+                allocator.free(s.tx_id);
+                allocator.free(s.step_name);
+                allocator.free(s.compensation_name);
+            },
+            .commit => |id| allocator.free(id),
+            .abort => |id| allocator.free(id),
+            .compensate => |id| allocator.free(id),
+        }
+    }
+
     pub fn append(self: *TransactionLog, tx_id: []const u8, event: Event, alloc: std.mem.Allocator) !void {
-        const id_copy = try alloc.dupe(u8, tx_id);
-        const event_copy = switch (event) {
-            .begin => |id| Event{ .begin = try alloc.dupe(u8, id) },
-            .step_added => |s| Event{ .step_added = .{
-                .tx_id = try alloc.dupe(u8, s.tx_id),
-                .step_name = try alloc.dupe(u8, s.step_name),
-                .compensation_name = try alloc.dupe(u8, s.compensation_name),
-            } },
-            .commit => |id| Event{ .commit = try alloc.dupe(u8, id) },
-            .abort => |id| Event{ .abort = try alloc.dupe(u8, id) },
-            .compensate => |id| Event{ .compensate = try alloc.dupe(u8, id) },
+        _ = alloc; // Owned by `self.allocator` so `deinit` never cross-frees.
+        const a = self.allocator;
+        const id_copy = try a.dupe(u8, tx_id);
+        errdefer a.free(id_copy);
+        const event_copy: Event = switch (event) {
+            .begin => |id| Event{ .begin = try a.dupe(u8, id) },
+            .step_added => |s| blk: {
+                const s_tx = try a.dupe(u8, s.tx_id);
+                errdefer a.free(s_tx);
+                const s_name = try a.dupe(u8, s.step_name);
+                errdefer a.free(s_name);
+                const s_comp = try a.dupe(u8, s.compensation_name);
+                break :blk Event{ .step_added = .{
+                    .tx_id = s_tx,
+                    .step_name = s_name,
+                    .compensation_name = s_comp,
+                } };
+            },
+            .commit => |id| Event{ .commit = try a.dupe(u8, id) },
+            .abort => |id| Event{ .abort = try a.dupe(u8, id) },
+            .compensate => |id| Event{ .compensate = try a.dupe(u8, id) },
         };
-        try self.entries.append(alloc, .{
+        errdefer freeEvent(a, event_copy);
+        try self.entries.append(a, .{
             .tx_id = id_copy,
             .event = event_copy,
-            .timestamp = @import("Time.zig").monotonicNowSeconds(),
+            .timestamp = Time.monotonicNowSeconds(),
         });
     }
 
@@ -524,6 +551,7 @@ pub const TransactionLog = struct {
             }
         }
         var result = std.ArrayList([]const u8).empty;
+        errdefer result.deinit(alloc);
         var iter = active.iterator();
         while (iter.next()) |entry| {
             try result.append(alloc, entry.key_ptr.*);
@@ -844,4 +872,31 @@ test "TwoPhaseCommit: a reported in-doubt transaction can be decided after recov
     const after = try tpc.recover(allocator);
     defer TransactionJournal.freeInDoubt(allocator, after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "TwoPhaseCommit duplicate createCoordinator and TransactionLog allocator safety" {
+    const allocator = std.testing.allocator;
+
+    // Replacing an existing coordinator must free its previous id & participants cleanly.
+    var tpc = TwoPhaseCommit.init(allocator);
+    defer tpc.deinit();
+    try tpc.createCoordinator("dup-tx");
+    try tpc.addParticipant("dup-tx", "p1", voteYes, commitNoop, rollbackNoop);
+    try tpc.createCoordinator("dup-tx");
+    try tpc.addParticipant("dup-tx", "p2", voteYes, commitNoop, rollbackNoop);
+
+    // TransactionLog.append must use `self.allocator` even if caller passes an ArenaAllocator.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var log = TransactionLog.init(allocator);
+    defer log.deinit();
+    try log.append("tx-1", .{ .begin = "tx-1" }, arena.allocator());
+    try log.append("tx-1", .{ .step_added = .{
+        .tx_id = "tx-1",
+        .step_name = "debit",
+        .compensation_name = "credit",
+    } }, arena.allocator());
+    const inflight = try log.replay(allocator);
+    defer allocator.free(inflight);
+    try std.testing.expectEqual(@as(usize, 1), inflight.len);
 }

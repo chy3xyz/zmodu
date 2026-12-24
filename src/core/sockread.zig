@@ -235,6 +235,7 @@ pub fn writeFull(stream: std.Io.net.Stream, bytes: []const u8) WriteError!void {
         const rc = std.c.send(stream.socket.handle, bytes[sent..].ptr, bytes.len - sent, std.posix.MSG.NOSIGNAL);
         switch (std.posix.errno(rc)) {
             .SUCCESS => {},
+            .INTR => continue,
             .AGAIN => return error.WriteTimeout,
             else => return error.ConnectionError,
         }
@@ -317,7 +318,7 @@ pub fn writeFullDeadline(stream: std.Io.net.Stream, bytes: []const u8, opts: Dea
         }
 
         // A whole slice passed with no byte accepted.
-        if (opts.idle_ms != 0 and Time.monotonicNowMilliseconds() - last_progress >= @as(i64, opts.idle_ms)) {
+        if (opts.idle_ms != 0 and (Time.monotonicNowMilliseconds() -| last_progress) >= @as(i64, opts.idle_ms)) {
             return error.WriteTimeout;
         }
     }
@@ -383,6 +384,7 @@ pub const BoundedWriter = struct {
     }
 
     pub fn print(self: *BoundedWriter, comptime fmt: []const u8, args: anytype) !void {
+        if (self.failed) |err| return err;
         while (true) {
             if (std.fmt.bufPrint(self.buf[self.len..], fmt, args)) |written| {
                 self.len += written.len;
@@ -452,47 +454,54 @@ pub fn writevAllBounded(stream: std.Io.net.Stream, parts: []const []const u8, ti
 
 fn writevAllInner(stream: std.Io.net.Stream, parts: []const []const u8) WriteError!void {
     var iovecs: [16]std.posix.iovec_const = undefined;
-    var total: usize = 0;
-    var count: usize = 0;
-    while (count < parts.len and count < iovecs.len) : (count += 1) {
-        iovecs[count] = .{ .base = parts[count].ptr, .len = parts[count].len };
-        total += parts[count].len;
-    }
-    if (count == 0) return;
+    var offset: usize = 0;
+    while (offset < parts.len) {
+        var total: usize = 0;
+        var count: usize = 0;
+        while (offset + count < parts.len and count < iovecs.len) : (count += 1) {
+            const p = parts[offset + count];
+            iovecs[count] = .{ .base = p.ptr, .len = p.len };
+            total += p.len;
+        }
+        const batch = parts[offset .. offset + count];
+        offset += count;
+        if (total == 0) continue;
 
-    const msg: std.posix.msghdr_const = .{
-        .name = null,
-        .namelen = 0,
-        .iov = &iovecs,
-        .iovlen = @intCast(count),
-        .control = null,
-        .controllen = 0,
-        .flags = 0,
-    };
-
-    var sent: usize = 0;
-    while (sent < total) {
-        const rc = std.c.sendmsg(stream.socket.handle, &msg, std.posix.MSG.NOSIGNAL);
-        const got = switch (std.posix.errno(rc)) {
-            .SUCCESS => @as(usize, @intCast(rc)),
-            .AGAIN => return error.WriteTimeout,
-            else => return error.ConnectionError,
+        const msg: std.posix.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &iovecs,
+            .iovlen = @intCast(count),
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
         };
-        if (got == 0) return error.ConnectionClosed;
-        sent += got;
-        if (sent < total) {
-            // Rare partial write: finish the remaining bytes per segment.
-            var seg_end: usize = 0;
-            for (parts[0..count]) |p| {
-                if (sent >= seg_end + p.len) {
+
+        var sent: usize = 0;
+        while (sent < total) {
+            const rc = std.c.sendmsg(stream.socket.handle, &msg, std.posix.MSG.NOSIGNAL);
+            const got = switch (std.posix.errno(rc)) {
+                .SUCCESS => @as(usize, @intCast(rc)),
+                .INTR => continue,
+                .AGAIN => return error.WriteTimeout,
+                else => return error.ConnectionError,
+            };
+            if (got == 0) return error.ConnectionClosed;
+            sent += got;
+            if (sent < total) {
+                // Rare partial write: finish the remaining bytes per segment.
+                var seg_end: usize = 0;
+                for (batch) |p| {
+                    if (sent >= seg_end + p.len) {
+                        seg_end += p.len;
+                        continue;
+                    }
+                    const off = if (sent > seg_end) sent - seg_end else 0;
+                    if (off < p.len) try writeFull(stream, p[off..]);
                     seg_end += p.len;
-                    continue;
                 }
-                const off = if (sent > seg_end) sent - seg_end else 0;
-                if (off < p.len) try writeFull(stream, p[off..]);
-                seg_end += p.len;
+                break;
             }
-            return;
         }
     }
 }
@@ -594,6 +603,7 @@ test "BoundedWriter keeps failing after a failed write" {
     // that is already done.
     try std.testing.expectError(error.ConnectionError, w.flush());
     try std.testing.expectError(error.ConnectionError, w.write("more"));
+    try std.testing.expectError(error.ConnectionError, w.print("{s}", .{"more"}));
 }
 
 test "Reader serves many small reads from one refill" {
@@ -634,6 +644,30 @@ test "writevAll sends multiple segments as one stream" {
     try std.testing.expectEqual(@as(usize, 6), n);
     try std.testing.expectEqualStrings("ABCDEF", &out);
     _ = std.posix.system.close(fds[1]);
+}
+
+test "writevAll delivers more than 16 segments without truncation" {
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    defer stream.close(std.testing.io);
+    defer _ = std.posix.system.close(fds[1]);
+
+    var parts: [20][]const u8 = undefined;
+    for (&parts) |*p| p.* = "a";
+    parts[16] = "X";
+    parts[19] = "Z";
+    try writevAll(stream, &parts);
+
+    var out: [20]u8 = undefined;
+    const peer = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
+    try readFull(peer, &out);
+    try std.testing.expectEqual(@as(u8, 'X'), out[16]);
+    try std.testing.expectEqual(@as(u8, 'Z'), out[19]);
 }
 
 test "writevAllBounded matches writevAll when timeout is 0" {

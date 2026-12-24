@@ -18,11 +18,13 @@ const ClusterBootstrap = @import("ClusterBootstrap.zig").ClusterBootstrap;
 pub fn healthJson(alloc: std.mem.Allocator, cluster: *ClusterBootstrap) ![]const u8 {
     const m = cluster.getMetrics();
     const raft = cluster.getRaft() orelse return error.ClusterNotStarted;
+    const node_id_json = try std.json.Stringify.valueAlloc(alloc, cluster.getConfig().node_id, .{});
+    defer alloc.free(node_id_json);
 
     return alloc.print(
         \\{{
         \\  "status":"UP",
-        \\  "node_id":"{s}",
+        \\  "node_id":{s},
         \\  "cluster":{{
         \\    "nodes_active":{d},
         \\    "raft_term":{d},
@@ -39,7 +41,7 @@ pub fn healthJson(alloc: std.mem.Allocator, cluster: *ClusterBootstrap) ![]const
         \\  }}
         \\}}
     , .{
-        cluster.getConfig().node_id,
+        node_id_json,
         m.node_count.load(.monotonic),
         raft.getTerm(),
         @tagName(raft.getState()),
@@ -51,14 +53,15 @@ pub fn healthJson(alloc: std.mem.Allocator, cluster: *ClusterBootstrap) ![]const
     });
 }
 
-/// HTTP handler for /cluster/health.
+/// HTTP handler for /cluster/health. Pass `@ptrCast(&allocator)` as the
+/// `*anyopaque` argument (pointer to `std.mem.Allocator`).
 pub fn clusterHealthHandler(cluster: *ClusterBootstrap) *const fn (*anyopaque) anyerror![]const u8 {
     const S = struct {
         var c: *ClusterBootstrap = undefined;
 
-        fn handler(alloc: ?*anyopaque) anyerror![]const u8 {
-            const allocator: std.mem.Allocator = @ptrCast(@alignCast(alloc orelse return error.NoAllocator));
-            return healthJson(allocator, c);
+        fn handler(alloc_ptr: *anyopaque) anyerror![]const u8 {
+            const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(alloc_ptr));
+            return healthJson(allocator.*, c);
         }
     };
     S.c = cluster;
@@ -108,4 +111,25 @@ test "ClusterHealth reports the configured node_id" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("health-node-id", parsed.value.object.get("node_id").?.string);
     try std.testing.expectEqualStrings(cluster.getConfig().node_id, parsed.value.object.get("node_id").?.string);
+}
+
+test "clusterHealthHandler compiles, invokes healthJson, and escapes node_id" {
+    const allocator = std.testing.allocator;
+
+    var cluster = try ClusterBootstrap.init(allocator, std.testing.io, .{
+        .node_id = "node\"quoted",
+        .port = 19007,
+        .raft_cluster_size = 1,
+    });
+    defer cluster.deinit();
+    try cluster.start();
+
+    const handler = clusterHealthHandler(&cluster);
+    var alloc_copy = allocator;
+    const json = try handler(@ptrCast(&alloc_copy));
+    defer allocator.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("node\"quoted", parsed.value.object.get("node_id").?.string);
 }

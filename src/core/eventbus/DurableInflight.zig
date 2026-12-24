@@ -147,11 +147,11 @@ pub const DurableInflight = struct {
 
         var off: usize = 6;
         while (off < n) {
-            const tag: Tag = @fromBackingInt(@intCast(content[off]));
+            const tag = std.enums.fromInt(Tag, content[off]) orelse break;
             off += 1;
             switch (tag) {
                 .track => {
-                    if (off + 8 + 8 + 4 + 8 + 2 + 2 + 4 > n) break;
+                    if (n - off < 8 + 8 + 4 + 8 + 2 + 2 + 4) break;
                     const seq = std.mem.readInt(u64, content[off..][0..8], .little);
                     off += 8;
                     const timestamp = std.mem.readInt(i64, content[off..][0..8], .little);
@@ -166,7 +166,8 @@ pub const DurableInflight = struct {
                     off += 2;
                     const payload_len = std.mem.readInt(u32, content[off..][0..4], .little);
                     off += 4;
-                    if (off + peer_len + topic_len + payload_len > n) break;
+                    const body_len = @as(usize, peer_len) + @as(usize, topic_len) + @as(usize, payload_len);
+                    if (body_len > n - off) break;
                     const peer = content[off .. off + peer_len];
                     off += peer_len;
                     const topic = content[off .. off + topic_len];
@@ -218,6 +219,10 @@ pub const DurableInflight = struct {
             errdefer window.allocator.free(topic_copy);
             const payload_copy = try window.allocator.dupe(u8, f.payload);
             errdefer window.allocator.free(payload_copy);
+            if (window.by_seq.fetchRemove(f.seq)) |old| {
+                var old_f = old.value;
+                old_f.deinit(window.allocator);
+            }
             try window.by_seq.put(f.seq, .{
                 .seq = f.seq,
                 .topic = topic_copy,
@@ -237,48 +242,55 @@ pub const DurableInflight = struct {
         const tmp_path = try self.allocator.print("{s}.tmp", .{self.path});
         defer self.allocator.free(tmp_path);
 
-        const tmp = try std.Io.Dir.cwd().createFile(self.io, tmp_path, .{ .truncate = true, .read = true });
-        errdefer {
-            tmp.close(self.io);
-            std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| {
-                std.log.debug("[durable-inflight] delete tmp on compact err: {}", .{err});
-            };
-        }
-
-        var hdr: [6]u8 = undefined;
-        @memcpy(hdr[0..4], &magic);
-        std.mem.writeInt(u16, hdr[4..6], version, .little);
-        try tmp.writeStreamingAll(self.io, &hdr);
-
-        var it = window.by_seq.iterator();
-        while (it.next()) |e| {
-            const f = e.value_ptr;
-            // Write track record to tmp via a small DurableInflight view — inline.
-            var list: std.ArrayList(u8) = .empty;
-            defer list.deinit(self.allocator);
-            try list.append(self.allocator, @backingInt(Tag.track));
-            try appendU64(&list, self.allocator, f.seq);
-            try appendI64(&list, self.allocator, f.timestamp);
-            try appendU32(&list, self.allocator, f.attempts);
-            try appendI64(&list, self.allocator, f.next_attempt_ms);
-            try appendU16(&list, self.allocator, @intCast(f.peer_id.len));
-            try appendU16(&list, self.allocator, @intCast(f.topic.len));
-            try appendU32(&list, self.allocator, @intCast(f.payload.len));
-            try list.appendSlice(self.allocator, f.peer_id);
-            try list.appendSlice(self.allocator, f.topic);
-            try list.appendSlice(self.allocator, f.payload);
-            try tmp.writeStreamingAll(self.io, list.items);
-        }
-        try tmp.sync(self.io);
-        tmp.close(self.io);
-
-        self.file.close(self.io);
-        std.Io.Dir.cwd().deleteFile(self.io, self.path) catch |err| {
-            std.log.debug("[durable-inflight] delete old journal before rename: {}", .{err});
-        };
         const cwd = std.Io.Dir.cwd();
+        {
+            const tmp = try cwd.createFile(self.io, tmp_path, .{ .truncate = true, .read = true });
+            var tmp_open = true;
+            errdefer {
+                if (tmp_open) tmp.close(self.io);
+                cwd.deleteFile(self.io, tmp_path) catch |err| {
+                    std.log.debug("[durable-inflight] delete tmp on compact err: {}", .{err});
+                };
+            }
+
+            var hdr: [6]u8 = undefined;
+            @memcpy(hdr[0..4], &magic);
+            std.mem.writeInt(u16, hdr[4..6], version, .little);
+            try tmp.writeStreamingAll(self.io, &hdr);
+
+            var it = window.by_seq.iterator();
+            while (it.next()) |e| {
+                const f = e.value_ptr;
+                var list: std.ArrayList(u8) = .empty;
+                defer list.deinit(self.allocator);
+                try list.append(self.allocator, @backingInt(Tag.track));
+                try appendU64(&list, self.allocator, f.seq);
+                try appendI64(&list, self.allocator, f.timestamp);
+                try appendU32(&list, self.allocator, f.attempts);
+                try appendI64(&list, self.allocator, f.next_attempt_ms);
+                try appendU16(&list, self.allocator, @intCast(f.peer_id.len));
+                try appendU16(&list, self.allocator, @intCast(f.topic.len));
+                try appendU32(&list, self.allocator, @intCast(f.payload.len));
+                try list.appendSlice(self.allocator, f.peer_id);
+                try list.appendSlice(self.allocator, f.topic);
+                try list.appendSlice(self.allocator, f.payload);
+                try tmp.writeStreamingAll(self.io, list.items);
+            }
+            try tmp.sync(self.io);
+            tmp_open = false;
+            tmp.close(self.io);
+        }
+        errdefer cwd.deleteFile(self.io, tmp_path) catch |err| {
+            std.log.debug("[durable-inflight] delete tmp after rename err: {}", .{err});
+        };
+
+        // Atomically replace `self.path` before closing the old fd so a failed
+        // rename or reopen never leaves `self.file` closed (double-close on
+        // `deinit`) or deletes the old journal without its replacement.
         try std.Io.Dir.rename(cwd, tmp_path, cwd, self.path, self.io);
-        self.file = try std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = false, .read = true });
+        const new_file = try cwd.createFile(self.io, self.path, .{ .truncate = false, .read = true });
+        self.file.close(self.io);
+        self.file = new_file;
         self.bytes_since_compact = 0;
     }
 
@@ -364,4 +376,27 @@ test "DurableInflight compact drops acked" {
     try std.testing.expectEqual(@as(usize, 1), try d.recoverInto(&window2));
     try std.testing.expectEqual(@as(u32, 1), window2.depth());
     try std.testing.expect(window2.by_seq.contains(2));
+}
+
+test "DurableInflight recoverInto stops cleanly on corrupt tag byte" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "zmodu_test_durable_corrupt.jrnl";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    {
+        var d = try DurableInflight.open(allocator, io, path);
+        defer d.deinit();
+        try d.appendTrack(11, "p", "t", "ok", 1, 1, 10);
+        // Append an invalid record tag byte (0xFF) simulating tail corruption.
+        try d.writeRecord(&.{0xFF});
+    }
+
+    var window = InflightWindow.init(allocator, 64, 8, 1000);
+    defer window.deinit();
+    var d = try DurableInflight.open(allocator, io, path);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try d.recoverInto(&window));
+    try std.testing.expect(window.by_seq.contains(11));
 }

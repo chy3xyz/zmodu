@@ -206,7 +206,10 @@ pub fn lookupSrv(
     nameserver_port: u16,
     timeout_ms: u32,
 ) ![]SrvRecord {
-    const query = try encodeQuery(allocator, 0x4d53, qname); // 'MS'
+    var txid_bytes: [2]u8 = undefined;
+    try std.Io.randomSecure(io, &txid_bytes);
+    const txid = std.mem.readInt(u16, &txid_bytes, .big);
+    const query = try encodeQuery(allocator, txid, qname);
     defer allocator.free(query);
 
     const addr = netdial.resolveHost(io, nameserver, nameserver_port) catch
@@ -214,6 +217,15 @@ pub fn lookupSrv(
     // DNS over UDP (datagram). Failures → empty slice (not fatal for discovery).
     return lookupSrvUdp(allocator, query, addr, timeout_ms) catch
         try allocator.alloc(SrvRecord, 0);
+}
+
+/// Verify that a UDP DNS response matches our query transaction ID, has the QR
+/// (response) bit set, and carries RCODE=0 (NOERROR).
+fn validateResponseHeader(query: []const u8, resp: []const u8) error{InvalidResponse}!void {
+    if (query.len < 2 or resp.len < 12) return error.InvalidResponse;
+    if (resp[0] != query[0] or resp[1] != query[1]) return error.InvalidResponse;
+    if ((resp[2] & 0x80) == 0) return error.InvalidResponse; // QR must be 1 (response)
+    if ((resp[3] & 0x0f) != 0) return error.InvalidResponse; // RCODE must be NOERROR (0)
 }
 
 fn lookupSrvUdp(
@@ -265,7 +277,9 @@ fn lookupSrvUdp(
     var resp_buf: [2048]u8 = undefined;
     const n = std.c.recvfrom(fd, &resp_buf, resp_buf.len, 0, null, null);
     if (n <= 0) return try allocator.alloc(SrvRecord, 0);
-    return try parseResponse(allocator, resp_buf[0..@intCast(n)]);
+    const resp = resp_buf[0..@intCast(n)];
+    try validateResponseHeader(query, resp);
+    return try parseResponse(allocator, resp);
 }
 
 // ── Tests (fixtures, no network) ────────────────────────────────────────────
@@ -345,4 +359,17 @@ test "parseResponse skips non-SRV and sorts by priority" {
     try std.testing.expectEqual(@as(u16, 10), records[0].priority);
     try std.testing.expectEqualStrings("a.ex.com", records[0].target);
     try std.testing.expectEqual(@as(u16, 20), records[1].priority);
+}
+
+test "validateResponseHeader rejects mismatched txid, query packets, and non-zero RCODE" {
+    const query = [_]u8{ 0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const good = [_]u8{ 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const wrong_id = [_]u8{ 0x99, 0x99, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const not_resp = [_]u8{ 0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const nxdomain = [_]u8{ 0x12, 0x34, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0 };
+
+    try validateResponseHeader(&query, &good);
+    try std.testing.expectError(error.InvalidResponse, validateResponseHeader(&query, &wrong_id));
+    try std.testing.expectError(error.InvalidResponse, validateResponseHeader(&query, &not_resp));
+    try std.testing.expectError(error.InvalidResponse, validateResponseHeader(&query, &nxdomain));
 }

@@ -32,6 +32,7 @@ pub const ClusterConnection = struct {
 
     /// Send a length-prefixed message.
     pub fn send(self: *ClusterConnection, payload: []const u8) !void {
+        if (payload.len > MAX_MESSAGE_SIZE) return error.MessageTooLarge;
         var len_buf: [4]u8 = undefined;
         const len: u32 = @intCast(payload.len);
         std.mem.writeInt(u32, len_buf[0..], len, .big);
@@ -443,4 +444,18 @@ test "ClusterServer stop vs the accept thread's own listener close: no race, por
         t.join();
         server.deinit();
     }
+}
+
+test "ClusterConnection.send refuses payload larger than MAX_MESSAGE_SIZE" {
+    const allocator = std.testing.allocator;
+    const huge = try allocator.alloc(u8, MAX_MESSAGE_SIZE + 1);
+    defer allocator.free(huge);
+    @memset(huge, 0);
+
+    var conn = ClusterConnection{
+        .allocator = allocator,
+        .stream = undefined,
+        .io = std.testing.io,
+    };
+    try std.testing.expectError(error.MessageTooLarge, conn.send(huge));
 }

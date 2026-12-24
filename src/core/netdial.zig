@@ -395,9 +395,11 @@ fn awaitConnect(fd: std.posix.socket_t, timeout_ms: u32) ConnectTimeoutError!voi
     const started = Time.monotonicNowMilliseconds();
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
     while (true) {
-        const elapsed = Time.monotonicNowMilliseconds() - started;
+        const elapsed = @max(@as(i64, 0), Time.monotonicNowMilliseconds() -| started);
         if (elapsed >= timeout_ms) return error.ConnectTimeout;
-        const prc = std.posix.system.poll(&fds, 1, @intCast(timeout_ms - elapsed));
+        const left_ms = timeout_ms - @as(u32, @intCast(elapsed));
+        const remaining: i32 = @intCast(@min(left_ms, @as(u32, std.math.maxInt(i32))));
+        const prc = std.posix.system.poll(&fds, 1, remaining);
         switch (std.posix.errno(prc)) {
             .SUCCESS => {},
             // A signal, not an answer: recompute what is left and wait again.

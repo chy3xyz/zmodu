@@ -154,7 +154,8 @@ pub fn SqlLock(comptime Client: type) type {
             try self.ensureTable();
 
             const now_ms = Time.wallClockMilliseconds(self.io);
-            const expires = now_ms + @as(i64, @intCast(ttl_ms));
+            const ttl_i64: i64 = std.math.cast(i64, ttl_ms) orelse std.math.maxInt(i64);
+            const expires = std.math.add(i64, now_ms, ttl_i64) catch std.math.maxInt(i64);
 
             // Reap a holder that died without releasing (best effort: another
             // replica's cleanup is equally fine).
@@ -175,16 +176,19 @@ pub fn SqlLock(comptime Client: type) type {
             });
             if (res.rows_affected > 0) return true;
 
-            // No row inserted: somebody holds it. Confirm a holder exists —
-            // absence would mean the statement was a no-op for another reason.
-            const Row = struct { owner: []const u8 };
-            const select_sql = try self.allocator.print("SELECT owner FROM {s} WHERE name = ?", .{self.table});
-            defer self.allocator.free(select_sql);
-            var rows = try self.client.queryRows(Row, select_sql, &.{.{ .string = name }});
-            defer rows.deinit(self.allocator);
-            if (rows.items.len == 0) return error.LockClaimFailed;
-            // Re-entrant call by the same owner still counts as held.
-            return std.mem.eql(u8, rows.items[0].owner, &self.owner);
+            // No row inserted: either another owner holds it, we already hold
+            // it (re-entrant call / lease renewal), or the previous holder
+            // released between our INSERT and now. An owner-scoped UPDATE
+            // refreshes `expires_at` atomically on re-entry and returns 0
+            // without throwing a spurious error on release races.
+            const renew_sql = try self.allocator.print("UPDATE {s} SET expires_at = ? WHERE name = ? AND owner = ?", .{self.table});
+            defer self.allocator.free(renew_sql);
+            const renew_res = try self.client.exec(renew_sql, &.{
+                .{ .int = expires },
+                .{ .string = name },
+                .{ .string = &self.owner },
+            });
+            return renew_res.rows_affected > 0;
         }
 
         fn release(ptr: *anyopaque, name: []const u8) void {
@@ -337,6 +341,30 @@ test "SqlLock rejects unsafe table identifiers" {
     defer db.deinit();
     try std.testing.expectError(error.InvalidLockTable, SqlLock(@TypeOf(db)).init(allocator, std.testing.io, &db, "locks; DROP TABLE users;--", .sqlite));
     try std.testing.expectError(error.InvalidLockTable, SqlLock(@TypeOf(db)).init(allocator, std.testing.io, &db, "", .sqlite));
+}
+
+test "SqlLock: re-entrant tryAcquire refreshes expires_at and huge ttl_ms saturates without panic" {
+    const allocator = std.testing.allocator;
+    var db = @import("../sqlx/sqlx.zig").Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:", .max_open_conns = 2, .max_idle_conns = 1 });
+    defer db.deinit();
+
+    var a = try SqlLock(@TypeOf(db)).init(allocator, std.testing.io, &db, "zmodu_lock_renew", .sqlite);
+    defer a.deinit();
+
+    // Acquire with a short TTL, then renew with a longer TTL.
+    try std.testing.expect(try a.lock().tryAcquire("job:renew", 5_000));
+    const ExpRow = struct { expires_at: i64 };
+    var before = try db.queryRows(ExpRow, "SELECT expires_at FROM zmodu_lock_renew WHERE name = 'job:renew'", &.{});
+    defer before.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), before.items.len);
+
+    try std.testing.expect(try a.lock().tryAcquire("job:renew", 600_000));
+    var after = try db.queryRows(ExpRow, "SELECT expires_at FROM zmodu_lock_renew WHERE name = 'job:renew'", &.{});
+    defer after.deinit(allocator);
+    try std.testing.expect(after.items[0].expires_at > before.items[0].expires_at + 500_000);
+
+    // Huge ttl_ms saturates safely to i64.max instead of panicking on @intCast/add.
+    try std.testing.expect(try a.lock().tryAcquire("job:max_ttl", std.math.maxInt(u64)));
 }
 
 // Real-database coverage for the `.postgres` dialect. Opt-in via

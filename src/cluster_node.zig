@@ -155,7 +155,25 @@ pub const Config = struct {
     pub fn busSpecs(self: *const Config) []const PeerSpec {
         return self.bus_specs[0..self.bus_count];
     }
+
+    /// Zeroize all cryptographic key material stored in this Config.
+    pub fn wipeSecrets(self: *Config) void {
+        if (self.secret) |*s| std.crypto.secureZero(u8, s);
+        if (self.bus_key) |*k| std.crypto.secureZero(u8, k);
+        if (self.own_key) |*k| std.crypto.secureZero(u8, k);
+        for (0..self.peer_key_count) |i| {
+            std.crypto.secureZero(u8, &self.peer_key_vals[i]);
+        }
+        self.secret = null;
+        self.bus_key = null;
+        self.own_key = null;
+        self.peer_key_count = 0;
+    }
 };
+
+/// Upper bound on millisecond durations passed to `std.Io.Duration.fromMilliseconds`
+/// and `i64` arithmetic so neither `@intCast` nor `ms * ns_per_ms` can overflow.
+const max_duration_ms: u64 = std.math.maxInt(i64) / std.time.ns_per_ms;
 
 fn hexVal(c: u8) ?u8 {
     return switch (c) {
@@ -172,6 +190,7 @@ fn hexVal(c: u8) ?u8 {
 pub fn parseKeyHex(s: []const u8) ParseError![32]u8 {
     if (s.len != 64) return error.BadHexKey;
     var out: [32]u8 = undefined;
+    errdefer std.crypto.secureZero(u8, &out);
     for (&out, 0..) |*b, i| {
         const hi = hexVal(s[i * 2]) orelse return error.BadHexKey;
         const lo = hexVal(s[i * 2 + 1]) orelse return error.BadHexKey;
@@ -234,9 +253,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             cfg.bus_specs[cfg.bus_count] = spec;
             cfg.bus_count += 1;
         } else if (std.mem.eql(u8, a, "--cluster-size")) {
-            const n = try parseU64(try value(args, &i));
+            const n = std.fmt.parseInt(usize, try value(args, &i), 10) catch return error.BadNumber;
             if (n == 0) return error.BadNumber;
-            cfg.cluster_size = @intCast(n);
+            cfg.cluster_size = n;
         } else if (std.mem.eql(u8, a, "--secret-hex")) {
             cfg.secret = try parseKeyHex(try value(args, &i));
         } else if (std.mem.eql(u8, a, "--bus-key-hex")) {
@@ -251,17 +270,24 @@ pub fn parseArgs(args: []const []const u8) ParseError!Config {
             const colon = std.mem.indexOfScalar(u8, raw, ':') orelse return error.BadPeerSpec;
             if (colon == 0) return error.BadPeerSpec;
             if (cfg.peer_key_count >= max_peers) return error.TooManyPeers;
+            const key = try parseKeyHex(raw[colon + 1 ..]);
             cfg.peer_key_ids[cfg.peer_key_count] = raw[0..colon];
-            cfg.peer_key_vals[cfg.peer_key_count] = try parseKeyHex(raw[colon + 1 ..]);
+            cfg.peer_key_vals[cfg.peer_key_count] = key;
             cfg.peer_key_count += 1;
         } else if (std.mem.eql(u8, a, "--tick-ms")) {
-            cfg.tick_ms = @max(try parseU64(try value(args, &i)), 1);
+            const v = try parseU64(try value(args, &i));
+            if (v > max_duration_ms) return error.BadNumber;
+            cfg.tick_ms = @max(v, 1);
         } else if (std.mem.eql(u8, a, "--mesh-ms")) {
-            cfg.mesh_ms = @max(try parseU64(try value(args, &i)), 50);
+            const v = try parseU64(try value(args, &i));
+            if (v > max_duration_ms) return error.BadNumber;
+            cfg.mesh_ms = @max(v, 50);
         } else if (std.mem.eql(u8, a, "--bus-idle-ms")) {
-            cfg.bus_idle_ms = @intCast(try parseU64(try value(args, &i)));
+            cfg.bus_idle_ms = std.fmt.parseInt(u32, try value(args, &i), 10) catch return error.BadNumber;
         } else if (std.mem.eql(u8, a, "--append-ms")) {
-            cfg.append_ms = @max(try parseU64(try value(args, &i)), 50);
+            const v = try parseU64(try value(args, &i));
+            if (v > max_duration_ms) return error.BadNumber;
+            cfg.append_ms = @max(v, 50);
         } else {
             return error.UnknownFlag;
         }
@@ -282,13 +308,28 @@ fn note(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("CN " ++ fmt ++ "\n", args);
 }
 
+/// Replace ASCII control characters (including `\n`, `\r`, ESC) with `?` and
+/// bound length so untrusted network fields cannot forge `CN ...` log lines.
+fn sanitizeLogToken(dst: []u8, src: []const u8) []const u8 {
+    const n = @min(dst.len, src.len);
+    for (src[0..n], 0..) |c, i| {
+        dst[i] = if (c >= 0x20 and c != 0x7f) c else '?';
+    }
+    return dst[0..n];
+}
+
 fn cnSleep(io: std.Io, ms: u64) void {
-    // The only failure of this sleep is io cancellation, which this process
-    // never requests; a SIGTERM lands as an EINTR-style early return, which is
-    // exactly what the shutdown loop wants anyway.
-    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@intCast(ms)), .real) catch |err| {
-        note("SLEEP_INTERRUPTED err={s}", .{@errorName(err)});
-    };
+    // Sleep in bounded slices so SIGTERM wakes both the main loop and the mesh
+    // thread promptly even when `--mesh-ms` or `--tick-ms` is large.
+    var remaining = @min(ms, max_duration_ms);
+    while (remaining > 0 and !shutdown_requested.load(.acquire)) {
+        const step = @min(remaining, 200);
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@intCast(step)), .real) catch |err| {
+            note("SLEEP_INTERRUPTED err={s}", .{@errorName(err)});
+            return;
+        };
+        remaining -= step;
+    }
 }
 
 // ── the outbound half of raft, harness-flavoured ─────────────────────────────
@@ -324,7 +365,10 @@ fn sendAllNoSig(io: std.Io, stream: std.Io.net.Stream, bytes: []const u8) !void 
         const rc = std.posix.system.send(stream.socket.handle, bytes[sent..].ptr, bytes[sent..].len, std.posix.MSG.NOSIGNAL);
         switch (std.posix.errno(rc)) {
             .SUCCESS => {},
-            .INTR => continue,
+            .INTR => {
+                if (shutdown_requested.load(.acquire)) return error.SendFailed;
+                continue;
+            },
             else => return error.SendFailed,
         }
         const n: usize = @intCast(rc);
@@ -339,7 +383,10 @@ fn readFullSock(stream: std.Io.net.Stream, buf: []u8) !void {
         const n = std.posix.system.read(stream.socket.handle, buf[got..].ptr, buf.len - got);
         switch (std.posix.errno(n)) {
             .SUCCESS => {},
-            .INTR => continue,
+            .INTR => {
+                if (shutdown_requested.load(.acquire)) return error.ReadFailed;
+                continue;
+            },
             else => return error.ReadFailed,
         }
         const nn: usize = @intCast(n);
@@ -386,7 +433,11 @@ fn dialBlocking(addr: std.Io.net.IpAddress) !std.Io.net.Stream {
     while (true) {
         switch (std.posix.errno(std.posix.system.connect(fd, &storage.any, addr_len))) {
             .SUCCESS, .ISCONN => break,
-            .INTR => continue,
+            .INTR => {
+                if (shutdown_requested.load(.acquire)) return error.Canceled;
+                continue;
+            },
+            .ALREADY, .INPROGRESS => return error.WouldBlock,
             .CONNREFUSED => return error.ConnectionRefused,
             .HOSTUNREACH => return error.HostUnreachable,
             .NETUNREACH => return error.NetworkUnreachable,
@@ -402,14 +453,18 @@ fn dialBlocking(addr: std.Io.net.IpAddress) !std.Io.net.Stream {
 fn writeFrameAuth(io: std.Io, stream: std.Io.net.Stream, secret: ?[32]u8, frame: []const u8) !void {
     var header: [4]u8 = undefined;
     if (secret) |key| {
+        const total_len = std.math.add(usize, frame.len, mac_bytes) catch return error.FrameTooLarge;
+        const wire_len = std.math.cast(u32, total_len) orelse return error.FrameTooLarge;
         var mac: [mac_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &mac);
         std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, frame, &key);
-        std.mem.writeInt(u32, &header, @intCast(frame.len + mac_bytes), .big);
+        std.mem.writeInt(u32, &header, wire_len, .big);
         try sendAllNoSig(io, stream, &header);
         try sendAllNoSig(io, stream, frame);
         try sendAllNoSig(io, stream, &mac);
     } else {
-        std.mem.writeInt(u32, &header, @intCast(frame.len), .big);
+        const wire_len = std.math.cast(u32, frame.len) orelse return error.FrameTooLarge;
+        std.mem.writeInt(u32, &header, wire_len, .big);
         try sendAllNoSig(io, stream, &header);
         try sendAllNoSig(io, stream, frame);
     }
@@ -431,6 +486,7 @@ fn verifyFrameMac(secret: [32]u8, frame: []const u8) ?[]const u8 {
     if (frame.len < mac_bytes + 1) return null;
     const signed_len = frame.len - mac_bytes;
     var expected: [mac_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &expected);
     std.crypto.auth.hmac.sha2.HmacSha256.create(&expected, frame[0..signed_len], &secret);
     if (!std.crypto.timing_safe.eql([mac_bytes]u8, expected, frame[signed_len..][0..mac_bytes].*)) return null;
     return frame[0..signed_len];
@@ -531,7 +587,11 @@ const HarnessTransport = struct {
     }
 
     fn sendVoteRequest(self: *HarnessTransport, peer_id: ?[]const u8, address: []const u8, req: VoteRequest) void {
-        const keys = self.keysFor(peer_id) orelse return; // fail-closed, before the dial
+        var keys = self.keysFor(peer_id) orelse return; // fail-closed, before the dial
+        defer {
+            if (keys.sign) |*k| std.crypto.secureZero(u8, k);
+            if (keys.verify) |*k| std.crypto.secureZero(u8, k);
+        }
         const ep = self.resolve(peer_id, address) orelse return;
         var frame = std.ArrayList(u8).empty;
         defer frame.deinit(self.allocator);
@@ -556,7 +616,11 @@ const HarnessTransport = struct {
 
     fn sendAppendEntries(self: *HarnessTransport, peer_id: ?[]const u8, address: []const u8, req: AppendEntriesRequest) AppendEntriesResponse {
         const lost: AppendEntriesResponse = .{ .term = 0, .success = false, .match_index = 0 };
-        const keys = self.keysFor(peer_id) orelse return lost; // fail-closed, before the dial
+        var keys = self.keysFor(peer_id) orelse return lost; // fail-closed, before the dial
+        defer {
+            if (keys.sign) |*k| std.crypto.secureZero(u8, k);
+            if (keys.verify) |*k| std.crypto.secureZero(u8, k);
+        }
         const ep = self.resolve(peer_id, address) orelse return lost;
 
         var frame = std.ArrayList(u8).empty;
@@ -577,7 +641,8 @@ const HarnessTransport = struct {
             // peer answered, but its frame is not one this build can accept
             // (a v0.32.0 peer signs nothing). The raft treats it as a lost
             // message — bounded, retried, and now *counted in the open*.
-            note("PEER_REPLY_REFUSED peer={s}", .{peer_id orelse ep.host});
+            var peer_buf: [128]u8 = undefined;
+            note("PEER_REPLY_REFUSED peer={s}", .{sanitizeLogToken(&peer_buf, peer_id orelse ep.host)});
             return lost;
         } else reply;
         return RaftWire.decodeAppendEntriesResponse(body) catch lost;
@@ -599,7 +664,11 @@ const HarnessTransport = struct {
     /// shape, not a path a run is expected to take.
     fn sendInstallSnapshot(self: *HarnessTransport, peer_id: ?[]const u8, address: []const u8, req: InstallSnapshotRequest) InstallSnapshotResponse {
         const lost: InstallSnapshotResponse = .{ .term = 0 };
-        const keys = self.keysFor(peer_id) orelse return lost; // fail-closed, before the dial
+        var keys = self.keysFor(peer_id) orelse return lost; // fail-closed, before the dial
+        defer {
+            if (keys.sign) |*k| std.crypto.secureZero(u8, k);
+            if (keys.verify) |*k| std.crypto.secureZero(u8, k);
+        }
         const ep = self.resolve(peer_id, address) orelse return lost;
 
         var frame = std.ArrayList(u8).empty;
@@ -616,7 +685,8 @@ const HarnessTransport = struct {
         const reply = recvFrameAlloc(self.allocator, stream) catch return lost;
         defer self.allocator.free(reply);
         const body = if (keys.verify) |key| verifyFrameMac(key, reply) orelse {
-            note("PEER_REPLY_REFUSED peer={s}", .{peer_id orelse ep.host});
+            var peer_buf: [128]u8 = undefined;
+            note("PEER_REPLY_REFUSED peer={s}", .{sanitizeLogToken(&peer_buf, peer_id orelse ep.host)});
             return lost;
         } else reply;
         return RaftWire.decodeInstallSnapshotResponse(body) catch lost;
@@ -673,20 +743,31 @@ const e2e_interval_ms: i64 = 15_000;
 var e2e_self_id: []const u8 = "";
 var e2e_last_pub_ms = std.atomic.Value(i64).init(0);
 
+/// Compute one-way latency from a `{id}:{sent_ms}` payload without signed
+/// integer overflow when a remote peer sends an extreme/negative timestamp.
+fn computeLatencyMs(now: i64, payload: []const u8) i64 {
+    const colon = std.mem.lastIndexOfScalar(u8, payload, ':') orelse return -1;
+    const ts_s = payload[colon + 1 ..];
+    const sent = std.fmt.parseInt(i64, ts_s, 10) catch return -1;
+    if (now < sent) return 0;
+    return std.math.sub(i64, now, sent) catch std.math.maxInt(i64);
+}
+
 fn onE2eBus(event: DistributedEventBus.NetworkEvent) void {
     // Local publish also invokes subscribers; those are not proof of sidecar
     // transit. Only log remote deliveries.
     if (e2e_self_id.len != 0 and std.mem.eql(u8, event.source_node, e2e_self_id)) return;
     const now = Time.monotonicNowMilliseconds();
-    var latency: i64 = -1;
-    if (std.mem.lastIndexOfScalar(u8, event.payload, ':')) |colon| {
-        const ts_s = event.payload[colon + 1 ..];
-        if (std.fmt.parseInt(i64, ts_s, 10)) |sent| {
-            latency = now - sent;
-            if (latency < 0) latency = 0;
-        } else |_| {}
-    }
-    note("BUS_RECV topic={s} from={s} payload={s} latency_ms={d}", .{ event.topic, event.source_node, event.payload, latency });
+    const latency = computeLatencyMs(now, event.payload);
+    var topic_buf: [128]u8 = undefined;
+    var from_buf: [128]u8 = undefined;
+    var payload_buf: [256]u8 = undefined;
+    note("BUS_RECV topic={s} from={s} payload={s} latency_ms={d}", .{
+        sanitizeLogToken(&topic_buf, event.topic),
+        sanitizeLogToken(&from_buf, event.source_node),
+        sanitizeLogToken(&payload_buf, event.payload),
+        latency,
+    });
 }
 
 fn maybePublishE2e(ctx: *MeshCtx, connected: *const [max_peers]bool) void {
@@ -696,7 +777,7 @@ fn maybePublishE2e(ctx: *MeshCtx, connected: *const [max_peers]bool) void {
     }
     const now = Time.monotonicNowMilliseconds();
     const last = e2e_last_pub_ms.load(.acquire);
-    if (last != 0 and now - last < e2e_interval_ms) return;
+    if (last != 0 and (now < last or now - last < e2e_interval_ms)) return;
 
     // Payload embeds publish-time mono ms so receivers can log one-way latency
     // across the sidecar hop (#17).
@@ -833,7 +914,10 @@ fn buildBootstrapConfig(cfg: *const Config) BootstrapConfig {
 // ── the driver loop (main thread) ────────────────────────────────────────────
 
 fn driverLoop(io: std.Io, cluster: *ClusterBootstrap, cfg: *const Config) void {
-    const raft = cluster.getRaft().?;
+    const raft = cluster.getRaft() orelse {
+        note("BOOT_FAIL phase=driver err=MissingRaft", .{});
+        return;
+    };
     var last_state: u8 = 0xff; // impossible enum tag: forces the first line
     var last_term: u64 = 0;
     var last_log_len: usize = 0;
@@ -875,16 +959,18 @@ fn driverLoop(io: std.Io, cluster: *ClusterBootstrap, cfg: *const Config) void {
             leader_len != last_leader_len or
             !std.mem.eql(u8, leader_buf[0..leader_len], last_leader[0..last_leader_len]))
         {
+            var safe_leader: [128]u8 = undefined;
+            const leader_disp = if (leader_len > 0) sanitizeLogToken(&safe_leader, leader_buf[0..leader_len]) else "-";
             note("RAFT_STATE node={s} state={s} term={d} leader={s}", .{
                 cfg.node_id,
                 @tagName(state),
                 term,
-                if (leader_len > 0) leader_buf[0..leader_len] else "-",
+                leader_disp,
             });
             if (leader_len > 0 and (leader_len != last_leader_len or
                 !std.mem.eql(u8, leader_buf[0..leader_len], last_leader[0..last_leader_len])))
             {
-                note("LEADER_ELECTED id={s} term={d}", .{ leader_buf[0..leader_len], term });
+                note("LEADER_ELECTED id={s} term={d}", .{ leader_disp, term });
             }
             last_state = state_tag;
             last_term = term;
@@ -904,7 +990,7 @@ fn driverLoop(io: std.Io, cluster: *ClusterBootstrap, cfg: *const Config) void {
         // The leader appends at a fixed pace so replication actually runs (a
         // leader with an empty log proves election only).
         const now = Time.monotonicNowMilliseconds();
-        if (state == .leader and now - last_append_ms >= @as(i64, @intCast(cfg.append_ms))) {
+        if (state == .leader and now >= last_append_ms and now - last_append_ms >= @as(i64, @intCast(cfg.append_ms))) {
             var cmd_buf: [64]u8 = undefined;
             if (std.fmt.bufPrint(&cmd_buf, "cn-{s}-{d}", .{ cfg.node_id, appends + 1 })) |cmd| {
                 if (raft.appendEntry(cmd)) |index| {
@@ -947,27 +1033,46 @@ const usage =
     \\
 ;
 
+fn wipeGlobalSecrets(peer_key_count: usize, raft_keys_populated: bool) void {
+    HarnessTransport.bound = null;
+    if (the_transport.secret) |*s| std.crypto.secureZero(u8, s);
+    if (the_transport.own_key) |*k| std.crypto.secureZero(u8, k);
+    the_transport.secret = null;
+    the_transport.own_key = null;
+    for (0..peer_key_count) |i| {
+        std.crypto.secureZero(u8, &the_node_keys[i].key);
+    }
+    if (raft_node_keys) {
+        if (raft_keys_populated) {
+            for (0..peer_key_count) |i| {
+                std.crypto.secureZero(u8, &the_raft_peer_keys[i].key);
+            }
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
 
+    // Keep `iter` alive for the full lifetime of `main`: on Windows (UTF-16 ->
+    // UTF-8), `iter.next()` returns slices borrowed from `iter`'s internal
+    // buffer, so deiniting it early would leave `args` and `cfg` dangling.
+    var iter = try init.minimal.args.iterateAllocator(allocator);
+    defer iter.deinit();
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(allocator);
-    {
-        // Same argv pattern as replay_inspect: the pinned toolchain has no
-        // `b.args`, so the binary is run directly with real argv.
-        var iter = try init.minimal.args.iterateAllocator(allocator);
-        defer iter.deinit();
-        while (iter.next()) |arg| try args.append(allocator, arg);
-    }
+    while (iter.next()) |arg| try args.append(allocator, arg);
     if (args.items.len == 2 and (std.mem.eql(u8, args.items[1], "--help") or std.mem.eql(u8, args.items[1], "-h"))) {
         std.debug.print("{s}", .{usage});
         return;
     }
-    const cfg = parseArgs(args.items[1..]) catch |err| {
+    const cli_args: []const []const u8 = if (args.items.len > 1) args.items[1..] else &.{};
+    var cfg = parseArgs(cli_args) catch |err| {
         std.debug.print("CN BOOT_FAIL err={s}\n{s}", .{ @errorName(err), usage });
         std.process.exit(1);
     };
+    defer cfg.wipeSecrets();
 
     if (builtin.target.os.tag != .windows) {
         const handler = std.posix.Sigaction{
@@ -1006,16 +1111,28 @@ pub fn main(init: std.process.Init) !void {
     };
     HarnessTransport.bound = &the_transport;
 
-    var cluster = ClusterBootstrap.init(allocator, io, buildBootstrapConfig(&cfg)) catch |err| {
+    const bcfg = buildBootstrapConfig(&cfg);
+    var cluster = ClusterBootstrap.init(allocator, io, bcfg) catch |err| {
         std.debug.print("CN BOOT_FAIL phase=init err={s}\n", .{@errorName(err)});
+        wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+        cfg.wipeSecrets();
         std.process.exit(1);
     };
     cluster.start() catch |err| {
         std.debug.print("CN BOOT_FAIL phase=start err={s}\n", .{@errorName(err)});
+        cluster.deinit();
+        wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+        cfg.wipeSecrets();
         std.process.exit(1);
     };
 
-    const bus = cluster.getEventBus().?;
+    const bus = cluster.getEventBus() orelse {
+        std.debug.print("CN BOOT_FAIL phase=bus err=MissingEventBus\n", .{});
+        cluster.deinit();
+        wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+        cfg.wipeSecrets();
+        std.process.exit(1);
+    };
     if (bus_credentials) {
         // The facade's `cluster_secret` only flips the bus to fail-closed
         // (`authEnabled`); the handshake itself runs on per-node credentials.
@@ -1024,7 +1141,15 @@ pub fn main(init: std.process.Init) !void {
         // are soak_cluster's territory.
         if (cfg.bus_key) |k| {
             bus.setOwnKey(k);
-            for (cfg.busSpecs()) |p| try bus.setPeerKey(p.id, k);
+            for (cfg.busSpecs()) |p| {
+                bus.setPeerKey(p.id, k) catch |err| {
+                    std.debug.print("CN BOOT_FAIL phase=bus_key err={s}\n", .{@errorName(err)});
+                    cluster.deinit();
+                    wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+                    cfg.wipeSecrets();
+                    std.process.exit(1);
+                };
+            }
         }
         if (bus_idle_knob and cfg.bus_idle_ms != 0) {
             bus.inbound_idle_timeout_ms = cfg.bus_idle_ms;
@@ -1032,6 +1157,9 @@ pub fn main(init: std.process.Init) !void {
     }
     bus.start(cfg.bus_port) catch |err| {
         std.debug.print("CN BOOT_FAIL phase=bus err={s}\n", .{@errorName(err)});
+        cluster.deinit();
+        wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+        cfg.wipeSecrets();
         std.process.exit(1);
     };
     note("LISTEN raft={d} bus={d}", .{ cfg.raft_port, cfg.bus_port });
@@ -1041,6 +1169,9 @@ pub fn main(init: std.process.Init) !void {
     e2e_self_id = cfg.node_id;
     bus.subscribe(e2e_topic, onE2eBus) catch |err| {
         std.debug.print("CN BOOT_FAIL phase=bus_subscribe err={s}\n", .{@errorName(err)});
+        cluster.deinit();
+        wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+        cfg.wipeSecrets();
         std.process.exit(1);
     };
 
@@ -1054,6 +1185,9 @@ pub fn main(init: std.process.Init) !void {
     };
     const mesh_thread = std.Thread.spawn(.{ .stack_size = 1 * 1024 * 1024 }, meshMain, .{&mesh_ctx}) catch |err| {
         std.debug.print("CN BOOT_FAIL phase=mesh err={s}\n", .{@errorName(err)});
+        cluster.deinit();
+        wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+        cfg.wipeSecrets();
         std.process.exit(1);
     };
 
@@ -1063,6 +1197,8 @@ pub fn main(init: std.process.Init) !void {
     shutdown_requested.store(true, .release);
     mesh_thread.join();
     cluster.deinit();
+    wipeGlobalSecrets(eff_peer_key_count, wire_auth);
+    cfg.wipeSecrets();
     note("SHUTDOWN clean", .{});
 }
 
@@ -1210,4 +1346,54 @@ test "frame auth: signed frames verify, bare and tampered frames do not" {
     // One flipped payload byte.
     signed[0] ^= 0x01;
     try std.testing.expect(verifyFrameMac(key, &signed) == null);
+}
+
+test "parseArgs: oversized integer flags return BadNumber instead of panicking" {
+    const base = [_][]const u8{ "--id", "n1", "--raft-port", "24001", "--bus-port", "24101" };
+    // > maxInt(u32) used to panic on @intCast to u32.
+    try std.testing.expectError(error.BadNumber, parseArgs(&(base ++ .{ "--bus-idle-ms", "5000000000" })));
+    // > max_duration_ms used to panic on @intCast / Duration.fromMilliseconds.
+    try std.testing.expectError(error.BadNumber, parseArgs(&(base ++ .{ "--tick-ms", "18446744073709551615" })));
+    try std.testing.expectError(error.BadNumber, parseArgs(&(base ++ .{ "--mesh-ms", "18446744073709551615" })));
+    try std.testing.expectError(error.BadNumber, parseArgs(&(base ++ .{ "--append-ms", "18446744073709551615" })));
+    try std.testing.expectError(error.BadNumber, parseArgs(&(base ++ .{ "--cluster-size", "0" })));
+}
+
+test "computeLatencyMs: extreme timestamps do not overflow i64" {
+    // minInt(i64) used to overflow `now - sent` and panic.
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), computeLatencyMs(1000, "evil:-9223372036854775808"));
+    try std.testing.expectEqual(@as(i64, 0), computeLatencyMs(1000, "n1:9223372036854775807"));
+    try std.testing.expectEqual(@as(i64, 100), computeLatencyMs(1000, "n1:900"));
+    try std.testing.expectEqual(@as(i64, -1), computeLatencyMs(1000, "no-colon"));
+    try std.testing.expectEqual(@as(i64, -1), computeLatencyMs(1000, "n1:notanumber"));
+}
+
+test "sanitizeLogToken: strips control characters and bounds length" {
+    var buf: [64]u8 = undefined;
+    const cleaned = sanitizeLogToken(&buf, "ok\nCN LEADER_ELECTED id=x\r\x1b[31m\x7f");
+    try std.testing.expectEqualStrings("ok?CN LEADER_ELECTED id=x??[31m?", cleaned);
+
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("abcd", sanitizeLogToken(&small, "abcdef"));
+}
+
+test "Config.wipeSecrets: zeroes all key material" {
+    const k1 = "aa0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const k2 = "bb0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const k3 = "cc0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    var cfg = try parseArgs(&.{
+        "--id",           "n1",
+        "--raft-port",    "24001",
+        "--bus-port",     "24101",
+        "--secret-hex",   k1,
+        "--bus-key-hex",  k2,
+        "--own-key-hex",  k3,
+        "--peer-key-hex", "n2:" ++ k1,
+    });
+    cfg.wipeSecrets();
+    try std.testing.expect(cfg.secret == null);
+    try std.testing.expect(cfg.bus_key == null);
+    try std.testing.expect(cfg.own_key == null);
+    try std.testing.expectEqual(@as(usize, 0), cfg.peer_key_count);
+    for (cfg.peer_key_vals[0]) |b| try std.testing.expectEqual(@as(u8, 0), b);
 }

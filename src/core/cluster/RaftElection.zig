@@ -651,9 +651,18 @@ pub const RaftElection = struct {
         errdefer allocator.free(local_id_copy);
 
         var peers_copy = std.ArrayList(Peer).empty;
+        errdefer {
+            for (peers_copy.items) |p| {
+                allocator.free(p.id);
+                allocator.free(p.address);
+            }
+            peers_copy.deinit(allocator);
+        }
         for (peers) |peer| {
             const id_copy = try allocator.dupe(u8, peer.id);
+            errdefer allocator.free(id_copy);
             const addr_copy = try allocator.dupe(u8, peer.address);
+            errdefer allocator.free(addr_copy);
             try peers_copy.append(allocator, .{ .id = id_copy, .address = addr_copy });
         }
 
@@ -723,8 +732,14 @@ pub const RaftElection = struct {
         self.peers.deinit(self.allocator);
         // The A-1 peer-key table: owned by this raft since `init` (see there).
         // `config.peer_keys` is the same allocation as `peer_keys_mut` — free
-        // it exactly once, through the mutable view.
-        for (self.peer_keys_mut) |pk| self.allocator.free(pk.id);
+        // it exactly once, through the mutable view, after scrubbing secrets.
+        if (self.config.cluster_secret) |*s| std.crypto.secureZero(u8, s);
+        if (self.config.own_key) |*k| std.crypto.secureZero(u8, k);
+        for (self.peer_keys_mut) |*pk| {
+            std.crypto.secureZero(u8, &pk.key);
+            if (pk.previous) |*prev| std.crypto.secureZero(u8, prev);
+            self.allocator.free(pk.id);
+        }
         self.allocator.free(self.peer_keys_mut);
         if (self.voted_for) |v| self.allocator.free(v);
         if (self.snapshot_data) |s| self.allocator.free(s);
@@ -999,9 +1014,12 @@ pub const RaftElection = struct {
             };
         }
 
-        // Update term if leader has higher term
+        // Update term if leader has higher term (§5.1: moving to a higher term
+        // clears voted_for so this node is free to vote in the new term).
         if (req.term > self.current_term) {
             self.current_term = req.term;
+            if (self.voted_for) |v| self.allocator.free(v);
+            self.voted_for = null;
         }
 
         // Reset to follower state and update election deadline
@@ -1137,7 +1155,9 @@ pub const RaftElection = struct {
         // mutation, for the same reason.
         for (entries, 0..) |entry, i| {
             if (entry.index == 0) return error.InvalidLogIndex;
-            if (entry.index != req.prev_log_index + 1 + @as(u64, @intCast(i))) return error.InvalidLogIndex;
+            const expected = std.math.add(u64, req.prev_log_index, 1 + @as(u64, @intCast(i))) catch
+                return error.InvalidLogIndex;
+            if (entry.index != expected) return error.InvalidLogIndex;
         }
 
         // Process incoming entries: skip already-matched, overwrite conflicts.
@@ -1927,6 +1947,7 @@ pub const RaftElection = struct {
         self.key_lock.acquire();
         defer self.key_lock.release();
         const pk = self.peerKeyEntry(peer_id) orelse return false;
+        if (pk.previous) |*prev| std.crypto.secureZero(u8, prev);
         pk.previous = null;
         return true;
     }
@@ -1965,6 +1986,8 @@ pub const RaftElection = struct {
                 shrunk[out] = pk;
                 out += 1;
             }
+            std.crypto.secureZero(u8, &old[i].key);
+            if (old[i].previous) |*prev| std.crypto.secureZero(u8, prev);
             self.allocator.free(old[i].id);
             self.allocator.free(old);
             self.publishPeerKeysLocked(shrunk);
@@ -2096,6 +2119,8 @@ pub const RaftElection = struct {
 
         if (req.term > self.current_term) {
             self.current_term = req.term;
+            if (self.voted_for) |v| self.allocator.free(v);
+            self.voted_for = null;
         }
         const was_leader = self.state == .leader;
         self.state = .follower;
@@ -2170,10 +2195,10 @@ pub const RaftElection = struct {
             // so only the covered prefix is dropped. Otherwise (gap, or a term
             // that disagrees) the log cannot be trusted to follow the snapshot
             // and is wiped wholesale.
-            const covered: usize = @intCast(req.last_included_index - self.last_included_index);
+            const covered: u64 = req.last_included_index - self.last_included_index;
             const drop_count: usize = if (covered <= self.log.items.len and
                 self.termAt(req.last_included_index) == req.last_included_term)
-                covered
+                @intCast(covered)
             else
                 self.log.items.len;
 
@@ -4741,10 +4766,12 @@ test "RaftElection: a tick and an inbound RPC cannot both free voted_for" {
     // assertion-shaped half of the same evidence.
     try testing.expect(!gate.overlapped.load(.acquire));
 
-    // `voted_for` still points at a live buffer holding one of the two ids a
-    // whole window can have written — not one freed underneath its owner.
-    const voted = raft.voted_for orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.eql(u8, voted, "node-a") or std.mem.eql(u8, voted, "peer-a") or std.mem.eql(u8, voted, "peer-b"));
+    // `voted_for` is either null (cleared by a higher-term AppendEntries per Raft §5.1)
+    // or points at a live buffer holding one of the ids a whole window can have written
+    // — never one freed underneath its owner.
+    if (raft.voted_for) |voted| {
+        try testing.expect(std.mem.eql(u8, voted, "node-a") or std.mem.eql(u8, voted, "peer-a") or std.mem.eql(u8, voted, "peer-b"));
+    }
     // ...and both drivers advanced their own state, so the rounds were not
     // vacuous: the ticker kept electing, the responder kept forcing terms.
     try testing.expect(raft.getTerm() >= 2);
@@ -5464,4 +5491,63 @@ test "RaftElection: a tick that stages no round sends nothing on the wire" {
     try testing.expectEqual(@as(usize, 1), WireCount.appends);
     try testing.expectEqual(@as(usize, 0), WireCount.votes);
     try testing.expectEqual(@as(usize, 0), WireCount.snapshots);
+}
+
+test "RaftElection higher-term AppendEntries clears voted_for so follower can vote in new term" {
+    const allocator = testing.allocator;
+    var peers = [_]Peer{
+        .{ .id = "n2", .address = "127.0.0.1:9002" },
+        .{ .id = "n3", .address = "127.0.0.1:9003" },
+    };
+    var raft = try RaftElection.init(allocator, "n1", &peers, .{}, &MembershipTestTransport.vtable);
+    defer raft.deinit();
+
+    // Term 1: vote for n2.
+    const v1 = try raft.handleVoteRequest(.{
+        .term = 1,
+        .candidate_id = "n2",
+        .last_log_index = 0,
+        .last_log_term = 0,
+    });
+    try testing.expect(v1.vote_granted);
+
+    // Term 2: AppendEntries from n2 advances term and must clear voted_for.
+    const ae = try raft.handleAppendEntries(.{
+        .term = 2,
+        .leader_id = "n2",
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .entries = &.{},
+        .leader_commit = 0,
+    });
+    try testing.expect(ae.success);
+    try testing.expectEqual(@as(u64, 2), raft.getTerm());
+
+    // Term 2: n3 should be able to obtain a vote in term 2.
+    const v2 = try raft.handleVoteRequest(.{
+        .term = 2,
+        .candidate_id = "n3",
+        .last_log_index = 0,
+        .last_log_term = 0,
+    });
+    try testing.expect(v2.vote_granted);
+
+    // Term 3: InstallSnapshot from n2 advances term and must also clear voted_for.
+    _ = try raft.handleInstallSnapshot(.{
+        .term = 3,
+        .leader_id = "n2",
+        .last_included_index = 1,
+        .last_included_term = 3,
+        .offset = 0,
+        .data = "snap",
+        .done = true,
+    });
+    try testing.expectEqual(@as(u64, 3), raft.getTerm());
+    const v3 = try raft.handleVoteRequest(.{
+        .term = 3,
+        .candidate_id = "n2",
+        .last_log_index = 1,
+        .last_log_term = 3,
+    });
+    try testing.expect(v3.vote_granted);
 }

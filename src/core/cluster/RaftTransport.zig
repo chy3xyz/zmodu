@@ -254,11 +254,16 @@ pub fn encodeInstallSnapshotResponse(out: *std.ArrayList(u8), allocator: std.mem
 /// Strings are copied into `allocator`; an arena per inbound frame is the norm.
 pub fn decodeVoteRequest(allocator: std.mem.Allocator, frame: []const u8) !VoteRequest {
     var cur = Cursor{ .bytes = try payloadOf(frame, .vote_request) };
+    const term = try cur.u64v();
+    const candidate_id = try cur.str(allocator);
+    errdefer allocator.free(candidate_id);
+    const last_log_index = try cur.u64v();
+    const last_log_term = try cur.u64v();
     return .{
-        .term = try cur.u64v(),
-        .candidate_id = try cur.str(allocator),
-        .last_log_index = try cur.u64v(),
-        .last_log_term = try cur.u64v(),
+        .term = term,
+        .candidate_id = candidate_id,
+        .last_log_index = last_log_index,
+        .last_log_term = last_log_term,
     };
 }
 
@@ -276,6 +281,7 @@ pub fn decodeAppendEntries(allocator: std.mem.Allocator, frame: []const u8) !App
     var cur = Cursor{ .bytes = try payloadOf(frame, .append_entries) };
     const term = try cur.u64v();
     const leader_id = try cur.str(allocator);
+    errdefer allocator.free(leader_id);
     const prev_log_index = try cur.u64v();
     const prev_log_term = try cur.u64v();
     const leader_commit = try cur.u64v();
@@ -286,10 +292,16 @@ pub fn decodeAppendEntries(allocator: std.mem.Allocator, frame: []const u8) !App
     const count = try cur.u16v();
     if (count > MAX_ENTRIES_PER_FRAME) return error.EntryCountTooLarge;
     const entries = try allocator.alloc(LogEntry, count);
+    var decoded: usize = 0;
+    errdefer {
+        for (entries[0..decoded]) |entry| allocator.free(entry.command);
+        allocator.free(entries);
+    }
     for (entries) |*entry| {
         entry.term = try cur.u64v();
         entry.index = try cur.u64v();
         entry.command = try cur.str(allocator);
+        decoded += 1;
     }
     return .{
         .term = term,
@@ -310,17 +322,19 @@ pub fn decodeInstallSnapshot(allocator: std.mem.Allocator, frame: []const u8) !I
     var cur = Cursor{ .bytes = try payloadOf(frame, .install_snapshot) };
     const term = try cur.u64v();
     const leader_id = try cur.str(allocator);
+    errdefer allocator.free(leader_id);
     const last_included_index = try cur.u64v();
     const last_included_term = try cur.u64v();
     const offset = try cur.u64v();
     const done = try cur.boolv();
+    const data = try cur.str(allocator);
     return .{
         .term = term,
         .leader_id = leader_id,
         .last_included_index = last_included_index,
         .last_included_term = last_included_term,
         .offset = offset,
-        .data = try cur.str(allocator),
+        .data = data,
         .done = done,
     };
 }
@@ -3619,4 +3633,50 @@ test "per-node rotation window: old and new verify until the window closes, and 
     defer allocator.free(r5);
     _ = try verifyFrameMac(rotated_key_b, r5);
     try testing.expectEqual(@as(u64, 14), b_raft.getTerm());
+}
+
+test "RaftTransport decoders do not leak on truncated frames" {
+    const allocator = std.testing.allocator;
+
+    // Truncated VoteRequest right after candidate_id
+    var vr: std.ArrayList(u8) = .empty;
+    defer vr.deinit(allocator);
+    try encodeVoteRequest(&vr, allocator, .{
+        .term = 1,
+        .candidate_id = "node-a",
+        .last_log_index = 2,
+        .last_log_term = 1,
+    });
+    try std.testing.expectError(error.TruncatedMessage, decodeVoteRequest(allocator, vr.items[0 .. vr.items.len - 4]));
+
+    // Truncated AppendEntries mid-entries
+    var ae: std.ArrayList(u8) = .empty;
+    defer ae.deinit(allocator);
+    const entries = [_]LogEntry{
+        .{ .term = 1, .index = 1, .command = "cmd-1" },
+        .{ .term = 1, .index = 2, .command = "cmd-2" },
+    };
+    try encodeAppendEntries(&ae, allocator, .{
+        .term = 2,
+        .leader_id = "leader-1",
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .entries = &entries,
+        .leader_commit = 0,
+    });
+    try std.testing.expectError(error.TruncatedMessage, decodeAppendEntries(allocator, ae.items[0 .. ae.items.len - 3]));
+
+    // Truncated InstallSnapshot right after leader_id
+    var is: std.ArrayList(u8) = .empty;
+    defer is.deinit(allocator);
+    try encodeInstallSnapshot(&is, allocator, .{
+        .term = 3,
+        .leader_id = "leader-1",
+        .last_included_index = 10,
+        .last_included_term = 2,
+        .offset = 0,
+        .data = "snap-bytes",
+        .done = true,
+    });
+    try std.testing.expectError(error.TruncatedMessage, decodeInstallSnapshot(allocator, is.items[0 .. is.items.len - 5]));
 }

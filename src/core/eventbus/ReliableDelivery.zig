@@ -106,7 +106,7 @@ pub const InflightWindow = struct {
             .timestamp = timestamp,
             .peer_id = peer_copy,
             .attempts = 1,
-            .next_attempt_ms = now + self.ack_timeout_ms,
+            .next_attempt_ms = now +| @as(i64, self.ack_timeout_ms),
         };
         try self.by_seq.put(seq, frame);
         return true;
@@ -157,9 +157,9 @@ pub const InflightWindow = struct {
                 };
                 continue;
             }
-            if (n >= out.len) break;
+            if (n >= out.len) continue;
             f.attempts += 1;
-            f.next_attempt_ms = now_ms + self.ack_timeout_ms;
+            f.next_attempt_ms = now_ms +| @as(i64, self.ack_timeout_ms);
             self.retry_total += 1;
             out[n] = .{
                 .seq = f.seq,

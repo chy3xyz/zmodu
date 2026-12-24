@@ -138,17 +138,7 @@ pub fn MembershipView(comptime max_members: usize, comptime generations: usize) 
             // over-count against this snapshot but can never hide a drop.
             const n = membership.nodesSnapshot(&self.nodes);
             const census = membership.getNodeCount();
-            self.dropped = if (census > n) census - n else 0;
-            if (self.dropped != 0) {
-                self.truncated_ticks += 1;
-                if (!self.warned_truncation) {
-                    self.warned_truncation = true;
-                    std.log.warn(
-                        "[MembershipView] census ({d}) exceeds the view capacity ({d}): publishing {d} and dropping {d} — healthy members first, then suspect, then failed/leaving, ascending id inside each class. Size the view for the cluster you actually run (`MembershipView(max_members, generations)` / `ClusterBootstrap.view_members`).",
-                        .{ census, max_members, n, self.dropped },
-                    );
-                }
-            }
+            const dropped = if (census > n) census - n else 0;
             var members: [max_members]view_mod.Member = undefined;
             for (self.nodes[0..n], 0..) |node, i| {
                 // `{f}` (not `{}`/`{any}`): those render the structural dump
@@ -175,6 +165,17 @@ pub fn MembershipView(comptime max_members: usize, comptime generations: usize) 
                 self.last_error = err;
                 return err;
             };
+            self.dropped = dropped;
+            if (dropped != 0) {
+                self.truncated_ticks += 1;
+                if (!self.warned_truncation) {
+                    self.warned_truncation = true;
+                    std.log.warn(
+                        "[MembershipView] census ({d}) exceeds the view capacity ({d}): publishing {d} and dropping {d} — healthy members first, then suspect, then failed/leaving, ascending id inside each class. Size the view for the cluster you actually run (`MembershipView(max_members, generations)` / `ClusterBootstrap.view_members`).",
+                        .{ census, max_members, n, dropped },
+                    );
+                }
+            }
             self.syncs += 1;
             self.last_error = null;
         }
@@ -407,4 +408,48 @@ test "MembershipView: sync copies the membership map, addresses included" {
         return error.TestUnexpectedResult;
     }
     try std.testing.expectEqual(@as(u64, 1), mv.stats().publishes);
+}
+
+test "MembershipView: refused sync does not corrupt dropped or truncated_ticks" {
+    const allocator = std.testing.allocator;
+
+    var bus = try @import("../core/DistributedEventBus.zig").DistributedEventBus.init(
+        allocator,
+        std.testing.io,
+        "mv-refused-bus",
+    );
+    defer bus.deinit();
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 19014);
+    var membership = try ClusterMembership.init(allocator, std.testing.io, "mv-self", addr, &bus);
+    defer membership.deinit();
+
+    const peers = [_][]const u8{ "mv-r1", "mv-r2", "mv-r3", "mv-r4" };
+    for (peers) |id| {
+        const owned = try allocator.dupe(u8, id);
+        errdefer allocator.free(owned);
+        try membership.nodes.put(owned, .{
+            .id = owned,
+            .address = addr,
+            .state = .failed,
+            .last_seen = 0,
+            .joined_at = 0,
+        });
+    }
+
+    var mv = MembershipView(3, 2).init(allocator);
+    defer mv.deinit();
+
+    const s0 = mv.acquire();
+    defer mv.release(s0);
+    try mv.publishNodes(&.{.{ .id = "only" }});
+    const s1 = mv.acquire();
+    defer mv.release(s1);
+
+    try std.testing.expectError(error.ReadersBusy, mv.sync(&membership));
+    try std.testing.expectEqual(@as(?view_mod.PublishError, error.ReadersBusy), mv.last_error);
+    try std.testing.expectEqual(@as(usize, 0), mv.dropped);
+    try std.testing.expectEqual(@as(u64, 0), mv.truncated_ticks);
+    try std.testing.expect(!mv.warned_truncation);
+    try std.testing.expectEqual(@as(u64, 1), mv.syncs);
 }

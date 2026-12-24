@@ -209,7 +209,9 @@ pub const RobustMQTransport = struct {
         }
         const need_redirect = !std.mem.eql(u8, info.host, self.host) or info.port != @as(i32, self.port);
         if (need_redirect) {
-            try self.reconnectTo(info.host, @intCast(info.port));
+            const port_u16 = std.math.cast(u16, info.port) orelse return error.InvalidResponse;
+            if (port_u16 == 0) return error.InvalidResponse;
+            try self.reconnectTo(info.host, port_u16);
         }
         return info;
     }
@@ -1924,6 +1926,7 @@ pub const KafkaWireFormat = struct {
         if (off + 4 > resp.len) return error.InvalidResponse;
         const broker_count = readI32(resp[off..][0..4]);
         off += 4;
+        if (broker_count < 0) return error.InvalidResponse;
         for (0..@as(usize, @intCast(broker_count))) |_| {
             if (off + 4 > resp.len) return error.InvalidResponse;
             off += 4; // node_id
@@ -1939,15 +1942,19 @@ pub const KafkaWireFormat = struct {
         const topic_count = readI32(resp[off..][0..4]);
         off += 4;
         if (topic_count < 0) return try allocator.alloc(TopicMeta, 0);
+        // Each topic entry requires at least 9 bytes on the wire (error_code+len+is_internal+part_count);
+        // rejecting impossible counts prevents multi-GB allocation DoS from a tiny malformed packet.
+        const topic_count_u: usize = @intCast(topic_count);
+        if (topic_count_u > (resp.len - off) / 9) return error.InvalidResponse;
 
-        var out = try allocator.alloc(TopicMeta, @intCast(topic_count));
+        var out = try allocator.alloc(TopicMeta, topic_count_u);
         var filled: usize = 0;
         errdefer {
             for (out[0..filled]) |m| allocator.free(m.topic);
             allocator.free(out);
         }
 
-        for (0..@as(usize, @intCast(topic_count))) |ti| {
+        for (0..topic_count_u) |ti| {
             if (off + 2 > resp.len) return error.InvalidResponse;
             off += 2; // topic error_code
             const topic, const n1 = try readKafkaString(resp[off..]);
@@ -1957,6 +1964,7 @@ pub const KafkaWireFormat = struct {
             if (off + 4 > resp.len) return error.InvalidResponse;
             const part_count = readI32(resp[off..][0..4]);
             off += 4;
+            if (part_count < 0) return error.InvalidResponse;
 
             for (0..@as(usize, @intCast(part_count))) |_| {
                 if (off + 10 > resp.len) return error.InvalidResponse;
@@ -1966,13 +1974,17 @@ pub const KafkaWireFormat = struct {
                 if (off + 4 > resp.len) return error.InvalidResponse;
                 const repl_count = readI32(resp[off..][0..4]);
                 off += 4;
-                if (repl_count < 0 or off + @as(usize, @intCast(repl_count)) * 4 > resp.len) return error.InvalidResponse;
-                off += @as(usize, @intCast(repl_count)) * 4;
+                if (repl_count < 0) return error.InvalidResponse;
+                const repl_bytes = std.math.mul(usize, @intCast(repl_count), 4) catch return error.InvalidResponse;
+                if (resp.len - off < repl_bytes) return error.InvalidResponse;
+                off += repl_bytes;
                 if (off + 4 > resp.len) return error.InvalidResponse;
                 const isr_count = readI32(resp[off..][0..4]);
                 off += 4;
-                if (isr_count < 0 or off + @as(usize, @intCast(isr_count)) * 4 > resp.len) return error.InvalidResponse;
-                off += @as(usize, @intCast(isr_count)) * 4;
+                if (isr_count < 0) return error.InvalidResponse;
+                const isr_bytes = std.math.mul(usize, @intCast(isr_count), 4) catch return error.InvalidResponse;
+                if (resp.len - off < isr_bytes) return error.InvalidResponse;
+                off += isr_bytes;
             }
 
             out[ti] = .{
@@ -2242,7 +2254,10 @@ pub const KafkaWireFormat = struct {
             const count = readI32(resp[off..][0..4]);
             off += 4;
             if (count > 0) {
-                var list = try allocator.alloc(JoinGroupMember, @intCast(count));
+                const count_u: usize = @intCast(count);
+                // Each member carries at least 2B member_id length + 4B metadata length = 6B.
+                if (count_u > (resp.len - off) / 6) return error.InvalidResponse;
+                var list = try allocator.alloc(JoinGroupMember, count_u);
                 // `list` is uninitialized until an entry is written, so the
                 // guard must run over the filled prefix only — freeing the whole
                 // slice hands garbage pointers to the allocator when a malformed
@@ -2360,7 +2375,10 @@ pub const KafkaWireFormat = struct {
         const topic_count = readI32(data[off..][0..4]);
         off += 4;
         if (topic_count <= 0) return try allocator.alloc(ParsedTopicAssignment, 0);
-        var out = try allocator.alloc(ParsedTopicAssignment, @intCast(topic_count));
+        const topic_count_u: usize = @intCast(topic_count);
+        // Each topic carries at least 2B topic len + 4B part_count = 6B.
+        if (topic_count_u > (data.len - off) / 6) return error.InvalidAssignment;
+        var out = try allocator.alloc(ParsedTopicAssignment, topic_count_u);
         var filled: usize = 0;
         errdefer {
             for (out[0..filled]) |a| {
@@ -2370,13 +2388,15 @@ pub const KafkaWireFormat = struct {
             allocator.free(out);
         }
 
-        for (0..@as(usize, @intCast(topic_count))) |ti| {
+        for (0..topic_count_u) |ti| {
             const topic, const n1 = try readKafkaString(data[off..]);
             off += n1;
             if (off + 4 > data.len) return error.InvalidAssignment;
             const part_count = readI32(data[off..][0..4]);
             off += 4;
-            if (part_count < 0 or off + @as(usize, @intCast(part_count)) * 4 > data.len) return error.InvalidAssignment;
+            if (part_count < 0) return error.InvalidAssignment;
+            const part_bytes = std.math.mul(usize, @intCast(part_count), 4) catch return error.InvalidAssignment;
+            if (data.len - off < part_bytes) return error.InvalidAssignment;
             var parts = try allocator.alloc(i32, @intCast(part_count));
             errdefer allocator.free(parts);
             for (0..@as(usize, @intCast(part_count))) |i| {
@@ -2459,6 +2479,7 @@ pub const KafkaWireFormat = struct {
             roff += n5;
             if (val_len < 0 or roff + @as(usize, @intCast(val_len)) > rec.len) break;
             const val = try allocator.dupe(u8, rec[roff .. roff + @as(usize, @intCast(val_len))]);
+            errdefer allocator.free(val);
             try out.append(allocator, val);
         }
         return try out.toOwnedSlice(allocator);
@@ -3334,4 +3355,32 @@ test "RobustMQ live joinGroup" {
     };
     defer consumer.leaveGroup() catch {};
     try consumer.heartbeat();
+}
+
+test "KafkaWireFormat rejects negative counts and impossible huge allocation counts without panic" {
+    const allocator = std.testing.allocator;
+
+    // 1. MetadataResponse with negative broker_count = -1 (previously panicked on @intCast).
+    var bad_brokers = std.ArrayList(u8).empty;
+    defer bad_brokers.deinit(allocator);
+    try KafkaWireFormat.appendI32(&bad_brokers, allocator, 7); // corr
+    try KafkaWireFormat.appendI32(&bad_brokers, allocator, 0); // throttle
+    try KafkaWireFormat.appendI32(&bad_brokers, allocator, -1); // broker_count = -1
+    try std.testing.expectError(error.InvalidResponse, KafkaWireFormat.parseMetadataResponse(allocator, bad_brokers.items, 7));
+
+    // 2. MetadataResponse with huge topic_count = 0x7FFFFFFF (previously attempted ~32 GiB alloc).
+    var huge_topics = std.ArrayList(u8).empty;
+    defer huge_topics.deinit(allocator);
+    try KafkaWireFormat.appendI32(&huge_topics, allocator, 8);
+    try KafkaWireFormat.appendI32(&huge_topics, allocator, 0);
+    try KafkaWireFormat.appendI32(&huge_topics, allocator, 0); // 0 brokers
+    try KafkaWireFormat.appendI32(&huge_topics, allocator, std.math.maxInt(i32)); // topic_count
+    try std.testing.expectError(error.InvalidResponse, KafkaWireFormat.parseMetadataResponse(allocator, huge_topics.items, 8));
+
+    // 3. MemberAssignment with huge topic_count = 0x7FFFFFFF.
+    var huge_assign = std.ArrayList(u8).empty;
+    defer huge_assign.deinit(allocator);
+    try KafkaWireFormat.appendI16(&huge_assign, allocator, 0); // version
+    try KafkaWireFormat.appendI32(&huge_assign, allocator, std.math.maxInt(i32)); // topic_count
+    try std.testing.expectError(error.InvalidAssignment, KafkaWireFormat.parseMemberAssignmentAll(allocator, huge_assign.items));
 }

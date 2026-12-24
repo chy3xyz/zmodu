@@ -58,6 +58,7 @@ pub const AccrualFailureDetector = struct {
     pub fn deinit(self: *Self) void {
         var iter = self.histories.iterator();
         while (iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.intervals_ms.deinit(self.allocator);
         }
         self.histories.deinit();
@@ -70,6 +71,11 @@ pub const AccrualFailureDetector = struct {
 
         const gop = try self.histories.getOrPut(node_id);
         if (!gop.found_existing) {
+            const key_copy = self.allocator.dupe(u8, node_id) catch |err| {
+                _ = self.histories.remove(node_id);
+                return err;
+            };
+            gop.key_ptr.* = key_copy;
             gop.value_ptr.* = .{
                 .intervals_ms = std.ArrayList(i64).empty,
                 .last_heartbeat_ms = now_ms,
@@ -78,10 +84,10 @@ pub const AccrualFailureDetector = struct {
         }
 
         const history = gop.value_ptr;
-        const interval_ms = now_ms - history.last_heartbeat_ms;
+        const interval_ms = now_ms -| history.last_heartbeat_ms;
 
         // Only record positive intervals (node was truly down or unreachable)
-        if (interval_ms > 0 and interval_ms < self.config.max_heartbeat_interval_ms) {
+        if (self.config.max_samples > 0 and interval_ms > 0 and @as(u64, @intCast(interval_ms)) < self.config.max_heartbeat_interval_ms) {
             try history.intervals_ms.append(self.allocator, interval_ms);
 
             // Trim to max samples
@@ -121,20 +127,22 @@ pub const AccrualFailureDetector = struct {
         }
 
         const now_ms = Time.monotonicNowMilliseconds();
-        const elapsed_ms = now_ms - history.last_heartbeat_ms;
+        const elapsed_ms = @max(@as(i64, 0), now_ms -| history.last_heartbeat_ms);
 
         // Calculate mean and standard deviation
         const mean_ms = self.mean(history.intervals_ms.items);
         const std_dev_ms = self.stdDev(history.intervals_ms.items, mean_ms);
 
         // Use minimum std dev to avoid division by zero
-        const effective_std = @max(std_dev_ms, self.config.min_std_deviation_ms);
+        const effective_std = @max(@max(std_dev_ms, self.config.min_std_deviation_ms), 1.0);
 
-        // Calculate z-score
-        const z = @as(f64, @floatFromInt(elapsed_ms)) / effective_std;
+        // Calculate z-score relative to the observed heartbeat mean
+        const z = (@as(f64, @floatFromInt(elapsed_ms)) - mean_ms) / effective_std;
 
-        // Calculate φ using normal CDF approximation
-        const phi_val = -std.math.log10(@max(0.0001, 1.0 - normalCDF(z)));
+        // Calculate φ using normal CDF approximation. Clamp survival probability
+        // at 1e-16 (φ_max = 16.0) rather than 1e-4 (φ_max = 4.0) so the default
+        // phi_threshold (8.0) is actually reachable.
+        const phi_val = -std.math.log10(@max(1e-16, 1.0 - normalCDF(z)));
 
         return phi_val;
     }
@@ -170,10 +178,11 @@ pub const AccrualFailureDetector = struct {
 
     /// Remove a node from tracking
     pub fn remove(self: *Self, node_id: []const u8) void {
-        if (self.histories.getPtr(node_id)) |history| {
-            history.intervals_ms.deinit(self.allocator);
+        if (self.histories.fetchRemove(node_id)) |kv| {
+            var intervals = kv.value.intervals_ms;
+            intervals.deinit(self.allocator);
+            self.allocator.free(kv.key);
         }
-        _ = self.histories.remove(node_id);
     }
 
     fn mean(_: *Self, values: []const i64) f64 {
@@ -345,4 +354,30 @@ test "FailureDetector phi increases after missed heartbeats" {
     // After a heartbeat, phi should stay low
     try fd.heartbeat("node-b");
     try std.testing.expect(fd.phi("node-b") < 2.0);
+}
+
+test "AccrualFailureDetector owns node_id keys and reaches default phi_threshold" {
+    const allocator = std.testing.allocator;
+    var fd = AccrualFailureDetector.init(allocator, .{});
+    defer fd.deinit();
+
+    // Heap-allocated key freed immediately after heartbeat must not dangle.
+    {
+        const dyn = try allocator.dupe(u8, "ephemeral-node");
+        defer allocator.free(dyn);
+        try fd.heartbeat(dyn);
+    }
+    try std.testing.expect(fd.isAlive("ephemeral-node"));
+
+    // Populate a history of 100ms intervals and age last_heartbeat_ms by 60s.
+    const h = fd.histories.getPtr("ephemeral-node").?;
+    try h.intervals_ms.append(allocator, 100);
+    try h.intervals_ms.append(allocator, 100);
+    h.last_heartbeat_ms -= 60_000;
+
+    // Default phi_threshold is 8.0; previously phi() was clamped at 4.0 and
+    // isAlive() could never return false.
+    try std.testing.expect(fd.phi("ephemeral-node") >= 8.0);
+    try std.testing.expect(!fd.isAlive("ephemeral-node"));
+    fd.remove("ephemeral-node");
 }

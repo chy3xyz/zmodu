@@ -77,12 +77,12 @@ pub const WAL = struct {
 
     pub fn deinit(self: *Self) void {
         for (self.segments.items) |seg| {
-            seg.file.sync(self.io) catch |err| std.log.err("[WAL] Failed to sync segment {d}: {}", .{ seg.id, err });
+            seg.file.sync(self.io) catch |err| std.log.warn("[WAL] Failed to sync segment {d}: {}", .{ seg.id, err });
             seg.file.close(self.io);
             self.allocator.free(seg.path);
             self.allocator.destroy(seg);
         }
-        self.current_segment.file.sync(self.io) catch |err| std.log.err("[WAL] Failed to sync current segment: {}", .{err});
+        self.current_segment.file.sync(self.io) catch |err| std.log.warn("[WAL] Failed to sync current segment: {}", .{err});
         self.current_segment.file.close(self.io);
         self.allocator.free(self.current_segment.path);
         self.allocator.destroy(self.current_segment);
@@ -155,15 +155,22 @@ pub const WAL = struct {
         var offset: usize = 0;
         while (offset + @sizeOf(WALEntryHeader) <= read_len) {
             const header: WALEntryHeader = @bitCast(content[offset..][0..@sizeOf(WALEntryHeader)].*);
-            const entry_size = @sizeOf(WALEntryHeader) + header.topic_len + header.payload_len + header.source_len;
-            if (offset + entry_size > read_len) break;
+            // Widen u32 fields to usize with checked addition so corrupt headers
+            // cannot overflow u32/usize and panic during crash recovery.
+            const t_len: usize = header.topic_len;
+            const p_len: usize = header.payload_len;
+            const s_len: usize = header.source_len;
+            const payload_total = std.math.add(usize, t_len, p_len) catch break;
+            const body_total = std.math.add(usize, payload_total, s_len) catch break;
+            const entry_size = std.math.add(usize, @sizeOf(WALEntryHeader), body_total) catch break;
+            if (read_len - offset < entry_size) break;
 
             if (header.seq >= start_seq) {
-                const topic = try self.allocator.dupe(u8, content[offset + @sizeOf(WALEntryHeader) ..][0..header.topic_len]);
+                const topic = try self.allocator.dupe(u8, content[offset + @sizeOf(WALEntryHeader) ..][0..t_len]);
                 errdefer self.allocator.free(topic);
-                const payload = try self.allocator.dupe(u8, content[offset + @sizeOf(WALEntryHeader) + header.topic_len ..][0..header.payload_len]);
+                const payload = try self.allocator.dupe(u8, content[offset + @sizeOf(WALEntryHeader) + t_len ..][0..p_len]);
                 errdefer self.allocator.free(payload);
-                const source = try self.allocator.dupe(u8, content[offset + @sizeOf(WALEntryHeader) + header.topic_len + header.payload_len ..][0..header.source_len]);
+                const source = try self.allocator.dupe(u8, content[offset + @sizeOf(WALEntryHeader) + t_len + p_len ..][0..s_len]);
                 errdefer self.allocator.free(source);
                 try result.append(self.allocator, .{
                     .index = header.seq,
@@ -178,7 +185,8 @@ pub const WAL = struct {
     }
 
     pub fn getUncommittedEntries(self: *Self) ![]Entry {
-        return self.readFrom(self.committed_index + 1);
+        const next_seq = std.math.add(u64, self.committed_index, 1) catch return try self.allocator.alloc(Entry, 0);
+        return self.readFrom(next_seq);
     }
 
     pub fn cleanup(self: *Self, before_seq: u64) !usize {
@@ -187,8 +195,8 @@ pub const WAL = struct {
             const oldest = self.segments.items[0];
             if (oldest.end_index >= before_seq) break;
             if (oldest == self.current_segment) break;
-            try removeSegment(self.allocator, self.io, oldest);
             _ = self.segments.orderedRemove(0);
+            try removeSegment(self.allocator, self.io, oldest);
             removed += 1;
         }
         return removed;
@@ -198,11 +206,18 @@ pub const WAL = struct {
 
     fn rotateSegment(self: *Self) !void {
         try self.current_segment.file.sync(self.io);
-        self.current_segment.file.close(self.io);
 
+        // Keep `current_segment.file` open while it lives in `self.segments` so
+        // `readFrom` can still read it and `removeSegment`/`deinit` close the fd
+        // exactly once (closing here caused EBADF on readFrom and double-close on deinit).
         const new_seg = try createSegment(self.allocator, self.io, self.config.dir_path, self.next_segment_id);
-        self.next_segment_id +%= 1;
+        errdefer {
+            new_seg.file.close(self.io);
+            self.allocator.free(new_seg.path);
+            self.allocator.destroy(new_seg);
+        }
         try self.segments.append(self.allocator, self.current_segment);
+        self.next_segment_id +%= 1;
         self.current_segment = new_seg;
 
         while (self.config.max_segments > 0 and self.segments.items.len >= self.config.max_segments) {
@@ -255,9 +270,9 @@ fn serializeEntry(entry: WALEntry, seq: u64, alloc: std.mem.Allocator, buf: *std
     const header = WALEntryHeader{
         .seq = seq,
         .timestamp_ms = entry.timestamp_ms,
-        .topic_len = @intCast(entry.topic.len),
-        .payload_len = @intCast(entry.payload.len),
-        .source_len = @intCast(entry.source_node.len),
+        .topic_len = std.math.cast(u32, entry.topic.len) orelse return error.EntryTooLarge,
+        .payload_len = std.math.cast(u32, entry.payload.len) orelse return error.EntryTooLarge,
+        .source_len = std.math.cast(u32, entry.source_node.len) orelse return error.EntryTooLarge,
     };
     const header_bytes: [@sizeOf(WALEntryHeader)]u8 = @bitCast(header);
     try buf.appendSlice(alloc, &header_bytes);
@@ -361,4 +376,38 @@ test "WAL readFrom replays entries from start sequence" {
     try std.testing.expectEqual(@as(usize, 2), entries.len);
     try std.testing.expectEqualStrings("b", entries[0].payload);
     try std.testing.expectEqualStrings("c", entries[1].payload);
+}
+
+test "WAL rotation keeps rotated segments readable and deinit does not double-close fds" {
+    const allocator = std.testing.allocator;
+
+    var dir_buf: [64]u8 = undefined;
+    const wal_dir = try testWalDir("wal_test_rotate", &dir_buf);
+    scrubTestWalDir(wal_dir);
+    defer scrubTestWalDir(wal_dir);
+
+    // Tiny max_segment_size forces rotation after every single append.
+    const config = WALConfig{ .dir_path = wal_dir, .max_segment_size = 32, .sync_mode = .none };
+    var wal = try WAL.init(allocator, std.testing.io, config);
+    defer wal.deinit();
+
+    _ = try wal.append(.{ .topic = "t", .payload = "one", .source_node = "n1" });
+    _ = try wal.append(.{ .topic = "t", .payload = "two", .source_node = "n1" });
+    _ = try wal.append(.{ .topic = "t", .payload = "three", .source_node = "n1" });
+    try std.testing.expect(wal.segments.items.len >= 2);
+
+    // Previously failed with EBADF because rotateSegment closed the rotated file.
+    const entries = try wal.readFrom(1);
+    defer {
+        for (entries) |entry| {
+            allocator.free(entry.topic);
+            allocator.free(entry.payload);
+            allocator.free(entry.source_node);
+        }
+        allocator.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqualStrings("one", entries[0].payload);
+    try std.testing.expectEqualStrings("two", entries[1].payload);
+    try std.testing.expectEqualStrings("three", entries[2].payload);
 }

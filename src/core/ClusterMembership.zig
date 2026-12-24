@@ -134,6 +134,7 @@ pub const ClusterMembership = struct {
         errdefer allocator.free(id_copy);
 
         var nodes = std.StringHashMap(ClusterNode).init(allocator);
+        errdefer nodes.deinit();
 
         // Add self to cluster
         try nodes.put(id_copy, .{
@@ -313,7 +314,7 @@ pub const ClusterMembership = struct {
         const addr_str = w.buffered();
         const host = if (std.mem.indexOf(u8, addr_str, ":")) |colon| addr_str[0..colon] else addr_str;
 
-        const payload = try std.fmt.bufPrint(&buf, "{{\"t\":{d},\"id\":\"{s}\",\"h\":\"{s}\",\"p\":{d},\"ts\":{d}}}", .{ @backingInt(event_type), self.node_id, host, self.address.ip4.port, Time.monotonicNowSeconds() });
+        const payload = try std.fmt.bufPrint(&buf, "{{\"t\":{d},\"id\":\"{s}\",\"h\":\"{s}\",\"p\":{d},\"ts\":{d}}}", .{ @backingInt(event_type), self.node_id, host, self.address.getPort(), Time.monotonicNowSeconds() });
 
         try self.bus.publish("cluster.membership", payload);
     }
@@ -336,11 +337,12 @@ pub const ClusterMembership = struct {
         const port_i = extractJsonInt(payload, "p") orelse return null;
         const ts = extractJsonInt(payload, "ts") orelse return null;
         if (t < 1 or t > 5) return null;
+        const port = std.math.cast(u16, port_i) orelse return null;
         return .{
             .event_type = @fromBackingInt(@intCast(@as(u8, @intCast(t)))),
             .node_id = id,
             .host = host,
-            .port = @intCast(port_i),
+            .port = port,
             .timestamp = ts,
         };
     }
@@ -2002,4 +2004,11 @@ test "ClusterMembership announces a departure once, not on every goodbye" {
     try std.testing.expectEqual(ClusterMembership.NodeState.leaving, cluster.nodes.get("node-s").?.state);
     try std.testing.expectEqual(@as(usize, 2), NodeCallbackLog.len);
     try std.testing.expectEqualStrings("node-s", NodeCallbackLog.entries[1].id);
+}
+
+test "ClusterMembership parseGossipPayload rejects out-of-range ports without panicking" {
+    try std.testing.expect(ClusterMembership.parseGossipPayload("{\"t\":1,\"id\":\"n1\",\"h\":\"127.0.0.1\",\"p\":-1,\"ts\":1}") == null);
+    try std.testing.expect(ClusterMembership.parseGossipPayload("{\"t\":1,\"id\":\"n1\",\"h\":\"127.0.0.1\",\"p\":70000,\"ts\":1}") == null);
+    const ok = ClusterMembership.parseGossipPayload("{\"t\":1,\"id\":\"n1\",\"h\":\"127.0.0.1\",\"p\":8080,\"ts\":1}").?;
+    try std.testing.expectEqual(@as(u16, 8080), ok.port);
 }

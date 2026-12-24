@@ -35,12 +35,15 @@ pub const ClusterMessage = struct {
     pub fn fromJson(allocator: std.mem.Allocator, json: []const u8) !ClusterMessage {
         var parsed = try std.json.parseFromSlice(ClusterMessage, allocator, json, .{ .allocate = .alloc_if_needed });
         defer parsed.deinit();
+        const sender_id = try allocator.dupe(u8, parsed.value.sender_id);
+        errdefer allocator.free(sender_id);
+        const payload = if (parsed.value.payload) |p| try allocator.dupe(u8, p) else null;
         return .{
             .version = parsed.value.version,
             .msg_type = parsed.value.msg_type,
-            .sender_id = try allocator.dupe(u8, parsed.value.sender_id),
+            .sender_id = sender_id,
             .term = parsed.value.term,
-            .payload = if (parsed.value.payload) |p| try allocator.dupe(u8, p) else null,
+            .payload = payload,
         };
     }
 
@@ -68,4 +71,16 @@ test "ClusterMessage JSON round-trip" {
     defer parsed.deinit(allocator);
     try std.testing.expectEqual(MessageType.vote_request, parsed.msg_type);
     try std.testing.expectEqual(@as(u64, 5), parsed.term);
+}
+
+test "ClusterMessage fromJson cleans up sender_id on OOM" {
+    const allocator = std.testing.allocator;
+    const raw = "{\"version\":1,\"msg_type\":\"vote_request\",\"sender_id\":\"node-1\",\"term\":5,\"payload\":\"hello\"}";
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var msg = try ClusterMessage.fromJson(a, raw);
+            msg.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Case.run, .{});
 }

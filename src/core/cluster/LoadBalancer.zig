@@ -37,8 +37,8 @@ pub const LoadBalancer = struct {
     discovery: *PeerDiscovery,
     /// Round-robin atomic counter
     counter: u64,
-    /// PRNG for random strategy
-    rng: std.Random,
+    /// PRNG for random strategy (stored by value — never a dangling stack ptr)
+    prng: std.Random.DefaultPrng,
     /// Connection counts per peer (keyed by "host:port") for least_connections
     connections: std.StringHashMap(u64),
     /// Percentage (0.0–1.0) of traffic routed to canary peers
@@ -49,19 +49,17 @@ pub const LoadBalancer = struct {
     /// Initialize a LoadBalancer with the given strategy and discovery instance.
     pub fn init(allocator: std.mem.Allocator, strategy: Strategy, discovery: *PeerDiscovery) Self {
         // Multi-source entropy seed
-        var seed: u64 = @intCast(@mod(@as(u128, @intCast(Time.monotonicNowMilliseconds())), std.math.maxInt(u64)));
+        var seed: u64 = @bitCast(Time.monotonicNowMilliseconds());
         seed ^= @intFromPtr(discovery);
         seed ^= @intFromPtr(&seed);
         seed ^= @intFromPtr(allocator.ptr);
-
-        var prng = std.Random.DefaultPrng.init(seed);
 
         return .{
             .allocator = allocator,
             .strategy = strategy,
             .discovery = discovery,
             .counter = std.math.maxInt(u64),
-            .rng = prng.random(),
+            .prng = std.Random.DefaultPrng.init(seed),
             .connections = std.StringHashMap(u64).init(allocator),
             .canary_weight = 0.0,
             .canary_peers = std.ArrayList(Peer).empty,
@@ -95,7 +93,7 @@ pub const LoadBalancer = struct {
         // Canary routing: if canary_weight > 0 and we have canary peers,
         // route a fraction of traffic to canary.
         if (self.canary_weight > 0.0 and self.canary_peers.items.len > 0) {
-            const roll = self.rng.float(f64);
+            const roll = self.prng.random().float(f64);
             if (roll < self.canary_weight) {
                 const canary_idx = @min(@as(usize, @intFromFloat(@floor(roll / self.canary_weight * @as(f64, @floatFromInt(self.canary_peers.items.len))))), self.canary_peers.items.len - 1);
                 return Peer{
@@ -113,7 +111,7 @@ pub const LoadBalancer = struct {
                 return peer_list[idx];
             },
             .random => {
-                const idx = self.rng.uintLessThan(usize, peer_list.len);
+                const idx = self.prng.random().uintLessThan(usize, peer_list.len);
                 return peer_list[idx];
             },
             .least_connections => blk: {
@@ -170,6 +168,10 @@ pub const LoadBalancer = struct {
 
     /// Set canary routing weight. weight should be in range [0.0, 1.0].
     pub fn setCanaryWeight(self: *Self, weight: f64) void {
+        if (std.math.isNan(weight)) {
+            self.canary_weight = 0.0;
+            return;
+        }
         self.canary_weight = @max(0.0, @min(1.0, weight));
     }
 
@@ -254,13 +256,12 @@ test "LoadBalancer random distributes" {
     try disco.registerService("api", .{ .id = "b", .host = "10.0.0.2", .port = 8080 });
 
     // Use fixed seed for deterministic test
-    var prng = std.Random.DefaultPrng.init(0xDEADBEEF);
     var lb = LoadBalancer{
         .allocator = allocator,
         .strategy = .random,
         .discovery = &disco,
         .counter = 0,
-        .rng = prng.random(),
+        .prng = std.Random.DefaultPrng.init(0xDEADBEEF),
         .connections = std.StringHashMap(u64).init(allocator),
         .canary_weight = 0.0,
         .canary_peers = std.ArrayList(Peer).empty,
@@ -295,13 +296,12 @@ test "LoadBalancer canary routing" {
     try disco.registerService("api", .{ .id = "main-2", .host = "10.0.0.2", .port = 8080 });
 
     // Use fixed seed for deterministic test
-    var prng = std.Random.DefaultPrng.init(0xCAFE1234);
     var lb = LoadBalancer{
         .allocator = allocator,
         .strategy = .random,
         .discovery = &disco,
         .counter = 0,
-        .rng = prng.random(),
+        .prng = std.Random.DefaultPrng.init(0xCAFE1234),
         .connections = std.StringHashMap(u64).init(allocator),
         .canary_weight = 0.0,
         .canary_peers = std.ArrayList(Peer).empty,
@@ -490,4 +490,26 @@ test "LoadBalancer least_connections: an unreadable count is not read as idle" {
 
     const picked = lb.next("api") orelse return error.NoPeer;
     try std.testing.expect(std.mem.eql(u8, picked.host, "10.0.0.1"));
+}
+
+test "LoadBalancer.init owns its PRNG by value (no stack UAF on .random / canary)" {
+    const allocator = std.testing.allocator;
+    var disco = PeerDiscovery.init(allocator, .{});
+    defer disco.deinit();
+    try disco.registerService("api", .{ .id = "p1", .host = "10.0.0.1", .port = 8080 });
+    try disco.registerService("api", .{ .id = "p2", .host = "10.0.0.2", .port = 8080 });
+
+    var lb = LoadBalancer.init(allocator, .random, &disco);
+    defer lb.deinit();
+    try lb.addCanaryPeer("10.0.0.99", 9090);
+    lb.setCanaryWeight(std.math.nan(f64));
+    try std.testing.expectEqual(@as(f64, 0.0), lb.canary_weight);
+    lb.setCanaryWeight(0.5);
+
+    // Clobber stack frames below us and exercise the PRNG repeatedly.
+    var scratch: [256]u8 = @splat(0xAA);
+    std.mem.doNotOptimizeAway(&scratch);
+    for (0..64) |_| {
+        try std.testing.expect(lb.next("api") != null);
+    }
 }

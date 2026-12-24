@@ -33,6 +33,8 @@ const RaftTransport = @import("RaftTransport.zig");
 const ClusterMembership = @import("../ClusterMembership.zig").ClusterMembership;
 const DistributedEventBus = @import("../DistributedEventBus.zig").DistributedEventBus;
 const OutboundConfig = @import("../DistributedEventBus.zig").OutboundConfig;
+const DeliveryMode = @import("../DistributedEventBus.zig").DeliveryMode;
+const OverflowPolicy = @import("../eventbus/OutboundQueue.zig").OverflowPolicy;
 const RaftElection = @import("RaftElection.zig").RaftElection;
 const RaftState = @import("RaftElection.zig").RaftState;
 const ElectionConfig = @import("RaftElection.zig").ElectionConfig;
@@ -211,13 +213,12 @@ pub fn bootstrapConfigFromApp(
     peers: []const []const u8,
     peer_keys: []const PeerKey,
 ) BootstrapConfig {
-    const overflow: @import("../eventbus/OutboundQueue.zig").OverflowPolicy = blk: {
+    const overflow: OverflowPolicy = blk: {
         const tag = @tagName(view.outbound_overflow);
         if (std.mem.eql(u8, tag, "drop_newest")) break :blk .drop_newest;
         if (std.mem.eql(u8, tag, "disconnect")) break :blk .disconnect;
         break :blk .drop_oldest;
     };
-    const DeliveryMode = @import("../DistributedEventBus.zig").DeliveryMode;
     const delivery: DeliveryMode = blk: {
         if (@hasField(@TypeOf(view), "outbound_delivery")) {
             const tag = @tagName(view.outbound_delivery);
@@ -359,7 +360,10 @@ pub const ClusterBootstrap = struct {
 
         // 2. Create event bus (node communication backbone)
         const bus = try self.allocator.create(DistributedEventBus);
-        bus.* = try DistributedEventBus.init(self.allocator, self.io, self.config.node_id);
+        {
+            errdefer self.allocator.destroy(bus);
+            bus.* = try DistributedEventBus.init(self.allocator, self.io, self.config.node_id);
+        }
         self.bus = bus;
         bus.setMetrics(&self.metrics);
         bus.setStreamFactory(self.config.stream_factory);
@@ -383,7 +387,10 @@ pub const ClusterBootstrap = struct {
         // 3. Create cluster membership (gossip + health)
         const addr = try std.Io.net.IpAddress.parseIp4("0.0.0.0", self.config.port);
         const member = try self.allocator.create(ClusterMembership);
-        member.* = try ClusterMembership.init(self.allocator, self.io, self.config.node_id, addr, bus);
+        {
+            errdefer self.allocator.destroy(member);
+            member.* = try ClusterMembership.init(self.allocator, self.io, self.config.node_id, addr, bus);
+        }
         self.membership = member;
         try member.start(.{});
 
@@ -521,7 +528,10 @@ pub const ClusterBootstrap = struct {
         // then jump through a dead function pointer.
         self.election_transport = self.config.transport orelse stub_transport;
         const raft = try self.allocator.create(RaftElection);
-        raft.* = try RaftElection.init(self.allocator, self.config.node_id, &.{}, election_cfg, &self.election_transport);
+        {
+            errdefer self.allocator.destroy(raft);
+            raft.* = try RaftElection.init(self.allocator, self.config.node_id, &.{}, election_cfg, &self.election_transport);
+        }
         self.raft = raft;
         raft.setMetrics(&self.metrics);
 

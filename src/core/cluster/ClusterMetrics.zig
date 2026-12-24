@@ -78,6 +78,7 @@ pub const ClusterMetrics = struct {
     mesh_disconnects: std.atomic.Value(u64),
     mesh_reconnects: std.atomic.Value(u64),
 
+    peer_mu: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     peer_bus_len: std.atomic.Value(usize),
     /// #22: peers with outboxes not present in the capped gauge table.
     peer_bus_omitted: std.atomic.Value(u64),
@@ -86,6 +87,28 @@ pub const ClusterMetrics = struct {
     peer_bus_depth: [max_peer_bus_stats]std.atomic.Value(u64),
     peer_bus_oldest_ms: [max_peer_bus_stats]std.atomic.Value(u64),
     peer_bus_dropped: [max_peer_bus_stats]std.atomic.Value(u64),
+
+    fn lockPeers(self: *Self) void {
+        while (self.peer_mu.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlockPeers(self: *Self) void {
+        self.peer_mu.store(false, .release);
+    }
+
+    fn appendEscapedLabel(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '"' => try out.appendSlice(allocator, "\\\""),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                else => try out.append(allocator, c),
+            }
+        }
+    }
 
     pub fn init(_: std.mem.Allocator) Self {
         var self: Self = .{
@@ -238,6 +261,8 @@ pub const ClusterMetrics = struct {
             }.lessThan);
         }
         const n = @min(consider, max_peer_bus_stats);
+        self.lockPeers();
+        defer self.unlockPeers();
         i = 0;
         while (i < n) : (i += 1) {
             const s = stats[idx_buf[i]];
@@ -390,7 +415,7 @@ pub const ClusterMetrics = struct {
             self.bus_reliable_degraded_peer_unsupported_total.load(.monotonic),
             self.bus_reliable_degraded_inflight_full_total.load(.monotonic),
         });
-        errdefer allocator.free(head);
+        defer allocator.free(head);
 
         // Second print: Zig format calls cap at 32 args; durable + mesh live here.
         const mid = try allocator.print(
@@ -433,24 +458,42 @@ pub const ClusterMetrics = struct {
             self.mesh_reconnects.load(.monotonic),
             self.peer_bus_omitted.load(.monotonic),
         });
-        errdefer allocator.free(mid);
+        defer allocator.free(mid);
 
-        const peer_n = self.peer_bus_len.load(.acquire);
+        // Snapshot peer table under short spinlock so concurrent setPeerBusStats
+        // cannot tear peer_bus_ids / peer_bus_id_lens, without holding the lock
+        // across heap allocation.
+        var snap_ids: [max_peer_bus_stats][max_peer_id_bytes]u8 = undefined;
+        var snap_lens: [max_peer_bus_stats]u8 = undefined;
+        var snap_depth: [max_peer_bus_stats]u64 = undefined;
+        var snap_oldest: [max_peer_bus_stats]u64 = undefined;
+        var snap_dropped: [max_peer_bus_stats]u64 = undefined;
+        var peer_n: usize = 0;
+        {
+            self.lockPeers();
+            defer self.unlockPeers();
+            peer_n = @min(self.peer_bus_len.load(.acquire), max_peer_bus_stats);
+            var j: usize = 0;
+            while (j < peer_n) : (j += 1) {
+                const l = @min(@as(usize, self.peer_bus_id_lens[j]), max_peer_id_bytes);
+                snap_lens[j] = @intCast(l);
+                if (l > 0) @memcpy(snap_ids[j][0..l], self.peer_bus_ids[j][0..l]);
+                snap_depth[j] = self.peer_bus_depth[j].load(.monotonic);
+                snap_oldest[j] = self.peer_bus_oldest_ms[j].load(.monotonic);
+                snap_dropped[j] = self.peer_bus_dropped[j].load(.monotonic);
+            }
+        }
         if (peer_n == 0) {
             const joined = try allocator.alloc(u8, head.len + mid.len);
             @memcpy(joined[0..head.len], head);
             @memcpy(joined[head.len..], mid);
-            allocator.free(head);
-            allocator.free(mid);
             return joined;
         }
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, head);
-        allocator.free(head);
         try out.appendSlice(allocator, mid);
-        allocator.free(mid);
 
         try out.appendSlice(allocator,
             \\# HELP zigmodu_cluster_bus_peer_queue_depth Per-peer outbox depth (top-N by pressure)
@@ -462,14 +505,21 @@ pub const ClusterMetrics = struct {
             \\
         );
         var i: usize = 0;
-        while (i < peer_n and i < max_peer_bus_stats) : (i += 1) {
-            const id_len = self.peer_bus_id_lens[i];
+        while (i < peer_n) : (i += 1) {
+            const id_len = snap_lens[i];
             if (id_len == 0) continue;
-            const id = self.peer_bus_ids[i][0..id_len];
-            // Peer ids are node ids from config; escape only the label-breaker chars.
-            try out.print(allocator, "zigmodu_cluster_bus_peer_queue_depth{{peer=\"{s}\"}} {d}\n", .{ id, self.peer_bus_depth[i].load(.monotonic) });
-            try out.print(allocator, "zigmodu_cluster_bus_peer_oldest_queued_ms{{peer=\"{s}\"}} {d}\n", .{ id, self.peer_bus_oldest_ms[i].load(.monotonic) });
-            try out.print(allocator, "zigmodu_cluster_bus_peer_dropped_queue_full_total{{peer=\"{s}\"}} {d}\n", .{ id, self.peer_bus_dropped[i].load(.monotonic) });
+            const id = snap_ids[i][0..id_len];
+            try out.appendSlice(allocator, "zigmodu_cluster_bus_peer_queue_depth{peer=\"");
+            try appendEscapedLabel(allocator, &out, id);
+            try out.print(allocator, "\"}} {d}\n", .{snap_depth[i]});
+
+            try out.appendSlice(allocator, "zigmodu_cluster_bus_peer_oldest_queued_ms{peer=\"");
+            try appendEscapedLabel(allocator, &out, id);
+            try out.print(allocator, "\"}} {d}\n", .{snap_oldest[i]});
+
+            try out.appendSlice(allocator, "zigmodu_cluster_bus_peer_dropped_queue_full_total{peer=\"");
+            try appendEscapedLabel(allocator, &out, id);
+            try out.print(allocator, "\"}} {d}\n", .{snap_dropped[i]});
         }
         return try out.toOwnedSlice(allocator);
     }
@@ -611,4 +661,23 @@ test "ClusterMetrics peer gauges select top-N by depth and report omitted" {
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_metrics_omitted 4") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_queue_depth{peer=\"p35\"} 35") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_cluster_bus_peer_queue_depth{peer=\"p0\"} 0") == null);
+}
+
+test "ClusterMetrics toPrometheus escapes peer labels and survives OOM without double-free" {
+    const allocator = std.testing.allocator;
+    var m = ClusterMetrics.init(allocator);
+    m.setPeerBusStats(&.{
+        .{ .peer_id = "bad\"peer\\\nline", .depth = 2, .oldest_queued_ms = 5, .dropped_queue_full = 1 },
+    });
+
+    const out = try m.toPrometheus(allocator);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "peer=\"bad\\\"peer\\\\\\nline\"") != null);
+
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(a: std.mem.Allocator, metrics: *ClusterMetrics) !void {
+            const s = try metrics.toPrometheus(a);
+            a.free(s);
+        }
+    }.run, .{&m});
 }

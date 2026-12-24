@@ -235,8 +235,10 @@ pub const DLQ = struct {
                 };
             },
             .sqlite => |*s| {
-                // In full implementation, would insert into SQLite
+                // In full implementation, would insert into SQLite; release the
+                // duplicated strings so the stub path never leaks them.
                 _ = s;
+                self.freeEntry(entry);
             },
         }
 
@@ -265,7 +267,7 @@ pub const DLQ = struct {
     /// up — a pass never requeues the same entry twice.
     pub fn requeue(self: *Self, ctx: *anyopaque, callback: *const fn (*anyopaque, RequeuedMessage) void) !usize {
         const now = Time.monotonicNowSeconds();
-        const cooldown = @as(i64, @intCast(self.config.retry_cooldown_seconds));
+        const cooldown = std.math.cast(i64, self.config.retry_cooldown_seconds) orelse std.math.maxInt(i64);
         var requeued: usize = 0;
 
         const Claim = struct {
@@ -298,7 +300,7 @@ pub const DLQ = struct {
                         const entry = &s.entries.items[i];
 
                         // Check if message should be retried
-                        if (now - entry.last_failed_at < cooldown) continue;
+                        if ((now -| entry.last_failed_at) < cooldown) continue;
 
                         // Check retry count
                         if (entry.retry_count >= self.config.max_retries) continue;
@@ -357,14 +359,14 @@ pub const DLQ = struct {
     pub fn purgeExpired(self: *Self) !usize {
         const now = Time.monotonicNowSeconds();
         var purged: usize = 0;
-        const max_age = @as(i64, @intCast(self.config.max_age_seconds));
+        const max_age = std.math.cast(i64, self.config.max_age_seconds) orelse std.math.maxInt(i64);
 
         self.lock.lock();
         switch (self.storage) {
             .memory => |*s| {
                 var i: usize = 0;
                 while (i < s.entries.items.len) {
-                    const age = now - s.entries.items[i].created_at;
+                    const age = now -| s.entries.items[i].created_at;
                     if (age > max_age) {
                         const removed = s.entries.orderedRemove(i);
                         self.freeEntry(removed);
@@ -439,8 +441,6 @@ pub const DLQ = struct {
     pub fn stats(self: *Self) DLQStats {
         const now = Time.monotonicNowSeconds();
         var oldest_age: i64 = 0;
-        var error_counts = std.StringHashMap(u32).init(self.allocator);
-        defer error_counts.deinit();
 
         self.lock.lock();
         defer self.lock.unlock();
@@ -452,11 +452,8 @@ pub const DLQ = struct {
             .memory => |s| {
                 total = s.entries.items.len;
                 for (s.entries.items) |entry| {
-                    const age = now - entry.created_at;
+                    const age = now -| entry.created_at;
                     oldest_age = @max(oldest_age, age);
-
-                    const count = error_counts.getOrPut(entry.error_type) catch continue;
-                    count.value_ptr.* += 1;
                 }
             },
             .sqlite => {},
@@ -590,6 +587,9 @@ test "DLQ memory storage basic operations" {
     try dlq.push(msg);
 
     try std.testing.expectEqual(@as(usize, 1), dlq.size());
+    const st = dlq.stats();
+    try std.testing.expectEqual(@as(usize, 1), st.total_messages);
+    try std.testing.expect(st.oldest_message_age_seconds >= 0);
 }
 
 test "DLQ requeue respects cooldown" {

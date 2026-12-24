@@ -533,7 +533,7 @@ pub const DistributedEventBus = struct {
             // restart on a host that did not reboot therefore resumes ahead of
             // the counter it had reached, so peers keep accepting it. A reboot
             // moves this backwards (see `forgetPeerSeq`).
-            .next_seq = std.atomic.Value(u64).init(@intCast(Time.monotonicNowMilliseconds())),
+            .next_seq = std.atomic.Value(u64).init(@intCast(@max(Time.monotonicNowMilliseconds(), 0))),
         };
     }
 
@@ -565,9 +565,13 @@ pub const DistributedEventBus = struct {
 
         var key_iter = self.peer_keys.iterator();
         while (key_iter.next()) |entry| {
+            std.crypto.secureZero(u8, &entry.value_ptr.current);
+            if (entry.value_ptr.previous) |*prev| std.crypto.secureZero(u8, prev);
             self.allocator.free(entry.key_ptr.*);
         }
         self.peer_keys.deinit();
+        if (self.cluster_secret) |*s| std.crypto.secureZero(u8, s);
+        if (self.own_key) |*k| std.crypto.secureZero(u8, k);
 
         self.tearDownRegistry();
         if (self.reliable) |*w| w.deinit();
@@ -587,15 +591,9 @@ pub const DistributedEventBus = struct {
     /// `(id, token)` after taking the lock, finds nothing, and closes the
     /// connection it dialled (`settleConnect`).
     fn tearDownRegistry(self: *Self) void {
-        self.lockNodes() catch |err| {
-            // Without the lock there is no safe way to free the entries — that
-            // is precisely the double free this function exists to prevent — so
-            // they are left where they are and reported. Nothing else in the
-            // process can still reach them once this returns: the bus is being
-            // destroyed.
-            std.log.err("[DistributedEventBus] registry teardown skipped: {}", .{err});
-            return;
-        };
+        // Uncancelable: this runs from `deinit()`. Skipping teardown on a
+        // pending cancellation would leak every registered peer node.
+        self.nodes_lock.lockUncancelable(self.io);
         var doomed = self.nodes;
         self.nodes = ArrayList(*Node).init(self.allocator);
         self.nodes_lock.unlock(self.io);

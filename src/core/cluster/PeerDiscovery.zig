@@ -200,12 +200,19 @@ pub const PeerDiscovery = struct {
         self.allocator.free(peers);
     }
 
-    /// Register a peer at runtime.
+    /// Register a peer at runtime. Re-registering an existing `id` updates its
+    /// address/port in place without leaking the previous entry's strings.
     pub fn registerPeer(self: *Self, id: []const u8, address: []const u8, port: u16) !void {
-        const id_dup = try self.allocator.dupe(u8, id);
-        errdefer self.allocator.free(id_dup);
         const host_dup = try self.allocator.dupe(u8, address);
         errdefer self.allocator.free(host_dup);
+        if (self.peers.getPtr(id)) |existing| {
+            self.allocator.free(existing.host);
+            existing.host = host_dup;
+            existing.port = port;
+            return;
+        }
+        const id_dup = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_dup);
         // The id is copied twice on purpose: one copy is the map key, the other the
         // value's `Peer.id`. Keeping them independent means no stored `Peer` ever
         // aliases a key, so every free path is just "free what this `Peer` owns".
@@ -238,7 +245,9 @@ pub const PeerDiscovery = struct {
             }
             // Track empty service entries for cleanup after iteration
             if (svc_list.items.len == 0) {
-                empty_keys.append(self.allocator, svc_entry.key_ptr.*) catch return;
+                empty_keys.append(self.allocator, svc_entry.key_ptr.*) catch |err| {
+                    std.log.debug("[PeerDiscovery] skipping empty service cleanup on OOM: {s}", .{@errorName(err)});
+                };
             }
         }
 
@@ -263,6 +272,13 @@ pub const PeerDiscovery = struct {
     /// (`deinitResolved` frees it, both slices of every `Peer` included).
     pub fn listPeers(self: *const Self) ![]Peer {
         var list = std.ArrayList(Peer).empty;
+        errdefer {
+            for (list.items) |p| {
+                self.allocator.free(p.id);
+                self.allocator.free(p.host);
+            }
+            list.deinit(self.allocator);
+        }
         var it = self.peers.iterator();
         while (it.next()) |entry| {
             const id_dup = try self.allocator.dupe(u8, entry.value_ptr.id);
@@ -512,4 +528,18 @@ test "PeerDiscovery appendSrvRecords merges id from short label" {
     try std.testing.expectEqual(@as(u16, 9002), list.items[1].port);
     try std.testing.expectEqualStrings("node-c", list.items[2].id);
     try std.testing.expectEqualStrings("node-c.ex.com", list.items[2].host);
+}
+
+test "PeerDiscovery duplicate registerPeer and listPeers OOM do not leak" {
+    const allocator = std.testing.allocator;
+    var disco = PeerDiscovery.init(allocator, .{});
+    defer disco.deinit();
+
+    try disco.registerPeer("node-a", "10.0.0.1", 9001);
+    try disco.registerPeer("node-a", "10.0.0.2", 9002);
+    const peers = try disco.listPeers();
+    defer disco.deinitResolved(peers);
+    try std.testing.expectEqual(@as(usize, 1), peers.len);
+    try std.testing.expectEqualStrings("10.0.0.2", peers[0].host);
+    try std.testing.expectEqual(@as(u16, 9002), peers[0].port);
 }

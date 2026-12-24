@@ -95,7 +95,7 @@ pub const OutboundQueue = struct {
         if (self.len == 0) return null;
         const enq = self.slots[self.head].enqueued_ms;
         if (now_ms <= enq) return 0;
-        return @intCast(now_ms - enq);
+        return @intCast(now_ms -| enq);
     }
 
     /// Push `frame`. On `rejected_newest`, ownership stays with the caller.
@@ -151,9 +151,11 @@ pub const OutboundQueue = struct {
     }
 };
 
-/// Round up to the next power of two, minimum 2.
+/// Round up to the next power of two, minimum 2 (clamped at 2^31 to prevent u32 overflow).
 pub fn roundCapacity(requested: u32) u32 {
     if (requested <= 2) return 2;
+    const max_pow2: u32 = @as(u32, 1) << 31;
+    if (requested >= max_pow2) return max_pow2;
     var n = requested - 1;
     n |= n >> 1;
     n |= n >> 2;
@@ -237,4 +239,5 @@ test "roundCapacity" {
     try std.testing.expectEqual(@as(u32, 4), roundCapacity(3));
     try std.testing.expectEqual(@as(u32, 8), roundCapacity(5));
     try std.testing.expectEqual(@as(u32, 1024), roundCapacity(1000));
+    try std.testing.expectEqual(@as(u32, 1) << 31, roundCapacity(std.math.maxInt(u32)));
 }
