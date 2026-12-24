@@ -150,10 +150,9 @@ fn quality(parameters: []const u8) f32 {
         if (!std.ascii.eqlIgnoreCase(key, "q")) continue;
         const text = std.mem.trim(u8, parameter[eq + 1 ..], " \t");
         const q = std.fmt.parseFloat(f32, text) catch return 0;
-        // Also rejects NaN and negatives (`!(q > 0)`), which parseFloat accepts
-        // for "-1" and "nan".
-        if (!(q > 0)) return 0;
-        return @min(q, 1);
+        // RFC 9110 §12.4.2: qvalue is finite in [0, 1]. Reject NaN, ±Inf, <0, >1.
+        if (!std.math.isFinite(q) or !(q > 0) or q > 1.0) return 0;
+        return q;
     }
     return 1;
 }
@@ -221,28 +220,30 @@ fn responseHeader(headers: std.StringHashMap([]const u8), name: []const u8) ?[]c
     return null;
 }
 
-/// Drop a response header if present (case-insensitive). Never fails: the only
-/// work left is a `fetchRemove` and two frees.
+/// Drop every case-variant of a response header if present. Never fails: the
+/// only work left is `fetchRemove` and two frees per match.
 fn removeResponseHeader(ctx: *api.Context, name: []const u8) void {
-    var found: ?[]const u8 = null;
-    var it = ctx.response_headers.iterator();
-    while (it.next()) |entry| {
-        if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) {
-            found = entry.key_ptr.*;
-            break;
+    while (true) {
+        var found: ?[]const u8 = null;
+        var it = ctx.response_headers.iterator();
+        while (it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) {
+                found = entry.key_ptr.*;
+                break;
+            }
         }
-    }
-    const key = found orelse return;
-    if (ctx.response_headers.fetchRemove(key)) |old| {
-        ctx.allocator.free(old.key);
-        ctx.allocator.free(old.value);
+        const key = found orelse return;
+        if (ctx.response_headers.fetchRemove(key)) |old| {
+            ctx.allocator.free(old.key);
+            ctx.allocator.free(old.value);
+        }
     }
 }
 
 /// Add `Accept-Encoding` to the response's `Vary`, merging with whatever is
 /// already there (`cors` sets `Vary: Origin`) instead of replacing it, and never
 /// listing it twice — two middlewares on one chain must not produce
-/// `Vary: Accept-Encoding, Accept-Encoding`.
+/// `Vary: Accept-Encoding, Accept-Encoding` or duplicate `vary`/`Vary` keys.
 fn varyAcceptEncoding(ctx: *api.Context) !void {
     const existing = responseHeader(ctx.response_headers, "Vary") orelse "";
     if (varyHasEntry(existing, "Accept-Encoding")) return;
@@ -251,6 +252,7 @@ fn varyAcceptEncoding(ctx: *api.Context) !void {
     else
         try ctx.allocator.print("{s}, Accept-Encoding", .{existing});
     defer ctx.allocator.free(merged);
+    removeResponseHeader(ctx, "Vary");
     try ctx.setHeader("Vary", merged);
 }
 
@@ -694,4 +696,17 @@ test "Compression: an allocation failure leaves the response untouched" {
     try std.testing.expect(responseHeader(ctx.response_headers, "Content-Encoding") == null);
     try expectHeader(&ctx, "Vary", "Accept-Encoding");
     try std.testing.expectEqualStrings(&big_json, ctx.response_body.items);
+}
+
+test "Compression: lowercase vary merges without duplicate keys and invalid qvalues are rejected" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(f32, 0), quality(";q=inf"));
+    try std.testing.expectEqual(@as(f32, 0), quality(";q=1.5"));
+
+    var ctx = try api.Context.init(allocator, .GET, "/api/items");
+    defer ctx.deinit();
+    try ctx.setHeader("vary", "Origin");
+    try varyAcceptEncoding(&ctx);
+    try std.testing.expect(ctx.response_headers.get("vary") == null);
+    try expectHeader(&ctx, "Vary", "Origin, Accept-Encoding");
 }

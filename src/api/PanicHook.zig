@@ -26,18 +26,25 @@ const BUF_SIZE = 512;
 threadlocal var request_buf: [BUF_SIZE]u8 = undefined;
 threadlocal var request_len: usize = 0;
 
+fn copySanitized(dst: []u8, src: []const u8) void {
+    for (src, 0..) |b, i| {
+        dst[i] = if (b < 0x20 or b == 0x7f) '_' else b;
+    }
+}
+
 /// Record the request currently being dispatched on this thread.
 /// Called by the server before middleware/handler execution.
 pub fn setRequestContext(method: []const u8, path: []const u8) void {
+    request_len = 0;
     var len: usize = 0;
     const m = method[0..@min(method.len, 16)];
-    @memcpy(request_buf[len..][0..m.len], m);
+    copySanitized(request_buf[len..][0..m.len], m);
     len += m.len;
     request_buf[len] = ' ';
     len += 1;
     const room = BUF_SIZE - len;
     const p = path[0..@min(path.len, room)];
-    @memcpy(request_buf[len..][0..p.len], p);
+    copySanitized(request_buf[len..][0..p.len], p);
     len += p.len;
     request_len = len;
 }
@@ -51,13 +58,15 @@ pub fn clearRequestContext() void {
 /// The panic function. Signature matches `std.debug.defaultPanic`.
 pub fn panicWithRequestContext(msg: []const u8, first_trace_addr: ?usize) noreturn {
     @branchHint(.cold);
-    if (request_len > 0) {
+    const len = @min(request_len, BUF_SIZE);
+    request_len = 0;
+    if (len > 0) {
         const prefix = "panic while handling request: ";
         var out: [prefix.len + BUF_SIZE + 1]u8 = undefined;
         @memcpy(out[0..prefix.len], prefix);
-        @memcpy(out[prefix.len..][0..request_len], request_buf[0..request_len]);
-        out[prefix.len + request_len] = '\n';
-        writeStderr(out[0 .. prefix.len + request_len + 1]);
+        @memcpy(out[prefix.len..][0..len], request_buf[0..len]);
+        out[prefix.len + len] = '\n';
+        writeStderr(out[0 .. prefix.len + len + 1]);
     }
     std.debug.defaultPanic(msg, first_trace_addr);
 }
@@ -76,6 +85,7 @@ fn writeStderr(bytes: []const u8) void {
     const stderr = std.debug.lockStderr(&buffer);
     defer std.debug.unlockStderr();
     stderr.file_writer.interface.writeAll(bytes) catch return;
+    stderr.file_writer.interface.flush() catch return;
 }
 
 /// Drop-in panic namespace for the application root:
@@ -106,4 +116,12 @@ test "PanicHook: oversized path is truncated, never overflows" {
     setRequestContext("POST", &long_path);
     try std.testing.expect(request_len <= BUF_SIZE);
     clearRequestContext();
+}
+
+test "PanicHook: control characters in method and path are sanitized" {
+    setRequestContext("GET\r\n", "/api\nforged\x1b[31m\x00");
+    defer clearRequestContext();
+    const recorded = request_buf[0..request_len];
+    try std.testing.expectEqualStrings("GET__ /api_forged_[31m_", recorded);
+    try std.testing.expect(std.mem.indexOfAny(u8, recorded, "\r\n\x1b\x00\x7f") == null);
 }

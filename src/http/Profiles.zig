@@ -14,6 +14,7 @@
 //!   const cb = res.breaker("payment").?;
 
 const std = @import("std");
+const Time = @import("../core/Time.zig");
 const RouteRegistrar = @import("../api/RouteRegistrar.zig").RouteRegistrar;
 const server_mod = @import("../api/Server.zig");
 const mw = @import("../api/Middleware.zig");
@@ -25,6 +26,7 @@ const PrometheusMetrics = @import("../metrics/PrometheusMetrics.zig").Prometheus
 const HealthEndpointMod = @import("../core/HealthEndpoint.zig");
 const HealthEndpoint = HealthEndpointMod.HealthEndpoint;
 const tracingMiddleware = @import("../api/middleware/Tracing.zig").tracing;
+const tracingMiddlewareWith = @import("../api/middleware/Tracing.zig").tracingWith;
 const Dashboard = @import("Dashboard.zig");
 const dashboardRoutesWith = Dashboard.registerRoutesWith;
 const BufferPool = @import("../im/BufferPool.zig").BufferPool;
@@ -91,14 +93,15 @@ fn metricsMiddleware(collector: *HttpMetrics.HttpMetricsCollector) server_mod.Mi
     const S = struct {
         fn handler(ctx: *server_mod.Context, next: server_mod.HandlerFn, user_data: ?*anyopaque) anyerror!void {
             const c: *HttpMetrics.HttpMetricsCollector = @ptrCast(@alignCast(user_data orelse return error.InternalError));
-            const Time = @import("../core/Time.zig");
-            const start = Time.monotonicNowSeconds();
+            const start_ms = Time.monotonicNowMilliseconds();
             c.beginRequest();
             next(ctx) catch |err| {
-                c.endRequest(500, @floatFromInt(Time.monotonicNowSeconds() - start));
+                const elapsed_ms: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start_ms, 0));
+                c.endRequest(500, elapsed_ms / 1000.0);
                 return err;
             };
-            c.endRequest(if (ctx.responded) ctx.status_code else 200, @floatFromInt(Time.monotonicNowSeconds() - start));
+            const elapsed_ms: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start_ms, 0));
+            c.endRequest(if (ctx.responded) ctx.status_code else 200, elapsed_ms / 1000.0);
         }
     };
     return .{ .func = S.handler, .user_data = @ptrCast(collector) };
@@ -123,14 +126,19 @@ pub const ResilienceProfileState = struct {
     pub fn init(allocator: std.mem.Allocator, deps: []const ResilienceDep) !ResilienceProfileState {
         var self: ResilienceProfileState = .{ .allocator = allocator };
         errdefer self.deinit();
+        try self.breakers.ensureTotalCapacity(allocator, deps.len);
+        try self.limiters.ensureTotalCapacity(allocator, deps.len);
         for (deps) |d| {
-            try self.breakers.append(allocator, try CircuitBreaker.init(allocator, d.name, .{
+            const cb = try CircuitBreaker.init(allocator, d.name, .{
                 .failure_threshold = d.failure_threshold,
                 .success_threshold = d.success_threshold,
                 .timeout_seconds = d.timeout_seconds,
                 .half_open_max_calls = d.half_open_max_calls,
-            }));
-            try self.limiters.append(allocator, try RateLimiter.init(allocator, d.name, d.max_qps, d.max_qps));
+            });
+            self.breakers.appendAssumeCapacity(cb);
+
+            const rl = try RateLimiter.init(allocator, d.name, d.max_qps, d.max_qps);
+            self.limiters.appendAssumeCapacity(rl);
         }
         return self;
     }
@@ -219,6 +227,14 @@ pub const ProductionConfig = struct {
     ws_buffer_pool_max: ?usize = null,
     /// Overrides `Server.request_timeout_ms` when set (handler-stage budget).
     request_timeout_ms: ?u32 = null,
+    /// Overrides `Server.io_mode` when set (`.threaded` or `.reactor`).
+    io_mode: ?Server.IoMode = null,
+    /// Overrides `Server.reactor_shards` when set (`0` = auto).
+    reactor_shards: ?usize = null,
+    /// Overrides `Server.reactor_worker_threads` when set (`0` = inline on shard).
+    reactor_worker_threads: ?usize = null,
+    /// Overrides `Server.reactor_worker_queue_cap` when set (`0` = unbounded).
+    reactor_worker_queue_cap: ?usize = null,
 
     /// Base middleware switches (CORS / request-id / recover / access log / metrics-in-memory).
     http: ProfileConfig = .{},
@@ -241,6 +257,12 @@ pub const ProductionConfig = struct {
 
     /// `x-trace-id` injection + latency logging.
     tracing: bool = true,
+    /// Per-request `std.log.info("[trace=…] …")` emission when `tracing = true`.
+    /// `null` (default) follows `http.access_log`: disabling access logging also
+    /// silences per-request trace logs (avoiding stderr lock contention under
+    /// high-concurrency keep-alive) while keeping `x-trace-id` / `traceparent`
+    /// propagation and `ctx.setTraceId` active.
+    tracing_log: ?bool = null,
 };
 
 /// Owns everything `productionProfile` allocates. The caller keeps it on the
@@ -280,16 +302,24 @@ pub const ProductionProfileState = struct {
     }
 };
 
-/// Samples accept-path connection gauges on each `/metrics` scrape (#14).
+/// Samples accept-path connection & Reactor gauges on each `/metrics` scrape (#14).
 pub const ConnMetricsBridge = struct {
     server: *Server,
     active: *PrometheusMetrics.Gauge,
     rejected: *PrometheusMetrics.Gauge,
+    reactor_active: *PrometheusMetrics.Gauge,
+    reactor_handoffs: *PrometheusMetrics.Gauge,
+    reactor_worker_queue_depth: *PrometheusMetrics.Gauge,
+    reactor_worker_rejected: *PrometheusMetrics.Gauge,
 
     pub fn sample(userdata: ?*anyopaque) void {
         const self: *ConnMetricsBridge = @ptrCast(@alignCast(userdata orelse return));
         self.active.set(@floatFromInt(self.server.active_connections.load(.monotonic)));
         self.rejected.set(@floatFromInt(self.server.connections_rejected_total.load(.monotonic)));
+        self.reactor_active.set(@floatFromInt(self.server.reactor_connections_active.load(.monotonic)));
+        self.reactor_handoffs.set(@floatFromInt(self.server.reactor_handoffs_total.load(.monotonic)));
+        self.reactor_worker_queue_depth.set(@floatFromInt(self.server.reactor_worker_queue_depth.load(.monotonic)));
+        self.reactor_worker_rejected.set(@floatFromInt(self.server.reactor_worker_rejected_total.load(.monotonic)));
     }
 };
 
@@ -305,6 +335,10 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
     if (cfg.max_body_size) |n| server.max_body_size = n;
     if (cfg.ws_write_timeout_ms) |t| server.ws_write_timeout_ms = t;
     if (cfg.request_timeout_ms) |t| server.request_timeout_ms = t;
+    if (cfg.io_mode) |m| server.io_mode = m;
+    if (cfg.reactor_shards) |n| server.reactor_shards = n;
+    if (cfg.reactor_worker_threads) |n| server.reactor_worker_threads = n;
+    if (cfg.reactor_worker_queue_cap) |n| server.reactor_worker_queue_cap = n;
     if (cfg.ws_buffer_pool_max) |max| {
         state.ws_buffer_pool = BufferPool.init(server.allocator, server.io, max);
         server.setWsBufferPool(&state.ws_buffer_pool.?);
@@ -323,7 +357,10 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
     // 2. Security + observability middleware (CORS, request-id, recover, access log, counters).
     try applyHttpDefaults(server, cfg.http, &state.http_state);
     try server.addMiddleware(try mw.securityHeaders(null));
-    if (cfg.tracing) try server.addMiddleware(tracingMiddleware());
+    if (cfg.tracing) {
+        const log_requests = cfg.tracing_log orelse cfg.http.access_log;
+        try server.addMiddleware(if (log_requests) tracingMiddleware() else tracingMiddlewareWith(.{ .log_requests = false }));
+    }
 
     // 3. Prometheus exposition — golden signals, labeled by route template.
     //
@@ -361,7 +398,6 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
             .func = struct {
                 fn handler(ctx: *server_mod.Context, next: server_mod.HandlerFn, user_data: ?*anyopaque) anyerror!void {
                     const s: *HttpSignals = @ptrCast(@alignCast(user_data orelse return error.NoMetrics));
-                    const Time = @import("../core/Time.zig");
                     // Unmatched route (`404`) and skipped dispatch collapse into
                     // one series. ComptimeRouter stores patterns without a
                     // leading slash (`api/v1/tenants`) while server routes keep
@@ -376,13 +412,13 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
                     const start = Time.monotonicNowMilliseconds();
                     s.total.get(route).inc();
                     next(ctx) catch |err| {
-                        const elapsed: f64 = @floatFromInt(Time.monotonicNowMilliseconds() - start);
+                        const elapsed: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start, 0));
                         s.latency.get(route).observe(elapsed);
                         s.c5xx.get(route).inc();
                         return err;
                     };
                     const status = if (ctx.responded) ctx.status_code else 200;
-                    const elapsed: f64 = @floatFromInt(Time.monotonicNowMilliseconds() - start);
+                    const elapsed: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start, 0));
                     s.latency.get(route).observe(elapsed);
                     switch (status / 100) {
                         2 => s.c2xx.get(route).inc(),
@@ -404,10 +440,30 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
             "http_connections_rejected_total",
             "Connections shed by max_connections or concurrent dispatch backpressure (monotonic)",
         );
+        const reactor_active_g = try m.createGauge(
+            "http_reactor_connections_active",
+            "Connections currently owned by Reactor shards",
+        );
+        const reactor_handoffs_g = try m.createGauge(
+            "http_reactor_handoffs_total",
+            "Connections handed off from Reactor to fiber path for H2/WS/SSE (monotonic)",
+        );
+        const reactor_qdepth_g = try m.createGauge(
+            "http_reactor_worker_queue_depth",
+            "Requests currently queued in the Reactor worker pool",
+        );
+        const reactor_qrej_g = try m.createGauge(
+            "http_reactor_worker_rejected_total",
+            "Requests shed with 503 when Reactor worker queue cap is full (monotonic)",
+        );
         state.conn_metrics = .{
             .server = server,
             .active = active_g,
             .rejected = rejected_g,
+            .reactor_active = reactor_active_g,
+            .reactor_handoffs = reactor_handoffs_g,
+            .reactor_worker_queue_depth = reactor_qdepth_g,
+            .reactor_worker_rejected = reactor_qrej_g,
         };
         m.setScrapeHook(ConnMetricsBridge.sample, &state.conn_metrics.?);
 
@@ -529,6 +585,10 @@ test "productionProfile applies backpressure, metrics and probes" {
         .ws_write_timeout_ms = 10_000,
         .ws_buffer_pool_max = 64,
         .request_timeout_ms = 15_000,
+        .io_mode = .reactor,
+        .reactor_shards = 4,
+        .reactor_worker_threads = 8,
+        .reactor_worker_queue_cap = 256,
         .dashboard = true,
     }, &state);
 
@@ -544,6 +604,10 @@ test "productionProfile applies backpressure, metrics and probes" {
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), server.max_body_size);
     try std.testing.expectEqual(@as(u32, 10_000), server.ws_write_timeout_ms);
     try std.testing.expectEqual(@as(u32, 15_000), server.request_timeout_ms);
+    try std.testing.expectEqual(Server.IoMode.reactor, server.io_mode);
+    try std.testing.expectEqual(@as(usize, 4), server.reactor_shards);
+    try std.testing.expectEqual(@as(usize, 8), server.reactor_worker_threads);
+    try std.testing.expectEqual(@as(usize, 256), server.reactor_worker_queue_cap);
     try std.testing.expect(server.ws_buffer_pool != null);
     try std.testing.expect(state.ws_buffer_pool != null);
     try std.testing.expectEqual(@as(usize, 64), state.ws_buffer_pool.?.max);
@@ -574,6 +638,10 @@ test "productionProfile applies backpressure, metrics and probes" {
             "http_request_duration_milliseconds_bucket",
             "http_active_connections",
             "http_connections_rejected_total",
+            "http_reactor_connections_active",
+            "http_reactor_handoffs_total",
+            "http_reactor_worker_queue_depth",
+            "http_reactor_worker_rejected_total",
         }) |metric| {
             try std.testing.expect(std.mem.indexOf(u8, resp.body, metric) != null);
         }
@@ -624,4 +692,18 @@ test "productionProfile honours custom endpoint paths" {
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status_code);
     }
+}
+
+test "ResilienceProfileState.init does not leak on OOM" {
+    const deps = [_]ResilienceDep{
+        .{ .name = "db", .max_qps = 10 },
+        .{ .name = "payment", .max_qps = 5, .failure_threshold = 2 },
+    };
+    const Run = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var res = try ResilienceProfileState.init(alloc, &deps);
+            defer res.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
 }

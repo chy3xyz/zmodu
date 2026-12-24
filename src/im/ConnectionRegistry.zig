@@ -58,11 +58,11 @@ pub const ConnectionRegistry = struct {
         self.shard(user_id).unregister(self.allocator, user_id);
     }
 
-    /// Unregister by connection id.
+    /// Unregister by connection id (O(1): the owning shard is encoded in the top 6 bits).
     pub fn unregisterByConn(self: *Self, conn_id: u32) void {
-        for (&self.shards) |*s| {
-            if (s.unregisterByConn(self.allocator, conn_id)) return;
-        }
+        if (conn_id == 0) return;
+        const shard_idx: usize = @intCast(conn_id >> 26);
+        _ = self.shards[shard_idx].unregisterByConn(self.allocator, conn_id);
     }
 
     /// Send a text message to a specific user. Returns true if delivered.
@@ -84,11 +84,11 @@ pub const ConnectionRegistry = struct {
         return self.shard(user_id).isOnline(user_id);
     }
 
-    /// Update heartbeat for a connection.
+    /// Update heartbeat for a connection (O(1): the owning shard is encoded in the top 6 bits).
     pub fn heartbeat(self: *Self, conn_id: u32) void {
-        for (&self.shards) |*s| {
-            s.heartbeat(conn_id);
-        }
+        if (conn_id == 0) return;
+        const shard_idx: usize = @intCast(conn_id >> 26);
+        self.shards[shard_idx].heartbeat(conn_id);
     }
 
     /// Advance tick on ALL shards and remove stale connections.
@@ -138,12 +138,13 @@ const Shard = struct {
     }
 
     fn initCapacity(allocator: std.mem.Allocator, io: std.Io, id: u8, capacity: usize) SelfShard {
+        const cap_u32: u32 = std.math.cast(u32, capacity) orelse std.math.maxInt(u32);
         var by_user = std.AutoHashMap(u64, *ConnectionEntry).init(allocator);
-        by_user.ensureTotalCapacity(@intCast(capacity)) catch |err| {
+        by_user.ensureTotalCapacity(cap_u32) catch |err| {
             std.log.warn("[im.registry] by_user pre-allocate failed ({s}); registration may fail", .{@errorName(err)});
         };
         var by_conn = std.AutoHashMap(u32, *ConnectionEntry).init(allocator);
-        by_conn.ensureTotalCapacity(@intCast(capacity)) catch |err| {
+        by_conn.ensureTotalCapacity(cap_u32) catch |err| {
             std.log.warn("[im.registry] by_conn pre-allocate failed ({s}); registration may fail", .{@errorName(err)});
         };
 
@@ -231,7 +232,21 @@ const Shard = struct {
 
         // Acquire from object pool (infallible at capacity)
         const entry = self.acquireEntry() orelse return 0;
-        const conn_id = self.nextId();
+        // Skip any conn_id still held by a long-lived connection after a 2^26 wrap.
+        var conn_id: u32 = 0;
+        const max_probes: usize = self.by_conn.count() + 1;
+        var probes: usize = 0;
+        while (probes < max_probes) : (probes += 1) {
+            const cand = self.nextId();
+            if (!self.by_conn.contains(cand)) {
+                conn_id = cand;
+                break;
+            }
+        }
+        if (conn_id == 0) {
+            self.releaseEntry(entry);
+            return 0;
+        }
         entry.* = .{
             .conn_id = conn_id,
             .user_id = user_id,
@@ -370,30 +385,35 @@ const Shard = struct {
         self.mutex.lock(self.io) catch return 0;
         defer self.mutex.unlock(self.io);
 
-        self.tick += 1;
+        self.tick +|= 1;
         const current = self.tick;
         var dead: [32]u64 = undefined;
-        var dead_len: usize = 0;
         var count: usize = 0;
 
-        var it = self.by_user.iterator();
-        while (it.next()) |kv| {
-            if (!kv.value_ptr.*.is_connected or (current - kv.value_ptr.*.last_tick) > max_gap) {
-                if (dead_len < dead.len) {
+        // Sweep in stack-allocated batches of 32 until no stale/disconnected
+        // entries remain (zero heap allocation, no silent 32-entry cap).
+        while (true) {
+            var dead_len: usize = 0;
+            var it = self.by_user.iterator();
+            while (it.next()) |kv| {
+                if (!kv.value_ptr.*.is_connected or (current -| kv.value_ptr.*.last_tick) > max_gap) {
                     dead[dead_len] = kv.key_ptr.*;
                     dead_len += 1;
+                    if (dead_len == dead.len) break;
                 }
             }
-        }
+            if (dead_len == 0) break;
 
-        for (dead[0..dead_len]) |uid| {
-            if (self.by_user.fetchRemove(uid)) |kv| {
-                _ = self.by_conn.remove(kv.value.conn_id);
-                // Recycle, not destroy — same pool as `unregisterByConn`, so the
-                // same exhaustion applies to the stale-connection sweep.
-                self.releaseEntry(kv.value);
-                count += 1;
+            for (dead[0..dead_len]) |uid| {
+                if (self.by_user.fetchRemove(uid)) |kv| {
+                    _ = self.by_conn.remove(kv.value.conn_id);
+                    // Recycle, not destroy — same pool as `unregisterByConn`, so the
+                    // same exhaustion applies to the stale-connection sweep.
+                    self.releaseEntry(kv.value);
+                    count += 1;
+                }
             }
+            if (dead_len < dead.len) break;
         }
         return count;
     }
@@ -804,4 +824,23 @@ test "canceled lock wait does not fabricate an offline reading" {
     read_fut.await(io);
 
     try std.testing.expect(Task.seen);
+}
+
+test "tickAndCleanup sweeps more than 32 stale connections in one call" {
+    const allocator = std.testing.allocator;
+    var reg = ConnectionRegistry.initCapacity(allocator, std.testing.io, 64);
+    defer reg.deinit();
+
+    var dummy: u8 = 0;
+    // All 50 users hash to shard 0 (user_id = i * SHARDS).
+    for (0..50) |i| {
+        const uid: u64 = @intCast(i * SHARDS);
+        const cid = reg.register(uid, @ptrCast(&dummy), testSendFn);
+        try std.testing.expect(cid != 0);
+    }
+    try std.testing.expectEqual(@as(usize, 50), reg.onlineCount());
+
+    // Previously capped at 32 per sweep; must now reap all 50 in one pass.
+    try std.testing.expectEqual(@as(usize, 50), reg.tickAndCleanup(0));
+    try std.testing.expectEqual(@as(usize, 0), reg.onlineCount());
 }

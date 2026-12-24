@@ -184,19 +184,25 @@ pub fn sniff(data: []const u8) Format {
     if (data.len >= 3 and std.mem.eql(u8, data[0..3], "ID3")) return .mp3;
     if (data.len >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0) return .mp3;
 
-    // No magic number: decide from the text shape. Anything opening with a tag
-    // is inspected for the two active containers before falling back to plain.
+    // No magic number: decide from the text shape. Inspect a 1 KiB head window
+    // so leading comments/PIs cannot push `<svg`/`<script` past the check, and
+    // catch active HTML/SVG tags even when the document does not start with `<`.
     const head = textHead(data);
-    if (head.len > 0 and head[0] == '<') {
+    if (head.len > 0) {
         if (containsAsciiIgnoreCase(head, "<svg")) return .svg;
         if (containsAsciiIgnoreCase(head, "<!doctype html") or
             containsAsciiIgnoreCase(head, "<html") or
+            containsAsciiIgnoreCase(head, "<head") or
             containsAsciiIgnoreCase(head, "<script") or
-            containsAsciiIgnoreCase(head, "<body")) return .html;
-        // XML-ish but not a known active container: plain text.
+            containsAsciiIgnoreCase(head, "<body") or
+            containsAsciiIgnoreCase(head, "<iframe") or
+            containsAsciiIgnoreCase(head, "<object") or
+            containsAsciiIgnoreCase(head, "<embed") or
+            containsAsciiIgnoreCase(head, "<img") or
+            containsAsciiIgnoreCase(head, "<style") or
+            containsAsciiIgnoreCase(head, "<math")) return .html;
         return .plain;
     }
-    if (head.len > 0) return .plain;
 
     return .unknown;
 }
@@ -216,20 +222,20 @@ pub fn extensionOf(filename: []const u8) ?[]const u8 {
 pub fn extensionMatchesFormat(ext: []const u8, format: Format) bool {
     return switch (format) {
         .jpeg => eqlAny(ext, &.{ "jpg", "jpeg", "jpe" }),
-        .png => std.mem.eql(u8, ext, "png"),
-        .gif => std.mem.eql(u8, ext, "gif"),
-        .webp => std.mem.eql(u8, ext, "webp"),
-        .bmp => std.mem.eql(u8, ext, "bmp"),
+        .png => std.ascii.eqlIgnoreCase(ext, "png"),
+        .gif => std.ascii.eqlIgnoreCase(ext, "gif"),
+        .webp => std.ascii.eqlIgnoreCase(ext, "webp"),
+        .bmp => std.ascii.eqlIgnoreCase(ext, "bmp"),
         .tiff => eqlAny(ext, &.{ "tif", "tiff" }),
-        .pdf => std.mem.eql(u8, ext, "pdf"),
+        .pdf => std.ascii.eqlIgnoreCase(ext, "pdf"),
         .gzip => eqlAny(ext, &.{ "gz", "tgz" }),
         .zip => eqlAny(ext, &.{ "zip", "docx", "xlsx", "pptx", "jar", "apk", "epub" }),
         .mp4 => eqlAny(ext, &.{ "mp4", "m4v", "mov", "m4a", "3gp" }),
         .webm => eqlAny(ext, &.{ "webm", "mkv" }),
         .ogg => eqlAny(ext, &.{ "ogg", "oga", "ogv", "opus" }),
-        .mp3 => std.mem.eql(u8, ext, "mp3"),
-        .wav => std.mem.eql(u8, ext, "wav"),
-        .svg => std.mem.eql(u8, ext, "svg"),
+        .mp3 => std.ascii.eqlIgnoreCase(ext, "mp3"),
+        .wav => std.ascii.eqlIgnoreCase(ext, "wav"),
+        .svg => std.ascii.eqlIgnoreCase(ext, "svg"),
         .html => eqlAny(ext, &.{ "html", "htm", "js", "mjs", "xhtml" }),
         .plain, .unknown => eqlAny(ext, &.{ "txt", "text", "csv", "tsv", "json", "xml", "yaml", "yml", "md", "log", "ini", "toml" }),
     };
@@ -256,7 +262,7 @@ fn textHead(data: []const u8) []const u8 {
     const rest = data[i..];
     // A NUL in the first bytes means binary, not text.
     if (std.mem.indexOfScalar(u8, rest[0..@min(rest.len, 64)], 0) != null) return &.{};
-    return rest[0..@min(rest.len, 256)];
+    return rest[0..@min(rest.len, 1024)];
 }
 
 fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -269,7 +275,7 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 fn containsStr(list: []const []const u8, want: []const u8) bool {
-    for (list) |item| if (std.mem.eql(u8, item, want)) return true;
+    for (list) |item| if (std.ascii.eqlIgnoreCase(item, want)) return true;
     return false;
 }
 
@@ -550,4 +556,18 @@ test "truncated, empty and unlisted uploads are all refused" {
     try std.testing.expectError(Error.ExtensionNotAllowed, check("tool.exe", png, image_policy));
     try std.testing.expectError(Error.ExtensionNotAllowed, check("run.sh", "#!/bin/sh\n", image_policy));
     try std.testing.expectError(Error.ExtensionNotAllowed, check("README", "hello", image_policy));
+}
+
+test "uppercase extensions match case-insensitively and comment-padded XSS is refused" {
+    const ok = try check("IMG_001.JPG", jpeg_bytes, image_policy);
+    try std.testing.expectEqual(Format.jpeg, ok.format);
+    const ok_png = try check("SCREENSHOT.PNG", png_bytes, image_policy);
+    try std.testing.expectEqual(Format.png, ok_png.format);
+
+    // Padded XML comment > 256 bytes followed by <svg>, plus non-leading <img onerror>.
+    const pad: [300]u8 = @splat('A');
+    const padded_svg = "<!-- " ++ pad ++ " --><svg onload=alert(1)/>";
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", padded_svg, .{}));
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", "hello <img src=x onerror=alert(1)>", .{}));
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", "<iframe src=javascript:alert(1)>", .{}));
 }

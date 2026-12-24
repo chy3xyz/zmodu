@@ -176,8 +176,18 @@ pub const App = struct {
             try mod.init(self);
         }
 
+        var started_count: usize = 0;
+        errdefer {
+            var i = started_count;
+            while (i > 0) {
+                i -= 1;
+                self.modules.items[i].stop();
+            }
+        }
+
         for (self.modules.items) |mod| {
             try mod.start();
+            started_count += 1;
         }
 
         self.state = .started;
@@ -239,11 +249,10 @@ test "ModuleImpl interface generation" {
 test "App register start stop publish" {
     const allocator = std.testing.allocator;
 
-    const EventType = @import("../core/Event.zig").Event;
     const MockModule = struct {
         started: bool = false,
         stopped: bool = false,
-        last_event: ?EventType = null,
+        last_event: ?Event = null,
 
         pub fn name(self: *@This()) []const u8 {
             _ = self;
@@ -259,7 +268,7 @@ test "App register start stop publish" {
         pub fn stop(self: *@This()) void {
             self.stopped = true;
         }
-        pub fn onEvent(self: *@This(), evt: EventType) void {
+        pub fn onEvent(self: *@This(), evt: Event) void {
             self.last_event = evt;
         }
     };
@@ -276,10 +285,76 @@ test "App register start stop publish" {
     try app.start();
     try std.testing.expect(mock.started);
 
-    const evt = EventType{ .module_init = .{ .module_name = "test", .timestamp = 1 } };
+    const evt = Event{ .module_init = .{ .module_name = "test", .timestamp = 1 } };
     app.publish(evt);
     try std.testing.expect(mock.last_event != null);
 
     app.stop();
     try std.testing.expect(mock.stopped);
+}
+
+test "App start rolls back already-started modules on failure" {
+    const allocator = std.testing.allocator;
+
+    const Recorder = struct {
+        order: [2]u8 = .{ 0, 0 },
+        len: usize = 0,
+    };
+
+    const OkModule = struct {
+        id: u8,
+        rec: *Recorder,
+        pub fn name(self: *@This()) []const u8 {
+            _ = self;
+            return "ok";
+        }
+        pub fn init(self: *@This(), app_ctx: *anyopaque) !void {
+            _ = self;
+            _ = app_ctx;
+        }
+        pub fn start(self: *@This()) !void {
+            _ = self;
+        }
+        pub fn stop(self: *@This()) void {
+            self.rec.order[self.rec.len] = self.id;
+            self.rec.len += 1;
+        }
+    };
+
+    const FailModule = struct {
+        stopped: bool = false,
+        pub fn name(self: *@This()) []const u8 {
+            _ = self;
+            return "fail";
+        }
+        pub fn init(self: *@This(), app_ctx: *anyopaque) !void {
+            _ = self;
+            _ = app_ctx;
+        }
+        pub fn start(self: *@This()) !void {
+            _ = self;
+            return error.StartFailed;
+        }
+        pub fn stop(self: *@This()) void {
+            self.stopped = true;
+        }
+    };
+
+    var rec = Recorder{};
+    var m1 = OkModule{ .id = 1, .rec = &rec };
+    var m2 = OkModule{ .id = 2, .rec = &rec };
+    var m3 = FailModule{};
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.register(ModuleImpl(OkModule).interface(&m1));
+    try app.register(ModuleImpl(OkModule).interface(&m2));
+    try app.register(ModuleImpl(FailModule).interface(&m3));
+
+    try std.testing.expectError(error.StartFailed, app.start());
+    try std.testing.expectEqual(App.State.initialized, app.state);
+    try std.testing.expectEqual(@as(usize, 2), rec.len);
+    try std.testing.expectEqual(@as(u8, 2), rec.order[0]);
+    try std.testing.expectEqual(@as(u8, 1), rec.order[1]);
+    try std.testing.expect(!m3.stopped);
 }

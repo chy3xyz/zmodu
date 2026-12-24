@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const http = @import("../http.zig");
+const types = @import("../http/types.zig");
 const page_mod = @import("../http/Page.zig");
 const data = @import("../data.zig");
 
@@ -80,7 +81,7 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
 
         fn tenantId(ctx: *http.Context) !i64 {
             const s = ctx.getAttr(opts.tenant_attr) orelse return error.Unauthorized;
-            return std.fmt.parseInt(i64, s, 10);
+            return std.fmt.parseInt(i64, s, 10) catch return error.Unauthorized;
         }
 
         fn svc(self: *State) *Svc {
@@ -130,7 +131,7 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
             defer result.deinit(ctx.allocator);
             if (comptime opts.dto) |DtoT| {
                 const dtos = try ctx.allocator.alloc(DtoT, result.items.len);
-                errdefer ctx.allocator.free(dtos);
+                defer ctx.allocator.free(dtos);
                 for (result.items, 0..) |e, i| dtos[i] = http.toDto(DtoT, e);
                 try page_mod.sendPaged(ctx, dtos, result.total, params, opts.envelope);
             } else {
@@ -156,6 +157,7 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
         fn create(ctx: *http.Context, self: *State) !void {
             const org_id = try tenantId(ctx);
             var entity = ctx.bindJson(Entity) catch return ctx.jsonStruct(400, .{ .code = 400, .msg = "invalid body" });
+            defer types.freeDeepCopy(entity, ctx.allocator);
             entity.org_id = org_id;
             const id = createImpl(self, entity) catch |err| return http.respondErr(ctx, err);
             try ctx.jsonStruct(200, .{ .code = 0, .id = id });
@@ -164,6 +166,7 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
         fn bulkCreate(ctx: *http.Context, self: *State) !void {
             const org_id = try tenantId(ctx);
             const entities = ctx.bindJson([]Entity) catch return ctx.jsonStruct(400, .{ .code = 400, .msg = "invalid body" });
+            defer types.freeDeepCopy(entities, ctx.allocator);
             var ids = std.ArrayList(i64).empty;
             defer ids.deinit(ctx.allocator);
             for (entities) |raw| {
@@ -179,6 +182,7 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
             const org_id = try tenantId(ctx);
             const id = try ctx.paramInt(i64, "id");
             var entity = ctx.bindJson(Entity) catch return ctx.jsonStruct(400, .{ .code = 400, .msg = "invalid body" });
+            defer types.freeDeepCopy(entity, ctx.allocator);
             entity.id = id;
             entity.org_id = org_id;
             updateImpl(self, entity, org_id) catch |err| return http.respondErr(ctx, err);
@@ -332,4 +336,64 @@ test "CrudApi tenantId reads configurable tenant_attr" {
     defer ctx2.deinit();
     try ctx2.setAttr("tenant_id", "42");
     try std.testing.expectError(error.Unauthorized, Api.tenantId(&ctx2));
+
+    // Non-numeric tenant attr also maps to Unauthorized.
+    var ctx3 = try http.Context.init(allocator, .GET, "/widgets");
+    defer ctx3.deinit();
+    try ctx3.setAttr("org_id", "not-a-number");
+    try std.testing.expectError(error.Unauthorized, Api.tenantId(&ctx3));
+}
+
+test "CrudApi list with dto and create with string fields do not leak" {
+    const allocator = std.testing.allocator;
+    const NamedEntity = struct {
+        id: i64 = 0,
+        org_id: i64 = 0,
+        name: []const u8 = "",
+    };
+    const NamedDto = struct {
+        id: i64,
+        name: []const u8,
+    };
+    const NamedSvc = struct {
+        allocator: std.mem.Allocator,
+        pub const module_name = "named";
+        pub const nest = .{"named"};
+        pub fn list(self: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec) !data.ResultSet(NamedEntity) {
+            const items = try self.allocator.alloc(NamedEntity, 1);
+            items[0] = .{ .id = 1, .org_id = 7, .name = "w1" };
+            return data.ResultSet(NamedEntity).fromOwned(items, null);
+        }
+        pub fn get(_: *@This(), _: std.mem.Allocator, _: i64, id: i64) !?NamedEntity {
+            return .{ .id = id, .org_id = 7, .name = "w1" };
+        }
+        pub fn create(_: *@This(), _: NamedEntity) !i64 {
+            return 1;
+        }
+        pub fn update(_: *@This(), _: NamedEntity, _: i64) !void {}
+        pub fn delete(_: *@This(), _: i64, _: i64) !void {}
+    };
+    const Api = CrudApi(NamedEntity, NamedSvc, .{ .dto = NamedDto });
+    var svc = NamedSvc{ .allocator = allocator };
+    var api_state = Api.init(&svc);
+
+    // List with DTO projection (previously leaked `dtos` on every call).
+    {
+        var ctx = try http.Context.init(allocator, .GET, "/named");
+        defer ctx.deinit();
+        try ctx.setAttr("tenant_id", "7");
+        try Api.routes[0].handler(&ctx, &api_state);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, ctx.response_body.items, "\"w1\"") != null);
+    }
+
+    // Create with string field (previously leaked bindJson deep-copy).
+    {
+        var ctx = try http.Context.init(allocator, .POST, "/named");
+        defer ctx.deinit();
+        try ctx.setAttr("tenant_id", "7");
+        ctx.body = "{\"name\":\"widget-a\"}";
+        try Api.routes[1].handler(&ctx, &api_state);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+    }
 }

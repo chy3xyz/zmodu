@@ -29,7 +29,8 @@ const Http2 = @import("Http2.zig");
 const Hpack = @import("Hpack.zig");
 const Grpc = @import("../extensions/GrpcTransport.zig");
 const Time = @import("../core/Time.zig");
-const WriteError = @import("../core/sockread.zig").WriteError;
+const sockread = @import("../core/sockread.zig");
+const WriteError = sockread.WriteError;
 
 // ==== §1  Wire types ====
 
@@ -313,7 +314,7 @@ const ConnWriter = struct {
         // alternating rounds): removing the two `setsockopt`s per flush took
         // throughput from 103–109k to 125–130k req/s, and the server from
         // ~217% to ~196% CPU under a 1M-request run.
-        if (timeout_ms != 0) @import("../core/sockread.zig").setSendTimeout(stream, timeout_ms);
+        if (timeout_ms != 0) sockread.setSendTimeout(stream, timeout_ms);
         return .{ .io = io, .stream = stream, .timeout_ms = timeout_ms };
     }
 
@@ -362,7 +363,7 @@ const ConnWriter = struct {
     /// `writeFull`, which maps `EAGAIN` (the armed `SO_SNDTIMEO` expiring) to
     /// `error.WriteTimeout` exactly as `writeFullBounded` did.
     fn writeDirect(self: *ConnWriter, data: []const u8) !void {
-        return @import("../core/sockread.zig").writeFull(self.stream, data) catch |err| {
+        return sockread.writeFull(self.stream, data) catch |err| {
             self.failed = err;
             return err;
         };
@@ -643,7 +644,8 @@ fn serveSession(
             // Arm for what is left of the budget, not a fresh full one: a peer
             // that sends one byte per (budget - 1) ms must not extend the
             // session indefinitely.
-            if (opts.read_deadline) |d| d.arm_ms(d.ctx, @intCast(idle_timeout_ms - @as(u32, @intCast(idle_ms))));
+            const elapsed_u32: u32 = if (idle_ms <= 0) 0 else @intCast(idle_ms);
+            if (opts.read_deadline) |d| d.arm_ms(d.ctx, idle_timeout_ms - elapsed_u32);
         }
 
         const inbound_ready = (prefetch_off < prefetch_buf.len) or (reader.bufferedLen() > 0);
@@ -936,15 +938,24 @@ fn serveSession(
                     try sendGoAway(&writer, allocator, last_peer_stream, Http2.ErrorCode.ENHANCE_YOUR_CALM, &goaway_sent);
                     return;
                 }
+                const end_headers = (frame.header.flags & Http2.FrameFlags.end_headers) != 0;
                 const st = streams.getPtr(sid) orelse {
+                    if (end_headers) {
+                        continuation_of = null;
+                        continuation_frames = 0;
+                    }
                     try resetStream(&writer, allocator, &outbound, &priority_tree, &streams, sid, Http2.ErrorCode.STREAM_CLOSED);
                     continue;
                 };
                 st.appendHeaders(allocator, frame.payload, opts.inbound.max_header_block_bytes) catch |err| {
+                    if (end_headers) {
+                        continuation_of = null;
+                        continuation_frames = 0;
+                    }
                     try resetStream(&writer, allocator, &outbound, &priority_tree, &streams, sid, inboundLimitCode(err));
                     continue;
                 };
-                if ((frame.header.flags & Http2.FrameFlags.end_headers) != 0) {
+                if (end_headers) {
                     continuation_of = null;
                     continuation_frames = 0;
                     st.headers_done = true;
@@ -974,6 +985,7 @@ fn serveSession(
                     } else if (st.ready()) {
                         const more_inbound = (prefetch_off < prefetch_buf.len) or (reader.bufferedLen() > 0);
                         finishStreamScheduled(&writer, allocator, sid, st, &conn_flow, conn_max_frame_size, peer_max_header_list, opts, &priority_tree, &outbound, more_inbound) catch |err| {
+                            if (isTransportError(err)) return err;
                             try resetStream(&writer, allocator, &outbound, &priority_tree, &streams, sid, streamErrorFromAny(err));
                             continue;
                         };
@@ -1050,6 +1062,7 @@ fn serveSession(
                     if (st.ready()) {
                         const more_inbound = (prefetch_off < prefetch_buf.len) or (reader.bufferedLen() > 0);
                         finishStreamScheduled(&writer, allocator, sid, st, &conn_flow, conn_max_frame_size, peer_max_header_list, opts, &priority_tree, &outbound, more_inbound) catch |err| {
+                            if (isTransportError(err)) return err;
                             try resetStream(&writer, allocator, &outbound, &priority_tree, &streams, sid, streamErrorFromAny(err));
                             continue;
                         };
@@ -1408,7 +1421,7 @@ const OutboundScheduler = struct {
     fn refill(self: *OutboundScheduler, p: *PendingOutbound, conn_max_frame_size: u31) void {
         const slice_target = @min(
             self.max_bytes,
-            @as(usize, conn_max_frame_size) * outbound_slice_frames,
+            @as(usize, conn_max_frame_size) *| outbound_slice_frames,
         );
         while (p.committed < p.end) {
             if (p.queued() >= slice_target) return;
@@ -1452,7 +1465,7 @@ const OutboundScheduler = struct {
                         const before = p.queued();
                         const progress = try writeNextWireFrame(writer, conn_flow, &p.flow, stream_id, p, conn_max_frame_size);
                         const after: usize = if (progress == .done) 0 else p.queued();
-                        self.pending_bytes = self.pending_bytes - before + after;
+                        self.pending_bytes = (self.pending_bytes -| before) +| after;
                         if (progress != .done) self.refill(p, conn_max_frame_size);
                         switch (progress) {
                             .blocked => return,
@@ -1490,7 +1503,7 @@ const OutboundScheduler = struct {
             const progress = try writeNextWireFrame(writer, conn_flow, &p.flow, pick, p, conn_max_frame_size);
             // After write, remaining bytes for this stream (0 if finished).
             const after: usize = if (progress == .done) 0 else p.queued();
-            self.pending_bytes = self.pending_bytes - before + after;
+            self.pending_bytes = (self.pending_bytes -| before) +| after;
             if (progress != .done) self.refill(p, conn_max_frame_size);
             switch (progress) {
                 .blocked => return,
@@ -1658,12 +1671,12 @@ const StreamState = struct {
     }
 
     fn appendHeaders(self: *StreamState, allocator: std.mem.Allocator, chunk: []const u8, limit: usize) !void {
-        if (self.header_block.items.len + chunk.len > limit) return error.HeaderBlockTooLarge;
+        if (chunk.len > limit -| self.header_block.items.len) return error.HeaderBlockTooLarge;
         try self.header_block.appendSlice(allocator, chunk);
     }
 
     fn appendData(self: *StreamState, allocator: std.mem.Allocator, chunk: []const u8, limit: usize) !void {
-        if (self.data.items.len + chunk.len > limit) return error.BodyTooLarge;
+        if (chunk.len > limit -| self.data.items.len) return error.BodyTooLarge;
         try self.data.appendSlice(allocator, chunk);
     }
 
@@ -1708,12 +1721,17 @@ const StreamState = struct {
             if (std.mem.eql(u8, h.name, ":path")) path = h.value;
             if (std.mem.eql(u8, h.name, "content-type")) content_type = h.value;
         }
+        const new_method = try allocator.dupe(u8, method);
+        errdefer allocator.free(new_method);
+        const new_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(new_path);
+        const new_ct = try allocator.dupe(u8, content_type);
         if (self.method.len > 0) allocator.free(self.method);
         if (self.path.len > 0) allocator.free(self.path);
         if (self.content_type.len > 0) allocator.free(self.content_type);
-        self.method = try allocator.dupe(u8, method);
-        self.path = try allocator.dupe(u8, path);
-        self.content_type = try allocator.dupe(u8, content_type);
+        self.method = new_method;
+        self.path = new_path;
+        self.content_type = new_ct;
     }
 };
 

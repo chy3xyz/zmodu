@@ -22,7 +22,8 @@ pub const PageParams = struct {
     pub fn parse(ctx: *const Context, opts: PageOpts) PageParams {
         const page = @max(ctx.queryInt(usize, "page", 1), 1);
         const raw_size = ctx.queryInt(usize, "page_size", opts.default_page_size);
-        const page_size = @min(@max(raw_size, 1), opts.max_page_size);
+        const max_size = @max(opts.max_page_size, 1);
+        const page_size = @min(@max(raw_size, 1), max_size);
         return .{ .page = page, .page_size = page_size };
     }
 };
@@ -92,4 +93,7 @@ test "PageParams clamps page_size and page" {
     const p2 = PageParams.parse(&ctx2, .{ .max_page_size = 50 });
     try std.testing.expectEqual(@as(usize, 999), p2.page);
     try std.testing.expectEqual(@as(usize, 50), p2.page_size);
+
+    const p3 = PageParams.parse(&ctx2, .{ .max_page_size = 0 });
+    try std.testing.expectEqual(@as(usize, 1), p3.page_size);
 }

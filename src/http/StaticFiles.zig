@@ -43,6 +43,13 @@ pub const Config = struct {
     /// stops being buffered: anything longer is streamed chunked, so this is also
     /// the per-request memory bound of the buffering path.
     chunk_bytes: usize = 256 * 1024,
+    /// When `false` (default), symlinks whose canonical target escapes the
+    /// mounted `root` directory are refused with 404.
+    follow_symlinks: bool = false,
+    /// When `true` (default), responses with `image/svg+xml` carry a strict
+    /// sandbox `Content-Security-Policy` to prevent stored-XSS script execution
+    /// in uploaded/static SVG documents.
+    sandbox_svg: bool = true,
     mime_overrides: []const MimeOverride = &.{},
 };
 
@@ -128,7 +135,29 @@ fn serve(ctx: *api.Context, mount: *Mount) anyerror!void {
     }
 
     const full = try a.print("{s}/{s}", .{ mount.root, rel.? });
-    const file = std.Io.Dir.cwd().openFile(mount.io, full, .{}) catch {
+    const open_path: []const u8 = if (mount.config.follow_symlinks) full else blk: {
+        const real_root = std.Io.Dir.cwd().realPathFileAlloc(mount.io, mount.root, a) catch {
+            try ctx.sendError(404, "Not Found");
+            return;
+        };
+        const real_full = std.Io.Dir.cwd().realPathFileAlloc(mount.io, full, a) catch {
+            try ctx.sendError(404, "Not Found");
+            return;
+        };
+        const norm_root = std.mem.trimEnd(u8, real_root, "/");
+        const inside = if (norm_root.len == 0)
+            real_full.len > 1 and real_full[0] == '/'
+        else
+            real_full.len > norm_root.len and
+                std.mem.startsWith(u8, real_full, norm_root) and
+                real_full[norm_root.len] == '/';
+        if (!inside) {
+            try ctx.sendError(404, "Not Found");
+            return;
+        }
+        break :blk real_full;
+    };
+    const file = std.Io.Dir.cwd().openFile(mount.io, open_path, .{}) catch {
         try ctx.sendError(404, "Not Found");
         return;
     };
@@ -138,7 +167,7 @@ fn serve(ctx: *api.Context, mount: *Mount) anyerror!void {
         try ctx.sendError(500, "StatFailed");
         return;
     };
-    if (stat.kind == .directory) { // no index, no listing
+    if (stat.kind != .file) { // only serve regular files (no directories, FIFOs, or devices)
         try ctx.sendError(404, "Not Found");
         return;
     }
@@ -151,6 +180,7 @@ fn serve(ctx: *api.Context, mount: *Mount) anyerror!void {
     var etag_buf: [64]u8 = undefined;
     const etag = try std.fmt.bufPrint(&etag_buf, "\"{x}-{x}\"", .{ stat.size, stat.mtime.nanoseconds });
     try ctx.setHeader("ETag", etag);
+    try ctx.setHeader("X-Content-Type-Options", "nosniff");
     if (mount.config.cache_control.len > 0) try ctx.setHeader("Cache-Control", mount.config.cache_control);
     try ctx.setHeader("Accept-Ranges", if (mount.config.allow_range) "bytes" else "none");
 
@@ -185,6 +215,9 @@ fn serve(ctx: *api.Context, mount: *Mount) anyerror!void {
 
     const content_type = mimeFor(rel.?, mount.config);
     try ctx.setHeader("Content-Type", content_type);
+    if (mount.config.sandbox_svg and std.ascii.startsWithIgnoreCase(content_type, "image/svg+xml")) {
+        try ctx.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+    }
     if (partial) {
         try ctx.setHeader("Content-Range", try a.print("bytes {d}-{d}/{d}", .{ offset, offset + length - 1, stat.size }));
     }
@@ -197,8 +230,9 @@ fn serve(ctx: *api.Context, mount: *Mount) anyerror!void {
     // path, which keeps `Content-Length` on the wire — what HTTP/1.0 peers and
     // progress-reporting clients need. `HEAD` must answer with the same headers
     // as `GET` and no body at all, so it never takes the chunked path.
+    const effective_chunk_bytes = @max(mount.config.chunk_bytes, @as(usize, 1));
     const streamed = ctx.method == .GET and ctx.stream != null and ctx.io != null and
-        length > @as(u64, mount.config.chunk_bytes);
+        length > @as(u64, effective_chunk_bytes);
     if (!streamed) try ctx.setHeader("Content-Length", try a.print("{d}", .{length}));
     if (ctx.method == .HEAD) {
         ctx.responded = true;
@@ -207,7 +241,7 @@ fn serve(ctx: *api.Context, mount: *Mount) anyerror!void {
     if (streamed) try ctx.startChunked(ctx.status_code, content_type);
 
     // Chunked read so a large file does not need one exact-size allocation.
-    const chunk = try a.alloc(u8, @min(@as(usize, @intCast(@min(length, mount.config.chunk_bytes))), mount.config.chunk_bytes));
+    const chunk = try a.alloc(u8, @min(@as(usize, @intCast(@min(length, effective_chunk_bytes))), effective_chunk_bytes));
     var remaining = length;
     var pos = offset;
     while (remaining > 0) {
@@ -586,4 +620,108 @@ test "static files: bodies above chunk_bytes stream chunked over a real socket" 
         try std.testing.expect(std.mem.startsWith(u8, resp.head, "HTTP/1.1 416 "));
         try std.testing.expectEqualStrings("bytes */5120", resp.header("content-range").?);
     }
+}
+
+test "static files: refuses symlink escaping mount root and sends X-Content-Type-Options: nosniff" {
+    const allocator = std.testing.allocator;
+    const Testkit = @import("Testkit.zig");
+    const io = std.testing.io;
+
+    const base = "zmodu_static_symlink_test";
+    const pub_dir = base ++ "/public";
+    const secret_file = base ++ "/secret.txt";
+    const link_path = pub_dir ++ "/leak.txt";
+
+    std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.log.debug("pre-clean skipped: {s}", .{@errorName(err)});
+    };
+    try std.Io.Dir.cwd().createDirPath(io, pub_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.log.debug("cleanup skipped: {s}", .{@errorName(err)});
+    };
+
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, secret_file, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "top-secret");
+    }
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, pub_dir ++ "/ok.txt", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "public-ok");
+    }
+    try std.Io.Dir.cwd().symLink(io, "../secret.txt", link_path, .{});
+
+    var server = api.Server.init(io, allocator, 0);
+    defer server.deinit();
+    var mount_arena = std.heap.ArenaAllocator.init(allocator);
+    defer mount_arena.deinit();
+    try staticFiles(io, &server, mount_arena.allocator(), "/static", pub_dir, .{});
+
+    // Escaping symlink must be refused with 404.
+    {
+        var resp = try Testkit.dispatch(&server, .GET, "/static/leak.txt", null);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status_code);
+    }
+
+    // Legitimate file serves 200 with X-Content-Type-Options: nosniff.
+    {
+        var mount = Mount{
+            .io = io,
+            .prefix = "/static",
+            .root = pub_dir,
+            .config = .{},
+        };
+        var ctx = try api.Context.init(allocator, .GET, "/static/ok.txt");
+        defer ctx.deinit();
+        try serve(&ctx, &mount);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+        try std.testing.expectEqualStrings("public-ok", ctx.response_body.items);
+        try std.testing.expectEqualStrings("nosniff", ctx.response_headers.get("X-Content-Type-Options").?);
+    }
+
+    // SVG files carry a sandbox CSP by default to neutralize inline script XSS.
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, pub_dir ++ "/icon.svg", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
+
+        var mount = Mount{
+            .io = io,
+            .prefix = "/static",
+            .root = pub_dir,
+            .config = .{},
+        };
+        var ctx = try api.Context.init(allocator, .GET, "/static/icon.svg");
+        defer ctx.deinit();
+        try serve(&ctx, &mount);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+        try std.testing.expectEqualStrings("nosniff", ctx.response_headers.get("X-Content-Type-Options").?);
+        try std.testing.expect(std.mem.indexOf(u8, ctx.response_headers.get("Content-Security-Policy").?, "sandbox") != null);
+    }
+}
+
+test "static files: chunk_bytes == 0 still serves regular files without truncating" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "zig-cache-static-chunk0-test";
+    std.Io.Dir.cwd().createDir(io, dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const f = try std.Io.Dir.cwd().createFile(io, dir ++ "/hi.txt", .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, "hello");
+
+    var mount = Mount{
+        .io = io,
+        .prefix = "/s",
+        .root = dir,
+        .config = .{ .chunk_bytes = 0 },
+    };
+    var ctx = try api.Context.init(allocator, .GET, "/s/hi.txt");
+    defer ctx.deinit();
+    try serve(&ctx, &mount);
+    try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+    try std.testing.expectEqualStrings("hello", ctx.response_body.items);
 }

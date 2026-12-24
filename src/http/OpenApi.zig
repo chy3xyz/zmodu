@@ -128,43 +128,10 @@ pub const OpenApiGenerator = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        for (self.endpoints.items) |ep| {
-            self.allocator.free(ep.path);
-            self.allocator.free(ep.summary);
-            self.allocator.free(ep.description);
-            for (ep.tags) |t| self.allocator.free(t);
-            self.allocator.free(ep.tags);
-            for (ep.params) |p| {
-                self.allocator.free(p.name);
-                self.allocator.free(p.param_type);
-                self.allocator.free(p.description);
-            }
-            self.allocator.free(ep.params);
-            if (ep.request_body) |rb| {
-                self.allocator.free(rb.content_type);
-                self.allocator.free(rb.description);
-                if (rb.schema_ref) |sr| self.allocator.free(sr);
-            }
-            for (ep.responses) |r| {
-                self.allocator.free(r.description);
-            }
-            self.allocator.free(ep.responses);
-        }
+        for (self.endpoints.items) |ep| self.freeEndpoint(ep);
         self.endpoints.deinit(self.allocator);
 
-        for (self.schemas.items) |s| {
-            self.allocator.free(s.name);
-            self.allocator.free(s.schema_type);
-            self.allocator.free(s.description);
-            for (s.properties) |p| {
-                self.allocator.free(p.name);
-                self.allocator.free(p.prop_type);
-                self.allocator.free(p.description);
-            }
-            self.allocator.free(s.properties);
-            for (s.required_fields) |rf| self.allocator.free(rf);
-            self.allocator.free(s.required_fields);
-        }
+        for (self.schemas.items) |s| self.freeSchema(s);
         self.schemas.deinit(self.allocator);
 
         for (self.tags.items) |t| self.allocator.free(t);
@@ -172,12 +139,62 @@ pub const OpenApiGenerator = struct {
         self.* = undefined;
     }
 
+    fn freeEndpoint(self: *Self, ep: ApiEndpoint) void {
+        self.allocator.free(ep.path);
+        self.allocator.free(ep.summary);
+        self.allocator.free(ep.description);
+        for (ep.tags) |t| self.allocator.free(t);
+        self.allocator.free(ep.tags);
+        for (ep.params) |p| {
+            self.allocator.free(p.name);
+            self.allocator.free(p.param_type);
+            self.allocator.free(p.description);
+        }
+        self.allocator.free(ep.params);
+        if (ep.request_body) |rb| {
+            self.allocator.free(rb.content_type);
+            self.allocator.free(rb.description);
+            if (rb.schema_ref) |sr| self.allocator.free(sr);
+        }
+        for (ep.responses) |r| {
+            self.allocator.free(r.description);
+            if (r.schema_ref) |sr| self.allocator.free(sr);
+        }
+        self.allocator.free(ep.responses);
+    }
+
+    fn freeSchema(self: *Self, s: ApiSchema) void {
+        self.allocator.free(s.name);
+        self.allocator.free(s.schema_type);
+        self.allocator.free(s.description);
+        for (s.properties) |p| {
+            self.allocator.free(p.name);
+            self.allocator.free(p.prop_type);
+            self.allocator.free(p.description);
+            if (p.format) |f| self.allocator.free(f);
+        }
+        self.allocator.free(s.properties);
+        for (s.required_fields) |rf| self.allocator.free(rf);
+        self.allocator.free(s.required_fields);
+    }
+
     /// Registers an endpoint (deep-copied) and records any new tag names.
     pub fn addEndpoint(self: *Self, endpoint: ApiEndpoint) !void {
         const owned = try self.cloneEndpoint(endpoint);
+        var appended = false;
+        errdefer {
+            if (appended) _ = self.endpoints.pop();
+            self.freeEndpoint(owned);
+        }
         try self.endpoints.append(self.allocator, owned);
+        appended = true;
 
-        // Register tag names that are not in the list yet
+        const tags_before = self.tags.items.len;
+        errdefer {
+            while (self.tags.items.len > tags_before) {
+                self.allocator.free(self.tags.pop().?);
+            }
+        }
         for (owned.tags) |tag| {
             var found = false;
             for (self.tags.items) |existing| {
@@ -197,6 +214,7 @@ pub const OpenApiGenerator = struct {
     /// Registers a schema (deep-copied).
     pub fn addSchema(self: *Self, schema: ApiSchema) !void {
         const owned = try self.cloneSchema(schema);
+        errdefer self.freeSchema(owned);
         try self.schemas.append(self.allocator, owned);
     }
 
@@ -266,7 +284,9 @@ pub const OpenApiGenerator = struct {
             try buf.appendSlice(self.allocator, "  \"tags\": [\n");
             for (self.tags.items, 0..) |tag, i| {
                 const comma = if (i < self.tags.items.len - 1) "," else "";
-                try S.emit(&buf, self.allocator, "    {{ \"name\": \"{s}\" }}{s}\n", .{ tag, comma });
+                try buf.appendSlice(self.allocator, "    { \"name\": ");
+                try S.emitJsonStr(&buf, self.allocator, tag);
+                try S.emit(&buf, self.allocator, " }}{s}\n", .{comma});
             }
             try buf.appendSlice(self.allocator, "  ],\n");
         }
@@ -297,7 +317,9 @@ pub const OpenApiGenerator = struct {
             const path = path_entry.key_ptr.*;
             const eps = path_entry.value_ptr;
 
-            try S.emit(&buf, self.allocator, "    \"{s}\": {{\n", .{path});
+            try buf.appendSlice(self.allocator, "    ");
+            try S.emitJsonStr(&buf, self.allocator, path);
+            try buf.appendSlice(self.allocator, ": {\n");
 
             for (eps.items, 0..) |ep, ep_idx| {
                 const method = methodToString(ep.method);
@@ -319,8 +341,8 @@ pub const OpenApiGenerator = struct {
                 if (ep.tags.len > 0) {
                     try buf.appendSlice(self.allocator, "        \"tags\": [");
                     for (ep.tags, 0..) |tag, ti| {
-                        const comma = if (ti < ep.tags.len - 1) ", " else "";
-                        try S.emit(&buf, self.allocator, "\"{s}\"{s}", .{ tag, comma });
+                        if (ti > 0) try buf.appendSlice(self.allocator, ", ");
+                        try S.emitJsonStr(&buf, self.allocator, tag);
                     }
                     try buf.appendSlice(self.allocator, "],\n");
                 }
@@ -331,12 +353,16 @@ pub const OpenApiGenerator = struct {
                     for (ep.params, 0..) |param, pi| {
                         const comma = if (pi < ep.params.len - 1) "," else "";
                         const req = if (param.required) "true" else "false";
+                        try buf.appendSlice(self.allocator, "          { \"name\": ");
+                        try S.emitJsonStr(&buf, self.allocator, param.name);
                         try S.emit(
                             &buf,
                             self.allocator,
-                            "          {{ \"name\": \"{s}\", \"in\": \"{s}\", \"required\": {s}, \"schema\": {{ \"type\": \"{s}\" }}",
-                            .{ param.name, @tagName(param.location), req, param.param_type },
+                            ", \"in\": \"{s}\", \"required\": {s}, \"schema\": {{ \"type\": ",
+                            .{ @tagName(param.location), req },
                         );
+                        try S.emitJsonStr(&buf, self.allocator, param.param_type);
+                        try buf.appendSlice(self.allocator, " }");
                         // Omitted when empty so an un-annotated parameter keeps the
                         // exact bytes the emitter produced before `description` was
                         // serialized at all.
@@ -384,12 +410,9 @@ pub const OpenApiGenerator = struct {
                 try buf.appendSlice(self.allocator, "        \"responses\": {\n");
                 for (ep.responses, 0..) |resp, ri| {
                     const comma = if (ri < ep.responses.len - 1) "," else "";
-                    try S.emit(
-                        &buf,
-                        self.allocator,
-                        "          \"{d}\": {{ \"description\": \"{s}\" }}{s}\n",
-                        .{ resp.status_code, resp.description, comma },
-                    );
+                    try S.emit(&buf, self.allocator, "          \"{d}\": {{ \"description\": ", .{resp.status_code});
+                    try S.emitJsonStr(&buf, self.allocator, resp.description);
+                    try S.emit(&buf, self.allocator, " }}{s}\n", .{comma});
                 }
                 try buf.appendSlice(self.allocator, "        }\n");
 
@@ -437,37 +460,77 @@ pub const OpenApiGenerator = struct {
         errdefer self.allocator.free(desc_copy);
 
         var tags_copy = try self.allocator.alloc([]const u8, ep.tags.len);
+        var tags_n: usize = 0;
+        errdefer {
+            for (tags_copy[0..tags_n]) |t| self.allocator.free(t);
+            self.allocator.free(tags_copy);
+        }
         for (ep.tags, 0..) |t, i| {
             tags_copy[i] = try self.allocator.dupe(u8, t);
+            tags_n += 1;
         }
 
         var params_copy = try self.allocator.alloc(ApiParam, ep.params.len);
+        var params_n: usize = 0;
+        errdefer {
+            for (params_copy[0..params_n]) |p| {
+                self.allocator.free(p.name);
+                self.allocator.free(p.param_type);
+                self.allocator.free(p.description);
+            }
+            self.allocator.free(params_copy);
+        }
         for (ep.params, 0..) |p, i| {
+            const p_name = try self.allocator.dupe(u8, p.name);
+            errdefer self.allocator.free(p_name);
+            const p_type = try self.allocator.dupe(u8, p.param_type);
+            errdefer self.allocator.free(p_type);
+            const p_desc = try self.allocator.dupe(u8, p.description);
             params_copy[i] = .{
-                .name = try self.allocator.dupe(u8, p.name),
+                .name = p_name,
                 .location = p.location,
-                .param_type = try self.allocator.dupe(u8, p.param_type),
+                .param_type = p_type,
                 .required = p.required,
-                .description = try self.allocator.dupe(u8, p.description),
+                .description = p_desc,
             };
+            params_n += 1;
         }
 
         var resp_copy = try self.allocator.alloc(ApiResponse, ep.responses.len);
+        var resp_n: usize = 0;
+        errdefer {
+            for (resp_copy[0..resp_n]) |r| {
+                self.allocator.free(r.description);
+                if (r.schema_ref) |sr| self.allocator.free(sr);
+            }
+            self.allocator.free(resp_copy);
+        }
         for (ep.responses, 0..) |r, i| {
+            const r_desc = try self.allocator.dupe(u8, r.description);
+            errdefer self.allocator.free(r_desc);
+            const r_ref = if (r.schema_ref) |sr| try self.allocator.dupe(u8, sr) else null;
             resp_copy[i] = .{
                 .status_code = r.status_code,
-                .description = try self.allocator.dupe(u8, r.description),
-                .schema_ref = if (r.schema_ref) |sr| try self.allocator.dupe(u8, sr) else null,
+                .description = r_desc,
+                .schema_ref = r_ref,
             };
+            resp_n += 1;
         }
 
         // Previously dropped here, so a caller-supplied `request_body` never
         // reached `generate()` even though `ApiEndpoint` had the slot.
-        const rb_copy: ?RequestBody = if (ep.request_body) |rb| .{
-            .content_type = try self.allocator.dupe(u8, rb.content_type),
-            .description = try self.allocator.dupe(u8, rb.description),
-            .required = rb.required,
-            .schema_ref = if (rb.schema_ref) |sr| try self.allocator.dupe(u8, sr) else null,
+        const rb_copy: ?RequestBody = if (ep.request_body) |rb| blk: {
+            const rb_ct = try self.allocator.dupe(u8, rb.content_type);
+            errdefer self.allocator.free(rb_ct);
+            const rb_desc = try self.allocator.dupe(u8, rb.description);
+            errdefer self.allocator.free(rb_desc);
+            const rb_ref = if (rb.schema_ref) |sr| try self.allocator.dupe(u8, sr) else null;
+            break :blk .{
+                .content_type = rb_ct,
+                .description = rb_desc,
+                .required = rb.required,
+                .schema_ref = rb_ref,
+            };
         } else null;
 
         return .{
@@ -486,23 +549,50 @@ pub const OpenApiGenerator = struct {
 
     fn cloneSchema(self: *Self, schema: ApiSchema) !ApiSchema {
         const name_copy = try self.allocator.dupe(u8, schema.name);
+        errdefer self.allocator.free(name_copy);
         const type_copy = try self.allocator.dupe(u8, schema.schema_type);
+        errdefer self.allocator.free(type_copy);
         const desc_copy = try self.allocator.dupe(u8, schema.description);
+        errdefer self.allocator.free(desc_copy);
 
         var props_copy = try self.allocator.alloc(SchemaProperty, schema.properties.len);
+        var props_n: usize = 0;
+        errdefer {
+            for (props_copy[0..props_n]) |p| {
+                self.allocator.free(p.name);
+                self.allocator.free(p.prop_type);
+                self.allocator.free(p.description);
+                if (p.format) |f| self.allocator.free(f);
+            }
+            self.allocator.free(props_copy);
+        }
         for (schema.properties, 0..) |p, i| {
+            const p_name = try self.allocator.dupe(u8, p.name);
+            errdefer self.allocator.free(p_name);
+            const p_type = try self.allocator.dupe(u8, p.prop_type);
+            errdefer self.allocator.free(p_type);
+            const p_desc = try self.allocator.dupe(u8, p.description);
+            errdefer self.allocator.free(p_desc);
+            const p_fmt = if (p.format) |f| try self.allocator.dupe(u8, f) else null;
             props_copy[i] = .{
-                .name = try self.allocator.dupe(u8, p.name),
-                .prop_type = try self.allocator.dupe(u8, p.prop_type),
-                .description = try self.allocator.dupe(u8, p.description),
-                .format = if (p.format) |f| try self.allocator.dupe(u8, f) else null,
+                .name = p_name,
+                .prop_type = p_type,
+                .description = p_desc,
+                .format = p_fmt,
                 .nullable = p.nullable,
             };
+            props_n += 1;
         }
 
         var req_copy = try self.allocator.alloc([]const u8, schema.required_fields.len);
+        var req_n: usize = 0;
+        errdefer {
+            for (req_copy[0..req_n]) |rf| self.allocator.free(rf);
+            self.allocator.free(req_copy);
+        }
         for (schema.required_fields, 0..) |rf, i| {
             req_copy[i] = try self.allocator.dupe(u8, rf);
+            req_n += 1;
         }
 
         return .{
@@ -720,4 +810,69 @@ test "OpenApiGenerator without bearer_auth omits components" {
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "securitySchemes") == null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"security\"") == null);
+}
+
+test "OpenApiGenerator frees response schema_ref and property format, escapes JSON, and handles OOM" {
+    const allocator = std.testing.allocator;
+    var gen = OpenApiGenerator.init(allocator, "API", "1.0.0", "desc");
+    defer gen.deinit();
+
+    try gen.addEndpoint(.{
+        .method = .GET,
+        .path = "/items/\"quoted\"",
+        .summary = "Get",
+        .tags = &.{"tag\"x"},
+        .params = &.{.{
+            .name = "p\"1",
+            .location = .query,
+            .param_type = "string",
+            .required = false,
+            .description = "desc",
+        }},
+        .responses = &.{.{
+            .status_code = 200,
+            .description = "ok \"fine\"",
+            .schema_ref = "#/components/schemas/Item",
+        }},
+    });
+    try gen.addSchema(.{
+        .name = "Item",
+        .properties = &.{.{
+            .name = "created_at",
+            .prop_type = "string",
+            .format = "date-time",
+            .description = "ts",
+        }},
+        .required_fields = &.{"created_at"},
+    });
+
+    const json = try gen.generate();
+    defer allocator.free(json);
+
+    // Output must be valid JSON despite quotes in path, tag, param, and response description.
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+
+    const OomCase = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var g = OpenApiGenerator.init(a, "API", "1.0.0", "desc");
+            defer g.deinit();
+            try g.addEndpoint(.{
+                .method = .POST,
+                .path = "/x",
+                .summary = "s",
+                .description = "d",
+                .tags = &.{ "t1", "t2" },
+                .params = &.{.{ .name = "id", .location = .path, .param_type = "integer", .description = "id" }},
+                .request_body = .{ .description = "body", .schema_ref = "#/components/schemas/Item" },
+                .responses = &.{.{ .status_code = 200, .description = "ok", .schema_ref = "#/components/schemas/Item" }},
+            });
+            try g.addSchema(.{
+                .name = "Item",
+                .properties = &.{.{ .name = "ts", .prop_type = "string", .format = "date-time" }},
+                .required_fields = &.{"ts"},
+            });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, OomCase.run, .{});
 }

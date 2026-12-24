@@ -97,7 +97,8 @@ pub const WsUring = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, cfg: Config) !Self {
         if (builtin.target.os.tag != .linux) @compileError("io_uring requires Linux 5.1+");
 
-        const ring_size: u16 = @intCast(std.math.ceilPowerOfTwo(u16, @intCast(@min(cfg.max_connections * 2, 32768))) catch 512);
+        const clamped: u16 = @intCast(@max(@min(@as(u64, cfg.max_connections) * 2, 32768), 2));
+        const ring_size: u16 = std.math.ceilPowerOfTwo(u16, clamped) catch 512;
         const ring = try IoUring.init(ring_size, 0);
         return .{
             .ring = ring,
@@ -329,9 +330,20 @@ pub const WsUring = struct {
     fn drainConnections(self: *Self, notify_close: bool) void {
         var it = self.connections.iterator();
         while (it.next()) |kv| {
-            self.teardownConn(kv.value_ptr.*, kv.key_ptr.*, notify_close);
+            self.teardownConnUnregistered(kv.value_ptr.*, kv.key_ptr.*, notify_close);
         }
         self.connections.clearRetainingCapacity();
+    }
+
+    /// Release a connection without touching `self.connections` (for callers
+    /// that clear the whole map after iterating, avoiding removal during
+    /// HashMap iteration).
+    fn teardownConnUnregistered(self: *Self, conn: *Conn, fd: i32, notify_close: bool) void {
+        if (notify_close and @intFromPtr(conn.on_close) != 0) conn.on_close(conn.session);
+        _ = linux.close(fd);
+        _ = self.active.fetchSub(1, .monotonic);
+        conn.assembler.deinit();
+        self.allocator.destroy(conn);
     }
 
     /// The one place a connection is actually released: `on_close` once, the fd
@@ -342,12 +354,8 @@ pub const WsUring = struct {
     /// once" a property of the ring rather than of its callers. It used to be
     /// otherwise: the handshake fiber closed the fd too, after handing it over.
     fn teardownConn(self: *Self, conn: *Conn, fd: i32, notify_close: bool) void {
-        if (notify_close and @intFromPtr(conn.on_close) != 0) conn.on_close(conn.session);
         _ = self.connections.remove(fd);
-        _ = linux.close(fd);
-        _ = self.active.fetchSub(1, .monotonic);
-        conn.assembler.deinit();
-        self.allocator.destroy(conn);
+        self.teardownConnUnregistered(conn, fd, notify_close);
     }
 
     /// Submit a 4KB read at the current buffer tail.

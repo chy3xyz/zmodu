@@ -512,8 +512,8 @@ const HeaderListBudget = struct {
     /// `Decoder.decode`.
     fn charge(self: *HeaderListBudget, name: []const u8, value: []const u8) bool {
         if (self.hit == null) {
-            self.fields += 1;
-            self.bytes += name.len + value.len + 32;
+            self.fields +|= 1;
+            self.bytes = self.bytes +| name.len +| value.len +| 32;
             if (self.max_bytes != 0 and self.bytes > self.max_bytes) {
                 self.hit = error.HeaderListTooLarge;
             } else if (self.max_fields != 0 and self.fields > self.max_fields) {
@@ -816,7 +816,7 @@ pub const Decoder = struct {
 
     /// Evict oldest entries until `incoming` more bytes fit (RFC 7541 §4.4).
     fn evictFor(self: *Decoder, incoming: usize) void {
-        while (self.dynamic.items.len > 0 and self.current_size + incoming > self.max_table_size) {
+        while (self.dynamic.items.len > 0 and (self.current_size +| incoming) > self.max_table_size) {
             const old = self.dynamic.orderedRemove(0);
             self.current_size -= old.name.len + old.value.len + 32;
             self.allocator.free(old.name);
@@ -828,7 +828,7 @@ pub const Decoder = struct {
     fn pushDynamic(self: *Decoder, entry: OwnedHeader) !void {
         errdefer self.allocator.free(entry.name);
         errdefer self.allocator.free(entry.value);
-        const entry_size = entry.name.len + entry.value.len + 32;
+        const entry_size = entry.name.len +| entry.value.len +| 32;
         self.evictFor(entry_size);
         if (entry_size > self.max_table_size) {
             // Larger than the whole table: inserted never, table left empty.
@@ -937,7 +937,8 @@ fn decodeInt(buf: []const u8, prefix_bits: u3) !struct { usize, usize } {
     var m: u6 = 0;
     while (i < buf.len) : (i += 1) {
         const b = buf[i];
-        value += @as(usize, b & 0x7f) << m;
+        const term = std.math.shl(usize, @as(usize, b & 0x7f), m);
+        value = std.math.add(usize, value, term) catch return error.InvalidHpack;
         if ((b & 0x80) == 0) return .{ value, i + 1 };
         m += 7;
         if (m > 28) return error.InvalidHpack;
@@ -968,7 +969,7 @@ fn decodeString(allocator: std.mem.Allocator, buf: []const u8) !DecodedString {
     if (buf.len == 0) return error.InvalidHpack;
     const huffman = buf[0] & 0x80 != 0;
     const len, const n = try decodeInt(buf, 7);
-    if (n + len > buf.len) return error.InvalidHpack;
+    if (len > buf.len - n) return error.InvalidHpack;
     const data = buf[n .. n + len];
     if (!huffman) return .{ .value = data, .consumed = n + len, .owned = false };
     const decoded = try huffmanDecode(allocator, data);

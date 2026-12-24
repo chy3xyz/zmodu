@@ -69,12 +69,17 @@ pub const AccessLogger = struct {
 
     /// Appends an entry, deep-copying its strings; drops the oldest past capacity.
     pub fn log(self: *Self, entry: LogEntry) !void {
+        if (self.max_entries == 0) return;
         self.mutex.lock();
         defer self.mutex.unlock();
         const method_copy = try self.allocator.dupe(u8, entry.method);
         errdefer self.allocator.free(method_copy);
         const path_copy = try self.allocator.dupe(u8, entry.path);
         errdefer self.allocator.free(path_copy);
+        const ua_copy: ?[]const u8 = if (entry.user_agent) |ua| try self.allocator.dupe(u8, ua) else null;
+        errdefer if (ua_copy) |ua| self.allocator.free(ua);
+        const ip_copy: ?[]const u8 = if (entry.client_ip) |ip| try self.allocator.dupe(u8, ip) else null;
+        errdefer if (ip_copy) |ip| self.allocator.free(ip);
 
         try self.entries.append(self.allocator, .{
             .timestamp = entry.timestamp,
@@ -84,8 +89,8 @@ pub const AccessLogger = struct {
             .duration_ms = entry.duration_ms,
             .request_size = entry.request_size,
             .response_size = entry.response_size,
-            .user_agent = if (entry.user_agent) |ua| try self.allocator.dupe(u8, ua) else null,
-            .client_ip = if (entry.client_ip) |ip| try self.allocator.dupe(u8, ip) else null,
+            .user_agent = ua_copy,
+            .client_ip = ip_copy,
         });
 
         // Evict oldest if at capacity
@@ -144,42 +149,30 @@ pub const AccessLogger = struct {
     pub fn toJson(self: *Self) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var buf = std.ArrayList(u8).empty;
-        defer buf.deinit(self.allocator);
 
-        const Emit = struct {
-            fn f(target: *std.ArrayList(u8), alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
-                const s = try alloc.print(fmt, args);
-                defer alloc.free(s);
-                try target.appendSlice(alloc, s);
-            }
+        const JsonEntry = struct {
+            timestamp: i64,
+            method: []const u8,
+            path: []const u8,
+            status: u16,
+            duration_ms: u64,
+            user_agent: ?[]const u8 = null,
+            client_ip: ?[]const u8 = null,
         };
-
-        try buf.appendSlice(self.allocator, "[");
-
+        var out = try self.allocator.alloc(JsonEntry, self.entries.items.len);
+        defer self.allocator.free(out);
         for (self.entries.items, 0..) |entry, i| {
-            if (i > 0) try buf.appendSlice(self.allocator, ",");
-            try buf.appendSlice(self.allocator, "{");
-
-            try Emit.f(&buf, self.allocator, "\"timestamp\":{d}", .{entry.timestamp});
-            try Emit.f(&buf, self.allocator, ",\"method\":\"{s}\"", .{entry.method});
-            try Emit.f(&buf, self.allocator, ",\"path\":\"{s}\"", .{entry.path});
-            try Emit.f(&buf, self.allocator, ",\"status\":{d}", .{entry.status});
-            try Emit.f(&buf, self.allocator, ",\"duration_ms\":{d}", .{entry.duration_ms});
-
-            if (entry.user_agent) |ua| {
-                try Emit.f(&buf, self.allocator, ",\"user_agent\":\"{s}\"", .{ua});
-            }
-            if (entry.client_ip) |ip| {
-                try Emit.f(&buf, self.allocator, ",\"client_ip\":\"{s}\"", .{ip});
-            }
-
-            try buf.appendSlice(self.allocator, "}");
+            out[i] = .{
+                .timestamp = entry.timestamp,
+                .method = entry.method,
+                .path = entry.path,
+                .status = entry.status,
+                .duration_ms = entry.duration_ms,
+                .user_agent = entry.user_agent,
+                .client_ip = entry.client_ip,
+            };
         }
-
-        try buf.appendSlice(self.allocator, "]");
-
-        return buf.toOwnedSlice(self.allocator);
+        return std.json.Stringify.valueAlloc(self.allocator, out, .{ .emit_null_optional_fields = false });
     }
 };
 
@@ -190,7 +183,8 @@ pub fn accessLogMiddleware(logger: *AccessLogger) types.MiddlewareFn {
         fn handler(ctx: *types.Context, next: types.HandlerFn, user_data: ?*anyopaque) anyerror!void {
             const log: *AccessLogger = @ptrCast(@alignCast(user_data orelse return error.InternalError));
 
-            const start = Time.monotonicNowSeconds();
+            const start_ms = Time.monotonicNowMilliseconds();
+            const start_sec = Time.monotonicNowSeconds();
 
             // Capture request info before handing off to the next handler
             const method = ctx.method.toString();
@@ -199,31 +193,31 @@ pub fn accessLogMiddleware(logger: *AccessLogger) types.MiddlewareFn {
 
             next(ctx) catch |err| {
                 // Handler failed: record it as a 500 and re-throw to the caller
-                const elapsed = Time.monotonicNowSeconds() - start;
+                const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), Time.monotonicNowMilliseconds() -| start_ms));
                 log.log(.{
-                    .timestamp = start,
+                    .timestamp = start_sec,
                     .method = method,
                     .path = path,
                     .status = 500,
-                    .duration_ms = @as(u64, @intCast(elapsed * 1000)),
+                    .duration_ms = elapsed_ms,
                     .request_size = body_len,
                     .response_size = 0,
-                    .user_agent = ctx.header("User-Agent"),
+                    .user_agent = ctx.header("user-agent"),
                     .client_ip = null,
                 }) catch |log_err| std.log.debug("[access-log] entry dropped ({s})", .{@errorName(log_err)});
                 return err;
             };
 
-            const elapsed = Time.monotonicNowSeconds() - start;
+            const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), Time.monotonicNowMilliseconds() -| start_ms));
             log.log(.{
-                .timestamp = start,
+                .timestamp = start_sec,
                 .method = method,
                 .path = path,
                 .status = 200,
-                .duration_ms = @as(u64, @intCast(elapsed * 1000)),
+                .duration_ms = elapsed_ms,
                 .request_size = body_len,
                 .response_size = 0,
-                .user_agent = ctx.header("User-Agent"),
+                .user_agent = ctx.header("user-agent"),
                 .client_ip = null,
             }) catch |err| std.log.debug("[access-log] entry dropped ({s})", .{@errorName(err)});
         }
@@ -315,4 +309,13 @@ test "AccessLogger toJson" {
     try std.testing.expect(std.mem.startsWith(u8, json, "["));
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"method\":\"GET\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "/ping"));
+
+    // Untrusted path / user_agent with quotes and newlines must stay valid JSON.
+    try logger.log(.{ .timestamp = 101, .method = "GET", .path = "/x\"y\nz", .status = 200, .duration_ms = 1, .request_size = 0, .response_size = 0, .user_agent = "ua\",\"injected\":true", .client_ip = null });
+    const json2 = try logger.toJson();
+    defer allocator.free(json2);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json2, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+    try std.testing.expect(parsed.value.array.items[1].object.get("injected") == null);
 }

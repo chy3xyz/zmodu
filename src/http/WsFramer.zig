@@ -341,7 +341,7 @@ pub const WsFramer = struct {
         pub fn push(self: *Assembler, opcode: u8, fin: bool, payload: []u8) Error!?Message {
             if (opcode == 0x0) {
                 const kind = self.open_kind orelse return error.UnexpectedContinuation;
-                if (self.frag.items.len + payload.len > max_message_bytes) return error.MessageTooLarge;
+                if (payload.len > max_message_bytes - self.frag.items.len) return error.MessageTooLarge;
                 try self.frag.appendSlice(self.allocator, payload);
                 if (!fin) return null;
                 // Cleared before validating so a caller that ignores the error
@@ -505,7 +505,9 @@ pub const WsFramer = struct {
             .events = std.posix.POLL.OUT,
             .revents = 0,
         }};
-        return (std.posix.poll(&pfds, 0) catch 0) > 0;
+        if ((std.posix.poll(&pfds, 0) catch 0) <= 0) return false;
+        const bad = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
+        return (pfds[0].revents & std.posix.POLL.OUT) != 0 and (pfds[0].revents & bad) == 0;
     }
 
     /// Write a pong frame.

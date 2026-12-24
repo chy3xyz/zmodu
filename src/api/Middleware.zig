@@ -132,6 +132,70 @@ pub const CorsConfig = struct {
     max_age: u32 = 86400,
 };
 
+/// Parse an `Origin` header value (`scheme://host[:port]`) strictly and test
+/// whether it satisfies a single `allow_origins` entry:
+/// - `"*"` matches any origin
+/// - `"*.example.com"` matches `http(s)://<label>.example.com[:port]`
+/// - `"https://*.example.com"` matches only `https://<label>.example.com[:port]`
+/// - Any other value requires exact string equality.
+///
+/// Rejects forged strings containing paths, queries, fragments, userinfo (`@`),
+/// whitespace, or non-http(s) schemes (e.g. `https://evil.com/.example.com`,
+/// `javascript://.example.com`).
+fn corsOriginMatches(origin: []const u8, allowed: []const u8) bool {
+    if (std.mem.eql(u8, allowed, "*")) return true;
+
+    const Wildcard = struct { scheme: ?[]const u8, suffix: []const u8 };
+    const wildcard: Wildcard = blk: {
+        if (std.mem.startsWith(u8, allowed, "*.")) {
+            break :blk .{ .scheme = null, .suffix = allowed[1..] };
+        }
+        if (std.mem.startsWith(u8, allowed, "https://*.")) {
+            break :blk .{ .scheme = "https", .suffix = allowed["https://*".len..] };
+        }
+        if (std.mem.startsWith(u8, allowed, "http://*.")) {
+            break :blk .{ .scheme = "http", .suffix = allowed["http://*".len..] };
+        }
+        return std.mem.eql(u8, allowed, origin);
+    };
+
+    const sep = std.mem.indexOf(u8, origin, "://") orelse return false;
+    const scheme = origin[0..sep];
+    const authority = origin[sep + 3 ..];
+    if (authority.len == 0) return false;
+
+    if (wildcard.scheme) |req_scheme| {
+        if (!std.ascii.eqlIgnoreCase(scheme, req_scheme)) return false;
+    } else {
+        if (!std.ascii.eqlIgnoreCase(scheme, "https") and !std.ascii.eqlIgnoreCase(scheme, "http")) {
+            return false;
+        }
+    }
+
+    // Origin header must be strictly `scheme://host[:port]` (no path/query/userinfo/whitespace).
+    for (authority) |c| {
+        if (c == '/' or c == '?' or c == '#' or c == '@' or c == '\\' or c <= 0x20 or c == 0x7f) {
+            return false;
+        }
+    }
+
+    const host = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| blk: {
+        const port_part = authority[colon + 1 ..];
+        if (port_part.len == 0) return false;
+        for (port_part) |c| {
+            if (c < '0' or c > '9') return false;
+        }
+        break :blk authority[0..colon];
+    } else authority;
+
+    // Require at least one non-empty subdomain label before `.example.com`.
+    if (host.len <= wildcard.suffix.len) return false;
+    const label_end = host.len - wildcard.suffix.len;
+    if (host[label_end - 1] == '.') return false;
+    if (host[0] == '.') return false;
+    return std.ascii.eqlIgnoreCase(host[label_end..], wildcard.suffix);
+}
+
 /// CORS middleware — per-instance config allocated once at setup
 /// (`error.OutOfMemory` when that allocation fails).
 pub fn cors(config: CorsConfig) error{OutOfMemory}!api.Middleware {
@@ -163,8 +227,7 @@ pub fn cors(config: CorsConfig) error{OutOfMemory}!api.Middleware {
                     origin_allowed = true; // Same-origin request
                 } else {
                     for (c.allow_origins) |allowed| {
-                        const matched = if (std.mem.eql(u8, allowed, "*")) true else if (std.mem.startsWith(u8, allowed, "*.")) std.mem.endsWith(u8, origin, allowed[1..]) else std.mem.eql(u8, allowed, origin);
-                        if (matched) {
+                        if (corsOriginMatches(origin, allowed)) {
                             origin_allowed = true;
                             break;
                         }
@@ -177,11 +240,20 @@ pub fn cors(config: CorsConfig) error{OutOfMemory}!api.Middleware {
                     return;
                 }
 
-                if (c.allow_origins.len > 0 and !std.mem.eql(u8, c.allow_origins[0], "*")) {
+                var has_wildcard = false;
+                for (c.allow_origins) |allowed| {
+                    if (std.mem.eql(u8, allowed, "*")) {
+                        has_wildcard = true;
+                        break;
+                    }
+                }
+                if (has_wildcard) {
+                    try ctx.setHeader("Access-Control-Allow-Origin", "*");
+                } else if (origin.len > 0) {
                     try ctx.setHeader("Access-Control-Allow-Origin", origin);
                     try ctx.setHeader("Vary", "Origin");
                 } else if (c.allow_origins.len > 0) {
-                    try ctx.setHeader("Access-Control-Allow-Origin", c.allow_origins[0]);
+                    try ctx.setHeader("Vary", "Origin");
                 }
                 try ctx.setHeader("Access-Control-Allow-Methods", c.allow_methods);
                 try ctx.setHeader("Access-Control-Allow-Headers", c.allow_headers);
@@ -2204,6 +2276,43 @@ test "cors instances with different configs stay isolated (no static overwrite)"
     try ctx_b.headers.put(try allocator.dupe(u8, "origin"), try allocator.dupe(u8, "https://b.example.com"));
     try mw_b.func(&ctx_b, next, mw_b.user_data);
     try std.testing.expectEqualStrings("https://b.example.com", ctx_b.response_headers.get("Access-Control-Allow-Origin").?);
+}
+
+test "cors wildcard subdomain rejects forged origins and enforces scheme" {
+    // Valid subdomains (including multi-level and explicit port).
+    try std.testing.expect(corsOriginMatches("https://app.example.com", "*.example.com"));
+    try std.testing.expect(corsOriginMatches("http://a.b.example.com:8443", "*.example.com"));
+    try std.testing.expect(corsOriginMatches("https://app.example.com", "https://*.example.com"));
+
+    // Scheme enforcement when wildcard specifies scheme.
+    try std.testing.expect(!corsOriginMatches("http://app.example.com", "https://*.example.com"));
+
+    // Forged origins ending in `.example.com` via path, query, fragment, userinfo, or bad scheme.
+    try std.testing.expect(!corsOriginMatches("https://evil.com/.example.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("https://evil.com?.example.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("https://evil.com#.example.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("https://evil.com@.example.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("javascript://.example.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("https://.example.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("https://notexample.com", "*.example.com"));
+    try std.testing.expect(!corsOriginMatches("https://example.com", "*.example.com"));
+}
+
+test "cors same-origin request without Origin header does not emit empty Access-Control-Allow-Origin" {
+    const allocator = std.testing.allocator;
+    const next = struct {
+        fn n(c: *api.Context) anyerror!void {
+            _ = c;
+        }
+    }.n;
+
+    const mw = try cors(.{ .allow_origins = &.{"https://app.example.com"} });
+    var ctx = try api.Context.init(allocator, .GET, "/api/v1/ping");
+    defer ctx.deinit();
+
+    try mw.func(&ctx, next, mw.user_data);
+    try std.testing.expectEqual(@as(?[]const u8, null), ctx.response_headers.get("Access-Control-Allow-Origin"));
+    try std.testing.expectEqualStrings("Origin", ctx.response_headers.get("Vary").?);
 }
 
 test "maxBodySize middleware rejects large payload" {

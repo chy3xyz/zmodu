@@ -47,7 +47,7 @@ pub const ApiVersionExtractor = struct {
         var it = std.mem.splitScalar(u8, path, '/');
         while (it.next()) |segment| {
             if (segment.len > 0 and (segment[0] == 'v' or segment[0] == 'V')) {
-                return ApiVersion.parse(segment);
+                if (ApiVersion.parse(segment)) |ver| return ver;
             }
         }
         return null;
@@ -110,7 +110,9 @@ pub const ApiVersionRouter = struct {
     pub fn resolve(self: *Self, requested: ApiVersion) ?ApiVersion {
         var best: ?ApiVersion = null;
         for (self.versions.items) |vg| {
-            if (vg.version.major <= requested.major) {
+            const le = vg.version.major < requested.major or
+                (vg.version.major == requested.major and vg.version.minor <= requested.minor);
+            if (le) {
                 if (best == null or vg.version.major > best.?.major or
                     (vg.version.major == best.?.major and vg.version.minor > best.?.minor))
                 {
@@ -138,18 +140,16 @@ pub fn apiVersionMiddleware(default_version_str: []const u8) api.MiddlewareFn {
         fn handler(ctx: *api.Context, next: api.HandlerFn, user_data: ?*anyopaque) anyerror!void {
             _ = user_data;
 
-            // Version from the request URL or Accept-Version header.
-            const version = ApiVersionExtractor.extract(
-                ctx.path,
-                ctx.headers,
-                "Accept-Version",
-            ) orelse ApiVersion{ .major = 1, .minor = 0 };
+            // Version from the Accept-Version header (case-insensitive) or URL path.
+            const version = (if (ctx.header("accept-version")) |hv| ApiVersion.parse(hv) else null) orelse
+                ApiVersionExtractor.fromPath(ctx.path) orelse
+                ApiVersion{ .major = 1, .minor = 0 };
 
             // Extracted, but nothing consumes it yet (`_ = version` keeps the
             // public shape stable until handlers get an attr to read).
             _ = version;
 
-            try next(ctx, next, null);
+            try next(ctx);
         }
     };
 
@@ -233,4 +233,36 @@ test "ApiVersionExtractor with different prefixes" {
     // Test leading slash
     const v2 = ApiVersionExtractor.fromPath("/V2.0/users").?;
     try std.testing.expectEqual(@as(u16, 2), v2.major);
+
+    // Non-version segments starting with 'v' must not stop scanning.
+    const v3 = ApiVersionExtractor.fromPath("/vendors/v2.1/items").?;
+    try std.testing.expectEqual(@as(u16, 2), v3.major);
+    try std.testing.expectEqual(@as(u16, 1), v3.minor);
+}
+
+test "ApiVersionRouter respects minor bound and apiVersionMiddleware invokes next" {
+    const allocator = std.testing.allocator;
+    var router = ApiVersionRouter.init(allocator);
+    defer router.deinit();
+    try router.registerVersion(.{ .major = 1, .minor = 0 }, "/api/v1.0");
+    try router.registerVersion(.{ .major = 1, .minor = 5 }, "/api/v1.5");
+
+    // Requesting 1.2 must resolve to 1.0, not 1.5.
+    const resolved = router.resolve(.{ .major = 1, .minor = 2 }).?;
+    try std.testing.expectEqual(@as(u16, 1), resolved.major);
+    try std.testing.expectEqual(@as(u16, 0), resolved.minor);
+
+    // Middleware must compile and invoke `next(ctx)` cleanly.
+    const mw = apiVersionMiddleware("1.0");
+    var ctx = try api.Context.init(allocator, .GET, "/api/v1/ping");
+    defer ctx.deinit();
+    const S = struct {
+        var called = false;
+        fn h(_: *api.Context) anyerror!void {
+            called = true;
+        }
+    };
+    S.called = false;
+    try mw(&ctx, S.h, null);
+    try std.testing.expect(S.called);
 }

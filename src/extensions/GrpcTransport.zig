@@ -262,6 +262,20 @@ pub const GrpcStreamBuffer = struct {
     }
 
     pub fn append(self: *GrpcStreamBuffer, data: []const u8) !void {
+        // Compact consumed prefix before appending so long-lived streams do not
+        // grow `buf` without bound. Doing this on `append` keeps slices returned
+        // by prior `tryNext()` calls valid until the caller feeds more bytes.
+        if (self.offset > 0) {
+            if (self.offset == self.buf.items.len) {
+                self.buf.clearRetainingCapacity();
+                self.offset = 0;
+            } else if (self.offset >= 4096 and self.offset * 2 >= self.buf.items.len) {
+                const rem = self.buf.items.len - self.offset;
+                std.mem.copyForwards(u8, self.buf.items[0..rem], self.buf.items[self.offset..]);
+                self.buf.shrinkRetainingCapacity(rem);
+                self.offset = 0;
+            }
+        }
         try self.buf.appendSlice(self.allocator, data);
     }
 
@@ -329,9 +343,12 @@ pub const GrpcStreamWriter = struct {
     }
 
     pub fn finish(self: *GrpcStreamWriter, status: GrpcStatusCode, message: []const u8) !void {
-        self.status = status;
+        // Allocate the new message before freeing the old one so an OOM here
+        // never leaves `self.message` dangling with `message_owned = true`.
+        const next_msg = try self.allocator.dupe(u8, message);
         if (self.message_owned) self.allocator.free(self.message);
-        self.message = try self.allocator.dupe(u8, message);
+        self.status = status;
+        self.message = next_msg;
         self.message_owned = true;
     }
 
@@ -419,6 +436,7 @@ pub const GrpcServiceRegistry = struct {
     }
 
     pub fn registerService(self: *Self, service_name: []const u8) !void {
+        if (self.services.contains(service_name)) return;
         const name_copy = try self.allocator.dupe(u8, service_name);
         errdefer self.allocator.free(name_copy);
         try self.services.put(name_copy, .{
@@ -514,6 +532,13 @@ pub const GrpcServiceRegistry = struct {
         const meth_copy = try self.allocator.dupe(u8, method_name);
         errdefer self.allocator.free(meth_copy);
 
+        // Put first (reserves capacity / replaces value), or free previous entry
+        // cleanly if overwriting an existing method registration.
+        if (svc.methods.fetchRemove(path)) |old| {
+            self.allocator.free(old.value.method.path);
+            self.allocator.free(old.value.method.service);
+            self.allocator.free(old.value.method.method);
+        }
         try svc.methods.put(path, .{
             .method = .{
                 .path = path,
@@ -544,6 +569,7 @@ pub const GrpcServiceRegistry = struct {
 
     pub fn listMethods(self: *Self) ![]const GrpcMethod {
         var result = std.ArrayList(GrpcMethod).empty;
+        errdefer result.deinit(self.allocator);
         var svc_iter = self.services.iterator();
         while (svc_iter.next()) |svc_entry| {
             var meth_iter = svc_entry.value_ptr.methods.iterator();
@@ -1482,4 +1508,34 @@ test "ProtoParser.parse releases everything when an allocation fails" {
     // Partial state is the whole point: services, the in-progress service and
     // its methods each own strings when a later allocation fails.
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scan.run, .{proto});
+}
+
+test "GrpcServiceRegistry duplicate registration and GrpcStreamBuffer compaction do not leak" {
+    const allocator = std.testing.allocator;
+
+    const dummy = struct {
+        fn h(_: GrpcRequest) anyerror!GrpcResponse {
+            return .{ .status = .OK, .payload = "", .message = "" };
+        }
+    }.h;
+
+    var reg = GrpcServiceRegistry.init(allocator);
+    defer reg.deinit();
+    try reg.registerService("pkg.Echo");
+    try reg.registerMethod("pkg.Echo", "Say", .unary, dummy);
+    // Re-registering the same service or method must not leak previous keys/maps.
+    try reg.registerService("pkg.Echo");
+    try reg.registerMethod("pkg.Echo", "Say", .unary, dummy);
+    try std.testing.expect(reg.findMethod("/pkg.Echo/Say") != null);
+
+    var sbuf = GrpcStreamBuffer.init(allocator);
+    defer sbuf.deinit();
+    const frame = try GrpcFrame.encode(allocator, "hello");
+    defer allocator.free(frame);
+    for (0..1000) |_| {
+        try sbuf.append(frame);
+        const msg = (try sbuf.tryNext()).?;
+        try std.testing.expectEqualStrings("hello", msg);
+    }
+    try std.testing.expect(sbuf.buf.items.len <= frame.len);
 }

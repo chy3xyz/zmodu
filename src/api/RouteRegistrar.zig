@@ -36,10 +36,13 @@ pub const RouteRegistrar = struct {
 
     /// Append scope-local middleware (allocates on server; freed in Server.deinit).
     pub fn use(self: RouteRegistrar, mw: Middleware) !RouteRegistrar {
-        const extended = try self.server.allocator.alloc(Middleware, self.middleware.len + 1);
-        @memcpy(extended[0..self.middleware.len], self.middleware);
-        extended[self.middleware.len] = mw;
-        try self.server.owned_route_mw.append(self.server.allocator, extended);
+        const extended = try appendSliceOwned(
+            Middleware,
+            &self.server.owned_route_mw,
+            self.server.allocator,
+            self.middleware,
+            mw,
+        );
         return .{
             .server = self.server,
             .prefix = self.prefix,
@@ -96,12 +99,86 @@ pub const RouteRegistrar = struct {
         defer self.server.allocator.free(full_path);
 
         const norm_path = if (full_path.len > 0 and full_path[0] == '/') full_path[1..] else full_path;
-        const dup_path = try self.server.allocator.dupe(u8, norm_path);
-        try self.server.ws_handlers.put(dup_path, .{
+        const slot = try reserveWsKey(&self.server.ws_handlers, self.server.allocator, norm_path);
+        slot.* = .{
             .on_connect = on_connect,
             .on_message = on_message,
             .on_close = on_close,
             .user_data = user_data,
-        });
+        };
     }
 };
+
+fn appendSliceOwned(
+    comptime T: type,
+    list: anytype,
+    allocator: std.mem.Allocator,
+    existing: []const T,
+    item: T,
+) ![]const T {
+    const extended = try allocator.alloc(T, existing.len + 1);
+    errdefer allocator.free(extended);
+    @memcpy(extended[0..existing.len], existing);
+    extended[existing.len] = item;
+    try list.append(allocator, extended);
+    return extended;
+}
+
+fn reserveWsKey(
+    map: anytype,
+    allocator: std.mem.Allocator,
+    norm_path: []const u8,
+) !@TypeOf(map.getPtr(norm_path).?) {
+    const gop = try map.getOrPut(norm_path);
+    if (!gop.found_existing) {
+        const dup_path = allocator.dupe(u8, norm_path) catch |err| {
+            _ = map.remove(norm_path);
+            return err;
+        };
+        gop.key_ptr.* = dup_path;
+    }
+    return gop.value_ptr;
+}
+
+test "RouteRegistrar: appendSliceOwned frees extended slice on OOM" {
+    const allocator = std.testing.allocator;
+    var owned: std.ArrayList([]const u32) = .empty;
+    defer {
+        for (owned.items) |slice| allocator.free(slice);
+        owned.deinit(allocator);
+    }
+
+    // Fail the second allocation (list.append) after extended slice allocation succeeds.
+    var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        appendSliceOwned(u32, &owned, fa.allocator(), &.{}, 42),
+    );
+    try std.testing.expectEqual(@as(usize, 0), owned.items.len);
+}
+
+test "RouteRegistrar: reserveWsKey overwrites without leaking and cleans up on OOM" {
+    const allocator = std.testing.allocator;
+    var map = std.StringHashMap(u32).init(allocator);
+    defer {
+        var it = map.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        map.deinit();
+    }
+
+    const first = try reserveWsKey(&map, allocator, "ws/chat");
+    first.* = 1;
+    const second = try reserveWsKey(&map, allocator, "ws/chat");
+    second.* = 2;
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    try std.testing.expectEqual(@as(u32, 2), map.get("ws/chat").?);
+
+    // Pre-allocate capacity so getOrPut succeeds while key dupe fails with OOM.
+    try map.ensureTotalCapacity(4);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        reserveWsKey(&map, std.testing.failing_allocator, "ws/oom"),
+    );
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    try std.testing.expect(map.get("ws/oom") == null);
+}

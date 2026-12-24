@@ -160,28 +160,44 @@ pub const Form = struct {
     }
 };
 
+fn isMultipartMediaType(content_type: []const u8) bool {
+    const semi = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
+    const media = std.mem.trim(u8, content_type[0..semi], " \t");
+    return std.ascii.eqlIgnoreCase(media, "multipart/form-data");
+}
+
 /// Extract the boundary token from a `Content-Type` header value.
+/// Media type and parameter names are matched case-insensitively per RFC 2045/9110.
 pub fn boundaryFrom(content_type: []const u8) ?[]const u8 {
-    if (std.mem.indexOf(u8, content_type, "multipart/form-data") == null) return null;
-    const idx = std.mem.indexOf(u8, content_type, "boundary=") orelse return null;
-    var rest = std.mem.trim(u8, content_type[idx + "boundary=".len ..], " ");
-    if (rest.len == 0) return null;
-    if (rest[0] == '"') {
-        const end = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse return null;
-        rest = rest[1..end];
-    } else {
-        var end: usize = 0;
-        while (end < rest.len and rest[end] != ';' and rest[end] != ' ') end += 1;
-        rest = rest[0..end];
+    if (!isMultipartMediaType(content_type)) return null;
+    const semi = std.mem.indexOfScalar(u8, content_type, ';') orelse return null;
+    var it = std.mem.splitScalar(u8, content_type[semi + 1 ..], ';');
+    while (it.next()) |raw_param| {
+        const param = std.mem.trim(u8, raw_param, " \t");
+        const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+        const key = std.mem.trim(u8, param[0..eq], " \t");
+        if (!std.ascii.eqlIgnoreCase(key, "boundary")) continue;
+        var rest = std.mem.trim(u8, param[eq + 1 ..], " \t");
+        if (rest.len == 0) return null;
+        if (rest[0] == '"') {
+            const end = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse return null;
+            rest = rest[1..end];
+        } else {
+            var end: usize = 0;
+            while (end < rest.len and rest[end] != ' ' and rest[end] != '\t') end += 1;
+            rest = rest[0..end];
+        }
+        if (rest.len == 0) return null;
+        if (std.mem.indexOfAny(u8, rest, "\r\n") != null) return null;
+        return rest;
     }
-    if (rest.len == 0) return null;
-    return rest;
+    return null;
 }
 
 /// Parse a multipart body. `content_type` is the request's `Content-Type`.
 pub fn parse(allocator: std.mem.Allocator, body: []const u8, content_type: []const u8, config: Config) Error!Form {
     const boundary = boundaryFrom(content_type) orelse {
-        return if (std.mem.indexOf(u8, content_type, "multipart/form-data") == null)
+        return if (!isMultipartMediaType(content_type))
             Error.NotMultipart
         else
             Error.MissingBoundary;
@@ -207,18 +223,28 @@ pub fn parse(allocator: std.mem.Allocator, body: []const u8, content_type: []con
 
         if (form.parts.items.len >= config.max_parts) return Error.TooManyParts;
 
-        const header_end = std.mem.indexOf(u8, body[pos..], "\r\n\r\n") orelse
-            std.mem.indexOf(u8, body[pos..], "\n\n") orelse return Error.MalformedPart;
+        // Pick whichever header terminator (`\r\n\r\n` or `\n\n`) occurs first
+        // so a later part's `\r\n\r\n` cannot swallow an earlier `\n\n` part.
+        const crlf_end = std.mem.indexOf(u8, body[pos..], "\r\n\r\n");
+        const lf_end = std.mem.indexOf(u8, body[pos..], "\n\n");
+        const header_end: usize = blk: {
+            if (crlf_end) |c| {
+                if (lf_end) |l| break :blk if (l < c) l else c;
+                break :blk c;
+            }
+            break :blk lf_end orelse return Error.MalformedPart;
+        };
+        const sep_len: usize = if (crlf_end != null and (lf_end == null or crlf_end.? <= lf_end.?)) 4 else 2;
         const headers = body[pos .. pos + header_end];
-        const sep_len: usize = if (std.mem.indexOf(u8, body[pos..], "\r\n\r\n")) |_| 4 else 2;
         const data_start = pos + header_end + sep_len;
 
         const next = std.mem.indexOf(u8, body[data_start..], delim) orelse return Error.MalformedPart;
         var data_end = data_start + next;
-        // Strip the CRLF that belongs to the delimiter line, not the payload.
-        if (data_end >= 2 and body[data_end - 2] == '\r' and body[data_end - 1] == '\n') {
+        // Strip the CRLF/LF that belongs to the delimiter line, never stepping
+        // back before `data_start` on an empty part (`next == 0`).
+        if (next >= 2 and body[data_end - 2] == '\r' and body[data_end - 1] == '\n') {
             data_end -= 2;
-        } else if (data_end >= 1 and body[data_end - 1] == '\n') {
+        } else if (next >= 1 and body[data_end - 1] == '\n') {
             data_end -= 1;
         }
 
@@ -230,11 +256,20 @@ pub fn parse(allocator: std.mem.Allocator, body: []const u8, content_type: []con
         const filename = dispositionParam(disposition, "filename");
         const part_type = headerValue(headers, "content-type");
 
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const filename_copy = if (filename) |f| try allocator.dupe(u8, f) else null;
+        errdefer if (filename_copy) |f| allocator.free(f);
+        const part_type_copy = if (part_type) |c| try allocator.dupe(u8, c) else null;
+        errdefer if (part_type_copy) |c| allocator.free(c);
+        const data_copy = try allocator.dupe(u8, data);
+        errdefer allocator.free(data_copy);
+
         try form.parts.append(allocator, .{
-            .name = try allocator.dupe(u8, name),
-            .filename = if (filename) |f| try allocator.dupe(u8, f) else null,
-            .content_type = if (part_type) |c| try allocator.dupe(u8, c) else null,
-            .data = try allocator.dupe(u8, data),
+            .name = name_copy,
+            .filename = filename_copy,
+            .content_type = part_type_copy,
+            .data = data_copy,
         });
 
         pos = data_start + next;
@@ -255,24 +290,23 @@ pub fn headerValue(headers: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Extract `key="value"` (or `key=value`) from a `Content-Disposition` value.
+/// Extract `key="value"` (or `key=value`) from a `Content-Disposition` value
+/// (parameter names matched case-insensitively per RFC 6266/9110).
 pub fn dispositionParam(disposition: []const u8, key: []const u8) ?[]const u8 {
-    var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, disposition, search_from, key)) |idx| {
-        // Must start a token (preceded by `;` or space) and be followed by `=`.
-        const before_ok = idx == 0 or disposition[idx - 1] == ';' or disposition[idx - 1] == ' ';
-        if (before_ok and idx + key.len < disposition.len and disposition[idx + key.len] == '=') {
-            var rest = disposition[idx + key.len + 1 ..];
+    var i: usize = 0;
+    while (i + key.len < disposition.len) : (i += 1) {
+        const before_ok = i == 0 or disposition[i - 1] == ';' or disposition[i - 1] == ' ' or disposition[i - 1] == '\t';
+        if (before_ok and disposition[i + key.len] == '=' and std.ascii.eqlIgnoreCase(disposition[i .. i + key.len], key)) {
+            var rest = disposition[i + key.len + 1 ..];
             if (rest.len > 0 and rest[0] == '"') {
                 const end = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse return null;
                 return rest[1..end];
             }
             var end: usize = 0;
-            while (end < rest.len and rest[end] != ';' and rest[end] != ' ') end += 1;
+            while (end < rest.len and rest[end] != ';' and rest[end] != ' ' and rest[end] != '\t') end += 1;
             rest = rest[0..end];
             return if (rest.len > 0) rest else null;
         }
-        search_from = idx + key.len;
     }
     return null;
 }
@@ -390,8 +424,35 @@ test "fuzz: multipart body parser only errors or succeeds on arbitrary bytes" {
         "--ZmFzZBoundary\r\nContent-Type: text/plain\r\n\r\nx\r\n--ZmFzZBoundary--\r\n",
         // A header line far longer than the part budget is framed for.
         "--ZmFzZBoundary\r\nContent-Disposition: form-data; name=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\r\n\r\nx\r\n--ZmFzZBoundary--\r\n",
+        // Empty payload immediately before closing delimiter (used to underflow `data_end < data_start`).
+        "--ZmFzZBoundary\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n--ZmFzZBoundary--\r\n",
         "",
         "\xff\xfe\xfd\xfc\xfb\xfa",
     };
     try std.testing.fuzz({}, fuzzMultipartBody, .{ .corpus = &corpus });
+}
+
+test "parse handles empty part immediately followed by delimiter, mixed CRLF/LF parts, and case-insensitive headers" {
+    const allocator = testing.allocator;
+
+    // Previously panicked with slice start > end (`data_end < data_start`).
+    const empty_part = "--B\r\nContent-Disposition: form-data; NAME=\"empty\"\r\n\r\n--B--\r\n";
+    var f1 = try parse(allocator, empty_part, "Multipart/Form-Data; Boundary=B", .{});
+    defer f1.deinit();
+    try testing.expectEqual(@as(usize, 1), f1.parts.items.len);
+    try testing.expectEqualStrings("", f1.value("empty").?);
+
+    // Mixed: part 1 uses LF-only headers, part 2 uses CRLF headers.
+    const mixed =
+        "--B\nContent-Disposition: form-data; name=\"first\"\n\nalpha\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"second\"\r\n\r\nbeta\r\n" ++
+        "--B--\r\n";
+    var f2 = try parse(allocator, mixed, "multipart/form-data; boundary=B", .{});
+    defer f2.deinit();
+    try testing.expectEqualStrings("alpha", f2.value("first").?);
+    try testing.expectEqualStrings("beta", f2.value("second").?);
+
+    // `xboundary=` must not be mistaken for `boundary=`.
+    try testing.expect(boundaryFrom("multipart/form-data; xboundary=abc") == null);
+    try testing.expect(boundaryFrom("multipart/form-data; boundary=\"bad\r\nline\"") == null);
 }

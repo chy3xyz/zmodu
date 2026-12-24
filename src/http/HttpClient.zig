@@ -627,10 +627,83 @@ pub const HttpClient = struct {
     /// HTTPS via the shared `std.http.Client` (system CA bundle + TLS 1.3).
     ///
     /// `keep_alive` is std's default (`true`): a completed response leaves the
+    /// `std.Io.Writer` sink that appends to an `ArrayList(u8)` up to `max_bytes`
+    /// (`0` = unbounded). Used by `executeHttps` so `std.http.Client.fetch`
+    /// enforces `max_response_bytes` incrementally instead of buffering an
+    /// arbitrary-size upstream body before checking.
+    const BoundedBodyWriter = struct {
+        allocator: std.mem.Allocator,
+        max_bytes: usize,
+        buf: std.ArrayList(u8) = .empty,
+        exceeded: bool = false,
+        oom: bool = false,
+        writer: std.Io.Writer,
+
+        const vtable: std.Io.Writer.VTable = .{
+            .drain = drain,
+        };
+
+        fn init(allocator: std.mem.Allocator, max_bytes: usize) BoundedBodyWriter {
+            return .{
+                .allocator = allocator,
+                .max_bytes = max_bytes,
+                .writer = .{
+                    .vtable = &vtable,
+                    .buffer = &.{},
+                    .end = 0,
+                },
+            };
+        }
+
+        fn deinit(self: *BoundedBodyWriter) void {
+            self.buf.deinit(self.allocator);
+        }
+
+        fn appendChecked(self: *BoundedBodyWriter, bytes: []const u8) std.Io.Writer.Error!void {
+            if (bytes.len == 0) return;
+            if (self.max_bytes > 0 and (bytes.len > self.max_bytes or self.buf.items.len > self.max_bytes - bytes.len)) {
+                self.exceeded = true;
+                return error.WriteFailed;
+            }
+            self.buf.appendSlice(self.allocator, bytes) catch {
+                self.oom = true;
+                return error.WriteFailed;
+            };
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *BoundedBodyWriter = @fieldParentPtr("writer", w);
+            if (w.end > 0) {
+                try self.appendChecked(w.buffer[0..w.end]);
+                w.end = 0;
+            }
+            var total: usize = 0;
+            if (data.len > 1) {
+                for (data[0 .. data.len - 1]) |slice| {
+                    try self.appendChecked(slice);
+                    total += slice.len;
+                }
+            }
+            if (data.len > 0 and splat > 0) {
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    try self.appendChecked(last);
+                    total += last.len;
+                }
+            }
+            return total;
+        }
+    };
+
     /// TLS connection in the client's pool for the next request to the same
     /// host. Failures are handled by the caller's retry loop, which discards
     /// this target's idle connections first.
     fn executeHttps(self: *Self, req: HttpRequest) !HttpResponse {
+        var host_buf: [256]u8 = undefined;
+        var path_buf: [4096]u8 = undefined;
+        const target = try parseTarget(req.url, &host_buf, &path_buf);
+        try validateRequestHead(req.method, target.path, target.host, &req.headers);
+
         const client = try self.httpsClient();
         defer self.releaseHttpsClient();
 
@@ -641,21 +714,25 @@ pub const HttpClient = struct {
             try header_list.append(self.allocator, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
         }
 
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
+        var bw = BoundedBodyWriter.init(self.allocator, self.max_response_bytes);
+        defer bw.deinit();
 
         const result = client.fetch(.{
             .location = .{ .url = req.url },
             .method = parseMethod(req.method),
             .payload = req.body,
             .extra_headers = header_list.items,
-            .response_writer = &aw.writer,
-        }) catch |err| return mapHttpsError(err);
+            .response_writer = &bw.writer,
+        }) catch |err| {
+            if (bw.exceeded) return error.ResponseTooLarge;
+            if (bw.oom) return error.OutOfMemory;
+            return mapHttpsError(err);
+        };
 
         var resp = HttpResponse.init(self.allocator);
         errdefer resp.deinit();
         resp.status_code = @backingInt(result.status);
-        resp.body = try aw.toOwnedSlice();
+        resp.body = try bw.buf.toOwnedSlice(self.allocator);
         return resp;
     }
 
@@ -670,6 +747,11 @@ pub const HttpClient = struct {
     /// stream is not a position a later request may resume from. See the
     /// `errdefer` below for the mechanism.
     fn executeHttpsStream(self: *Self, req: HttpRequest, cb_ctx: *anyopaque, on_chunk: OnBodyChunk) !HttpResponse {
+        var host_buf: [256]u8 = undefined;
+        var path_buf: [4096]u8 = undefined;
+        const target = try parseTarget(req.url, &host_buf, &path_buf);
+        try validateRequestHead(req.method, target.path, target.host, &req.headers);
+
         const client = try self.httpsClient();
         defer self.releaseHttpsClient();
 
@@ -700,6 +782,11 @@ pub const HttpClient = struct {
         }
 
         var response = https_req.receiveHead(&.{}) catch |err| return mapHttpsError(err);
+        if (response.head.content_length) |cl| {
+            if (self.max_response_bytes > 0 and cl > self.max_response_bytes) {
+                return error.ResponseTooLarge;
+            }
+        }
 
         var resp = HttpResponse.init(self.allocator);
         errdefer resp.deinit();
@@ -709,6 +796,7 @@ pub const HttpClient = struct {
         var transfer_buf: [4096]u8 = undefined;
         const body_reader = response.reader(&transfer_buf);
         var chunk_buf: [8192]u8 = undefined;
+        var total_read: usize = 0;
         while (true) {
             const n = body_reader.readSliceShort(&chunk_buf) catch |err| switch (err) {
                 error.ReadFailed => {
@@ -718,6 +806,10 @@ pub const HttpClient = struct {
                 else => |e| return e,
             };
             if (n == 0) break;
+            if (self.max_response_bytes > 0 and (n > self.max_response_bytes or total_read > self.max_response_bytes - n)) {
+                return error.ResponseTooLarge;
+            }
+            total_read += n;
             try on_chunk(cb_ctx, chunk_buf[0..n]);
         }
         return resp;
@@ -898,6 +990,55 @@ pub const HttpClient = struct {
 
     /// Serialize the request line, headers and body into `w`.
     ///
+    fn isHttpToken(s: []const u8) bool {
+        if (s.len == 0) return false;
+        for (s) |c| {
+            const ok = (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or
+                switch (c) {
+                    '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+                    else => false,
+                };
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    fn hasCrlfOrNul(s: []const u8) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return true;
+        }
+        return false;
+    }
+
+    fn hasRequestTargetControlOrSpace(s: []const u8) bool {
+        if (s.len == 0) return true;
+        for (s) |c| {
+            if (c <= 0x20 or c == 0x7f) return true;
+        }
+        return false;
+    }
+
+    /// Reject CRLF / NUL / illegal token characters before writing outbound
+    /// HTTP/1.1 bytes so caller-supplied headers or targets cannot inject
+    /// extra headers or smuggle a second request over a pooled connection.
+    fn validateRequestHead(
+        method: []const u8,
+        path: []const u8,
+        host: []const u8,
+        headers: *const std.StringHashMap([]const u8),
+    ) !void {
+        if (!isHttpToken(method)) return error.InvalidHeader;
+        if (hasRequestTargetControlOrSpace(path)) return error.InvalidHeader;
+        if (hasRequestTargetControlOrSpace(host)) return error.InvalidHeader;
+        var iter = headers.iterator();
+        while (iter.next()) |entry| {
+            if (!isHttpToken(entry.key_ptr.*)) return error.InvalidHeader;
+            if (hasCrlfOrNul(entry.value_ptr.*)) return error.InvalidHeader;
+        }
+    }
+
     /// Formatted straight into the writer's buffer: an `allocPrint` per header
     /// line put N+2 allocations on every request for bytes that were copied into
     /// the write buffer and freed immediately.
@@ -910,6 +1051,7 @@ pub const HttpClient = struct {
         headers: *const std.StringHashMap([]const u8),
         body: ?[]const u8,
     ) !void {
+        try validateRequestHead(method, path, host, headers);
         w.interface.print("{s} {s} HTTP/1.1\r\n", .{ method, path }) catch return error.ConnectionError;
 
         var has_host = false;
@@ -980,6 +1122,99 @@ pub const HttpClient = struct {
         try std.testing.expect(std.mem.endsWith(u8, written, "\r\n\r\n"));
     }
 
+    test "writeRequestHeaders: rejects CRLF/NUL injection in method, path, host, and headers" {
+        const Capture = struct { interface: std.Io.Writer };
+        var buf: [256]u8 = undefined;
+        var headers = std.StringHashMap([]const u8).init(std.testing.allocator);
+        defer headers.deinit();
+
+        // CRLF in header value
+        try headers.put("X-Inject", "ok\r\nX-Evil: 1");
+        var cap1 = Capture{ .interface = std.Io.Writer.fixed(&buf) };
+        try std.testing.expectError(
+            error.InvalidHeader,
+            writeRequestHeaders(&cap1, "GET", "/", "example.com", 80, &headers, ""),
+        );
+        try std.testing.expectEqual(@as(usize, 0), cap1.interface.buffered().len);
+        headers.clearRetainingCapacity();
+
+        // Illegal character (colon / CRLF) in header name
+        try headers.put("Bad:Name", "v");
+        var cap2 = Capture{ .interface = std.Io.Writer.fixed(&buf) };
+        try std.testing.expectError(
+            error.InvalidHeader,
+            writeRequestHeaders(&cap2, "GET", "/", "example.com", 80, &headers, ""),
+        );
+        headers.clearRetainingCapacity();
+
+        // CRLF / space in path
+        var cap3 = Capture{ .interface = std.Io.Writer.fixed(&buf) };
+        try std.testing.expectError(
+            error.InvalidHeader,
+            writeRequestHeaders(&cap3, "GET", "/ok HTTP/1.1\r\nEvil: 1", "example.com", 80, &headers, ""),
+        );
+
+        // CRLF in host
+        var cap4 = Capture{ .interface = std.Io.Writer.fixed(&buf) };
+        try std.testing.expectError(
+            error.InvalidHeader,
+            writeRequestHeaders(&cap4, "GET", "/", "example.com\r\nX: y", 80, &headers, ""),
+        );
+
+        // Invalid method token
+        var cap5 = Capture{ .interface = std.Io.Writer.fixed(&buf) };
+        try std.testing.expectError(
+            error.InvalidHeader,
+            writeRequestHeaders(&cap5, "GET /x", "/", "example.com", 80, &headers, ""),
+        );
+    }
+
+    test "BoundedBodyWriter enforces max_response_bytes for HTTPS fetch responses" {
+        const allocator = std.testing.allocator;
+        var bw = BoundedBodyWriter.init(allocator, 8);
+        defer bw.deinit();
+
+        try bw.writer.writeAll("12345");
+        try std.testing.expect(!bw.exceeded);
+        try bw.writer.writeAll("678");
+        try std.testing.expectEqualStrings("12345678", bw.buf.items);
+
+        // Next byte crosses the 8-byte bound and trips `exceeded`.
+        try std.testing.expectError(error.WriteFailed, bw.writer.writeAll("9"));
+        try std.testing.expect(bw.exceeded);
+        try std.testing.expectEqualStrings("12345678", bw.buf.items);
+    }
+
+    test "readResponse handles duplicate response headers without leaking" {
+        const allocator = std.testing.allocator;
+        var fds: [2]std.posix.socket_t = undefined;
+        const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            else => return error.SkipZigTest,
+        }
+        defer _ = std.posix.system.close(fds[0]);
+        defer _ = std.posix.system.close(fds[1]);
+
+        const raw_resp =
+            "HTTP/1.1 200 OK\r\n" ++
+            "X-Dup: first\r\n" ++
+            "X-Dup: second\r\n" ++
+            "Content-Length: 2\r\n\r\n" ++
+            "ok";
+        try std.testing.expectEqual(@as(isize, @intCast(raw_resp.len)), std.c.write(fds[1], raw_resp.ptr, raw_resp.len));
+
+        var client = HttpClient.init(allocator, std.testing.io, 4, 1000);
+        defer client.deinit();
+        const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+        var resp = try client.readResponse(stream);
+        defer resp.deinit();
+
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try std.testing.expectEqualStrings("second", resp.headers.get("X-Dup").?);
+        try std.testing.expectEqualStrings("ok", resp.body);
+    }
+
     fn readResponse(self: *Self, stream: std.Io.net.Stream) !HttpResponse {
         var resp = HttpResponse.init(self.allocator);
         errdefer resp.deinit();
@@ -1014,11 +1249,20 @@ pub const HttpClient = struct {
             const key_trim = std.mem.trim(u8, line[0..colon], " \t");
             const val_trim = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
-            const key = try self.allocator.dupe(u8, key_trim);
-            errdefer self.allocator.free(key);
             const val = try self.allocator.dupe(u8, val_trim);
             errdefer self.allocator.free(val);
-            try resp.headers.put(key, val);
+            const gop = try resp.headers.getOrPut(key_trim);
+            if (gop.found_existing) {
+                self.allocator.free(gop.value_ptr.*);
+                gop.value_ptr.* = val;
+            } else {
+                const key = self.allocator.dupe(u8, key_trim) catch |err| {
+                    _ = resp.headers.remove(key_trim);
+                    return err;
+                };
+                gop.key_ptr.* = key;
+                gop.value_ptr.* = val;
+            }
 
             if (std.ascii.eqlIgnoreCase(key_trim, "content-length")) {
                 content_length = std.fmt.parseInt(usize, val_trim, 10) catch 0;
@@ -1045,35 +1289,44 @@ pub const HttpClient = struct {
             return resp;
         }
 
-        // The peer picks `Content-Length`; checking the bound before the
-        // allocation it names is what keeps a lying header from turning into
-        // an allocation.
+        // The peer picks `Content-Length`; checking the bound before any
+        // allocation keeps a lying header from turning into an allocation.
         if (self.max_response_bytes > 0 and content_length > self.max_response_bytes) {
             return error.ResponseTooLarge;
         }
 
-        var body_buf = try self.allocator.alloc(u8, content_length);
-        // Covers the read loop below: a `Timeout` / `ConnectionError` there
-        // used to leak the buffer (the `IncompleteBody` branch freed it by
-        // hand, the wait errors did not).
-        errdefer self.allocator.free(body_buf);
-        var copied: usize = @min(initial_body.len, content_length);
-        @memcpy(body_buf[0..copied], initial_body[0..copied]);
+        // Grow incrementally from at most 64 KiB so a slow/malicious upstream
+        // advertising a huge `Content-Length` without sending payload bytes
+        // cannot force upfront multi-megabyte allocation.
+        const initial_cap = @min(content_length, @max(@min(initial_body.len, content_length), @as(usize, 64 * 1024)));
+        var body_list: std.ArrayList(u8) = .empty;
+        errdefer body_list.deinit(self.allocator);
+        try body_list.ensureTotalCapacityPrecise(self.allocator, initial_cap);
+        const first_copy: usize = @min(initial_body.len, content_length);
+        if (first_copy > 0) {
+            body_list.appendSliceAssumeCapacity(initial_body[0..first_copy]);
+        }
 
-        while (copied < content_length) {
+        while (body_list.items.len < content_length) {
             try waitForReadable(stream.socket.handle, try deadline.remaining());
             const more = std.posix.read(stream.socket.handle, &buf) catch return error.ConnectionError;
             if (more == 0) break;
-            const to_copy = @min(@as(usize, more), content_length - copied);
-            @memcpy(body_buf[copied..][0..to_copy], buf[0..to_copy]);
-            copied += to_copy;
+            const to_copy = @min(@as(usize, more), content_length - body_list.items.len);
+            if (body_list.items.len + to_copy > body_list.capacity) {
+                const next_cap = @min(
+                    content_length,
+                    @max(body_list.capacity *| 2, body_list.items.len + to_copy),
+                );
+                try body_list.ensureTotalCapacityPrecise(self.allocator, next_cap);
+            }
+            body_list.appendSliceAssumeCapacity(buf[0..to_copy]);
         }
 
-        if (copied != content_length) {
+        if (body_list.items.len != content_length) {
             return error.IncompleteBody;
         }
 
-        resp.body = body_buf;
+        resp.body = try body_list.toOwnedSlice(self.allocator);
         return resp;
     }
 

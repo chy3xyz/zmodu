@@ -36,6 +36,8 @@ pub const IdempotencyStore = struct {
     allocator: std.mem.Allocator,
     entries: std.StringHashMap(IdempotencyEntry),
     max_entries: usize,
+    /// Spinlock serializing concurrent HTTP worker access to `entries`.
+    mu: std.atomic.Value(bool) = .init(false),
     /// Middleware behavior consumed by `idempotencyMiddleware`: which request
     /// header carries the key (`header_name`) and how long stored entries stay
     /// replayable (`ttl_seconds`). Mutate before `addMiddleware`; defaults are
@@ -51,24 +53,39 @@ pub const IdempotencyStore = struct {
         };
     }
 
+    fn lock(self: *Self) void {
+        while (self.mu.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *Self) void {
+        self.mu.store(false, .release);
+    }
+
     pub fn deinit(self: *Self) void {
+        self.lock();
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
             self.allocator.free(entry.value_ptr.key);
             self.allocator.free(entry.value_ptr.response);
         }
         self.entries.deinit();
+        self.unlock();
         self.* = undefined;
     }
 
-    /// Stores the response produced for an idempotency key
+    /// Stores the response produced for an idempotency key.
+    /// Replacing an existing key frees the previous owned copies without leaking.
     pub fn store(self: *Self, key: []const u8, response: []const u8, status_code: u16, ttl_seconds: u64) !void {
-        const now = Time.monotonicNowSeconds();
+        self.lock();
+        defer self.unlock();
 
-        // Evict the oldest entry once the store is full
-        if (self.entries.count() >= self.max_entries) {
-            self.evictOldest();
-        }
+        if (self.max_entries == 0) return;
+
+        const now = Time.monotonicNowSeconds();
+        const ttl_i64 = std.math.cast(i64, ttl_seconds) orelse std.math.maxInt(i64);
+        const expires_at = std.math.add(i64, now, ttl_i64) catch std.math.maxInt(i64);
 
         const key_copy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_copy);
@@ -76,17 +93,46 @@ pub const IdempotencyStore = struct {
         const resp_copy = try self.allocator.dupe(u8, response);
         errdefer self.allocator.free(resp_copy);
 
+        if (self.entries.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value.response);
+        } else if (self.entries.count() >= self.max_entries) {
+            // Evict the oldest entry once the store is full
+            self.evictOldest();
+        }
+
         try self.entries.put(key_copy, .{
             .key = key_copy,
             .response = resp_copy,
             .status_code = status_code,
             .created_at = now,
-            .expires_at = now + @as(i64, @intCast(ttl_seconds)),
+            .expires_at = expires_at,
         });
     }
 
-    /// Looks up an existing idempotency response
+    /// Looks up an existing idempotency response (borrowed view; for concurrent
+    /// callers prefer `getOwned` so eviction cannot invalidate the slice).
     pub fn get(self: *Self, key: []const u8) ?IdempotencyEntry {
+        self.lock();
+        defer self.unlock();
+        return self.getUnlocked(key);
+    }
+
+    /// Thread-safe lookup returning an owned copy of the stored response body.
+    pub const OwnedReplay = struct {
+        response: []u8,
+        status_code: u16,
+    };
+
+    pub fn getOwned(self: *Self, allocator: std.mem.Allocator, key: []const u8) !?OwnedReplay {
+        self.lock();
+        defer self.unlock();
+        const entry = self.getUnlocked(key) orelse return null;
+        const copy = try allocator.dupe(u8, entry.response);
+        return .{ .response = copy, .status_code = entry.status_code };
+    }
+
+    fn getUnlocked(self: *Self, key: []const u8) ?IdempotencyEntry {
         const entry_ptr = self.entries.getPtr(key) orelse return null;
 
         const now = Time.monotonicNowSeconds();
@@ -116,6 +162,8 @@ pub const IdempotencyStore = struct {
 
     /// Purges expired entries, returning how many were removed
     pub fn purgeExpired(self: *Self) !usize {
+        self.lock();
+        defer self.unlock();
         const now = Time.monotonicNowSeconds();
         var purged: usize = 0;
 
@@ -188,7 +236,8 @@ pub fn idempotencyMiddleware(store: *IdempotencyStore) api.Middleware {
                 return;
             };
 
-            if (s.get(key)) |existing| {
+            if (try s.getOwned(ctx.allocator, key)) |existing| {
+                defer ctx.allocator.free(existing.response);
                 try ctx.json(existing.status_code, existing.response);
                 return;
             }
@@ -224,14 +273,6 @@ pub fn wrapContextWithIdempotency(ctx: *api.Context, store: *IdempotencyStore) !
 /// Records the idempotency response (call once the handler is done).
 /// Pass `store.config.ttl_seconds` to stay consistent with the middleware.
 pub fn recordIdempotencyResponse(store: *IdempotencyStore, key: []const u8, response_body: []const u8, status_code: u16, ttl_seconds: u64) !void {
-    // Drop the placeholder first — fetchRemove + free, because store() would
-    // otherwise replace the entry without releasing the owned copies
-    // (get() only removes expired entries, so it cannot do this drop).
-    if (store.entries.fetchRemove(key)) |removed| {
-        store.allocator.free(removed.key);
-        store.allocator.free(removed.value.response);
-    }
-    // Then store the real response
     try store.store(key, response_body, status_code, ttl_seconds);
 }
 
@@ -435,4 +476,25 @@ test "wrapContextWithIdempotency and recordIdempotencyResponse use store.config"
     const entry = store.get("k-wrap").?;
     try std.testing.expectEqualStrings("{\"ok\":true}", entry.response);
     try std.testing.expectEqual(@as(u16, 201), entry.status_code);
+}
+
+test "IdempotencyStore overwrite does not leak, max_entries=0 is respected, huge ttl saturates" {
+    const allocator = std.testing.allocator;
+    var store = IdempotencyStore.init(allocator, 2);
+    defer store.deinit();
+
+    // Overwriting the same key must free old copies and must not evict unrelated keys.
+    try store.store("k1", "v1", 200, 3600);
+    try store.store("k2", "v2", 200, 3600);
+    try store.store("k1", "v1-updated", 201, std.math.maxInt(u64));
+    try std.testing.expect(store.has("k2"));
+    const got = (try store.getOwned(allocator, "k1")).?;
+    defer allocator.free(got.response);
+    try std.testing.expectEqualStrings("v1-updated", got.response);
+    try std.testing.expectEqual(@as(u16, 201), got.status_code);
+
+    var zero = IdempotencyStore.init(allocator, 0);
+    defer zero.deinit();
+    try zero.store("k", "v", 200, 60);
+    try std.testing.expect(!zero.has("k"));
 }

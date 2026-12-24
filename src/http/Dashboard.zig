@@ -130,7 +130,7 @@ fn sourceFrom(ctx: *Context) ?*DataSource {
 
 /// Handle GET / and GET /dashboard — serve the dashboard HTML page.
 fn handleIndex(ctx: *Context) !void {
-    try ctx.text(200, DASHBOARD_HTML);
+    try ctx.html(200, DASHBOARD_HTML);
 }
 
 /// API: module list — exactly the rows the app wired into `DataSource.modules`
@@ -152,7 +152,7 @@ fn handleModules(ctx: *Context) !void {
 /// semantics of each field.
 fn handleStats(ctx: *Context) !void {
     const now = Time.monotonicNowSeconds();
-    const uptime = now - system_info.started_at;
+    const uptime = @max(@as(i64, 0), now -| system_info.started_at);
     const source = sourceFrom(ctx);
 
     var routes: usize = 0;
@@ -216,7 +216,7 @@ fn handleStats(ctx: *Context) !void {
 /// all build-time or monotonic-clock derived; no live feed needed.
 fn handleSystem(ctx: *Context) !void {
     const now = Time.monotonicNowSeconds();
-    const uptime = now - system_info.started_at;
+    const uptime = @max(@as(i64, 0), now -| system_info.started_at);
 
     const json = try ctx.allocator.print(
         \\{{"version":"{s}","zig":"{s}","started_at":{d},"uptime_seconds":{d},"status":"healthy",

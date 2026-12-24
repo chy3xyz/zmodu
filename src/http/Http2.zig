@@ -152,7 +152,7 @@ pub const FlowControlState = struct {
     }
 
     pub fn consumeSend(self: *FlowControlState, size: u31) void {
-        self.send_window -= size;
+        self.send_window -|= size;
     }
 };
 
@@ -579,10 +579,10 @@ pub const PriorityTree = struct {
         for (ready) |sid| {
             try self.ensureStream(sid);
             const share: i64 = @intCast(self.absoluteShare(sid));
-            total_share += @intCast(share);
+            total_share +|= @intCast(share);
             const gop = try self.deficits.getOrPut(sid);
             if (!gop.found_existing) gop.value_ptr.* = 0;
-            gop.value_ptr.* += share;
+            gop.value_ptr.* +|= share;
             if (gop.value_ptr.* > best_def or (gop.value_ptr.* == best_def and sid < best_id)) {
                 best_def = gop.value_ptr.*;
                 best_id = sid;
@@ -590,7 +590,8 @@ pub const PriorityTree = struct {
         }
 
         if (self.deficits.getPtr(best_id)) |d| {
-            d.* -= @as(i64, @intCast(if (total_share == 0) 1 else total_share));
+            const sub = std.math.cast(i64, if (total_share == 0) 1 else total_share) orelse std.math.maxInt(i64);
+            d.* -|= sub;
         }
         return best_id;
     }
@@ -733,22 +734,15 @@ test "PADDED + PRIORITY: the pad length comes first, then the priority fields" {
     try std.testing.expectEqual(@as(u8, 15), stripped.priority.?.weight);
 }
 
-/// Case-insensitive substring search for ASCII haystack.
-fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (needle.len > haystack.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    }
-    return null;
-}
-
 /// True when request carries RFC 7540 §3.2 HTTP/1.1 Upgrade to h2c.
 pub fn isH2cUpgrade(upgrade: []const u8, connection: []const u8, http2_settings: ?[]const u8) bool {
     if (http2_settings == null or http2_settings.?.len == 0) return false;
-    if (!std.ascii.eqlIgnoreCase(upgrade, "h2c")) return false;
-    return indexOfIgnoreCase(connection, "upgrade") != null;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, upgrade, " \t"), "h2c")) return false;
+    var it = std.mem.splitScalar(u8, connection, ',');
+    while (it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tok, " \t"), "upgrade")) return true;
+    }
+    return false;
 }
 
 pub fn encodeHeaders(allocator: std.mem.Allocator, stream_id: u31, header_block: []const u8, end_stream: bool, end_headers: bool) ![]u8 {
@@ -1020,6 +1014,7 @@ test "isH2cUpgrade detects valid upgrade request" {
     try std.testing.expect(isH2cUpgrade("H2C", "keep-alive, Upgrade", "x"));
     try std.testing.expect(!isH2cUpgrade("websocket", "Upgrade", "AQA="));
     try std.testing.expect(!isH2cUpgrade("h2c", "close", "AQA="));
+    try std.testing.expect(!isH2cUpgrade("h2c", "x-upgrade-foo", "AQA="));
     try std.testing.expect(!isH2cUpgrade("h2c", "Upgrade", null));
 }
 

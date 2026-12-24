@@ -14,6 +14,10 @@ const server_mod = @import("api/Server.zig");
 pub const http_server = server_mod;
 /// The HTTP server: routing, middleware chain, listener, graceful shutdown.
 pub const Server = server_mod.Server;
+/// Connection scheduling model (`Server.Config.io_mode`: `.threaded` or `.reactor`).
+pub const IoMode = Server.IoMode;
+/// Sharded non-blocking HTTP/1.1 keep-alive Reactor (`kqueue` / `epoll`).
+pub const Reactor = @import("http/Reactor.zig").Reactor;
 /// Runtime route group (prefix + middleware); prefer `Router`/`routes` for
 /// catalog auth. Exported so soak/apps do not path-import `api/RouteRegistrar.zig`
 /// (Zig 0.17 dual-module rule vs the zmodu package root).
@@ -195,6 +199,10 @@ pub const ModuleGateConfig = http_middleware.ModuleGateConfig;
 pub const tracing_middleware = @import("api/middleware/Tracing.zig");
 /// Adds trace ids and span timing to each request (correlation only).
 pub const tracingMiddleware = @import("api/middleware/Tracing.zig").tracing;
+/// Configurable trace-id correlation middleware (`log_requests = false` omits per-request info logs).
+pub const tracingMiddlewareWith = @import("api/middleware/Tracing.zig").tracingWith;
+/// Options for `tracingMiddlewareWith`.
+pub const TracingOptions = @import("api/middleware/Tracing.zig").TracingOptions;
 /// HTTP server spans on a `DistributedTracer` (see `TracingWithTracerOpts`).
 pub const tracingWithTracer = @import("api/middleware/Tracing.zig").tracingWithTracer;
 /// Options for `tracingWithTracer` (must outlive the server).

@@ -9,6 +9,7 @@
 const std = @import("std");
 const RouteRegistrar = @import("RouteRegistrar.zig").RouteRegistrar;
 const Server = @import("Server.zig");
+const types = @import("../http/types.zig");
 const ProblemDetails = @import("../http/ProblemDetails.zig").ProblemDetails;
 const FieldValidation = @import("../validation/FieldValidation.zig");
 const FieldRulesFile = @import("../validation/FieldRules.zig");
@@ -173,7 +174,8 @@ pub fn extractJson(ctx: *Context, comptime T: type) !T {
         try respondProblem(ctx, 400, "Request body required");
         return error.InvalidJson;
     }
-    var parsed = std.json.parseFromSlice(T, ctx.allocator, ctx.body.?, .{ .ignore_unknown_fields = true }) catch {
+    var parsed = std.json.parseFromSlice(T, ctx.allocator, ctx.body.?, .{ .ignore_unknown_fields = true }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         try respondProblem(ctx, 400, "Invalid JSON body");
         return error.InvalidJson;
     };
@@ -187,7 +189,8 @@ pub fn extractJsonValidated(ctx: *Context, comptime T: type, comptime rules: any
         try respondProblem(ctx, 400, "Request body required");
         return error.InvalidJson;
     }
-    var parsed = std.json.parseFromSlice(T, ctx.allocator, ctx.body.?, .{ .ignore_unknown_fields = true }) catch {
+    var parsed = std.json.parseFromSlice(T, ctx.allocator, ctx.body.?, .{ .ignore_unknown_fields = true }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         try respondProblem(ctx, 400, "Invalid JSON body");
         return error.InvalidJson;
     };
@@ -215,7 +218,8 @@ pub fn extractJsonLoose(ctx: *Context, comptime T: type) !T {
         try respondProblem(ctx, 400, "Request body required");
         return error.InvalidJson;
     }
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, ctx.body.?, .{ .ignore_unknown_fields = true }) catch {
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, ctx.body.?, .{ .ignore_unknown_fields = true }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         try respondProblem(ctx, 400, "Invalid JSON body");
         return error.InvalidJson;
     };
@@ -226,13 +230,18 @@ pub fn extractJsonLoose(ctx: *Context, comptime T: type) !T {
     }
     var result: T = undefined;
     const sinfo = @typeInfo(T).@"struct";
-    var filled: [sinfo.field_names.len]bool = undefined;
+    var filled: [sinfo.field_names.len]bool = @splat(false);
+    errdefer {
+        inline for (sinfo.field_names, 0..) |fname, f_idx| {
+            if (filled[f_idx]) types.freeDeepCopy(@field(result, fname), ctx.allocator);
+        }
+    }
     inline for (sinfo.field_names, sinfo.field_types, 0..) |fname, F, i| {
-        filled[i] = false;
         @field(result, fname) = std.mem.zeroes(F);
         if (findLooseField(parsed.value.object, fname)) |matched| {
             if (matched != .null) {
-                var field_parsed = std.json.parseFromValue(F, ctx.allocator, matched, .{}) catch {
+                var field_parsed = std.json.parseFromValue(F, ctx.allocator, matched, .{ .ignore_unknown_fields = true }) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
                     try respondProblem(ctx, 400, "Invalid JSON body");
                     return error.InvalidJson;
                 };
@@ -247,6 +256,7 @@ pub fn extractJsonLoose(ctx: *Context, comptime T: type) !T {
         if (!filled[i]) {
             if (attrs.defaultValue(F)) |d| {
                 @field(result, fname) = try deepCopyValue(d, ctx.allocator);
+                filled[i] = true;
             }
         }
     }
@@ -285,31 +295,7 @@ fn findLooseField(obj: std.json.ObjectMap, fname: []const u8) ?std.json.Value {
 }
 
 fn deepCopyValue(value: anytype, allocator: std.mem.Allocator) !@TypeOf(value) {
-    const T = @TypeOf(value);
-    if (comptime T == []const u8 or T == []u8) {
-        return allocator.dupe(u8, value);
-    }
-    switch (@typeInfo(T)) {
-        .@"struct" => |s| {
-            var copy: T = undefined;
-            inline for (s.field_names) |f_name| {
-                @field(copy, f_name) = try deepCopyValue(@field(value, f_name), allocator);
-            }
-            return copy;
-        },
-        .optional => {
-            if (value == null) return null;
-            return try deepCopyValue(value.?, allocator);
-        },
-        .array => |arr| {
-            var copy: T = undefined;
-            for (0..arr.len) |i| {
-                copy[i] = try deepCopyValue(value[i], allocator);
-            }
-            return copy;
-        },
-        else => return value,
-    }
+    return types.deepCopy(value, allocator);
 }
 
 /// Build OpenAPI `ApiParam` list from an extractor struct (query or path).
@@ -770,5 +756,32 @@ test "an upload endpoint refuses a renamed script with 415 (Testkit dispatch)" {
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status_code);
         try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
+    }
+}
+
+test "extractJson deep-copies nested slices without UAF and extractJsonLoose frees on error" {
+    const allocator = std.testing.allocator;
+    const Dto = struct {
+        name: []const u8 = "",
+        tags: []const []const u8 = &.{},
+        count: u32 = 0,
+    };
+    {
+        var ctx = try Context.init(allocator, .POST, "/items");
+        defer ctx.deinit();
+        ctx.body = "{\"name\":\"widget\",\"tags\":[\"alpha\",\"beta\"],\"count\":3}";
+        const dto = try extractJson(&ctx, Dto);
+        defer types.freeDeepCopy(dto, allocator);
+        try std.testing.expectEqualStrings("widget", dto.name);
+        try std.testing.expectEqual(@as(usize, 2), dto.tags.len);
+        try std.testing.expectEqualStrings("alpha", dto.tags[0]);
+        try std.testing.expectEqualStrings("beta", dto.tags[1]);
+    }
+    {
+        var ctx = try Context.init(allocator, .POST, "/items");
+        defer ctx.deinit();
+        ctx.body = "{\"name\":\"widget\",\"tags\":[\"alpha\"],\"count\":\"bad\"}";
+        try std.testing.expectError(error.InvalidJson, extractJsonLoose(&ctx, Dto));
+        try std.testing.expectEqual(@as(u16, 400), ctx.status_code);
     }
 }

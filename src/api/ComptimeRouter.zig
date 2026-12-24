@@ -279,13 +279,17 @@ pub const RouteCatalog = struct {
                 "text/event-stream (SSE)"
             else if (e.auth == .public)
                 "public"
+            else if (e.auth == .optional)
+                "optional"
             else
                 "jwt";
-            // 401 is only meaningful for authenticated routes (M14).
+            // 401 is only meaningful for routes that require authentication (M14);
+            // `.optional` routes never reject unauthenticated callers.
+            const requires_auth = e.auth != .public and e.auth != .optional;
             var resp_buf: [2]OpenApi.ApiResponse = undefined;
             resp_buf[0] = .{ .status_code = 200, .description = if (e.is_ws) "Switching Protocols" else if (e.is_sse) "text/event-stream" else "OK" };
             var resp_count: usize = 1;
-            if (e.auth != .public) {
+            if (requires_auth) {
                 resp_buf[1] = .{ .status_code = 401, .description = "Unauthorized" };
                 resp_count = 2;
             }
@@ -302,7 +306,7 @@ pub const RouteCatalog = struct {
                 .tags = &.{e.module},
                 .params = params_buf[0..param_count],
                 .request_body = req_body,
-                .requires_auth = e.auth != .public,
+                .requires_auth = requires_auth,
                 .responses = resp_buf[0..resp_count],
             });
         }
@@ -789,6 +793,7 @@ pub fn Scoped(comptime AppState: type) type {
         /// Append scope-local middleware (stored on server; freed in Server.deinit).
         pub fn use(self: Self, mw: Middleware) !Self {
             const extended = try self.router.server.allocator.alloc(Middleware, self.middleware.len + 1);
+            errdefer self.router.server.allocator.free(extended);
             @memcpy(extended[0..self.middleware.len], self.middleware);
             extended[self.middleware.len] = mw;
             try self.router.server.owned_route_mw.append(self.router.server.allocator, extended);
@@ -857,6 +862,7 @@ pub fn Scoped(comptime AppState: type) type {
                 try registerRoute(self.router.server, base, self.middleware, spec.method, spec.path, bridged, state_ptr);
 
                 const full = try joinPaths(self.router.allocator, &.{ base, spec.path });
+                errdefer self.router.allocator.free(full);
                 try self.router.catalog_buf.append(self.router.allocator, .{
                     .method = spec.method,
                     .path = full,
@@ -881,6 +887,7 @@ pub fn Scoped(comptime AppState: type) type {
                     try registerRoute(self.router.server, base, self.middleware, .GET, spec.path, bridged, state_ptr);
 
                     const full = try joinPaths(self.router.allocator, &.{ base, spec.path });
+                    errdefer self.router.allocator.free(full);
                     try self.router.catalog_buf.append(self.router.allocator, .{
                         .method = .GET,
                         .path = full,
@@ -949,6 +956,7 @@ pub fn Scoped(comptime AppState: type) type {
                     try registerWs(self.router.server, base, spec.path, spec.on_connect, spec.on_message, spec.on_close, ud);
 
                     const full = try joinPaths(self.router.allocator, &.{ base, spec.path });
+                    errdefer self.router.allocator.free(full);
                     try self.router.catalog_buf.append(self.router.allocator, .{
                         .method = .GET, // upgrade
                         .path = full,
@@ -1017,13 +1025,17 @@ fn registerWs(
     const full = try scopedPath(server.allocator, prefix, path);
     defer server.allocator.free(full);
     const norm = if (full.len > 0 and full[0] == '/') full[1..] else full;
-    const dup = try server.allocator.dupe(u8, norm);
-    try server.ws_handlers.put(dup, .{
+    const gop = try server.ws_handlers.getOrPut(norm);
+    if (!gop.found_existing) {
+        errdefer _ = server.ws_handlers.remove(norm);
+        gop.key_ptr.* = try server.allocator.dupe(u8, norm);
+    }
+    gop.value_ptr.* = .{
         .on_connect = on_connect,
         .on_message = on_message,
         .on_close = on_close,
         .user_data = user_data,
-    });
+    };
 }
 
 /// Shared by catalog middleware (http_middleware) for health/dashboard skips.
@@ -1752,12 +1764,10 @@ const unannotated_openapi_golden =
     \\    "/optional/ping": {
     \\      "get": {
     \\        "summary": "opt",
-    \\        "description": "jwt",
+    \\        "description": "optional",
     \\        "tags": ["opt"],
-    \\        "security": [ { "bearerAuth": [] } ],
     \\        "responses": {
-    \\          "200": { "description": "OK" },
-    \\          "401": { "description": "Unauthorized" }
+    \\          "200": { "description": "OK" }
     \\        }
     \\      }
     \\    },
@@ -1875,4 +1885,40 @@ test "catalog and runtime trie agree for a mounted module set" {
         matched += 1;
     }
     try std.testing.expect(matched > 0);
+}
+
+test "exportOpenApi marks optional-auth routes as non-authenticated without 401" {
+    const allocator = std.testing.allocator;
+    const AppState = struct {};
+    var app: AppState = .{};
+    const Mod = struct {
+        pub const module_name = "feed";
+        pub const nest = .{"feed"};
+        pub const State = struct {};
+        fn ok(ctx: *Context, _: *State) !void {
+            try ctx.text(200, "ok");
+        }
+        pub const routes = [_]RouteSpec(State){
+            .{ .method = .GET, .path = "items", .handler = ok, .meta = .{ .auth = .optional } },
+        };
+    };
+    var st = Mod.State{};
+
+    var server = Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+    var router = Router(AppState).init(std.testing.io, allocator, &server, &app);
+    defer router.deinit();
+    var sc = router.scope("/api");
+    try sc.mount(Mod, &st);
+    var cat = try router.finish();
+    defer cat.deinit();
+
+    var gen = OpenApi.OpenApiGenerator.init(allocator, "test", "1.0.0", "");
+    defer gen.deinit();
+    try cat.exportOpenApi(&gen);
+    const json = try gen.generate();
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"description\": \"optional\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"401\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"security\"") == null);
 }

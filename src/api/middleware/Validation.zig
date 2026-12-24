@@ -212,7 +212,7 @@ pub fn validationMiddleware() api.MiddlewareFn {
                 // handlers are expected to call validateRequest themselves.
             }
 
-            try next(ctx, next, null);
+            try next(ctx);
         }
     };
 
@@ -541,4 +541,20 @@ fn demoHook(field: []const u8, rule: []const u8, default_message: []const u8) ?[
     if (std.mem.eql(u8, rule, "required")) return "不能为空";
     if (std.mem.eql(u8, rule, "email")) return "邮箱格式不正确";
     return null;
+}
+
+test "validationMiddleware invokes next with single context arg" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.init(allocator, .POST, "/users");
+    defer ctx.deinit();
+    const Reach = struct {
+        var hit: bool = false;
+        fn next(_: *api.Context) anyerror!void {
+            hit = true;
+        }
+    };
+    Reach.hit = false;
+    const mw = validationMiddleware();
+    try mw(&ctx, Reach.next, null);
+    try std.testing.expect(Reach.hit);
 }

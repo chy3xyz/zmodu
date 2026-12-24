@@ -1,5 +1,5 @@
 const std = @import("std");
-const SpinLock = @import("../core/SpinLock.zig").SpinLock;
+const Time = @import("../core/Time.zig");
 
 /// HTTP Metrics Middleware — auto-collect request count and latency
 ///
@@ -11,17 +11,19 @@ pub fn httpMetricsMiddleware(collector: *HttpMetricsCollector) types.MiddlewareF
     const S = struct {
         fn handler(ctx: *types.Context, next: types.HandlerFn, user_data: ?*anyopaque) anyerror!void {
             const c: *HttpMetricsCollector = @ptrCast(@alignCast(user_data orelse return error.InternalError));
-            const start = @import("../core/Time.zig").monotonicNowSeconds();
+            const start_ms = Time.monotonicNowMilliseconds();
 
             c.beginRequest();
 
             next(ctx) catch |err| {
-                c.endRequest(500, @floatFromInt(@import("../core/Time.zig").monotonicNowSeconds() - start));
+                const elapsed_ms: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start_ms, 0));
+                c.endRequest(500, elapsed_ms / 1000.0);
                 return err;
             };
 
             const status: u16 = if (ctx.responded) ctx.status_code else 200;
-            c.endRequest(status, @floatFromInt(@import("../core/Time.zig").monotonicNowSeconds() - start));
+            const elapsed_ms: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start_ms, 0));
+            c.endRequest(status, elapsed_ms / 1000.0);
         }
     };
 
@@ -29,26 +31,30 @@ pub fn httpMetricsMiddleware(collector: *HttpMetricsCollector) types.MiddlewareF
 }
 
 /// HTTP Metrics collector (lightweight — no PrometheusMetrics dep)
-/// For scenarios needing lightweight metrics without Prometheus
+/// Lock-free atomic counters so high-concurrency keep-alive threads never
+/// form a spinlock convoy under OS thread oversubscription.
 pub const HttpMetricsCollector = struct {
     const Self = @This();
 
     /// Request counter
-    request_count: u64 = 0,
+    request_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Count by status code
-    status_counts: [6]u64 = @splat(0),
-    /// Total latency (seconds)
-    total_duration_seconds: f64 = 0,
-    /// Min latency (seconds)
-    min_duration_seconds: f64 = std.math.floatMax(f64),
-    /// Max latency (seconds)
-    max_duration_seconds: f64 = 0,
+    status_counts: [6]std.atomic.Value(u64) = .{
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+    },
+    /// Total latency (seconds, f64 bits updated via atomic CAS)
+    total_duration_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Min latency (seconds, f64 bits updated via atomic CAS)
+    min_duration_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(@bitCast(std.math.floatMax(f64))),
+    /// Max latency (seconds, f64 bits updated via atomic CAS)
+    max_duration_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// In-flight request count
-    in_flight: u64 = 0,
-    /// Shared across connection threads, so counters must be guarded. The
-    /// critical section is arithmetic only; `SpinLock` spins briefly then
-    /// yields, so a burst of requests cannot pin a core here.
-    mutex: SpinLock = .{},
+    in_flight: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     const StatusBucket = enum(usize) {
         info = 0, // 1xx
@@ -63,24 +69,38 @@ pub const HttpMetricsCollector = struct {
         return .{};
     }
 
-    /// Mark a request started (thread-safe).
-    pub fn beginRequest(self: *Self) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.in_flight += 1;
+    fn atomicAddF64(slot: *std.atomic.Value(u64), delta: f64) void {
+        if (delta == 0) return;
+        var cur = slot.load(.monotonic);
+        while (true) {
+            const cur_f: f64 = @bitCast(cur);
+            const next_bits: u64 = @bitCast(cur_f + delta);
+            cur = slot.cmpxchgWeak(cur, next_bits, .monotonic, .monotonic) orelse return;
+        }
     }
 
-    /// Mark a request finished and record its status/duration (thread-safe).
-    pub fn endRequest(self: *Self, status: u16, duration_seconds: f64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.in_flight > 0) self.in_flight -= 1;
-        self.request_count += 1;
-        self.total_duration_seconds += duration_seconds;
-        self.min_duration_seconds = @min(self.min_duration_seconds, duration_seconds);
-        self.max_duration_seconds = @max(self.max_duration_seconds, duration_seconds);
+    fn atomicMinF64(slot: *std.atomic.Value(u64), val: f64) void {
+        var cur = slot.load(.monotonic);
+        while (true) {
+            const cur_f: f64 = @bitCast(cur);
+            if (!(val < cur_f)) return;
+            const next_bits: u64 = @bitCast(val);
+            cur = slot.cmpxchgWeak(cur, next_bits, .monotonic, .monotonic) orelse return;
+        }
+    }
 
-        const bucket: usize = switch (status) {
+    fn atomicMaxF64(slot: *std.atomic.Value(u64), val: f64) void {
+        var cur = slot.load(.monotonic);
+        while (true) {
+            const cur_f: f64 = @bitCast(cur);
+            if (!(val > cur_f)) return;
+            const next_bits: u64 = @bitCast(val);
+            cur = slot.cmpxchgWeak(cur, next_bits, .monotonic, .monotonic) orelse return;
+        }
+    }
+
+    fn statusBucket(status: u16) usize {
+        return switch (status) {
             100...199 => @backingInt(StatusBucket.info),
             200...299 => @backingInt(StatusBucket.success),
             300...399 => @backingInt(StatusBucket.redirect),
@@ -88,62 +108,64 @@ pub const HttpMetricsCollector = struct {
             500...599 => @backingInt(StatusBucket.server_error),
             else => @backingInt(StatusBucket.unknown),
         };
-        self.status_counts[bucket] += 1;
+    }
+
+    /// Mark a request started (lock-free, thread-safe).
+    pub fn beginRequest(self: *Self) void {
+        _ = self.in_flight.fetchAdd(1, .monotonic);
+    }
+
+    /// Mark a request finished and record its status/duration (lock-free, thread-safe).
+    pub fn endRequest(self: *Self, status: u16, duration_seconds: f64) void {
+        var cur = self.in_flight.load(.monotonic);
+        while (cur > 0) {
+            cur = self.in_flight.cmpxchgWeak(cur, cur - 1, .monotonic, .monotonic) orelse break;
+        }
+        self.recordRequest(status, duration_seconds);
     }
 
     /// Record one request (backward-compatible: counters only, no in_flight).
     pub fn recordRequest(self: *Self, status: u16, duration_seconds: f64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.request_count += 1;
-        self.total_duration_seconds += duration_seconds;
-        self.min_duration_seconds = @min(self.min_duration_seconds, duration_seconds);
-        self.max_duration_seconds = @max(self.max_duration_seconds, duration_seconds);
-
-        const bucket: usize = switch (status) {
-            100...199 => @backingInt(StatusBucket.info),
-            200...299 => @backingInt(StatusBucket.success),
-            300...399 => @backingInt(StatusBucket.redirect),
-            400...499 => @backingInt(StatusBucket.client_error),
-            500...599 => @backingInt(StatusBucket.server_error),
-            else => @backingInt(StatusBucket.unknown),
-        };
-        self.status_counts[bucket] += 1;
+        _ = self.request_count.fetchAdd(1, .monotonic);
+        _ = self.status_counts[statusBucket(status)].fetchAdd(1, .monotonic);
+        atomicAddF64(&self.total_duration_bits, duration_seconds);
+        atomicMinF64(&self.min_duration_bits, duration_seconds);
+        atomicMaxF64(&self.max_duration_bits, duration_seconds);
     }
 
     /// Average latency
     pub fn avgDuration(self: *Self) f64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.request_count == 0) return 0;
-        return self.total_duration_seconds / @as(f64, @floatFromInt(self.request_count));
+        const count = self.request_count.load(.monotonic);
+        if (count == 0) return 0;
+        const total: f64 = @bitCast(self.total_duration_bits.load(.monotonic));
+        return total / @as(f64, @floatFromInt(count));
     }
 
     /// Request rate (req/s — caller provides elapsed_seconds)
     pub fn requestRate(self: *Self, elapsed_seconds: f64) f64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (elapsed_seconds == 0) return 0;
-        return @as(f64, @floatFromInt(self.request_count)) / elapsed_seconds;
+        if (!(elapsed_seconds > 0.0)) return 0;
+        return @as(f64, @floatFromInt(self.request_count.load(.monotonic))) / elapsed_seconds;
     }
 
-    /// Snapshot current counts (thread-safe).
+    /// Snapshot current counts (lock-free, thread-safe).
     pub fn snapshot(self: *Self) struct { request_count: u64, status_counts: [6]u64, in_flight: u64, min_duration_seconds: f64, max_duration_seconds: f64 } {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var counts: [6]u64 = undefined;
+        for (&counts, 0..) |*slot, i| {
+            slot.* = self.status_counts[i].load(.monotonic);
+        }
         return .{
-            .request_count = self.request_count,
-            .status_counts = self.status_counts,
-            .in_flight = self.in_flight,
-            .min_duration_seconds = self.min_duration_seconds,
-            .max_duration_seconds = self.max_duration_seconds,
+            .request_count = self.request_count.load(.monotonic),
+            .status_counts = counts,
+            .in_flight = self.in_flight.load(.monotonic),
+            .min_duration_seconds = @bitCast(self.min_duration_bits.load(.monotonic)),
+            .max_duration_seconds = @bitCast(self.max_duration_bits.load(.monotonic)),
         };
     }
 
     /// Generate human-readable report
     pub fn generateReport(self: *Self, allocator: std.mem.Allocator) ![]const u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const snap = self.snapshot();
+        const total_dur: f64 = @bitCast(self.total_duration_bits.load(.monotonic));
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(allocator);
 
@@ -155,25 +177,24 @@ pub const HttpMetricsCollector = struct {
             }
         };
 
-        // Inline avg: calling the public avgDuration() here would re-enter
-        // lock() while held — the spinlock is non-recursive and would hang.
-        const avg_ms = if (self.request_count == 0)
+        const avg_ms = if (snap.request_count == 0)
             0
         else
-            (self.total_duration_seconds / @as(f64, @floatFromInt(self.request_count))) * 1000;
+            (total_dur / @as(f64, @floatFromInt(snap.request_count))) * 1000;
 
         try buf.appendSlice(allocator, "═══════════════════════════════════\n");
         try buf.appendSlice(allocator, "  HTTP Metrics Report\n");
         try buf.appendSlice(allocator, "═══════════════════════════════════\n\n");
 
-        try Emit.f(&buf, allocator, "  Total Requests:    {d}\n", .{self.request_count});
-        try Emit.f(&buf, allocator, "  In Flight:         {d}\n", .{self.in_flight});
-        try Emit.f(&buf, allocator, "  2xx Responses:     {d}\n", .{self.status_counts[@backingInt(StatusBucket.success)]});
-        try Emit.f(&buf, allocator, "  4xx Responses:     {d}\n", .{self.status_counts[@backingInt(StatusBucket.client_error)]});
-        try Emit.f(&buf, allocator, "  5xx Responses:     {d}\n", .{self.status_counts[@backingInt(StatusBucket.server_error)]});
+        try Emit.f(&buf, allocator, "  Total Requests:    {d}\n", .{snap.request_count});
+        try Emit.f(&buf, allocator, "  In Flight:         {d}\n", .{snap.in_flight});
+        try Emit.f(&buf, allocator, "  2xx Responses:     {d}\n", .{snap.status_counts[@backingInt(StatusBucket.success)]});
+        try Emit.f(&buf, allocator, "  4xx Responses:     {d}\n", .{snap.status_counts[@backingInt(StatusBucket.client_error)]});
+        try Emit.f(&buf, allocator, "  5xx Responses:     {d}\n", .{snap.status_counts[@backingInt(StatusBucket.server_error)]});
+        const min_ms = if (snap.request_count == 0) 0.0 else snap.min_duration_seconds * 1000.0;
         try Emit.f(&buf, allocator, "  Avg Duration:      {d:.3}ms\n", .{avg_ms});
-        try Emit.f(&buf, allocator, "  Min Duration:      {d:.3}ms\n", .{self.min_duration_seconds * 1000});
-        try Emit.f(&buf, allocator, "  Max Duration:      {d:.3}ms\n", .{self.max_duration_seconds * 1000});
+        try Emit.f(&buf, allocator, "  Min Duration:      {d:.3}ms\n", .{min_ms});
+        try Emit.f(&buf, allocator, "  Max Duration:      {d:.3}ms\n", .{snap.max_duration_seconds * 1000});
 
         return buf.toOwnedSlice(allocator);
     }
@@ -194,10 +215,11 @@ test "HttpMetricsCollector record and stats" {
     collector.recordRequest(500, 0.100);
     collector.recordRequest(201, 0.015);
 
-    try std.testing.expectEqual(@as(u64, 5), collector.request_count);
-    try std.testing.expectEqual(@as(u64, 3), collector.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.success)]);
-    try std.testing.expectEqual(@as(u64, 1), collector.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.client_error)]);
-    try std.testing.expectEqual(@as(u64, 1), collector.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.server_error)]);
+    const snap = collector.snapshot();
+    try std.testing.expectEqual(@as(u64, 5), snap.request_count);
+    try std.testing.expectEqual(@as(u64, 3), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.success)]);
+    try std.testing.expectEqual(@as(u64, 1), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.client_error)]);
+    try std.testing.expectEqual(@as(u64, 1), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.server_error)]);
 }
 
 test "HttpMetricsCollector avg duration" {
@@ -233,4 +255,41 @@ test "HttpMetricsCollector generate report" {
 
     try std.testing.expect(std.mem.containsAtLeast(u8, report, 1, "HTTP Metrics Report"));
     try std.testing.expect(std.mem.containsAtLeast(u8, report, 1, "Total Requests"));
+}
+
+test "HttpMetricsCollector lock-free concurrent updates stay exact" {
+    var collector = HttpMetricsCollector.init();
+    const threads_n: usize = 8;
+    const iters: usize = 500;
+    const Worker = struct {
+        fn run(c: *HttpMetricsCollector) void {
+            for (0..iters) |_| {
+                c.beginRequest();
+                c.endRequest(200, 0.002);
+            }
+        }
+    };
+    var threads: [threads_n]std.Thread = undefined;
+    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, Worker.run, .{&collector});
+    for (threads) |th| th.join();
+
+    const snap = collector.snapshot();
+    try std.testing.expectEqual(@as(u64, threads_n * iters), snap.request_count);
+    try std.testing.expectEqual(@as(u64, threads_n * iters), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.success)]);
+    try std.testing.expectEqual(@as(u64, 0), snap.in_flight);
+    try std.testing.expect(snap.min_duration_seconds <= 0.0021);
+    try std.testing.expect(snap.max_duration_seconds >= 0.0019);
+}
+
+test "HttpMetricsCollector zero-request report avoids +inf min duration and guards bad elapsed" {
+    const allocator = std.testing.allocator;
+    var collector = HttpMetricsCollector.init();
+
+    try std.testing.expectEqual(@as(f64, 0.0), collector.requestRate(-5.0));
+    try std.testing.expectEqual(@as(f64, 0.0), collector.requestRate(std.math.nan(f64)));
+
+    const report = try collector.generateReport(allocator);
+    defer allocator.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "inf") == null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "Min Duration:      0.000ms") != null);
 }

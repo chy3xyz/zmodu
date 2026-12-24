@@ -26,76 +26,104 @@ fn isPrintableAsciiToken(s: []const u8) bool {
     return true;
 }
 
-/// Prefer W3C `traceparent`, then opaque/hex `x-trace-id`, else mint a TraceId.
-/// When the correlation id is a real 32-hex TraceId, also emit response
-/// `traceparent` with a fresh span id for this hop (`sampled` from inbound flags,
-/// or `true` when minting).
-fn resolveRequestTrace(ctx: *api.Context) !struct { id: []u8, emit_traceparent: bool, sampled: bool } {
-    if (ctx.header("traceparent")) |tp| {
-        if (DistributedTracer.parseTraceparent(tp)) |prop| {
-            const id = try prop.trace_id.toString(ctx.allocator);
-            return .{ .id = id, .emit_traceparent = true, .sampled = prop.sampled };
-        }
-    }
-
-    if (ctx.header("x-trace-id")) |raw| {
-        if (isPrintableAsciiToken(raw)) {
-            if (DistributedTracer.TraceId.parseHex(raw)) |_| {
-                return .{ .id = try ctx.allocator.dupe(u8, raw), .emit_traceparent = true, .sampled = true };
-            }
-            return .{ .id = try ctx.allocator.dupe(u8, raw), .emit_traceparent = false, .sampled = true };
-        }
-    }
-
-    const tid = DistributedTracer.TraceId.generate();
-    return .{ .id = try tid.toString(ctx.allocator), .emit_traceparent = true, .sampled = true };
-}
-
 fn setResponseTraceparent(ctx: *api.Context, trace_id_hex: []const u8, span_id_hex: []const u8, sampled: bool) !void {
     const flags: []const u8 = if (sampled) "01" else "00";
+    var stack_buf: [64]u8 = undefined;
+    if (std.fmt.bufPrint(&stack_buf, "00-{s}-{s}-{s}", .{ trace_id_hex, span_id_hex, flags })) |tp| {
+        try ctx.setHeader("traceparent", tp);
+        return;
+    } else |_| {}
     const tp = try ctx.allocator.print("00-{s}-{s}-{s}", .{ trace_id_hex, span_id_hex, flags });
     defer ctx.allocator.free(tp);
     try ctx.setHeader("traceparent", tp);
 }
 
 fn setResponseTraceparentFreshSpan(ctx: *api.Context, trace_id_hex: []const u8, sampled: bool) !void {
-    const sid = try DistributedTracer.SpanId.generate().toString(ctx.allocator);
-    defer ctx.allocator.free(sid);
-    try setResponseTraceparent(ctx, trace_id_hex, sid, sampled);
+    const sid = DistributedTracer.SpanId.generate();
+    var sid_buf: [16]u8 = undefined;
+    const sid_hex = try std.fmt.bufPrint(&sid_buf, "{x:016}", .{sid.id});
+    try setResponseTraceparent(ctx, trace_id_hex, sid_hex, sampled);
 }
 
+pub const TracingOptions = struct {
+    /// Emit one `std.log.info` line per request. Under high-concurrency
+    /// keep-alive load (`c >= 50`) this contends on the process-wide stderr
+    /// mutex; set `false` when access logging is disabled or offloaded.
+    log_requests: bool = true,
+};
+
 /// Tracing middleware — injects `x-trace-id` (+ W3C `traceparent` when applicable)
-/// and logs request timing. Correlation only — no `DistributedTracer` span.
+/// and optionally logs request timing. Correlation only — no `DistributedTracer` span.
 /// For real server spans + OTLP, use `tracingWithTracer`.
 /// Usage: `server.addMiddleware(tracing())`.
 pub fn tracing() api.Middleware {
+    return tracingWith(.{});
+}
+
+/// Configurable variant of `tracing()` (`log_requests = false` keeps full
+/// `traceparent` / `x-trace-id` / `ctx.setTraceId` correlation with zero
+/// per-request stderr lock contention).
+pub fn tracingWith(comptime opts: TracingOptions) api.Middleware {
     return .{
         .func = struct {
             fn mw(ctx: *api.Context, next: api.HandlerFn, _: ?*anyopaque) anyerror!void {
-                const resolved = try resolveRequestTrace(ctx);
-                defer ctx.allocator.free(resolved.id);
+                var tid_stack: [32]u8 = undefined;
+                var owned_id: ?[]u8 = null;
+                defer if (owned_id) |id| ctx.allocator.free(id);
+
+                var trace_id: []const u8 = "";
+                var emit_traceparent = true;
+                var sampled = true;
+
+                if (ctx.header("traceparent")) |tp| {
+                    if (DistributedTracer.parseTraceparent(tp)) |prop| {
+                        trace_id = std.fmt.bufPrint(&tid_stack, "{x:0>16}{x:0>16}", .{ prop.trace_id.high, prop.trace_id.low }) catch "";
+                        sampled = prop.sampled;
+                    }
+                }
+                if (trace_id.len == 0) {
+                    if (ctx.header("x-trace-id")) |raw| {
+                        if (isPrintableAsciiToken(raw)) {
+                            emit_traceparent = DistributedTracer.TraceId.parseHex(raw) != null;
+                            if (raw.len <= tid_stack.len) {
+                                @memcpy(tid_stack[0..raw.len], raw);
+                                trace_id = tid_stack[0..raw.len];
+                            } else {
+                                owned_id = try ctx.allocator.dupe(u8, raw);
+                                trace_id = owned_id.?;
+                            }
+                        }
+                    }
+                }
+                if (trace_id.len == 0) {
+                    const tid = DistributedTracer.TraceId.generate();
+                    trace_id = std.fmt.bufPrint(&tid_stack, "{x:0>16}{x:0>16}", .{ tid.high, tid.low }) catch "";
+                }
 
                 // Hand it to the request, not just to the response header: this
                 // is what lets a handler do `ctx.logScope("m")` and get every
                 // line tagged, and what makes the timing line below correlate
                 // with the handler's own lines.
-                try ctx.setTraceId(resolved.id);
-                try ctx.setHeader("x-trace-id", resolved.id);
-                if (resolved.emit_traceparent) {
-                    try setResponseTraceparentFreshSpan(ctx, resolved.id, resolved.sampled);
+                try ctx.setTraceId(trace_id);
+                try ctx.setHeader("x-trace-id", trace_id);
+                if (emit_traceparent) {
+                    try setResponseTraceparentFreshSpan(ctx, trace_id, sampled);
                 }
 
-                const start_ns = Time.monotonicNow();
-                try next(ctx);
-
-                const elapsed_us = @divTrunc(Time.monotonicNow() - start_ns, std.time.ns_per_us);
-                std.log.info("[trace={s}] {s} {s} → {d} ({d}μs)", .{
-                    resolved.id,
-                    ctx.method.toString(),
-                    ctx.raw_path,
-                    ctx.status_code,
-                    elapsed_us,
-                });
+                if (opts.log_requests) {
+                    const start_ns = Time.monotonicNow();
+                    try next(ctx);
+                    const elapsed_us = @divTrunc(Time.monotonicNow() - start_ns, std.time.ns_per_us);
+                    std.log.info("[trace={s}] {s} {s} → {d} ({d}μs)", .{
+                        trace_id,
+                        ctx.method.toString(),
+                        ctx.raw_path,
+                        ctx.status_code,
+                        elapsed_us,
+                    });
+                } else {
+                    try next(ctx);
+                }
             }
         }.mw,
     };
@@ -589,4 +617,25 @@ test "tracingWithTracer marks 5xx as ERROR" {
     }.n, mw.user_data);
     try std.testing.expect(held.?.status == .ERROR);
     try std.testing.expectEqualStrings("503", held.?.attributes.get("http.status_code").?);
+}
+
+test "tracingWith log_requests=false still propagates traceparent, x-trace-id, and ctx.traceId" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.init(allocator, .GET, "/ping");
+    defer ctx.deinit();
+
+    const mw = tracingWith(.{ .log_requests = false });
+    try mw.func(&ctx, struct {
+        fn n(c: *api.Context) anyerror!void {
+            c.status_code = 200;
+        }
+    }.n, mw.user_data);
+
+    const tid = ctx.traceId().?;
+    try std.testing.expectEqual(@as(usize, 32), tid.len);
+    try std.testing.expectEqualStrings(tid, ctx.response_headers.get("x-trace-id").?);
+    const out_tp = ctx.response_headers.get("traceparent").?;
+    try std.testing.expect(std.mem.startsWith(u8, out_tp, "00-"));
+    try std.testing.expectEqualStrings(tid, out_tp[3..35]);
+    try std.testing.expect(std.mem.endsWith(u8, out_tp, "-01"));
 }

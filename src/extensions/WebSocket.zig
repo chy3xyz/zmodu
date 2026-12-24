@@ -511,25 +511,26 @@ pub const WebSocketServer = struct {
             };
             return;
         };
-        // Validate Origin header if allowed_origins is configured
+        // Validate Origin header if allowed_origins is configured (fail-closed:
+        // missing or non-allowlisted Origin is rejected with 403 Forbidden).
         if (self.allowed_origins.len > 0) {
-            const origin = extractHeaderValue(request, "Origin: ");
+            const origin = extractHeaderValue(request, "Origin");
+            var origin_allowed = false;
             if (origin) |o| {
-                var origin_allowed = false;
                 for (self.allowed_origins) |allowed| {
                     if (std.mem.eql(u8, allowed, o)) {
                         origin_allowed = true;
                         break;
                     }
                 }
-                if (!origin_allowed) {
-                    const response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
-                    // Same raw, bounded, write-and-flush shape as the 400 above.
-                    sockread.writeFullBounded(conn, response, self.write_timeout_ms) catch |err| {
-                        std.log.debug("[ws] handshake write failed (peer gone?): {s}", .{@errorName(err)});
-                    };
-                    return;
-                }
+            }
+            if (!origin_allowed) {
+                const response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                // Same raw, bounded, write-and-flush shape as the 400 above.
+                sockread.writeFullBounded(conn, response, self.write_timeout_ms) catch |err| {
+                    std.log.debug("[ws] handshake write failed (peer gone?): {s}", .{@errorName(err)});
+                };
+                return;
             }
         }
 
@@ -613,11 +614,21 @@ pub const WebSocketServer = struct {
         client.release();
     }
 
+    /// Case-insensitive HTTP/1.1 header lookup walking `request` line-by-line
+    /// after the request line. Accepts either `"Origin"` or `"Origin: "` as
+    /// `header_name` and only matches exact field names (so `X-Fake-Origin:`
+    /// cannot match `Origin`).
     fn extractHeaderValue(request: []const u8, header_name: []const u8) ?[]const u8 {
-        if (std.mem.indexOf(u8, request, header_name)) |idx| {
-            const value_start = idx + header_name.len;
-            if (std.mem.indexOf(u8, request[value_start..], "\r\n")) |end| {
-                return std.mem.trim(u8, request[value_start .. value_start + end], " \t");
+        const want = std.mem.trimEnd(u8, header_name, ": \t");
+        if (want.len == 0) return null;
+        var lines = std.mem.splitSequence(u8, request, "\r\n");
+        _ = lines.first(); // skip request line
+        while (lines.next()) |line| {
+            if (line.len == 0) break;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(name, want)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
             }
         }
         return null;
@@ -968,11 +979,16 @@ pub const WebSocketClient = struct {
         if (payload_len == 126) {
             var ext: [2]u8 = undefined;
             try readFull(r, &ext);
-            payload_len = @as(usize, @intCast(std.mem.readInt(u16, &ext, .big)));
+            payload_len = @as(usize, std.mem.readInt(u16, &ext, .big));
         } else if (payload_len == 127) {
             var ext: [8]u8 = undefined;
             try readFull(r, &ext);
-            payload_len = @as(usize, @intCast(std.mem.readInt(u64, &ext, .big)));
+            const raw_len = std.mem.readInt(u64, &ext, .big);
+            // RFC 6455 §5.2: MSB of 64-bit extended payload length MUST be 0,
+            // and bounds-check in u64 before narrowing to usize.
+            if ((raw_len >> 63) != 0) return error.PayloadTooLarge;
+            if (raw_len > self.server.max_frame_size) return error.PayloadTooLarge;
+            payload_len = @intCast(raw_len);
         }
 
         var mask_key: [4]u8 = undefined;
@@ -2557,4 +2573,95 @@ test "WebSocketClient: a second writer waits for the frame lock instead of inter
     // ...and once the lock was free the frame went out whole: FINAL|text, 1-byte
     // payload, no mask (server → client).
     try std.testing.expectEqual(@as(usize, 3), pair.drain(3));
+}
+
+test "WebSocketServer extractHeaderValue matches exact field names case-insensitively" {
+    const req_lower =
+        "GET /ws HTTP/1.1\r\n" ++
+        "X-Fake-Origin: https://allowed.example\r\n" ++
+        "origin: https://evil.example\r\n" ++
+        "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+    try std.testing.expectEqualStrings("https://evil.example", WebSocketServer.extractHeaderValue(req_lower, "Origin").?);
+    try std.testing.expectEqualStrings("dGhlIHNhbXBsZSBub25jZQ==", WebSocketServer.extractHeaderValue(req_lower, "Sec-WebSocket-Key: ").?);
+
+    // Must not match a substring inside another header name (`X-Fake-Origin`).
+    const req_fake_only =
+        "GET /ws HTTP/1.1\r\n" ++
+        "X-Fake-Origin: https://allowed.example\r\n\r\n";
+    try std.testing.expectEqual(@as(?[]const u8, null), WebSocketServer.extractHeaderValue(req_fake_only, "Origin"));
+}
+
+test "WebSocketServer enforces allowed_origins fail-closed (missing or lowercase Origin rejected with 403)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Case = struct {
+        req: []const u8,
+        expect_status: []const u8,
+    };
+    const cases = [_]Case{
+        // Missing Origin header when allowed_origins is non-empty -> 403 (fail-closed)
+        .{
+            .req = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            .expect_status = "HTTP/1.1 403 Forbidden",
+        },
+        // Lowercase disallowed origin -> 403 (must not bypass case-sensitively)
+        .{
+            .req = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\norigin: https://evil.example\r\n\r\n",
+            .expect_status = "HTTP/1.1 403 Forbidden",
+        },
+    };
+
+    for (cases) |c| {
+        var server = WebSocketServer.init(allocator, io, 0);
+        defer server.deinit();
+        server.is_running = true;
+        defer server.is_running = false;
+        server.allowed_origins = &.{"https://trusted.example"};
+
+        var fds: [2]std.posix.socket_t = undefined;
+        const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            else => return error.SkipZigTest,
+        }
+        defer _ = std.posix.system.close(fds[1]);
+
+        try std.testing.expectEqual(@as(isize, @intCast(c.req.len)), std.c.write(fds[1], c.req.ptr, c.req.len));
+        const conn = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+        server.handleConnection(conn);
+
+        var resp_buf: [256]u8 = undefined;
+        const n = try std.posix.read(fds[1], &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..n], c.expect_status));
+    }
+}
+
+test "WebSocketClient readFrame rejects 64-bit payload length with MSB set" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server = WebSocketServer.init(allocator, io, 0);
+    defer server.deinit();
+
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+
+    // FIN+text, payload_len=127, 64-bit extended length with MSB=1 (RFC 6455 violation).
+    const bad_frame = [_]u8{ 0x81, 0x7F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04 };
+    try std.testing.expectEqual(@as(isize, @intCast(bad_frame.len)), std.c.write(fds[1], &bad_frame, bad_frame.len));
+
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    var client = WebSocketClient.init(allocator, stream, io, &server);
+    var rbuf: [64]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var frame_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.PayloadTooLarge, client.readFrame(&reader, &frame_buf));
 }

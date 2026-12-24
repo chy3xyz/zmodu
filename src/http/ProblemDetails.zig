@@ -136,6 +136,10 @@ pub const ProblemDetails = struct {
             w.writeAll(",\"instance\":") catch return fbs.buffered();
             writeJsonString(w, inst) catch return fbs.buffered();
         }
+        if (self.type) |t| {
+            w.writeAll(",\"type\":") catch return fbs.buffered();
+            writeJsonString(w, t) catch return fbs.buffered();
+        }
         w.writeAll("}") catch return fbs.buffered();
         return fbs.buffered();
     }
@@ -314,6 +318,14 @@ test "ProblemDetails.writeToBuf is allocation-free and truncates safely" {
     var tiny: [13]u8 = undefined;
     const truncated = problem.writeToBuf(&tiny);
     try std.testing.expectEqualStrings("{\"status\":413", truncated);
+
+    // Typed problem also emits "type" in writeToBuf, matching toJson.
+    const typed = ProblemDetails.initTyped(422, "https://example.com/err", "bad");
+    const typed_body = typed.writeToBuf(&buf);
+    try std.testing.expectEqualStrings(
+        "{\"status\":422,\"title\":\"Unprocessable Entity\",\"detail\":\"bad\",\"type\":\"https://example.com/err\"}",
+        typed_body,
+    );
 }
 
 test "ValidationProblem basic" {

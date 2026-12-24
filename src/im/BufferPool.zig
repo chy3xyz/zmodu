@@ -119,12 +119,12 @@ pub const BufferPool = struct {
         if (self.max == 0 or self.free.items.len < self.max) {
             self.free.append(self.allocator, buf) catch {
                 self.allocator.free(buf);
-                self.allocated -= 1;
+                self.allocated -|= 1;
                 return;
             };
         } else {
             self.allocator.free(buf);
-            self.allocated -= 1;
+            self.allocated -|= 1;
         }
     }
 
@@ -485,4 +485,24 @@ test "deinit waits for a held lock instead of freeing underneath its holder" {
 
     try std.testing.expect(!ran_while_locked);
     try std.testing.expect(Task.deinited.load(.acquire));
+}
+
+test "BufferPool release does not underflow allocated on overflow free" {
+    var pool = BufferPool.init(std.testing.allocator, std.testing.io, 1);
+    defer pool.deinit();
+
+    // Fill the pool to its cap (1).
+    const b1 = try pool.acquire();
+    pool.release(b1);
+    try std.testing.expectEqual(@as(usize, 1), pool.allocated);
+
+    // Release externally allocated buffers beyond cap; allocated must saturate
+    // at 0 rather than underflowing.
+    const ext = try std.testing.allocator.alloc(u8, 4096);
+    pool.release(ext);
+    try std.testing.expectEqual(@as(usize, 0), pool.allocated);
+
+    const ext2 = try std.testing.allocator.alloc(u8, 4096);
+    pool.release(ext2);
+    try std.testing.expectEqual(@as(usize, 0), pool.allocated);
 }

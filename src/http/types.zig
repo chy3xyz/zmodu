@@ -1114,7 +1114,8 @@ pub const Context = struct {
     pub fn bindJson(self: *const Context, comptime T: type) !T {
         if (self.body == null) return error.NoBody;
         var parsed = std.json.parseFromSlice(T, self.allocator, self.body.?, .{ .ignore_unknown_fields = true }) catch |err| {
-            std.log.err("bindJson({s}) failed: {s} body_len={d}", .{ @typeName(T), @errorName(err), self.body.?.len });
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.log.warn("bindJson({s}) failed: {s} body_len={d}", .{ @typeName(T), @errorName(err), self.body.?.len });
             return error.InvalidJson;
         };
         defer parsed.deinit();
@@ -1135,7 +1136,8 @@ pub const Context = struct {
     pub fn bindJsonLoose(self: *const Context, comptime T: type) !T {
         if (self.body == null) return error.NoBody;
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.body.?, .{ .ignore_unknown_fields = true }) catch |err| {
-            std.log.err("bindJsonLoose({s}) failed: {s}", .{ @typeName(T), @errorName(err) });
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.log.warn("bindJsonLoose({s}) failed: {s}", .{ @typeName(T), @errorName(err) });
             return error.InvalidJson;
         };
         defer parsed.deinit();
@@ -1146,14 +1148,19 @@ pub const Context = struct {
         // (deep-copied too, so every slice field is uniformly owned).
         const s = @typeInfo(T).@"struct";
         var result: T = undefined;
-        var filled: [s.field_names.len]bool = undefined;
+        var filled: [s.field_names.len]bool = @splat(false);
+        errdefer {
+            inline for (s.field_names, 0..) |fname, f_idx| {
+                if (filled[f_idx]) freeDeepCopy(@field(result, fname), self.allocator);
+            }
+        }
         inline for (s.field_names, s.field_types, 0..) |fname, F, i| {
-            filled[i] = false;
             @field(result, fname) = std.mem.zeroes(F);
             if (findLooseField(parsed.value.object, fname)) |matched| {
                 if (matched != .null) { // null → keep declared default
-                    var field_parsed = std.json.parseFromValue(F, self.allocator, matched, .{}) catch |err| {
-                        std.log.err("bindJsonLoose({s}) field '{s}': {s}", .{ @typeName(T), fname, @errorName(err) });
+                    var field_parsed = std.json.parseFromValue(F, self.allocator, matched, .{ .ignore_unknown_fields = true }) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        std.log.warn("bindJsonLoose({s}) field '{s}': {s}", .{ @typeName(T), fname, @errorName(err) });
                         return error.InvalidJson;
                     };
                     defer field_parsed.deinit();
@@ -1166,6 +1173,7 @@ pub const Context = struct {
             if (!filled[i]) {
                 if (attrs.defaultValue(F)) |d| {
                     @field(result, fname) = try deepCopy(d, self.allocator);
+                    filled[i] = true;
                 }
             }
         }
@@ -1487,6 +1495,36 @@ fn findLooseField(obj: std.json.ObjectMap, fname: []const u8) ?std.json.Value {
     return null;
 }
 
+pub fn freeDeepCopy(value: anytype, allocator: std.mem.Allocator) void {
+    const T = @TypeOf(value);
+    if (comptime T == []const u8 or T == []u8) {
+        if (value.len > 0) allocator.free(value);
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            inline for (s.field_names) |f_name| {
+                freeDeepCopy(@field(value, f_name), allocator);
+            }
+        },
+        .optional => {
+            if (value) |v| freeDeepCopy(v, allocator);
+        },
+        .array => {
+            for (value) |elem| freeDeepCopy(elem, allocator);
+        },
+        .pointer => |p| {
+            if (p.size == .slice) {
+                if (p.child != u8) {
+                    for (value) |elem| freeDeepCopy(elem, allocator);
+                }
+                if (value.len > 0) allocator.free(value);
+            }
+        },
+        else => {},
+    }
+}
+
 pub fn deepCopy(value: anytype, allocator: std.mem.Allocator) !@TypeOf(value) {
     const T = @TypeOf(value);
     if (comptime T == []const u8 or T == []u8) {
@@ -1495,8 +1533,15 @@ pub fn deepCopy(value: anytype, allocator: std.mem.Allocator) !@TypeOf(value) {
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             var copy: T = undefined;
+            var copied: usize = 0;
+            errdefer {
+                inline for (s.field_names, 0..) |f_name, f_idx| {
+                    if (f_idx < copied) freeDeepCopy(@field(copy, f_name), allocator);
+                }
+            }
             inline for (s.field_names) |f_name| {
                 @field(copy, f_name) = try deepCopy(@field(value, f_name), allocator);
+                copied += 1;
             }
             return copy;
         },
@@ -1506,8 +1551,13 @@ pub fn deepCopy(value: anytype, allocator: std.mem.Allocator) !@TypeOf(value) {
         },
         .array => {
             var copy: T = undefined;
+            var copied: usize = 0;
+            errdefer {
+                for (0..copied) |j| freeDeepCopy(copy[j], allocator);
+            }
             for (value, 0..) |elem, i| {
                 copy[i] = try deepCopy(elem, allocator);
+                copied += 1;
             }
             return copy;
         },
@@ -1520,8 +1570,14 @@ pub fn deepCopy(value: anytype, allocator: std.mem.Allocator) !@TypeOf(value) {
             if (p.size == .slice) {
                 const Child = p.child;
                 var copy = try allocator.alloc(Child, value.len);
+                var copied: usize = 0;
+                errdefer {
+                    for (0..copied) |j| freeDeepCopy(copy[j], allocator);
+                    allocator.free(copy);
+                }
                 for (value, 0..) |elem, i| {
                     copy[i] = try deepCopy(elem, allocator);
+                    copied += 1;
                 }
                 return copy;
             }
@@ -1587,4 +1643,33 @@ test "textBorrowed skips response_body copy" {
     try std.testing.expectEqualStrings("pong", ctx.responseBody());
     try std.testing.expectEqual(@as(usize, 0), ctx.response_body.items.len);
     try std.testing.expect(ctx.response_body_view != null);
+}
+
+test "bindJsonLoose frees earlier fields on later field parse failure" {
+    const allocator = std.testing.allocator;
+    const Dto = struct {
+        user_name: []const u8 = "",
+        tags: []const []const u8 = &.{},
+        count: u32 = 0,
+    };
+    var ctx = try Context.init(allocator, .POST, "/x");
+    defer ctx.deinit();
+    ctx.body = "{\"userName\":\"alice\",\"tags\":[\"a\",\"b\"],\"count\":\"not-an-int\"}";
+    try std.testing.expectError(error.InvalidJson, ctx.bindJsonLoose(Dto));
+}
+
+test "deepCopy rolls back partial allocations on OOM" {
+    const allocator = std.testing.allocator;
+    const Payload = struct {
+        name: []const u8,
+        tags: []const []const u8,
+    };
+    const src = Payload{ .name = "hello", .tags = &.{ "one", "two", "three" } };
+    const Scan = struct {
+        fn run(a: std.mem.Allocator, p: Payload) !void {
+            const c = try deepCopy(p, a);
+            freeDeepCopy(c, a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{src});
 }

@@ -28,7 +28,7 @@ pub const HotReloader = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     watch_paths: ArrayList([]const u8),
-    is_watching: bool,
+    is_watching: std.atomic.Value(bool),
     watch_thread: ?std.Thread,
     file_hashes: std.StringHashMap(u64),
     on_change_cb: ?*const fn ([]const u8) void,
@@ -38,7 +38,7 @@ pub const HotReloader = struct {
             .allocator = allocator,
             .io = io,
             .watch_paths = ArrayList([]const u8).init(allocator),
-            .is_watching = false,
+            .is_watching = std.atomic.Value(bool).init(false),
             .watch_thread = null,
             .file_hashes = std.StringHashMap(u64).init(allocator),
             .on_change_cb = null,
@@ -82,17 +82,18 @@ pub const HotReloader = struct {
 
     /// Start watching for changes
     pub fn startWatching(self: *Self) !void {
-        if (self.is_watching) return;
+        if (self.is_watching.swap(true, .acq_rel)) return;
 
-        self.is_watching = true;
-
-        self.watch_thread = try std.Thread.spawn(.{}, watchLoop, .{self});
+        self.watch_thread = std.Thread.spawn(.{}, watchLoop, .{self}) catch |err| {
+            self.is_watching.store(false, .release);
+            return err;
+        };
 
         std.log.info("[HotReloader] Started watching for changes", .{});
     }
 
     pub fn stopWatching(self: *Self) void {
-        self.is_watching = false;
+        self.is_watching.store(false, .release);
         if (self.watch_thread) |thread| {
             thread.join();
             self.watch_thread = null;
@@ -100,7 +101,7 @@ pub const HotReloader = struct {
     }
 
     fn watchLoop(self: *Self) void {
-        while (self.is_watching) {
+        while (self.is_watching.load(.acquire)) {
             self.checkForChanges() catch |err| {
                 std.log.err("[HotReloader] Error checking for changes: {}", .{err});
             };
@@ -138,7 +139,12 @@ pub const HotReloader = struct {
                             self.handleFileChange(full_path);
                         }
                     } else {
-                        // New file
+                        // New file: dupe key so map owns it past `defer free(full_path)`.
+                        const key_copy = self.allocator.dupe(u8, full_path) catch |err| {
+                            _ = self.file_hashes.remove(full_path);
+                            return err;
+                        };
+                        entry_result.key_ptr.* = key_copy;
                         entry_result.value_ptr.* = current_hash;
                     }
                 }
@@ -167,9 +173,17 @@ pub const HotReloader = struct {
                     defer self.allocator.free(full_path);
 
                     const hash = try self.hashFile(full_path);
-                    const path_copy = try self.allocator.dupe(u8, full_path);
-
-                    try self.file_hashes.put(path_copy, hash);
+                    const gop = try self.file_hashes.getOrPut(full_path);
+                    if (gop.found_existing) {
+                        gop.value_ptr.* = hash;
+                    } else {
+                        const path_copy = self.allocator.dupe(u8, full_path) catch |err| {
+                            _ = self.file_hashes.remove(full_path);
+                            return err;
+                        };
+                        gop.key_ptr.* = path_copy;
+                        gop.value_ptr.* = hash;
+                    }
                 }
             }
         }
@@ -271,7 +285,7 @@ test "HotReloader init and deinit" {
     var reloader = HotReloader.init(allocator, std.testing.io);
     defer reloader.deinit();
 
-    try std.testing.expect(!reloader.is_watching);
+    try std.testing.expect(!reloader.is_watching.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), reloader.getWatchedFiles().len);
 }
 
@@ -293,6 +307,14 @@ test "HotReloader watchPath" {
     try reloader.watchPath(base_path);
     try std.testing.expectEqual(@as(usize, 1), reloader.getWatchedFiles().len);
     try std.testing.expectEqual(@as(usize, 1), reloader.getWatchedFileCount());
+
+    // Newly added file discovered by checkForChanges must own its key copy
+    // (previously stored freed `full_path` causing UAF + double-free on deinit).
+    const file2 = try tmp_dir.dir.createFile(std.testing.io, "added.zig", .{});
+    try file2.writeStreamingAll(std.testing.io, "pub const y = 2;");
+    std.Io.File.close(file2, std.testing.io);
+    try reloader.checkForChanges();
+    try std.testing.expectEqual(@as(usize, 2), reloader.getWatchedFileCount());
 }
 
 test "ModuleSnapshot basic operations" {

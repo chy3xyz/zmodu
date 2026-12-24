@@ -230,7 +230,7 @@ pub fn auditAuthCoverage(
         if (e.is_sse) continue;
         const path = try concreteCatalogPath(allocator, e.path);
         defer allocator.free(path);
-        const expect_401 = e.auth != .public;
+        const expect_401 = e.auth != .public and e.auth != .optional;
         var resp = dispatch(server, e.method, path, null) catch {
             // Handler ran and errored (e.g. no recover middleware) → reached.
             if (expect_401) {
@@ -577,6 +577,7 @@ test "auditAuthCoverage flags meta ↔ runtime drift" {
         }
         pub const routes = [_]comptime_router2.RouteSpec(State){
             .{ .method = .GET, .path = "health", .handler = ok, .meta = .{ .auth = .public } },
+            .{ .method = .GET, .path = "feed", .handler = ok, .meta = .{ .auth = .optional } },
             .{ .method = .GET, .path = "list", .handler = ok, .meta = .{ .auth = .jwt } },
             .{ .method = .GET, .path = "{id}", .handler = ok, .meta = .{ .auth = .jwt } },
         };

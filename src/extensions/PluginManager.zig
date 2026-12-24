@@ -58,10 +58,16 @@ pub const PluginManager = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        // Unload all plugins
+        // Free every registered plugin directly without mutating the map while
+        // iterating, and never read `entry.name` after freeing it.
         var iter = self.plugins.iterator();
         while (iter.next()) |entry| {
-            self.unloadPlugin(entry.value_ptr.name);
+            if (entry.value_ptr.deinit_fn) |deinit_fn| {
+                deinit_fn();
+            }
+            self.allocator.free(entry.value_ptr.name);
+            self.allocator.free(entry.value_ptr.path);
+            self.allocator.free(entry.value_ptr.version);
         }
         self.plugins.deinit();
         self.* = undefined;
@@ -129,12 +135,12 @@ pub const PluginManager = struct {
         const owned_version = entry.version;
 
         _ = self.plugins.remove(name); // `name` is still valid here
+        // Log before freeing: `name` may alias `owned_name`.
+        std.log.info("[PluginManager] Unloaded plugin: {s}", .{owned_name});
 
         self.allocator.free(owned_name);
         self.allocator.free(owned_path);
         self.allocator.free(owned_version);
-
-        std.log.info("[PluginManager] Unloaded plugin: {s}", .{name});
     }
 
     /// Enable a plugin
@@ -374,4 +380,21 @@ test "PluginManager broadcastEvent dummy" {
     // Since we cannot set on_event_fn through public API, broadcast just iterates
     manager.broadcastEvent(dummy_event);
     // Test mainly verifies no crash
+}
+
+test "PluginManager unloadPlugin and deinit free multiple plugins without UAF" {
+    const allocator = std.testing.allocator;
+    var manager = PluginManager.init(allocator, "/tmp/plugins");
+    defer manager.deinit();
+
+    try manager.loadPlugin("alpha", "/tmp/plugins/alpha.so");
+    try manager.loadPlugin("beta", "/tmp/plugins/beta.so");
+    try std.testing.expectEqual(@as(usize, 2), manager.getPluginCount());
+
+    // Unload using the stored key slice itself to exercise aliasing safety.
+    const stored_name = manager.plugins.get("alpha").?.name;
+    manager.unloadPlugin(stored_name);
+    try std.testing.expectEqual(@as(usize, 1), manager.getPluginCount());
+    try std.testing.expect(!manager.isPluginLoaded("alpha"));
+    try std.testing.expect(manager.isPluginLoaded("beta"));
 }

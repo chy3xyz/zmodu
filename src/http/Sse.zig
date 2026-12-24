@@ -16,6 +16,14 @@ pub fn lastEventId(ctx: anytype) ?[]const u8 {
     return ctx.headers.get("last-event-id");
 }
 
+/// Reject CR/LF/NUL in single-line SSE fields (`event`, `id`) so attacker-
+/// influenced values cannot break out of the field line and forge new events.
+fn validateSingleLineField(value: []const u8) error{InvalidSseField}!void {
+    for (value) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return error.InvalidSseField;
+    }
+}
+
 /// Write SSE `data:` lines, splitting on `\n` (and stripping trailing `\r`).
 fn writeDataField(w: anytype, data: []const u8) !void {
     if (data.len == 0) {
@@ -152,6 +160,8 @@ pub const SseWriter = struct {
 
     /// Send a named event with data (multi-line `data` split into multiple `data:` lines).
     pub fn sendEvent(self: *SseWriter, event: []const u8, data: []const u8) !void {
+        try validateSingleLineField(event);
+        if (self.last_id) |id| try validateSingleLineField(id);
         if (self.head_request) return;
         var buf: [4096]u8 = undefined;
         var w = self.writer(&buf);
@@ -173,6 +183,7 @@ pub const SseWriter = struct {
 
     /// Send a data-only event (event type defaults to "message" in browsers).
     pub fn sendData(self: *SseWriter, data: []const u8) !void {
+        if (self.last_id) |id| try validateSingleLineField(id);
         if (self.head_request) return;
         var buf: [4096]u8 = undefined;
         var w = self.writer(&buf);
@@ -189,8 +200,10 @@ pub const SseWriter = struct {
         self.event_count += 1;
     }
 
-    /// Send a multi-line data event. Each string in data_lines becomes a `data:` line.
+    /// Send a multi-line data event. Each string in data_lines becomes `data:` line(s).
     pub fn sendMultiLine(self: *SseWriter, event: []const u8, data_lines: []const []const u8) !void {
+        try validateSingleLineField(event);
+        if (self.last_id) |id| try validateSingleLineField(id);
         if (self.head_request) return;
         var buf: [4096]u8 = undefined;
         var w = self.writer(&buf);
@@ -204,9 +217,7 @@ pub const SseWriter = struct {
         try w.write(event);
         try w.write("\n");
         for (data_lines) |line| {
-            try w.write("data: ");
-            try w.write(line);
-            try w.write("\n");
+            try writeDataField(&w, line);
         }
         try w.write("\n");
         try w.flush();
@@ -232,13 +243,18 @@ pub const SseWriter = struct {
     }
 
     /// Send an SSE comment (ignored by clients, useful for keep-alive).
+    /// Multi-line comments are split so every line starts with `: `.
     pub fn sendComment(self: *SseWriter, comment: []const u8) !void {
         if (self.head_request) return;
         var buf: [4096]u8 = undefined;
         var w = self.writer(&buf);
-        try w.write(": ");
-        try w.write(comment);
-        try w.write("\n");
+        var it = std.mem.splitScalar(u8, comment, '\n');
+        while (it.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            try w.write(": ");
+            try w.write(line);
+            try w.write("\n");
+        }
         try w.flush();
     }
 
@@ -315,6 +331,8 @@ pub const SseRecorder = struct {
     }
 
     pub fn sendEvent(self: *SseRecorder, event: []const u8, data: []const u8) !void {
+        try validateSingleLineField(event);
+        if (self.last_id) |id| try validateSingleLineField(id);
         if (self.last_id) |id| {
             try self.buf.appendSlice(self.allocator, "id: ");
             try self.buf.appendSlice(self.allocator, id);
@@ -329,6 +347,12 @@ pub const SseRecorder = struct {
     }
 
     pub fn sendData(self: *SseRecorder, data: []const u8) !void {
+        if (self.last_id) |id| try validateSingleLineField(id);
+        if (self.last_id) |id| {
+            try self.buf.appendSlice(self.allocator, "id: ");
+            try self.buf.appendSlice(self.allocator, id);
+            try self.buf.appendSlice(self.allocator, "\n");
+        }
         try appendDataField(self.allocator, &self.buf, data);
         try self.buf.appendSlice(self.allocator, "\n");
         self.event_count += 1;
@@ -585,4 +609,18 @@ test "markSseResponse sets streaming so Server skips buffered rewrite" {
     // Same predicate Server uses before writeResponse:
     try std.testing.expect(!(ctx.responded and !ctx.streaming));
     try std.testing.expectEqualStrings("text/event-stream", ctx.response_headers.get("Content-Type").?);
+}
+
+test "SSE rejects CRLF injection in event/id and SseRecorder.sendData emits id" {
+    const allocator = std.testing.allocator;
+    var rec = SseRecorder.init(allocator);
+    defer rec.deinit();
+
+    try std.testing.expectError(error.InvalidSseField, rec.sendEvent("ok\nevent: evil", "x"));
+    rec.setId("1\r\nevent: evil");
+    try std.testing.expectError(error.InvalidSseField, rec.sendData("x"));
+
+    rec.setId("42");
+    try rec.sendData("hello");
+    try std.testing.expectEqualStrings("id: 42\ndata: hello\n\n", rec.bytes());
 }

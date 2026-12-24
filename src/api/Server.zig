@@ -33,6 +33,7 @@ const Http2Server = @import("../http/Http2Server.zig");
 const Http2 = @import("../http/Http2.zig");
 const Http2Tls = @import("../http/Http2Tls.zig");
 const Hpack = @import("../http/Hpack.zig");
+const ReactorMod = @import("../http/Reactor.zig");
 const GrpcServiceRegistry = @import("../extensions/GrpcTransport.zig").GrpcServiceRegistry;
 const Time = @import("../core/Time.zig");
 const sockread = @import("../core/sockread.zig");
@@ -436,6 +437,25 @@ const ConnReadBuf = struct {
         self.end = n;
     }
 
+    /// Non-blocking single-syscall read attempt. Returns `null` when the kernel
+    /// receive buffer is currently empty (`EAGAIN`), so keep-alive loops skip
+    /// `clock_gettime` + `poll` whenever the next request is already buffered.
+    fn tryReadNonBlocking(self: *ConnReadBuf, out: []u8) !?usize {
+        while (true) {
+            const rc = std.c.recv(self.stream.socket.handle, out.ptr, out.len, std.posix.MSG.DONTWAIT);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return error.EndOfStream;
+                    return n;
+                },
+                .INTR => continue,
+                .AGAIN => return null,
+                else => return error.ReadFailed,
+            }
+        }
+    }
+
     fn readInto(self: *ConnReadBuf, out: []u8, deadline_ns: ?i96) !usize {
         if (deadline_ns) |deadline| {
             const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
@@ -488,6 +508,31 @@ const ConnReadBuf = struct {
             if (self.end >= self.buf.len) return error.TooManyHeaders;
 
             const use_idle = is_idle and self.dataLen() == 0 and !used_idle;
+            // Fast path: when starting a fresh head read (before any deadline
+            // has been armed), try one non-blocking recv so buffered keep-alive
+            // requests avoid `Timestamp.now` + `poll` syscalls completely.
+            if (header_deadline == null) {
+                if (self.tryReadNonBlocking(self.buf[self.end..])) |maybe_n| {
+                    if (maybe_n) |n| {
+                        if (use_idle) used_idle = true;
+                        self.end += n;
+                        const avail = self.available();
+                        const search_start = if (scan_from > 3) scan_from - 3 else 0;
+                        if (std.mem.indexOf(u8, avail[search_start..], "\r\n\r\n")) |rel| {
+                            return search_start + rel;
+                        }
+                        scan_from = avail.len;
+                        continue;
+                    }
+                } else |err| switch (err) {
+                    error.ReadFailed => {
+                        if (use_idle) return error.EndOfStream;
+                        return error.ReadFailed;
+                    },
+                    error.EndOfStream => return error.EndOfStream,
+                }
+            }
+
             if (use_idle) {
                 used_idle = true;
             } else if (header_deadline == null) {
@@ -530,6 +575,44 @@ const ConnReadBuf = struct {
             const n = try self.readInto(out[filled..], deadline);
             filled += n;
         }
+    }
+
+    const initial_body_alloc_bytes: usize = 16 * 1024;
+
+    /// Incrementally allocate and read a `Content-Length` body up to
+    /// `content_len` bytes, capping the initial reservation to 16 KiB so a
+    /// slow-POST client advertising a multi-megabyte `Content-Length` cannot
+    /// force upfront memory amplification before sending payload bytes.
+    fn readBodyIncremental(
+        self: *ConnReadBuf,
+        allocator: std.mem.Allocator,
+        initial_bytes: []const u8,
+        content_len: usize,
+        timeout_ms: u32,
+    ) ![]u8 {
+        const initial_cap = @min(content_len, @max(initial_bytes.len, initial_body_alloc_bytes));
+        var body: std.ArrayList(u8) = .empty;
+        try body.ensureTotalCapacityPrecise(allocator, initial_cap);
+        if (initial_bytes.len > 0) {
+            body.appendSliceAssumeCapacity(initial_bytes);
+        }
+
+        const deadline = self.deadlineFromTimeout(timeout_ms);
+        while (body.items.len < content_len) {
+            const remaining = content_len - body.items.len;
+            if (body.items.len == body.capacity) {
+                const next_cap = @min(
+                    content_len,
+                    @max(body.capacity *| 2, body.items.len + @min(remaining, initial_body_alloc_bytes)),
+                );
+                try body.ensureTotalCapacityPrecise(allocator, next_cap);
+            }
+            const space = @min(remaining, body.capacity - body.items.len);
+            self.timed_out = false;
+            const n = try self.readInto(body.unusedCapacitySlice()[0..space], deadline);
+            body.items.len += n;
+        }
+        return body.items[0..content_len];
     }
 
     /// Discard up to `want` body bytes after `head_bytes` (buffer then socket).
@@ -1126,7 +1209,7 @@ test "keep-alive idle timeout closes quietly without a 408" {
 
 const Params = @import("../http/Params.zig").Params;
 
-const ParsedRequest = struct {
+pub const ParsedRequest = struct {
     method: Method,
     path: []const u8,
     raw_path: []const u8,
@@ -1623,6 +1706,18 @@ fn writeResponse(
     write_body: bool,
     write_timeout_ms: u32,
 ) !void {
+    return writeResponseInner(stream, status, headers, body, write_body, write_timeout_ms, true);
+}
+
+fn writeResponseInner(
+    stream: std.Io.net.Stream,
+    status: u16,
+    headers: std.StringHashMap([]const u8),
+    body: []const u8,
+    write_body: bool,
+    write_timeout_ms: u32,
+    arm_send_timeout: bool,
+) !void {
     const status_text = getStatusText(status);
 
     // The framing field, decided before the map is written.
@@ -1693,11 +1788,12 @@ fn writeResponse(
     }
     if (fits) fits = appendSlice(&head_buf, &h_len, "\r\n");
 
-    // Arm SO_SNDTIMEO once for the whole response (lighting: one write budget
-    // per message). Per-call arm/clear in writeFullBounded was two setsockopt
-    // syscalls per fragment; the fd is ours until this returns.
-    if (write_timeout_ms != 0) sockread.setSendTimeout(stream, write_timeout_ms);
-    defer if (write_timeout_ms != 0) sockread.clearSendTimeout(stream);
+    // Arm SO_SNDTIMEO once for the whole response when the caller has not
+    // already armed it at the connection level (`connFiber` arms once per
+    // keep-alive socket and clears only before H2/WS handoffs, avoiding two
+    // `setsockopt` syscalls per response).
+    if (arm_send_timeout and write_timeout_ms != 0) sockread.setSendTimeout(stream, write_timeout_ms);
+    defer if (arm_send_timeout and write_timeout_ms != 0) sockread.clearSendTimeout(stream);
 
     if (fits) {
         const head = head_buf[0..h_len];
@@ -1768,6 +1864,78 @@ fn declaredContentLength(headers: std.StringHashMap([]const u8)) ?usize {
 /// cannot detect the collision; this probe does: it re-binds the same address
 /// with `reuse_address = false`, which answers `error.AddressInUse` exactly
 /// when a sharing partner already holds the port.
+/// Serialize a validated HTTP/1.1 response directly into a reusable byte
+/// buffer (`out`). Shared by the non-blocking Reactor path so header
+/// validation and `Content-Length` / `HEAD` framing match `writeResponseInner`.
+fn serializeResponseToList(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    status: u16,
+    headers: std.StringHashMap([]const u8),
+    body: []const u8,
+    write_body: bool,
+) !void {
+    const status_text = getStatusText(status);
+    const chunked = headerLookup(headers, "Transfer-Encoding") != null;
+    const declared_length = declaredContentLength(headers);
+    const keep_declared_length = !chunked and (if (write_body)
+        (declared_length != null and declared_length.? == body.len)
+    else
+        declared_length != null);
+
+    // Validate all response headers before appending any wire bytes.
+    var viter = headers.iterator();
+    while (viter.next()) |entry| {
+        try validateResponseField(entry.key_ptr.*, entry.value_ptr.*);
+    }
+
+    var line_buf: [128]u8 = undefined;
+    const status_line = std.fmt.bufPrint(&line_buf, "HTTP/1.1 {d} {s}\r\n", .{ status, status_text }) catch return error.LineTooLong;
+    try out.appendSlice(allocator, status_line);
+
+    var hiter = headers.iterator();
+    while (hiter.next()) |entry| {
+        if (!keep_declared_length and std.ascii.eqlIgnoreCase(entry.key_ptr.*, "content-length")) continue;
+        try out.appendSlice(allocator, entry.key_ptr.*);
+        try out.appendSlice(allocator, ": ");
+        try out.appendSlice(allocator, entry.value_ptr.*);
+        try out.appendSlice(allocator, "\r\n");
+    }
+    if (!chunked and !keep_declared_length) {
+        const cl_line = std.fmt.bufPrint(&line_buf, "Content-Length: {d}\r\n", .{body.len}) catch return error.LineTooLong;
+        try out.appendSlice(allocator, cl_line);
+    }
+    try out.appendSlice(allocator, "\r\n");
+    if (write_body and body.len > 0) {
+        try out.appendSlice(allocator, body);
+    }
+}
+
+/// Serialize a pre-handler transport error (400 / 408 / 413 / 431 / 500 / 501)
+/// into `out` using the active transport error renderer.
+pub fn serializeTransportErrorToList(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    status: u16,
+    message: []const u8,
+    head_request: bool,
+) !void {
+    var body_buf: [1024]u8 = undefined;
+    const rendered = renderTransportError(status, message, &body_buf);
+
+    var line_buf: [128]u8 = undefined;
+    const status_line = std.fmt.bufPrint(&line_buf, "HTTP/1.1 {d} {s}\r\n", .{ status, getStatusText(status) }) catch return error.LineTooLong;
+    try out.appendSlice(allocator, status_line);
+    try out.appendSlice(allocator, "Content-Type: ");
+    try out.appendSlice(allocator, rendered.content_type);
+    try out.appendSlice(allocator, "\r\n");
+    const cl_line = std.fmt.bufPrint(&line_buf, "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{rendered.body.len}) catch return error.LineTooLong;
+    try out.appendSlice(allocator, cl_line);
+    if (!head_request and rendered.body.len > 0) {
+        try out.appendSlice(allocator, rendered.body);
+    }
+}
+
 const PortClaim = enum { free, shared };
 
 fn probePortClaim(io: std.Io, addr: std.Io.net.IpAddress) PortClaim {
@@ -1829,12 +1997,28 @@ pub const Server = struct {
     socket_buffer_bytes: u32 = 2048,
     /// See `Config.max_params`.
     max_params: usize = 1000,
+    /// See `Config.io_mode`.
+    io_mode: IoMode = .threaded,
+    /// See `Config.reactor_shards`.
+    reactor_shards: usize = 0,
+    /// See `Config.reactor_worker_threads`.
+    reactor_worker_threads: usize = 0,
+    /// See `Config.reactor_worker_queue_cap`.
+    reactor_worker_queue_cap: usize = 0,
     /// Accepted connections currently being served (reserved before the fiber
     /// starts, released when it returns).
     active_connections: std.atomic.Value(u64) = .init(0),
     /// Accepts shed by `max_connections` or `conn_group.concurrent` backpressure
     /// (#14). Monotonic; scraped as `http_connections_rejected_total`.
     connections_rejected_total: std.atomic.Value(u64) = .init(0),
+    /// Connections currently owned by Reactor shards (`io_mode == .reactor`).
+    reactor_connections_active: std.atomic.Value(u64) = .init(0),
+    /// Connections transparently handed off from Reactor to `connFiber` (H2/h2c/WS/SSE).
+    reactor_handoffs_total: std.atomic.Value(u64) = .init(0),
+    /// Pending requests currently queued in the Reactor worker pool.
+    reactor_worker_queue_depth: std.atomic.Value(u64) = .init(0),
+    /// Requests rejected with 503 when `reactor_worker_queue_cap` is full.
+    reactor_worker_rejected_total: std.atomic.Value(u64) = .init(0),
     in_flight: ?*std.atomic.Value(u64) = null,
     /// Upgraded WebSocket connections a `connFiber` is still serving — the ones
     /// `stop()` shuts down so a silent peer cannot decide how long shutdown
@@ -1938,8 +2122,24 @@ pub const Server = struct {
         /// OS defaults (larger buffers; useful when responses are big enough
         /// that a 2 KiB send buffer would stall).
         socket_buffer_bytes: u32 = 2048,
+        /// Connection scheduling model:
+        /// - `.threaded` (default): one `std.Io.Group.concurrent` fiber per connection.
+        /// - `.reactor`: sharded event-driven `kqueue` (macOS/BSD) / `epoll` (Linux)
+        ///   loop with `O(cpu_count)` threads for HTTP/1.1 keep-alive (H2/WS/SSE
+        ///   connections hand off transparently to fibers).
+        io_mode: IoMode = .threaded,
+        /// Number of reactor shard threads when `io_mode == .reactor` (`0` = auto).
+        reactor_shards: usize = 0,
+        /// Fixed-size worker pool threads for blocking handlers when
+        /// `io_mode == .reactor` (`0` = run handlers inline on the reactor shard).
+        reactor_worker_threads: usize = 0,
+        /// Optional bounded queue cap for `reactor_worker_threads > 0` (`0` =
+        /// unbounded, constrained by `max_connections`; `> 0` sheds overflow
+        /// with HTTP 503 + `reactor_worker_rejected_total`).
+        reactor_worker_queue_cap: usize = 0,
     };
 
+    pub const IoMode = enum { threaded, reactor };
     pub const OverLimitResponse = enum { close, unavailable };
 
     /// Smallest `stack_size` `pthread_create` accepts here: on aarch64 glibc
@@ -1987,6 +2187,10 @@ pub const Server = struct {
             .ws_write_timeout_ms = config.ws_write_timeout_ms,
             .socket_buffer_bytes = config.socket_buffer_bytes,
             .max_params = config.max_params,
+            .io_mode = config.io_mode,
+            .reactor_shards = config.reactor_shards,
+            .reactor_worker_threads = config.reactor_worker_threads,
+            .reactor_worker_queue_cap = config.reactor_worker_queue_cap,
             .owned_route_mw = std.ArrayList([]const Middleware).empty,
         };
     }
@@ -2531,13 +2735,33 @@ pub const Server = struct {
         // (`on_connect` / `on_message` / `on_close`, handlers): see `stop()`.
         defer self.conn_group.await(self.io) catch |err| std.log.warn("[Server] conn_group await: {}", .{err});
 
+        var reactor: ?*ReactorMod.Reactor = null;
+        if (self.io_mode == .reactor) {
+            if (ReactorMod.supported) {
+                reactor = try ReactorMod.Reactor.init(self.allocator, self.io, self, .{
+                    .shards = self.reactor_shards,
+                    .worker_threads = self.reactor_worker_threads,
+                    .worker_queue_cap = self.reactor_worker_queue_cap,
+                });
+            } else {
+                std.log.warn("[Server] io_mode=.reactor is not supported on this OS; falling back to .threaded", .{});
+            }
+        }
+        // LIFO: stop reactor shards + worker pool BEFORE `conn_group.await` so
+        // any final H2/WS/SSE handoffs submitted during shutdown are awaited cleanly.
+        defer if (reactor) |r| r.stopAndDeinit();
+
         // Release: publish `listener` to other threads (tests poll `running`).
         self.running.store(true, .release);
-        std.log.info("Server listening on port {d} ({d} routes)", .{ self.port, self.route_count });
+        std.log.info("Server listening on port {d} ({d} routes, mode={s})", .{
+            self.port,
+            self.route_count,
+            if (reactor != null) "reactor" else "threaded",
+        });
         // Darwin Threaded Io: one OS thread per blocked connection (#24). Warn at
         // most once per process when the configured accept budget can hit
         // kern.num_taskthreads (suite starts many Servers with max_connections=0).
-        if (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
+        if (reactor == null and (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios)) {
             if (OsLimits.exceedsThreadedIoBudget(self.max_connections, OsLimits.default_thread_headroom)) {
                 if (darwin_threaded_io_budget_warned.swap(true, .monotonic) == false) {
                     if (OsLimits.taskThreadLimit()) |limit| {
@@ -2581,6 +2805,21 @@ pub const Server = struct {
                     writeOverLimit503(stream, self.response_write_timeout_ms);
                 }
                 stream.close(self.io);
+                continue;
+            }
+
+            if (reactor) |r| {
+                r.dispatch(stream) catch |err| {
+                    _ = self.active_connections.fetchSub(1, .monotonic);
+                    const rejected = self.connections_rejected_total.fetchAdd(1, .monotonic) + 1;
+                    if (self.over_limit_response == .unavailable) {
+                        writeOverLimit503(stream, self.response_write_timeout_ms);
+                    }
+                    if (rejected == 1 or rejected % 1000 == 0) {
+                        std.log.warn("[Server] reactor dispatch failed: {} (count={d})", .{ err, rejected });
+                    }
+                    stream.close(self.io);
+                };
                 continue;
             }
 
@@ -2747,6 +2986,10 @@ pub const Server = struct {
     /// Factory: create a Server from environment variables.
     /// Pass main's environment map: `Server.fromEnv(io, alloc, init.environ_map)`.
     pub fn fromEnv(io: std.Io, allocator: std.mem.Allocator, env: *const std.process.Environ.Map) !Server {
+        const io_mode: IoMode = if (env.get("HTTP_IO_MODE")) |m|
+            if (std.ascii.eqlIgnoreCase(m, "reactor")) .reactor else .threaded
+        else
+            .threaded;
         return initWithConfig(io, allocator, .{
             .port = envInt(u16, env, "HTTP_PORT", 8080),
             .max_body_size = envInt(usize, env, "HTTP_MAX_BODY", 8 * 1024 * 1024),
@@ -2757,6 +3000,10 @@ pub const Server = struct {
             .response_write_timeout_ms = envInt(u32, env, "HTTP_RESPONSE_WRITE_TIMEOUT_MS", 30_000),
             .ws_write_timeout_ms = envInt(u32, env, "WS_WRITE_TIMEOUT_MS", 0),
             .socket_buffer_bytes = envInt(u32, env, "HTTP_SOCKET_BUFFER_BYTES", 2048),
+            .io_mode = io_mode,
+            .reactor_shards = envInt(usize, env, "HTTP_REACTOR_SHARDS", 0),
+            .reactor_worker_threads = envInt(usize, env, "HTTP_REACTOR_WORKERS", 0),
+            .reactor_worker_queue_cap = envInt(usize, env, "HTTP_REACTOR_WORKER_QUEUE_CAP", 0),
         });
     }
 
@@ -2850,7 +3097,7 @@ pub const Server = struct {
     }
 
     /// Effective keep-alive idle wait: explicit `idle_timeout_ms`, else header budget.
-    fn effectiveIdleTimeoutMs(self: *const Server) u32 {
+    pub fn effectiveIdleTimeoutMs(self: *const Server) u32 {
         if (self.idle_timeout_ms != 0) return self.idle_timeout_ms;
         return self.header_timeout_ms;
     }
@@ -2976,6 +3223,267 @@ pub const Server = struct {
         defer self.ws_conns_mutex.unlock(self.io);
         return self.ws_conns.items.len;
     }
+
+    // ---- Reactor integration (package-internal, called by `http/Reactor.zig`) ----
+
+    pub const ReactorHeadOutcome = union(enum) {
+        handoff,
+        transport_error: struct {
+            status: u16,
+            message: []const u8,
+            is_head: bool,
+        },
+        ready: struct {
+            request: ParsedRequest,
+            head_bytes: usize,
+            content_len: usize,
+        },
+    };
+
+    /// Parse an HTTP/1.1 request head inside the Reactor and decide whether to
+    /// handle it on the non-blocking path, answer with a transport error, or
+    /// hand the connection off to a blocking `connFiber` (HTTP/2, h2c, WS, SSE).
+    pub fn inspectReactorHead(
+        self: *Server,
+        arena_alloc: std.mem.Allocator,
+        avail_mut: []u8,
+        head_end: usize,
+    ) ReactorHeadOutcome {
+        // HTTP/2 prior-knowledge preface shares the first `\r\n\r\n` with HTTP/1.1.
+        if (self.enable_http2 and std.mem.startsWith(u8, avail_mut, "PRI * HTTP/2.0\r\n\r\n")) {
+            return .handoff;
+        }
+
+        const first_line_for_errors = blk: {
+            const nl = std.mem.indexOfScalar(u8, avail_mut[0..head_end], '\n') orelse head_end;
+            break :blk avail_mut[0..nl];
+        };
+
+        var parser = RequestParser.init(arena_alloc);
+        const parsed = parser.parseHeadFromBuffer(avail_mut, head_end, self.header_limits, self.max_params) catch |err| {
+            std.log.warn("Parse error: {any}", .{err});
+            const refusal = requestParseRefusal(err);
+            return .{ .transport_error = .{
+                .status = refusal.status,
+                .message = refusal.message,
+                .is_head = requestLineIsHead(first_line_for_errors),
+            } };
+        };
+        var request = parsed.request;
+
+        // Upgrade / long-lived streaming protocols escape cleanly to `connFiber`.
+        if (self.enable_http2) {
+            const upgrade_hdr = request.headers.get("upgrade") orelse "";
+            const conn_hdr = request.headers.get("connection") orelse "";
+            const h2_settings = request.headers.get("http2-settings");
+            if (Http2.isH2cUpgrade(upgrade_hdr, conn_hdr, h2_settings)) {
+                request.deinit(arena_alloc);
+                return .handoff;
+            }
+        }
+        if (self.ws_handlers.count() > 0 and request.method == .GET) {
+            const upgrade_hdr = request.headers.get("upgrade") orelse "";
+            if (std.ascii.eqlIgnoreCase(upgrade_hdr, "websocket")) {
+                request.deinit(arena_alloc);
+                return .handoff;
+            }
+        }
+        if (request.headers.get("accept")) |accept_val| {
+            if (asciiContainsIgnoreCase(accept_val, "text/event-stream")) {
+                request.deinit(arena_alloc);
+                return .handoff;
+            }
+        }
+
+        var content_len: usize = 0;
+        if (request.headers.get("content-length")) |cl_str| {
+            content_len = parseContentLength(cl_str) orelse {
+                const is_head = request.method == .HEAD;
+                request.deinit(arena_alloc);
+                return .{ .transport_error = .{
+                    .status = 400,
+                    .message = "Bad Request",
+                    .is_head = is_head,
+                } };
+            };
+            if (content_len > self.max_body_size) {
+                const is_head = request.method == .HEAD;
+                request.deinit(arena_alloc);
+                return .{ .transport_error = .{
+                    .status = 413,
+                    .message = "Payload Too Large",
+                    .is_head = is_head,
+                } };
+            }
+        }
+
+        return .{ .ready = .{
+            .request = request,
+            .head_bytes = parsed.bytes_consumed,
+            .content_len = content_len,
+        } };
+    }
+
+    /// Execute one parsed HTTP/1.1 request for the Reactor (either inline on a
+    /// shard thread or inside the optional WorkerPool) and serialize the wire
+    /// response into `out_buf`. Returns `true` if the connection may stay alive.
+    pub fn dispatchReactorRequest(
+        self: *Server,
+        arena_alloc: std.mem.Allocator,
+        request: *ParsedRequest,
+        out_buf: *std.ArrayList(u8),
+    ) bool {
+        defer request.deinit(arena_alloc);
+
+        if (self.in_flight) |counter| {
+            _ = counter.fetchAdd(1, .monotonic);
+            defer _ = counter.fetchSub(1, .monotonic);
+        }
+
+        const start_time = std.Io.Timestamp.now(self.io, .real);
+        std.log.debug("[HC] {s} {s}", .{ request.method.toString(), request.path });
+
+        const stolen_query = request.query;
+        request.query = Params.init(arena_alloc);
+        const stolen_headers = request.headers;
+        const stolen_headers_borrowed = request.headers_borrowed;
+        request.headers = std.StringHashMap([]const u8).init(arena_alloc);
+        request.headers_borrowed = false;
+        const stolen_body = request.body;
+        const stolen_body_borrowed = request.body_borrowed;
+        request.body = null;
+        request.body_borrowed = false;
+
+        var ctx = Context.initFromParsed(
+            arena_alloc,
+            request.method,
+            request.path,
+            request.raw_path,
+            stolen_query,
+            stolen_headers,
+            stolen_headers_borrowed,
+            stolen_body,
+            stolen_body_borrowed,
+        );
+        defer ctx.deinit();
+
+        ctx.setDeadline(self.request_timeout_ms);
+        ctx.io = self.io;
+        ctx.stream = null;
+        ctx.write_timeout_ms = self.response_write_timeout_ms;
+
+        if (self.path_rewriter) |rewriter| {
+            rewriter(&ctx);
+            request.path = ctx.path;
+        }
+
+        switch (parseUrlencodedForm(arena_alloc, ctx.headers.get("content-type") orelse "", ctx.body, self.max_params)) {
+            .absent => {},
+            .parsed => |form| ctx.form = form,
+            .refused => |refusal| {
+                serializeTransportErrorToList(self.allocator, out_buf, refusal.status, refusal.message, request.method == .HEAD) catch |err| {
+                    std.log.debug("[Reactor] failed to serialize form refusal: {}", .{err});
+                };
+                ctx.dropBorrowedConnSlices();
+                return false;
+            },
+        }
+
+        const matched_orig = self.router.match(arena_alloc, request.method, request.path);
+        var matched = matched_orig;
+        if (matched) |*m| {
+            if (copyParamsOwned(arena_alloc, &m.params, &ctx.params)) |_| {
+                ctx.user_data = m.route.user_data;
+                ctx.route_template = m.route.path;
+
+                self.executeWithMiddleware(&ctx, m.route.handler, m.route.combined_middleware) catch |err| {
+                    std.log.err("[HC] Handler error: {any}", .{err});
+                    if (!ctx.responded) {
+                        ctx.sendError(500, @errorName(err)) catch |e| std.log.err("[Server] Failed to send 500: {}", .{e});
+                    }
+                };
+            } else |err| {
+                std.log.err("[HC] route params could not be copied into the request: {any}", .{err});
+                if (!ctx.responded) {
+                    ctx.sendError(500, "Internal Server Error") catch |e| std.log.err("[Server] Failed to send 500: {}", .{e});
+                }
+            }
+        } else {
+            if (self.global_middleware.items.len > 0) {
+                self.executeWithMiddleware(&ctx, struct {
+                    fn h(_: *Context) anyerror!void {}
+                }.h, self.global_middleware.items) catch |err| std.log.err("[Server] global middleware before 404: {}", .{err});
+            }
+            if (!ctx.responded) {
+                const message = self.notFoundMessage(arena_alloc, request.method, request.path) catch "Not Found";
+                if (!std.mem.eql(u8, message, "Not Found")) ctx.not_found_hint = message;
+                if (self.default_404) |nf| {
+                    nf(&ctx) catch |err| std.log.err("[Server] default_404 handler failed: {}", .{err});
+                } else {
+                    ctx.sendError(404, message) catch |err| std.log.err("[Server] failed to send 404: {}", .{err});
+                }
+            }
+        }
+
+        const current_time = std.Io.Timestamp.now(self.io, .real);
+        const elapsed_ms = @divTrunc(current_time.nanoseconds - start_time.nanoseconds, std.time.ns_per_ms);
+        if (elapsed_ms > self.request_timeout_ms and !ctx.responded) {
+            ctx.sendError(408, "Request Timeout") catch |err| std.log.err("[Server] failed to send 408: {}", .{err});
+        }
+
+        var keep_alive = true;
+        if (ctx.headers.get("connection")) |conn_val| {
+            if (std.ascii.eqlIgnoreCase(conn_val, "close")) keep_alive = false;
+        }
+
+        if (ctx.responded) {
+            serializeResponseToList(
+                self.allocator,
+                out_buf,
+                ctx.status_code,
+                ctx.response_headers,
+                ctx.responseBody(),
+                ctx.method != .HEAD,
+            ) catch |err| {
+                switch (err) {
+                    error.InvalidHeader, error.HeaderTooLarge, error.LineTooLong => {
+                        std.log.warn("[HC] response header refused: {any}", .{err});
+                        out_buf.clearRetainingCapacity();
+                        serializeTransportErrorToList(self.allocator, out_buf, 500, "Internal Server Error", ctx.method == .HEAD) catch |e| {
+                            std.log.debug("[Reactor] failed to serialize 500: {}", .{e});
+                        };
+                    },
+                    else => {
+                        std.log.debug("[Reactor] response serialization failed: {}", .{err});
+                        out_buf.clearRetainingCapacity();
+                    },
+                }
+                keep_alive = false;
+            };
+            if (ctx.streaming and !ctx.stream_ended and ctx.method != .HEAD) {
+                if (ctx.chunked_framing) {
+                    out_buf.appendSlice(self.allocator, "0\r\n\r\n") catch |e| {
+                        std.log.debug("[Reactor] failed to append chunk terminator: {}", .{e});
+                    };
+                }
+                keep_alive = false;
+            }
+        }
+
+        ctx.dropBorrowedConnSlices();
+        return keep_alive;
+    }
+
+    /// Hand a connection off from the Reactor (H2 / h2c / WS / SSE) to a
+    /// dedicated `connFiber`, preserving any already-read bytes.
+    pub fn dispatchReactorHandoff(self: *Server, stream: std.Io.net.Stream, prefetched: ?[]u8) void {
+        self.conn_group.concurrent(self.io, connFiberWithPrefetch, .{ self, stream, self.allocator, prefetched }) catch |err| {
+            std.log.warn("[Server] reactor handoff failed: {}", .{err});
+            if (prefetched) |p| self.allocator.free(p);
+            _ = self.active_connections.fetchSub(1, .monotonic);
+            stream.close(self.io);
+        };
+    }
 };
 
 // ==== §7  connFiber ====
@@ -2985,6 +3493,16 @@ pub const Server = struct {
 /// `Connection` is a comma-separated token list (RFC 7230 §6.1), and browsers
 /// send `Connection: keep-alive, Upgrade` — an equality test against
 /// `"Upgrade"` rejects the normal client. Tokens are case-insensitive.
+fn asciiContainsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 fn connectionHasUpgrade(value: []const u8) bool {
     var tokens = std.mem.splitScalar(u8, value, ',');
     while (tokens.next()) |token| {
@@ -3023,7 +3541,7 @@ fn wsHandshakeValid(ctx: *const Context) bool {
 /// every request whose body is not itself large.
 const request_arena_retain_limit: usize = 64 * 1024;
 
-fn resetRequestArena(arena: *std.heap.ArenaAllocator) void {
+pub fn resetRequestArena(arena: *std.heap.ArenaAllocator) void {
     _ = arena.reset(.{ .retain_with_limit = request_arena_retain_limit });
 }
 
@@ -3079,6 +3597,16 @@ test "a reset under the limit leaves the backing allocator alone" {
 
 /// Connection fiber — handles one HTTP connection
 fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allocator) void {
+    connFiberWithPrefetch(server, stream, allocator, null);
+}
+
+fn connFiberWithPrefetch(
+    server: *Server,
+    stream: std.Io.net.Stream,
+    allocator: std.mem.Allocator,
+    prefetched: ?[]u8,
+) void {
+    defer if (prefetched) |p| server.allocator.free(p);
     defer _ = server.active_connections.fetchSub(1, .monotonic);
     // The fd is closed here *unless* it was handed to `ws_uring`, which owns it
     // from that point (see `WsUring.adopt`). Closing it here as well would close
@@ -3089,6 +3617,11 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
     var fd_owned_by_fiber = true;
     defer if (fd_owned_by_fiber) stream.close(server.io);
     Server.tuneSocket(stream, server.socket_buffer_bytes);
+    // Arm SO_SNDTIMEO once for the lifetime of this HTTP/1.1 keep-alive
+    // connection (cleared only before H2/WS handoffs that use `stream.writer`),
+    // avoiding two `setsockopt` syscalls on every response.
+    var armed_send_timeout_ms: u32 = server.response_write_timeout_ms;
+    if (armed_send_timeout_ms != 0) sockread.setSendTimeout(stream, armed_send_timeout_ms);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -3101,7 +3634,8 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
     // never realloc after borrow (aliases would dangle). OOM on the oversized
     // path closes with no status (same as accept-path OOM).
     const conn_stack_cap = 16 * 1024 + 1024;
-    const conn_need = server.header_limits.max_total_bytes + 1024;
+    const prefetch_len: usize = if (prefetched) |p| p.len else 0;
+    const conn_need = @max(server.header_limits.max_total_bytes + 1024, prefetch_len);
     var conn_stack: [conn_stack_cap]u8 = undefined;
     var conn_heap: ?[]u8 = null;
     defer if (conn_heap) |h| server.allocator.free(h);
@@ -3109,12 +3643,17 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
         conn_stack[0..]
     else blk: {
         conn_heap = server.allocator.alloc(u8, conn_need) catch {
-            stream.close(server.io);
             return;
         };
         break :blk conn_heap.?;
     };
     var conn = ConnReadBuf.init(conn_buf, stream, server.io);
+    if (prefetched) |p| {
+        if (p.len > 0) {
+            @memcpy(conn_buf[0..p.len], p);
+            conn.end = p.len;
+        }
+    }
 
     // StreamReader is only for H2 / h2c handoff (frame loop expects Io.Reader).
     var reader: StreamReader = undefined;
@@ -3154,6 +3693,10 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
             }
             const preface_window = conn.available();
             if (!std.mem.eql(u8, preface_window[0..http2_preface.len], http2_preface)) return;
+            if (armed_send_timeout_ms != 0) {
+                sockread.clearSendTimeout(stream);
+                armed_send_timeout_ms = 0;
+            }
             reader.clearReadDeadline();
             reader.seedFromSlice(preface_window[http2_preface.len..]);
             conn.off = 0;
@@ -3209,21 +3752,24 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                     request.body_borrowed = true;
                     body_from_buf = content_len;
                 } else {
-                    const body_buf = arena_alloc.alloc(u8, content_len) catch {
-                        writeErrorResponse(stream, arena_alloc, 500, "Internal Server Error", request.method == .HEAD, server.response_write_timeout_ms);
-                        return;
-                    };
                     // Only buffered leftovers are removed by `consume`; socket
                     // bytes were never in conn.buf.
                     body_from_buf = extra;
-                    if (body_from_buf > 0) {
-                        @memcpy(body_buf[0..body_from_buf], window[head_bytes..][0..body_from_buf]);
-                    }
-                    conn.readExactFromSocket(body_buf[body_from_buf..], server.body_timeout_ms) catch |err| {
-                        // Spent body budget → 408. Peer half-close / short body
-                        // → 400 (IncompleteBody), not a silent close — scanners
-                        // and clients must see a status line.
-                        if (conn.timed_out) {
+                    const initial_bytes = if (body_from_buf > 0)
+                        window[head_bytes..][0..body_from_buf]
+                    else
+                        &[_]u8{};
+                    const body_buf = conn.readBodyIncremental(
+                        arena_alloc,
+                        initial_bytes,
+                        content_len,
+                        server.body_timeout_ms,
+                    ) catch |err| {
+                        // OOM → 500; spent body budget → 408; peer half-close /
+                        // short body → 400 (IncompleteBody), not a silent close.
+                        if (err == error.OutOfMemory) {
+                            writeErrorResponse(stream, arena_alloc, 500, "Internal Server Error", request.method == .HEAD, server.response_write_timeout_ms);
+                        } else if (conn.timed_out) {
                             writeErrorResponse(stream, arena_alloc, 408, "Request Timeout", request.method == .HEAD, server.response_write_timeout_ms);
                         } else if (err == error.EndOfStream) {
                             writeErrorResponse(stream, arena_alloc, 400, "Bad Request", request.method == .HEAD, server.response_write_timeout_ms);
@@ -3332,6 +3878,10 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                     };
                 }
 
+                if (armed_send_timeout_ms != 0) {
+                    sockread.clearSendTimeout(stream);
+                    armed_send_timeout_ms = 0;
+                }
                 var wbuf: [256]u8 = undefined;
                 var w = stream.writer(server.io, &wbuf);
                 w.interface.writeAll("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") catch return;
@@ -3398,6 +3948,10 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                     // Non-empty: `wsHandshakeValid` above returned true.
                     const ws_key = ctx.headers.get("sec-websocket-key") orelse "";
                     ctx.user_data = ws_route.user_data;
+                    if (armed_send_timeout_ms != 0) {
+                        sockread.clearSendTimeout(stream);
+                        armed_send_timeout_ms = 0;
+                    }
                     // Perform handshake
                     var framer = WsFramer.init(stream, server.io);
                     framer.handshake(ws_key) catch {
@@ -3547,7 +4101,15 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
         }
 
         if (ctx.responded and !ctx.streaming) {
-            writeResponse(
+            if (server.response_write_timeout_ms != armed_send_timeout_ms) {
+                if (server.response_write_timeout_ms != 0) {
+                    sockread.setSendTimeout(stream, server.response_write_timeout_ms);
+                } else {
+                    sockread.clearSendTimeout(stream);
+                }
+                armed_send_timeout_ms = server.response_write_timeout_ms;
+            }
+            writeResponseInner(
                 stream,
                 ctx.status_code,
                 ctx.response_headers,
@@ -3557,7 +4119,8 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
                 // — gets the same treatment, and the declared `Content-Length`
                 // still describes the entity the `GET` would have sent.
                 ctx.method != .HEAD,
-                server.response_write_timeout_ms,
+                armed_send_timeout_ms,
+                false,
             ) catch |err| {
                 switch (err) {
                     // A header the server refuses (non-token name, CR/LF value,
@@ -3602,6 +4165,11 @@ fn connFiber(server: *Server, stream: std.Io.net.Stream, allocator: std.mem.Allo
         // on a streaming route: nothing follows it, so that connection stays
         // reusable — `Sse.zig`'s HEAD test pins exactly that, pipelining a GET
         // behind it.
+        if (ctx.streaming) {
+            // `BoundedWriter` inside streaming handlers clears `SO_SNDTIMEO` on
+            // return; mark unarmed so a reusable HEAD connection re-arms cleanly.
+            armed_send_timeout_ms = 0;
+        }
         if (ctx.streaming and !ctx.stream_ended and ctx.method != .HEAD) {
             // Only a chunked stream has a terminator to send; an SSE stream ends at
             // EOF (writing `0\r\n\r\n` there would corrupt the event body). Either
