@@ -289,7 +289,7 @@ BEGIN {
   # "path|anchor" pairs — see entropy_exempt for the 口径.
   ENTROPY_OK[1] = "src/util.zig|var rng = std.Random.DefaultPrng.init(seed);"
   ENTROPY_OK[2] = "src/tracing/DistributedTracer.zig|var prng = std.Random.DefaultPrng.init(prng_seed.fetchAdd(1, .monotonic));"
-  ENTROPY_OK[3] = "src/core/cluster/LoadBalancer.zig|var prng = std.Random.DefaultPrng.init(seed);"
+  ENTROPY_OK[3] = "src/core/cluster/LoadBalancer.zig|.prng = std.Random.DefaultPrng.init(seed),"
   ENTROPY_OK[4] = "src/core/cluster/RaftElection.zig|var rng = std.Random.DefaultPrng.init(@bitCast(now));"
   ENTROPY_OK[5] = "src/test/IntegrationTest.zig|.rng = std.Random.DefaultPrng.init(seed),"
   # Runtime.rng() 的唯一种子点（deterministic-runtime D2）：det 模式 seed 来自

@@ -99,9 +99,24 @@ fn mainFiber(io: *std.Io, allocator: std.mem.Allocator, environ: *const std.proc
         }
         break :blk 8080;
     };
+    const io_mode: Server.IoMode = if (environ.get("HTTP_IO_MODE")) |m|
+        if (std.ascii.eqlIgnoreCase(m, "reactor")) .reactor else .threaded
+    else
+        .threaded;
+    const reactor_shards: usize = if (environ.get("HTTP_REACTOR_SHARDS")) |s|
+        std.fmt.parseInt(usize, s, 10) catch 0
+    else
+        0;
+    const reactor_workers: usize = if (environ.get("HTTP_REACTOR_WORKERS")) |s|
+        std.fmt.parseInt(usize, s, 10) catch 0
+    else
+        0;
     var server = Server.initWithConfig(io.*, allocator, .{
         .port = listen_port,
         .max_requests_per_conn = 100_000,
+        .io_mode = io_mode,
+        .reactor_shards = reactor_shards,
+        .reactor_worker_threads = reactor_workers,
     });
     defer server.deinit();
 
