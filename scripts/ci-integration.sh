@@ -21,7 +21,7 @@ wait_http() {
 
 echo "integration: build gen-jwt-token"
 cd "$ROOT"
-zig build gen-jwt-token -Doptimize=ReleaseSafe
+zig build gen-jwt-token
 JWT_BIN="$ROOT/zig-out/bin/gen-jwt-token"
 TOKEN="$("$JWT_BIN")"
 AUTH="Authorization: Bearer ${TOKEN}"

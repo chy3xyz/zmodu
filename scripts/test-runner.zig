@@ -109,6 +109,24 @@ fn isUnnamedTest(fqn: []const u8) bool {
     return true;
 }
 
+/// Match a test's fully-qualified name against a runtime filter specification.
+///
+/// Supports:
+/// - `"*"` or `""` — matches every named test (full suite via `scripts/test-runner.zig`,
+///   allowing CI's full run and focused gate runs to share the exact same compiled artifact).
+/// - Single substring (`"RaftElection"`) — matches when `fqn` contains the substring.
+/// - Comma-separated list (`"sqlx.sqlx,LiveDbDialect,x402_store"`) — matches when `fqn`
+///   contains **any** non-empty token.
+fn matchesFilter(fqn: []const u8, filter: []const u8) bool {
+    if (filter.len == 0 or std.mem.eql(u8, filter, "*")) return true;
+    var it = std.mem.splitScalar(u8, filter, ',');
+    while (it.next()) |token| {
+        if (token.len == 0) continue;
+        if (std.mem.indexOf(u8, fqn, token) != null) return true;
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
     if (builtin.fuzz) @panic("the zmodu test runner does not support fuzz mode; drop -Dtest-filter so the default runner is used");
@@ -146,7 +164,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     var named_matched: usize = 0;
     for (test_fn_list) |test_fn| {
         if (isUnnamedTest(test_fn.name)) continue;
-        if (filter) |f| if (std.mem.indexOf(u8, test_fn.name, f) == null) continue;
+        if (filter) |f| if (!matchesFilter(test_fn.name, f)) continue;
         named_matched += 1;
     }
 
@@ -187,7 +205,7 @@ pub fn main(init: std.process.Init.Minimal) void {
                 continue;
             }
         } else if (filter) |f| {
-            if (std.mem.indexOf(u8, test_fn.name, f) == null) continue;
+            if (!matchesFilter(test_fn.name, f)) continue;
         }
 
         testing.environ = init.environ;

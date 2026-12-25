@@ -1,0 +1,52 @@
+name: Setup Zig
+description: Download and cache the pinned Zig toolchain from ziglang.org
+inputs:
+  version:
+    description: Zig version string (e.g. 0.17.1)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Resolve Zig artifact name
+      id: zig-meta
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          Linux)
+            case "$(uname -m)" in
+              aarch64|arm64) ART="zig-aarch64-linux" ;;
+              *) ART="zig-x86_64-linux" ;;
+            esac
+            ;;
+          macOS) ART="zig-aarch64-macos" ;;
+          *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+        esac
+        VER="${{ inputs.version }}"
+        echo "art=$ART" >> "$GITHUB_OUTPUT"
+        echo "dir=$HOME/.local/zig/$ART-$VER" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Zig toolchain
+      id: zig-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.zig-meta.outputs.dir }}
+        key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - name: Download Zig (on cache miss)
+      if: steps.zig-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        ART="${{ steps.zig-meta.outputs.art }}"
+        VER="${{ inputs.version }}"
+        case "$VER" in
+          *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$VER.tar.xz" ;;
+          *) ZIG_URL="https://ziglang.org/download/$VER/$ART-$VER.tar.xz" ;;
+        esac
+        curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
+        mkdir -p "$HOME/.local/zig"
+        tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$HOME/.local/zig"
+        rm -f "$RUNNER_TEMP/zig.tar.xz"
+
+    - name: Add Zig to PATH
+      shell: bash
+      run: echo "${{ steps.zig-meta.outputs.dir }}" >> "$GITHUB_PATH"

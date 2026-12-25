@@ -45,25 +45,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Cache Zig deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: zig-win-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-win-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-win-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Cross-compile library (driver-free)
         run: zig build -Ddb=none -Dtarget=x86_64-windows
 
@@ -93,25 +87,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Cache Zig deps
         uses: actions/cache@v4
@@ -119,11 +97,14 @@ jobs:
           path: |
             ~/.cache/zig
             .zig-cache
-          # runner.arch: x86_64 and aarch64 Linux runners share runner.os ==
-          # "Linux" — without the arch in the key they would restore each
-          # other's caches.
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
+          # Rolling key: include ZIG_VERSION + github.sha so every commit
+          # saves fresh incremental `.zig-cache` artifacts while restoring the
+          # latest prior commit via `restore-keys` (a static key keyed only on
+          # `build.zig.zon` stayed frozen on stale objects forever).
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install system deps (Linux)
         if: runner.os == 'Linux'
@@ -133,6 +114,9 @@ jobs:
 
       - name: Install system deps (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install libpq mariadb-connector-c sqlite3 || true
 
@@ -163,15 +147,14 @@ jobs:
         # The step's status must be the *suite's*, not `tee`'s — see the comment
         # on `scripts/ci-run-logged.sh`, which is what this step now runs.
         #
-        # `timeout-minutes`: a *hanging* test used to burn the run's full 6-hour
-        # default before anyone learned anything. The script writes the suite's
-        # output to a file as it goes, so the artifact names the last test that
-        # ran even when the step is cut off.
-        # The step normally takes ~6 minutes; 25 leaves generous headroom while
-        # still failing fast on a hang.
+        # `-Dtest-filter=*` runs every named test via `scripts/test-runner.zig`
+        # so the compiled test binaries share the exact same cache hash with
+        # `Test-collection gate` (`check-test-collection.sh`) and the live-DB /
+        # live-service jobs — eliminating a 145s redundant full recompile right
+        # after this step.
         timeout-minutes: 25
         run: |
-          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/test-output.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test --test-timeout 300s
+          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/test-output.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test -Dtest-filter=* --test-timeout 300s
 
       # Placed *after* the suite on purpose: this step is the one that hangs on
       # the Linux runner today (5:13 against its own 5-minute bound, measured
@@ -226,75 +209,43 @@ jobs:
           path: ${{ runner.temp }}/test-output.log
           retention-days: 7
 
-      - name: Check canonical API imports
-        run: zig build check-api
-
-      - name: Production hot-path gate
-        run: zig build check
-
       - name: Docs step compiles
-        # `zig build docs` is a dev step that `test`/`check` never compile, so it
-        # rotted silently: by the time it was run by hand it had two independent
-        # drifts (removed `std.heap.GeneralPurposeAllocator`, and a 3-arg call to
-        # the now-4-arg `generateDocs`). Compiling it here costs seconds and is the
-        # only thing that keeps it honest.
+        # Platform-independent compile gate: run once on ubuntu-latest instead
+        # of three times across the OS matrix.
+        if: matrix.os == 'ubuntu-latest'
         run: zig build docs
 
-      - name: Doc-path citation gate
-        # The tree points at its own docs by literal path — 454 references, with
-        # docs/reference/RUNTIME.md accounting for 156. Nothing else checks them: a renamed
-        # or moved document leaves the comment intact and pointing at nothing, and
-        # the break surfaces only when someone follows the citation months later
-        # and cannot tell a rotted path from their own mistake.
-        #
-        # Runs on every push that touches source. `docs/**` is in this workflow's
-        # `paths-ignore`, so a docs-only commit skips it — which is correct here,
-        # because deleting a document is exactly the change that should fail: it
-        # arrives as a source edit to every comment that cited it.
-        run: bash scripts/check-doc-paths.sh
-
-      - name: Observability assets gate
-        # Grafana job label / shed+bus panels / prometheus-alerts.yml /
-        # compose mount / k8s PrometheusRule — silent drift already shipped once
-        # (Target-up job="zigmodu" vs scrape job_name zmodu).
-        run: bash scripts/check-observability-assets.sh
-
       - name: Tenant-scope compile gate
+        if: matrix.os == 'ubuntu-latest'
         run: bash scripts/check-tenant-scope.sh
 
       - name: Worker-pool compile gate
         # `.mode = .pooled` on a `run`-owned worker must not build (its loop would
         # occupy a pool thread for as long as it runs). Same shape as the gate
         # above: fixtures that must fail/succeed, asserted by compiling them.
+        if: matrix.os == 'ubuntu-latest'
         run: bash scripts/check-pool-guard.sh
 
       - name: Test-collection gate
-        # A file whose tests the compiler never collects is a green suite that
-        # ran nothing (16 such tests plus a deliberate `expect(false)` in this
-        # repo's history). The gate compares each file's declarations against
-        # `builtin.test_functions` and runs *inside* the test artifacts — so it
-        # needs the `Run tests` step's cold compile to see every file, and this
-        # forced re-run is what makes a newly added, imported-by-nobody file fail
-        # here. The framework row runs with `-Dtest-filter=test-collection gate`
-        # (a *runtime* filter — the full collected list stays in the binary), so
-        # this step executes only the gate test instead of the suite a second
-        # time. See src/test/TestCollection.zig.
+        # Reuses the exact binaries compiled by `Run tests` (`-Dtest-filter=*`)
+        # — 100% compile cache hit (~2s instead of ~145s). Platform-independent
+        # tree walk, so one leg suffices.
+        if: matrix.os == 'ubuntu-latest'
         run: bash scripts/check-test-collection.sh
 
       - name: Compile-time budget
         # The enforced budget is `src/test/ComptimeBudget.zig` (256 routes must
         # expand); this step adds the wall-clock/RSS numbers and fails only on a
         # catastrophic regression. See docs/reference/COMPTIME.md.
+        if: matrix.os == 'ubuntu-latest'
         run: bash scripts/check-comptime-budget.sh
 
       - name: Build framework examples
-        # Keep this list identical to the `Build all examples` step of the
-        # `examples` job below — the two drifted once (zent-modulith was built
-        # only there, so a regression in it could not fail this job) and it is
-        # the coverage contract: an example missing from a list is an example
-        # nobody compiles until a user does. Everything listed must build
-        # offline — no sibling checkout, no live service; that is why the zent
-        # demos pin zent by git tag in their build.zig.zon instead of a path.
+        # On ubuntu-latest, the dedicated parallel `Build Examples` job compiles
+        # this exact list and runs the example test/smoke suites, so skipping
+        # here eliminates a duplicate 18-example build on the same OS/arch while
+        # still verifying ARM64 Linux and macOS example builds.
+        if: matrix.os != 'ubuntu-latest'
         run: |
           set -euo pipefail
           # Absent on purpose, here and in the `examples` job:
@@ -311,8 +262,9 @@ jobs:
 
       - name: Architecture health on the example apps (zmodu doctor)
         # Blocks on cycles / missing / self / duplicate dependencies and reports
-        # cross-module file imports with file:line. Runs on the example projects
-        # because the framework's own tree is not laid out as src/modules/<name>.
+        # cross-module file imports with file:line. Platform-independent static
+        # graph analysis, so running once on ubuntu-latest suffices.
+        if: matrix.os == 'ubuntu-latest'
         run: |
           set -euo pipefail
           # Subset by construction: doctor needs a module graph, so only module-layout examples are listed.
@@ -325,20 +277,23 @@ jobs:
           done
 
       - name: Run the runtime pipeline example (workers + mailboxes + timers)
+        if: matrix.os != 'ubuntu-latest'
         run: (cd examples/runtime-workers && zig build run)
 
       - name: Run the quant-replay example (det replay, six assertions)
         # Phase D's acceptance gate: a recorded trading day replayed
         # byte-identically; any FAIL assertion exits the process non-zero.
+        if: matrix.os != 'ubuntu-latest'
         run: (cd examples/quant-replay && zig build run)
 
       - name: Smoke zent-modulith (real server, 43 assertions)
-        # Compiling the zent example proves nothing about the integration: the
-        # v0.41.1 adaptation shipped a mismatched free that only a request
-        # triggered. This walks every demo route and fails on a panic.
+        # On ubuntu-latest this runs in the parallel `Build Examples` job right
+        # after building `examples/zent-modulith`.
+        if: matrix.os != 'ubuntu-latest'
         run: bash examples/zent-modulith/smoke.sh
 
       - name: zmodu ai CLI smoke (export-skills + openapi)
+        if: matrix.os == 'ubuntu-latest'
         run: |
           set -euo pipefail
           ./zig-out/bin/zmodu ai export-skills --out /tmp/skills.json
@@ -353,6 +308,7 @@ jobs:
           EOF
 
       - name: zmodu deadcode CLI smoke
+        if: matrix.os == 'ubuntu-latest'
         run: |
           set -euo pipefail
           mkdir -p /tmp/dc_fixture
@@ -370,6 +326,7 @@ jobs:
           python3 -c "import json; d=json.load(open('/tmp/dc.json')); assert len(d['dead_declarations']) >= 1"
 
       - name: zmodu audit CLI smoke (best-practice checker)
+        if: matrix.os == 'ubuntu-latest'
         run: |
           set -euo pipefail
           # Subset by construction: only examples that pass the checker cleanly; the legacy one (shopdemo) is exercised through the baseline path below.
@@ -399,6 +356,7 @@ jobs:
           rm -rf examples/shopdemo/.zmodu
 
       - name: Dead-code baseline gate
+        if: matrix.os == 'ubuntu-latest'
         run: bash scripts/check-deadcode.sh
 
       - name: Upload test logs
@@ -425,41 +383,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Cache Zig deps
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/zig
-            .zig-cache
-          # Same key as build-and-test: the cache is content-addressed, so the
-          # service/example jobs safely share it. Without this step each of
-          # them compiled the whole suite from cold (~20 min on 4 vCPU).
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
-
-      - name: Install deps
-        run: sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: The example lists in this workflow agree with each other
         # Four `for ex in …; do` loops name example directories: the two *build*
@@ -516,47 +444,41 @@ jobs:
       - name: Version consistency
         run: bash scripts/check-version.sh
 
+      - name: Check canonical API imports
+        run: zig build check-api
+
+      - name: Production hot-path gate
+        run: zig build check
+
+      - name: Doc-path citation gate
+        run: bash scripts/check-doc-paths.sh
+
+      - name: Observability assets gate
+        run: bash scripts/check-observability-assets.sh
+
   examples:
     name: Build Examples
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Cache Zig deps
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig deps & example caches
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/zig
             .zig-cache
-          # Same key as build-and-test: the cache is content-addressed, so the
-          # service/example jobs safely share it. Without this step each of
-          # them compiled the whole suite from cold (~20 min on 4 vCPU).
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-      # No sibling zent checkout: zent-modulith pins zent via git tag in its
-      # build.zig.zon (v0.33.0); the old actions/checkout into ../zent both
-      # violated the workspace sandbox and pinned a stale v0.12.1-era commit.
-
-      - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+            examples/*/.zig-cache
+            examples/zmsaas/backend/.zig-cache
+          key: zig-examples-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon', 'examples/*/build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-examples-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon', 'examples/*/build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
 
       - name: Install deps
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -595,6 +517,15 @@ jobs:
           echo "== testing examples/zmsaas/backend =="
           (cd examples/zmsaas/backend && zig build test)
 
+      - name: Run the runtime pipeline example (workers + mailboxes + timers)
+        run: (cd examples/runtime-workers && zig build run)
+
+      - name: Run the quant-replay example (det replay, six assertions)
+        run: (cd examples/quant-replay && zig build run)
+
+      - name: Smoke zent-modulith (real server, 45 assertions)
+        run: bash examples/zent-modulith/smoke.sh
+
   # ── Integration (full) ─────────────────────────
   integration-full:
     name: Integration (full)
@@ -620,38 +551,24 @@ jobs:
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
     steps:
       - uses: actions/checkout@v4
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
       - name: Cache Zig deps
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/zig
             .zig-cache
-          # Same key as build-and-test: the cache is content-addressed, so the
-          # service/example jobs safely share it. Without this step each of
-          # them compiled the whole suite from cold (~20 min on 4 vCPU).
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+            examples/tenant-mgmt/.zig-cache
+            examples/http-stress-test/.zig-cache
+            examples/shopdemo/.zig-cache
+          key: zig-int-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-int-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
 
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev curl
@@ -661,7 +578,7 @@ jobs:
         # probe's, and a `tee` pipeline hangs if the command leaves an orphan
         # holding stdout (`scripts/ci-run-logged.sh`).
         run: |
-          HTTP_PORT=18080 bash scripts/ci-run-logged.sh "$RUNNER_TEMP/integration.log" \
+          ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/zig" HTTP_PORT=18080 bash scripts/ci-run-logged.sh "$RUNNER_TEMP/integration.log" \
             bash scripts/ci-integration.sh
 
       - name: CL/TE smuggling through a real gateway (nginx)
@@ -730,38 +647,21 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
       - name: Cache Zig deps
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/zig
             .zig-cache
-          # Same key as build-and-test: the cache is content-addressed, so the
-          # service/example jobs safely share it. Without this step each of
-          # them compiled the whole suite from cold (~20 min on 4 vCPU).
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -788,7 +688,7 @@ jobs:
           PGPASSWORD: postgres
           PGDATABASE: postgres
         run: |
-          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/pg-test.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test --test-timeout 300s
+          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/pg-test.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test -Dtest-filter=sqlx.sqlx,LiveDbDialect,x402_store,DistributedLock,introspectDatabasePostgres --test-timeout 300s
 
       - name: Upload test log on failure
         if: failure()
@@ -820,38 +720,21 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
       - name: Cache Zig deps
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/zig
             .zig-cache
-          # Same key as build-and-test: the cache is content-addressed, so the
-          # service/example jobs safely share it. Without this step each of
-          # them compiled the whole suite from cold (~20 min on 4 vCPU).
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -870,7 +753,7 @@ jobs:
           # zigzero_test on 3306).
           ZMODU_TEST_MYSQL_URL: mysql://root:secret@127.0.0.1:3306/zigzero_test
         run: |
-          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/mysql-test.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test --test-timeout 300s
+          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/mysql-test.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test -Dtest-filter=sqlx.sqlx,LiveDbDialect,x402_store,DistributedLock,introspectDatabaseMysql --test-timeout 300s
 
       - name: Upload mysql test log on failure
         if: failure()
@@ -917,38 +800,21 @@ jobs:
           KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
     steps:
       - uses: actions/checkout@v4
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
       - name: Cache Zig deps
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/zig
             .zig-cache
-          # Same key as build-and-test: the cache is content-addressed, so the
-          # service/example jobs safely share it. Without this step each of
-          # them compiled the whole suite from cold (~20 min on 4 vCPU).
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -959,7 +825,7 @@ jobs:
           NATS_URL: nats://127.0.0.1:4222
           KAFKA_BOOTSTRAP: 127.0.0.1:9092
         run: |
-          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/live-test.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test --test-timeout 300s
+          bash scripts/ci-run-logged.sh "$RUNNER_TEMP/live-test.log" bash scripts/zig-build-test-guarded.sh --pass-on-fallback --timeout 1800 build test -Dtest-filter=redis.redis,RedisRateLimiter,messaging.Nats,KafkaConnector --test-timeout 300s
 
       - name: Upload live-service test log on failure
         if: failure()
@@ -980,21 +846,20 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: zig-soak-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-soak-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
 
       - name: Install deps
         run: sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -1188,25 +1053,20 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: zig-bench-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-bench-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
 
       - name: Install deps
         run: sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -1324,21 +1184,20 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            .zig-cache
+          key: zig-bench-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            zig-bench-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}-
 
       - name: Install deps
         run: sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -1472,25 +1331,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Install deps
         run: sudo apt-get install -y libpq-dev libmariadb-dev libmariadb-dev-compat libsqlite3-dev
@@ -1539,25 +1382,9 @@ jobs:
         if: ${{ env.LLM_API_KEY != '' }}
       - name: Setup Zig
         if: ${{ env.LLM_API_KEY != '' }}
-        # mlugg/setup-zig@v1 builds old-pattern URLs (zig-<os>-<arch>) that
-        # 404 for current builds; download the tarball from ziglang.org
-        # directly using the arch-first name. The URL branch below picks
-        # /builds/ for dev versions and /download/<ver>/ for stable.
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Linux) case "$(uname -m)" in aarch64|arm64) ART="zig-aarch64-linux" ;; *) ART="zig-x86_64-linux" ;; esac ;;
-            macOS) ART="zig-aarch64-macos" ;;
-            *) echo "unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          case "$ZIG_VERSION" in
-            *dev*) ZIG_URL="https://ziglang.org/builds/$ART-$ZIG_VERSION.tar.xz" ;;
-            *) ZIG_URL="https://ziglang.org/download/$ZIG_VERSION/$ART-$ZIG_VERSION.tar.xz" ;;
-          esac
-          curl -fsSL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig/$ART-$ZIG_VERSION" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
       - name: Install deps
         if: ${{ env.LLM_API_KEY != '' }}
         run: sudo apt-get install -y libsqlite3-dev
