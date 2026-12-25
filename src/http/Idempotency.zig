@@ -35,8 +35,13 @@ pub const IdempotencyStore = struct {
 
     allocator: std.mem.Allocator,
     entries: std.StringHashMap(IdempotencyEntry),
+    /// Keys whose request is currently executing. A duplicate that arrives in
+    /// that window is refused (409) instead of running the business handler a
+    /// second time — the stored response does not exist yet, so a replay lookup
+    /// alone cannot stop it.
+    in_flight: std.StringHashMap(void),
     max_entries: usize,
-    /// Spinlock serializing concurrent HTTP worker access to `entries`.
+    /// Spinlock serializing concurrent HTTP worker access to `entries` and `in_flight`.
     mu: std.atomic.Value(bool) = .init(false),
     /// Middleware behavior consumed by `idempotencyMiddleware`: which request
     /// header carries the key (`header_name`) and how long stored entries stay
@@ -48,9 +53,32 @@ pub const IdempotencyStore = struct {
         return .{
             .allocator = allocator,
             .entries = std.StringHashMap(IdempotencyEntry).init(allocator),
+            .in_flight = std.StringHashMap(void).init(allocator),
             .max_entries = max_entries,
             .config = .{},
         };
+    }
+
+    /// Marks `key` as executing. Returns false when another request already holds
+    /// it; the caller must then refuse rather than run the handler. Pair every
+    /// `true` with `endInFlight`.
+    pub fn beginInFlight(self: *Self, key: []const u8) !bool {
+        self.lock();
+        defer self.unlock();
+        if (self.in_flight.contains(key)) return false;
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try self.in_flight.put(owned, {});
+        return true;
+    }
+
+    /// Releases a key taken by `beginInFlight`. Safe to call once per `true`.
+    pub fn endInFlight(self: *Self, key: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        if (self.in_flight.fetchRemove(key)) |removed| {
+            self.allocator.free(removed.key);
+        }
     }
 
     fn lock(self: *Self) void {
@@ -71,6 +99,9 @@ pub const IdempotencyStore = struct {
             self.allocator.free(entry.value_ptr.response);
         }
         self.entries.deinit();
+        var flight_iter = self.in_flight.keyIterator();
+        while (flight_iter.next()) |key| self.allocator.free(key.*);
+        self.in_flight.deinit();
         self.unlock();
         self.* = undefined;
     }
@@ -231,10 +262,17 @@ pub fn idempotencyMiddleware(store: *IdempotencyStore) api.Middleware {
                 return;
             }
 
-            const key = ctx.header(cfg.header_name) orelse {
+            const raw_key = ctx.header(cfg.header_name) orelse {
                 try next(ctx);
                 return;
             };
+
+            // The client's key is only meaningful inside the caller's own
+            // namespace. Without the tenant, user, method and path in the key,
+            // one caller who learns another's `Idempotency-Key` gets that
+            // caller's stored response (and its data) back.
+            const key = try scopedKey(ctx, raw_key);
+            defer ctx.allocator.free(key);
 
             if (try s.getOwned(ctx.allocator, key)) |existing| {
                 defer ctx.allocator.free(existing.response);
@@ -242,9 +280,21 @@ pub fn idempotencyMiddleware(store: *IdempotencyStore) api.Middleware {
                 return;
             }
 
+            // A duplicate that arrives while the first request is still running
+            // has nothing stored yet to replay; running it would execute the
+            // business action twice.
+            if (!try s.beginInFlight(key)) {
+                try ctx.sendError(409, "A request with this Idempotency-Key is already in progress");
+                return;
+            }
+            defer s.endInFlight(key);
+
             try next(ctx);
 
-            if (ctx.responded and ctx.response_body.items.len > 0) {
+            // Only a 2xx answer is replayed. A 4xx/5xx is a failure the client
+            // should be allowed to retry — caching it pins a transient error
+            // (503, 429, a validation fault) to the key for the whole TTL.
+            if (ctx.responded and ctx.status_code >= 200 and ctx.status_code < 300 and ctx.response_body.items.len > 0) {
                 s.store(key, ctx.response_body.items, ctx.status_code, cfg.ttl_seconds) catch |err| {
                     std.log.warn("idempotency store failed: {s}", .{@errorName(err)});
                 };
@@ -254,12 +304,32 @@ pub fn idempotencyMiddleware(store: *IdempotencyStore) api.Middleware {
     return .{ .func = S.handler, .user_data = @ptrCast(store) };
 }
 
+/// The store key for a request: the client's key qualified by who sent it and
+/// what it asked for. Each component is length-prefixed so no two different
+/// requests can produce the same string. Caller frees.
+fn scopedKey(ctx: *api.Context, raw_key: []const u8) ![]u8 {
+    const tenant = ctx.tenantId() orelse "";
+    const user = ctx.userId() orelse "";
+    return ctx.allocator.print("{d}:{s}|{d}:{s}|{s}|{d}:{s}|{d}:{s}", .{
+        tenant.len,            tenant,
+        user.len,              user,
+        ctx.method.toString(), ctx.path.len,
+        ctx.path,              raw_key.len,
+        raw_key,
+    });
+}
+
 /// Extends the Context for the idempotency middleware so it can capture the response body.
 ///
 /// Manual placeholder path, kept consistent with `idempotencyMiddleware`:
 /// reads the key from `store.config.header_name` and stores the placeholder
 /// with `store.config.ttl_seconds`. Pair with `recordIdempotencyResponse`
 /// once the handler is done.
+///
+/// Keys here are stored exactly as the client sent them. The middleware scopes
+/// its keys by tenant, user, method and path; callers of this manual path must
+/// build their own scoped key (and pass that to both helpers) to get the same
+/// isolation.
 pub fn wrapContextWithIdempotency(ctx: *api.Context, store: *IdempotencyStore) !void {
     const key = ctx.header(store.config.header_name) orelse return;
 
@@ -444,6 +514,116 @@ test "idempotencyMiddleware honors store.config.ttl_seconds" {
     try putRequestHeader(&ctx2, "idempotency-key", "k-ttl");
     try mw.func(&ctx2, countingHandler, mw.user_data);
     try std.testing.expectEqual(@as(usize, 2), handler_calls);
+}
+
+test "idempotency replay is scoped to the caller: another user's key runs its own request" {
+    const allocator = std.testing.allocator;
+    var store = IdempotencyStore.init(allocator, 100);
+    defer store.deinit();
+    const mw = idempotencyMiddleware(&store);
+    handler_calls = 0;
+
+    // Alice's first request stores a response under the key.
+    var alice = try api.Context.init(allocator, .POST, "/payments");
+    defer alice.deinit();
+    try alice.setAttr("user_id", "alice");
+    try putRequestHeader(&alice, "idempotency-key", "shared-key");
+    try mw.func(&alice, countingHandler, mw.user_data);
+    try std.testing.expectEqual(@as(usize, 1), handler_calls);
+
+    // Mallory sends the same key and must not receive Alice's stored body.
+    var mallory = try api.Context.init(allocator, .POST, "/payments");
+    defer mallory.deinit();
+    try mallory.setAttr("user_id", "mallory");
+    try putRequestHeader(&mallory, "idempotency-key", "shared-key");
+    try mw.func(&mallory, countingHandler, mw.user_data);
+    try std.testing.expectEqual(@as(usize, 2), handler_calls);
+
+    // Alice's own retry still replays.
+    var alice_retry = try api.Context.init(allocator, .POST, "/payments");
+    defer alice_retry.deinit();
+    try alice_retry.setAttr("user_id", "alice");
+    try putRequestHeader(&alice_retry, "idempotency-key", "shared-key");
+    try mw.func(&alice_retry, countingHandler, mw.user_data);
+    try std.testing.expectEqual(@as(usize, 2), handler_calls);
+}
+
+test "idempotency replay is scoped to the route: same key on another path runs" {
+    const allocator = std.testing.allocator;
+    var store = IdempotencyStore.init(allocator, 100);
+    defer store.deinit();
+    const mw = idempotencyMiddleware(&store);
+    handler_calls = 0;
+
+    var first = try api.Context.init(allocator, .POST, "/orders");
+    defer first.deinit();
+    try putRequestHeader(&first, "idempotency-key", "k-route");
+    try mw.func(&first, countingHandler, mw.user_data);
+
+    var other = try api.Context.init(allocator, .POST, "/refunds");
+    defer other.deinit();
+    try putRequestHeader(&other, "idempotency-key", "k-route");
+    try mw.func(&other, countingHandler, mw.user_data);
+    try std.testing.expectEqual(@as(usize, 2), handler_calls);
+}
+
+fn failingHandler(ctx: *api.Context) anyerror!void {
+    handler_calls += 1;
+    try ctx.sendError(503, "try again");
+}
+
+test "idempotency does not pin a failed response: a retry runs the handler again" {
+    const allocator = std.testing.allocator;
+    var store = IdempotencyStore.init(allocator, 100);
+    defer store.deinit();
+    const mw = idempotencyMiddleware(&store);
+    handler_calls = 0;
+
+    var first = try api.Context.init(allocator, .POST, "/orders");
+    defer first.deinit();
+    try putRequestHeader(&first, "idempotency-key", "k-fail");
+    try mw.func(&first, failingHandler, mw.user_data);
+    try std.testing.expectEqual(@as(u16, 503), first.status_code);
+
+    var retry = try api.Context.init(allocator, .POST, "/orders");
+    defer retry.deinit();
+    try putRequestHeader(&retry, "idempotency-key", "k-fail");
+    try mw.func(&retry, countingHandler, mw.user_data);
+    try std.testing.expectEqual(@as(usize, 2), handler_calls);
+    try std.testing.expectEqual(@as(u16, 200), retry.status_code);
+}
+
+var reentrant_mw: api.Middleware = undefined;
+var reentrant_inner_status: u16 = 0;
+
+/// Runs while the outer request holds the key: a duplicate arrives now.
+fn reentrantHandler(ctx: *api.Context) anyerror!void {
+    handler_calls += 1;
+    var inner = try api.Context.init(std.testing.allocator, .POST, "/orders");
+    defer inner.deinit();
+    try putRequestHeader(&inner, "idempotency-key", "k-inflight");
+    try reentrant_mw.func(&inner, countingHandler, reentrant_mw.user_data);
+    reentrant_inner_status = inner.status_code;
+    try ctx.json(200, "{\"ran\":true}");
+}
+
+test "a duplicate arriving while the first request is in flight gets 409, not a second run" {
+    const allocator = std.testing.allocator;
+    var store = IdempotencyStore.init(allocator, 100);
+    defer store.deinit();
+    reentrant_mw = idempotencyMiddleware(&store);
+    handler_calls = 0;
+    reentrant_inner_status = 0;
+
+    var outer = try api.Context.init(allocator, .POST, "/orders");
+    defer outer.deinit();
+    try putRequestHeader(&outer, "idempotency-key", "k-inflight");
+    try reentrant_mw.func(&outer, reentrantHandler, reentrant_mw.user_data);
+
+    try std.testing.expectEqual(@as(usize, 1), handler_calls);
+    try std.testing.expectEqual(@as(u16, 409), reentrant_inner_status);
+    // The in-flight marker is released once the outer request finishes.
+    try std.testing.expectEqual(@as(usize, 0), store.in_flight.count());
 }
 
 test "wrapContextWithIdempotency and recordIdempotencyResponse use store.config" {

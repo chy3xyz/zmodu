@@ -140,7 +140,7 @@ Approval gate: a step `.{ .approval = .{ .subject = "order-42", .amount = 150000
 | Structured failure | `return ctx.fail("rate_limited", "try later", true)`; the agent feeds back `{"error":{"code","message","retryable"}}`. Known errors (`PermissionDenied`, `ToolTimeout`, `InvalidArguments`, …) map to stable codes; unknown ones keep `{"error":"Name"}` |
 | Allowlist | `Agent.allowlist` or `dispatchWith(.{ .allowlist })` is the second narrowing |
 | Timeout | Call `ctx.checkDeadline()` in handler loops; the framework also checks after return, without preempting |
-| Tenant | `SkillContext.tenant_id` must be honoured by the skill: entity skills use the entity's `tenant_column`, `db.query` uses `BusinessSkillsConfig.db_query_tenant_column` (`error.TenantScopeUnavailable` when unset, never an unfiltered read) |
+| Tenant | `SkillContext.tenant_id` must be honoured by the skill: entity skills use the entity's `tenant_column`, `db.query` is refused for tenant-scoped callers (`error.TenantScopeUnavailable`); tenant data goes through the entity skills |
 | Read first | Write actions go through `ai.actions` (transactional outbox plus idempotency key), not raw SQL in a handler |
 
 ## 5. Choosing a layer
@@ -185,7 +185,7 @@ MCP: `ai.mcp.serveStdio(io, allocator, &registry, ctx_template)` runs a stdio se
 - [ ] Both `guard.allow` (empty permits nothing) and `Agent.allowlist` (`null` permits every registered tool) list only what the business needs; no `admin.*` on an exposed surface.
 - [ ] Write skills set `required_permission`, write through the transactional outbox, and use an idempotency key (`run_id`).
 - [ ] Handler results are allocated from `ctx.allocator`; callers release with `freeValue`.
-- [ ] HTTP boundaries use `ai.http.skillContext(ctx)`; tenant-aware apps use `registerBusinessSkillsWith(..., .{ .db_query_tenant_column = "<column>" })`, since the default entry point makes `db.query` fail closed.
+- [ ] HTTP boundaries use `ai.http.skillContext(ctx)`; tenant-aware apps register entities with `tenant_column` and serve tenant data through `entity.*`; `db.query` is refused for tenant-scoped callers.
 - [ ] Approval APIs (`ai.approval_api.ApprovalApi`) scope by the verified `tenant_id` attribute. `X-Tenant-ID` is honoured only with `Config.allow_tenant_header = true`, and a conflict with the attribute returns 403. An unscoped request is now 403 rather than listing every tenant.
 - [ ] Retrievers partition or filter by tenant; never treat "shared index plus similarity cutoff" as isolation. For a shared index, set `Retriever.retrieveScopedFn`, which receives the run's `tenant_id`/`user_id`; an unscoped scoped run logs one process-wide warning.
 - [ ] `GET /approvals/pending` shares the `approval:decide` permission with approve/reject. Read-only auditors need their own role and endpoint.

@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### 安全审计修复（**破坏性：部分**，迁移见 `docs/reference/UPGRADING.md`「v0.43.23 之后」）
+
+- **`db.query` 租户绕过**（`src/ai/ops/business.zig`）：租户上下文下的 `db.query` 改为一律拒绝（`TenantScopeUnavailable`），移除可被 SELECT 别名绕过的外层包裹；`db_query_tenant_column` 已弃用、被忽略。
+- **幂等键跨用户/跨路由复用**（`src/http/Idempotency.zig`）：存储键按 tenant/user/method/path 作用域化；只缓存 2xx；同 key 并发重复请求返回 409（新增 `beginInFlight`/`endInFlight`）。
+- **web4 路径门禁绕过**（`src/web4/middleware.zig`）：`//api/paid`、`/api//paid` 不再绕过 `x402Middleware` / `didAuthMiddleware` 的 `path_prefix`。
+- **JWT 空密钥与空 kid**（`src/security/SecurityModule.zig`）：空 `jwt_secret` 拒绝签发与验签（`EmptySigningSecret`）；空 `kid` 与无 keyring 时的 `kid` 拒绝（`UnknownKeyId`）。
+- **认证限速精度与全局锁死**（`src/security/SecurityModule.zig`）：token bucket 改为按客户端精确滑动窗口（5/60s 不再放行约 65 次）；按对端地址分桶，新增 `authRateLimitKeyedMiddleware`。HTTP/2 与 Reactor 路径仍共享一个桶（需传 `keyFn`）。
+- **上传嗅探盲区**（`src/http/UploadGuard.zig`）：主动内容标记搜索覆盖整个 payload（不再仅 1 KiB 窗口）；忽略 NUL 以覆盖 UTF-16 LE/BE。
+- **`entity.lookup` / `entity.list` / `entity.create` / `entity.update` 缺 `tenant_column` 时 fail-closed**（`src/ai/ops/business.zig`、`src/ai/ops/actions.zig`）：租户作用域调用访问未配置 `tenant_column` 的实体改为返回 `error.TenantScopeUnavailable`，不再静默跳过过滤；真正的全局共享表显式设 `EntitySpec.shared_across_tenants = true`。
+- **MCP `tools/call` 绕过过滤**（`src/ai/mcp.zig`）：`ToolFilter` 此前只约束 `tools/list`，客户端猜中工具名即可调用被隐藏的工具。现 `tools/call` 同样经过 `allowlist` / `permissions` 过滤，被隐藏的工具与不存在的工具返回相同的 `ToolNotFound` 错误。新增 `handleToolCallFiltered`。
+- **Redis pipeline 帧失步**（`src/redis/redis.zig`）：回复表分配改到发包之前。此前分配失败发生在批次已写出之后，连接未被驱逐即归还连接池，后续借用者会读到上一批的回复。
+- **WebSocket 握手 Origin 校验**（`src/api/Server.zig`）：握手携带 `Origin` 头时默认校验同源 `Host`（含默认端口规范化），跨站或 `Origin: null`/畸形来源在 101 之前返回 403 且不调用 `on_connect`（防 CSWSH）；新增 `Server.Config.ws_allowed_origins`（白名单或 `"*"`）与 `ws_require_origin`。
+
 ## [0.43.23] - 2026-12-25
 
 ### CI 无损加速（**破坏性：否**）

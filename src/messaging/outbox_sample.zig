@@ -24,29 +24,37 @@ test "idempotency middleware replays stored response" {
     const allocator = std.testing.allocator;
     var store = Idempotency.IdempotencyStore.init(allocator, 100);
     defer store.deinit();
-    try store.store("k-1", "{\"ok\":true}", 201, 3600);
 
     var server = server_mod.Server.init(std.testing.io, allocator, 0);
     defer server.deinit();
     try server.addMiddleware(Idempotency.idempotencyMiddleware(&store));
+    const Route = struct {
+        var runs: usize = 0;
+        fn handle(ctx: *server_mod.Context) !void {
+            runs += 1;
+            try ctx.json(201, "{\"ok\":true}");
+        }
+    };
+    Route.runs = 0;
     try server.addRoute(.{
         .method = .POST,
         .path = "orders",
-        .handler = struct {
-            fn handle(ctx: *server_mod.Context) !void {
-                try ctx.json(200, "{\"ok\":false}"); // should not run when key hits
-            }
-        }.handle,
+        .handler = Route.handle,
     });
 
-    var ctx = try server_mod.Context.init(allocator, .POST, "orders");
-    defer ctx.deinit();
-    // Request headers are lowercase in Context (zmodu rule).
-    const hk = try allocator.dupe(u8, "idempotency-key");
-    const hv = try allocator.dupe(u8, "k-1");
-    try ctx.headers.put(hk, hv);
+    // Both requests carry the same key from the same (anonymous) caller. The
+    // first runs the handler and stores its 2xx answer; the second replays it.
+    for (0..2) |_| {
+        var ctx = try server_mod.Context.init(allocator, .POST, "orders");
+        defer ctx.deinit();
+        // Request headers are lowercase in Context (zmodu rule).
+        const hk = try allocator.dupe(u8, "idempotency-key");
+        const hv = try allocator.dupe(u8, "k-1");
+        try ctx.headers.put(hk, hv);
 
-    try server.handleForTest(&ctx);
-    try std.testing.expectEqual(@as(u16, 201), ctx.status_code);
-    try std.testing.expectEqualStrings("{\"ok\":true}", ctx.response_body.items);
+        try server.handleForTest(&ctx);
+        try std.testing.expectEqual(@as(u16, 201), ctx.status_code);
+        try std.testing.expectEqualStrings("{\"ok\":true}", ctx.response_body.items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), Route.runs);
 }

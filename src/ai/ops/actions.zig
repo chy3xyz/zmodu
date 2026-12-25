@@ -134,6 +134,8 @@ fn writeEntity(sctx: *SkillContext, wctx: *WriteCtx, args: std.json.Value, kind:
     if (!isValidIdentifier(spec.table) or !isValidIdentifier(spec.pk)) return error.UnsafeSqlIdentifier;
     if (spec.tenant_column) |tc| {
         if (!isValidIdentifier(tc)) return error.UnsafeSqlIdentifier;
+    } else if (sctx.tenant_id != null and !spec.shared_across_tenants) {
+        return error.TenantScopeUnavailable;
     }
 
     const scoped_tenant_id: ?i64 = if (spec.tenant_column != null)
@@ -908,6 +910,58 @@ test "entity.update enforces tenant WHERE scope and rejects unsafe identifiers a
         try skill.putJsonField(allocator, &args, "entity", .{ .string = "bad_tenant_col" });
         try skill.putJsonField(allocator, &args, "id", .{ .integer = 1 });
         try std.testing.expectError(error.UnsafeSqlIdentifier, registry.dispatch("entity.update", &sctx, .{ .object = args }));
+    }
+}
+
+test "entity.create and entity.update fail closed when tenant_column is omitted for a tenant-scoped caller" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT)", &.{});
+    _ = try client.exec("INSERT INTO items (note) VALUES ('orig')", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]business.EntitySpec{
+        .{ .name = "item", .table = "items", .writable = &.{"note"} },
+    };
+    var wctx = WriteCtx{ .backend = &backend, .entities = &entities };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerWriteSkills(&registry);
+
+    const perms = [_][]const u8{"entity:write"};
+    var tenant_ctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .permissions = &perms, .userdata = &wctx };
+
+    // Create refused.
+    {
+        var args = std.json.ObjectMap{};
+        defer freeValue(allocator, .{ .object = args });
+        const fields = blk: {
+            var map = std.json.ObjectMap{};
+            errdefer freeValue(allocator, .{ .object = map });
+            try skill.putJsonField(allocator, &map, "note", .{ .string = "x" });
+            break :blk map;
+        };
+        try skill.putJsonField(allocator, &args, "entity", .{ .string = "item" });
+        try skill.putJsonField(allocator, &args, "fields", .{ .object = fields });
+        try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("entity.create", &tenant_ctx, .{ .object = args }));
+    }
+
+    // Update refused.
+    {
+        var args = std.json.ObjectMap{};
+        defer freeValue(allocator, .{ .object = args });
+        const fields = blk: {
+            var map = std.json.ObjectMap{};
+            errdefer freeValue(allocator, .{ .object = map });
+            try skill.putJsonField(allocator, &map, "note", .{ .string = "hijack" });
+            break :blk map;
+        };
+        try skill.putJsonField(allocator, &args, "entity", .{ .string = "item" });
+        try skill.putJsonField(allocator, &args, "id", .{ .integer = 1 });
+        try skill.putJsonField(allocator, &args, "fields", .{ .object = fields });
+        try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("entity.update", &tenant_ctx, .{ .object = args }));
     }
 }
 

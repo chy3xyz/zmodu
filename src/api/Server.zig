@@ -1981,6 +1981,10 @@ pub const Server = struct {
     response_write_timeout_ms: u32 = 30_000,
     /// See `Config.ws_write_timeout_ms`.
     ws_write_timeout_ms: u32 = 0,
+    /// See `Config.ws_allowed_origins`.
+    ws_allowed_origins: []const []const u8 = &.{},
+    /// See `Config.ws_require_origin`.
+    ws_require_origin: bool = false,
     /// See `Config.socket_buffer_bytes`.
     socket_buffer_bytes: u32 = 2048,
     /// See `Config.max_params`.
@@ -2103,6 +2107,21 @@ pub const Server = struct {
         /// number unless this overrides it). `response_write_timeout_ms = 0` is
         /// how you get the old unbounded behavior on both.
         ws_write_timeout_ms: u32 = 0,
+        /// Allowed `Origin` values for WebSocket handshakes (CSWSH defense,
+        /// RFC 6455 §10.2).
+        ///
+        /// - **Empty (default)**: when the handshake carries an `Origin` header,
+        ///   its host + effective port must match the request's `Host` header
+        ///   (same-origin). Requests without `Origin` (non-browser clients) are
+        ///   allowed unless `ws_require_origin = true`.
+        /// - **Non-empty**: `Origin` must match one of the listed origins
+        ///   (scheme + host + effective port, case-insensitive). Include `"*"`
+        ///   only if you intentionally want any cross-site page to connect.
+        ws_allowed_origins: []const []const u8 = &.{},
+        /// When `true`, reject WebSocket handshakes that omit the `Origin`
+        /// header with `403 Forbidden`. Default `false` so non-browser clients
+        /// (CLI, mobile, server-to-server) continue to work.
+        ws_require_origin: bool = false,
         /// Kernel `SO_RCVBUF` / `SO_SNDBUF` in bytes. **Default `2048`** —
         /// measured better for small keep-alive responses under `wrk` (loopback
         /// ReleaseFast, +writev + `smp_allocator`) and keeps ~28 KiB/conn of
@@ -2173,6 +2192,8 @@ pub const Server = struct {
             .body_timeout_ms = config.body_timeout_ms,
             .response_write_timeout_ms = config.response_write_timeout_ms,
             .ws_write_timeout_ms = config.ws_write_timeout_ms,
+            .ws_allowed_origins = config.ws_allowed_origins,
+            .ws_require_origin = config.ws_require_origin,
             .socket_buffer_bytes = config.socket_buffer_bytes,
             .max_params = config.max_params,
             .io_mode = config.io_mode,
@@ -3533,6 +3554,81 @@ fn wsHandshakeValid(ctx: *const Context) bool {
     return connectionHasUpgrade(ctx.headers.get("connection") orelse "");
 }
 
+const WsOriginValue = struct { scheme: []const u8, host: []const u8 };
+
+/// Parse a browser-sent `Origin` header (`scheme://host[:port]`). Rejects
+/// literal `"null"`, non-http(s) schemes, userinfo (`user@host`), and trailing
+/// path/query/fragment components.
+fn parseWsOrigin(raw: []const u8) ?WsOriginValue {
+    const value = std.mem.trim(u8, raw, " \t");
+    if (value.len == 0 or std.mem.eql(u8, value, "null")) return null;
+    const sep = std.mem.indexOf(u8, value, "://") orelse return null;
+    const scheme = value[0..sep];
+    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+    const rest = value[sep + 3 ..];
+    if (rest.len == 0) return null;
+    if (std.mem.indexOfAny(u8, rest, "/?#@ \t") != null) return null;
+    return .{ .scheme = scheme, .host = rest };
+}
+
+const WsHostPort = struct { host: []const u8, port: ?[]const u8 };
+
+fn wsSplitHostPort(raw: []const u8) WsHostPort {
+    var h = std.mem.trim(u8, raw, " \t");
+    var port: ?[]const u8 = null;
+    if (h.len > 1 and h[0] == '[') {
+        if (std.mem.indexOfScalar(u8, h, ']')) |close| {
+            if (close + 1 < h.len and h[close + 1] == ':') port = h[close + 2 ..];
+            h = h[0 .. close + 1];
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, h, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, h, ':').? == colon) {
+            port = h[colon + 1 ..];
+            h = h[0..colon];
+        }
+    }
+    if (port) |p| {
+        if (p.len == 0) port = null;
+    }
+    while (h.len > 1 and h[h.len - 1] == '.') h = h[0 .. h.len - 1];
+    return .{ .host = h, .port = port };
+}
+
+fn wsHostMatches(expected_raw: []const u8, origin_host_raw: []const u8, origin_scheme: []const u8) bool {
+    const expected = wsSplitHostPort(expected_raw);
+    const origin = wsSplitHostPort(origin_host_raw);
+    if (expected.host.len == 0 or origin.host.len == 0) return false;
+    if (!std.ascii.eqlIgnoreCase(expected.host, origin.host)) return false;
+    const default_port = if (std.ascii.eqlIgnoreCase(origin_scheme, "https")) "443" else "80";
+    return std.mem.eql(u8, expected.port orelse default_port, origin.port orelse default_port);
+}
+
+/// WebSocket `Origin` gate (RFC 6455 §10.2) — blocks Cross-Site WebSocket
+/// Hijacking before the 101 handshake is written or `on_connect` runs.
+fn wsOriginAllowed(ctx: *const Context, allowed_origins: []const []const u8, require_origin: bool) bool {
+    const raw_origin = ctx.headers.get("origin") orelse "";
+    const trimmed = std.mem.trim(u8, raw_origin, " \t");
+    if (trimmed.len == 0) return !require_origin;
+
+    if (allowed_origins.len > 0) {
+        const origin = parseWsOrigin(trimmed);
+        for (allowed_origins) |entry| {
+            const candidate = std.mem.trim(u8, entry, " \t");
+            if (std.mem.eql(u8, candidate, "*")) return true;
+            const o = origin orelse continue;
+            const allowed = parseWsOrigin(candidate) orelse continue;
+            if (std.ascii.eqlIgnoreCase(allowed.scheme, o.scheme) and wsHostMatches(allowed.host, o.host, o.scheme)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const origin = parseWsOrigin(trimmed) orelse return false;
+    const host = ctx.headers.get("host") orelse return false;
+    return wsHostMatches(host, origin.host, origin.scheme);
+}
+
 /// Ceiling on what one connection's request arena is allowed to keep between
 /// keep-alive requests. `.retain_capacity` re-heats the arena to the *peak* of
 /// the previous request, so a single 8 MiB `POST` (`max_body_size`'s default)
@@ -3943,6 +4039,14 @@ fn connFiberWithPrefetch(
                         // one — `GET` is the only method that gets this far, and
                         // passing it keeps the answer honest if that ever widens.
                         writeErrorResponse(stream, allocator, 400, "WebSocket handshake failed", request.method == .HEAD, server.response_write_timeout_ms);
+                        return;
+                    }
+
+                    // RFC 6455 §10.2: validate `Origin` before writing 101 or
+                    // invoking `on_connect` to prevent Cross-Site WebSocket
+                    // Hijacking (CSWSH).
+                    if (!wsOriginAllowed(&ctx, server.ws_allowed_origins, server.ws_require_origin)) {
+                        writeErrorResponse(stream, allocator, 403, "WebSocket origin not allowed", request.method == .HEAD, server.response_write_timeout_ms);
                         return;
                     }
 
@@ -6558,6 +6662,100 @@ test "connectionHasUpgrade is a token-list test, not an equality test" {
     // Substring, not token.
     try std.testing.expect(!connectionHasUpgrade("xyzupgrade"));
     try std.testing.expect(!connectionHasUpgrade(""));
+}
+
+test "wsOriginAllowed enforces same-origin by default and honors allowlist and require_origin" {
+    const allocator = std.testing.allocator;
+    var ctx = try Context.init(allocator, .GET, "/ws");
+    defer ctx.deinit();
+
+    // No Origin header: allowed by default (non-browser clients), refused when required.
+    try ctx.putRequestHeader("host", "app.example.com");
+    try std.testing.expect(wsOriginAllowed(&ctx, &.{}, false));
+    try std.testing.expect(!wsOriginAllowed(&ctx, &.{}, true));
+
+    // Same-origin (with default-port normalization) passes; cross-origin fails.
+    try ctx.putRequestHeader("origin", "https://app.example.com");
+    try ctx.putRequestHeader("host", "app.example.com:443");
+    try std.testing.expect(wsOriginAllowed(&ctx, &.{}, false));
+
+    try ctx.putRequestHeader("origin", "https://evil.example.com");
+    try std.testing.expect(!wsOriginAllowed(&ctx, &.{}, false));
+
+    // Malformed / sandboxed origins are rejected.
+    for ([_][]const u8{ "null", "file:///tmp/a.html", "javascript:alert(1)", "https://app.example.com@evil.com", "https://app.example.com/path" }) |bad| {
+        try ctx.putRequestHeader("origin", bad);
+        try std.testing.expect(!wsOriginAllowed(&ctx, &.{}, false));
+    }
+
+    // Explicit allowlist permits listed cross-origin and rejects others.
+    const allowed = [_][]const u8{"https://ui.example.com"};
+    try ctx.putRequestHeader("origin", "https://ui.example.com");
+    try std.testing.expect(wsOriginAllowed(&ctx, &allowed, true));
+    try ctx.putRequestHeader("origin", "http://ui.example.com");
+    try std.testing.expect(!wsOriginAllowed(&ctx, &allowed, true));
+    try ctx.putRequestHeader("origin", "https://evil.example.com");
+    try std.testing.expect(!wsOriginAllowed(&ctx, &allowed, true));
+
+    // Wildcard opt-in allows any origin.
+    const wildcard = [_][]const u8{"*"};
+    try std.testing.expect(wsOriginAllowed(&ctx, &wildcard, false));
+}
+
+test "WebSocket upgrade: cross-origin handshake gets 403 before 101 and never invokes on_connect" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+    ws_upgrade_state = .{ .connects = .init(0) };
+
+    var server = Server.initWithConfig(std.testing.io, allocator, .{ .port = 0 });
+    defer server.deinit();
+    var group = RouteRegistrar.init(&server, "");
+    try group.ws("ws", (struct {
+        fn connect(_: *Context, _: ?*anyopaque) ?*anyopaque {
+            _ = ws_upgrade_state.connects.fetchAdd(1, .monotonic);
+            return @ptrCast(&ws_upgrade_state);
+        }
+    }).connect, (struct {
+        fn message(_: ?*anyopaque, _: []const u8, _: WsFrameKind) void {}
+    }).message, (struct {
+        fn close(_: ?*anyopaque) void {}
+    }).close, null);
+
+    const th = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, struct {
+        fn run(s: *Server) void {
+            s.start() catch {};
+        }
+    }.run, .{&server});
+    defer th.join();
+    defer server.stop();
+
+    var port: u16 = 0;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        if (server.listener) |*l| {
+            port = l.socket.address.getPort();
+            break;
+        }
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
+    }
+    try std.testing.expect(port != 0);
+
+    const base = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    var resp: [512]u8 = undefined;
+
+    // Cross-origin and `Origin: null` are refused with 403 before 101.
+    var n = wsProbe(port, base ++ "Origin: https://evil.example.com\r\n\r\n", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, resp[0..n], "HTTP/1.1 403"));
+    n = wsProbe(port, base ++ "Origin: null\r\n\r\n", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, resp[0..n], "HTTP/1.1 403"));
+    try std.testing.expectEqual(@as(usize, 0), ws_upgrade_state.connects.load(.monotonic));
+
+    // Same-origin passes and upgrades to 101.
+    n = wsProbe(port, base ++ "Origin: http://localhost\r\n\r\n", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, resp[0..n], "HTTP/1.1 101"));
+    try expectConnects(1);
+
+    server.stop();
 }
 
 const WsBigFrameState = struct { bytes: usize = 0, kind: WsFrameKind = .binary };

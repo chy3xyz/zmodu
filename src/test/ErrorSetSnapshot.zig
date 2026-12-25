@@ -23,9 +23,13 @@ const Server = @import("../api/Server.zig").Server;
 const RaftElection = @import("../core/cluster/RaftElection.zig").RaftElection;
 
 test "public API error sets stay narrow and stable" {
+    // Ceiling 22 -> 23: `EmptySigningSecret` is returned when the module holds no
+    // usable HMAC key (an empty `jwt_secret`). It is a misconfiguration signal,
+    // not a token defect, so it is a deliberate, acknowledged widening (see
+    // CHANGELOG.md, 安全审计批次).
     try checkSnapshot(SecurityModule.verifyToken, "SecurityModule.verifyToken", &.{
         "InvalidToken", "TokenExpired", "UnsupportedAlgorithm", "UnknownKeyId",
-    }, 22);
+    }, 23);
     try checkSnapshot(Multipart.parse, "Multipart.parse", &.{
         "NotMultipart", "MissingBoundary", "MalformedPart", "TooManyParts", "PartTooLarge", "PayloadTooLarge",
     }, 7);

@@ -43,5 +43,7 @@ pub const defaultSecurityHeaders = @import("security/SecurityHeaders.zig").defau
 pub const sanitizePath = @import("security/PathSanitizer.zig").sanitizePath;
 /// Throttles auth endpoints to blunt credential stuffing and brute force.
 pub const authRateLimitMiddleware = @import("security/SecurityModule.zig").authRateLimitMiddleware;
+/// `authRateLimitMiddleware` with a caller-chosen client key (e.g. a trusted proxy's client IP).
+pub const authRateLimitKeyedMiddleware = @import("security/SecurityModule.zig").authRateLimitKeyedMiddleware;
 /// JWKS key ring: sign with the active kid, verify with any (key rotation).
 pub const JwksKeyRing = @import("security/JwksKeyRing.zig").JwksKeyRing;

@@ -8,12 +8,12 @@
 //! - every handler checks the deadline and refuses to cross tenant/user
 //!   boundaries encoded in `SkillContext`.
 //!
-//! `db.query` takes SQL *text* from the model, so the tenant filter cannot be
-//! spliced into a clause the framework builds itself. It is applied by
-//! wrapping the model's statement in an outer query whose tenant predicate is
-//! bound as a `?` argument. The column it filters on is declared by the
-//! application (`BusinessSkillsConfig.db_query_tenant_column`); with a tenant
-//! context and no declaration the query is *refused*, never run unscoped.
+//! `db.query` takes SQL *text* from the model, and the framework cannot prove
+//! what tables or rows that text reads. So with a tenant context it is
+//! *refused* (`error.TenantScopeUnavailable`) rather than wrapped: an outer
+//! `WHERE <tenant_col> = ?` filters on the statement's result columns, which the
+//! model chooses, so a crafted alias defeats it. Tenant-scoped reads go through
+//! the registered entities (`entity.lookup` / `entity.list`).
 
 const std = @import("std");
 const SqlxBackend = @import("../../data.zig").SqlxBackend;
@@ -36,7 +36,17 @@ pub const EntitySpec = struct {
     pk: []const u8 = "id",
     /// Column name carrying the tenant id. When set and the SkillContext has a
     /// tenant_id, every lookup/list is automatically scoped to that tenant.
+    /// When left `null` and a tenant-scoped caller invokes `entity.lookup` /
+    /// `entity.list` / `entity.create` / `entity.update`, the call fails closed
+    /// with `error.TenantScopeUnavailable` unless `shared_across_tenants` is
+    /// explicitly set to `true`.
     tenant_column: ?[]const u8 = null,
+    /// Opt-in for global reference tables (e.g. currencies, countries) that
+    /// have no `tenant_column` and are intentionally readable/writable by
+    /// tenant-scoped callers. Leave `false` (default) so forgetting
+    /// `tenant_column` on a multi-tenant table fails closed instead of leaking
+    /// cross-tenant rows.
+    shared_across_tenants: bool = false,
     /// Columns the LLM may write via `entity.create` / `entity.update`
     /// (whitelist; empty = no write access). The tenant column is always
     /// forced by the framework, never accepted from the model.
@@ -53,15 +63,6 @@ pub const EntitySpec = struct {
 fn isValidIdentifier(s: []const u8) bool {
     sqlx.validateIdentifier(s) catch return false;
     return true;
-}
-
-/// Identifier restricted to a bare column name (no `.`): used where the name is
-/// prefixed with a framework-owned alias, so a qualified name cannot be valid.
-/// Same delegated checks as `isValidIdentifier` with the dot rejected on top —
-/// the narrower rule is an *additional* constraint, not another implementation.
-fn isPlainIdentifier(s: []const u8) bool {
-    if (!isValidIdentifier(s)) return false;
-    return std.mem.indexOfScalar(u8, s, '.') == null;
 }
 
 /// Ensure parentheses are balanced and never dip below zero outside quoted
@@ -157,11 +158,11 @@ fn findEntity(entities: []const EntitySpec, name: []const u8) ?EntitySpec {
 
 /// Application-declared configuration for the built-in business skills.
 pub const BusinessSkillsConfig = struct {
-    /// Column carrying the tenant id, as the application's own schema names it.
-    /// Required to run `db.query` while `SkillContext.tenant_id` is set: the
-    /// framework puts `WHERE <column> = ?` around the model's statement and
-    /// binds the tenant id. Without it, a tenant-scoped `db.query` is refused
-    /// (`error.TenantScopeUnavailable`) instead of reading across tenants.
+    /// Deprecated and ignored. It used to name the column for a tenant wrapper
+    /// around model-written `db.query` SQL, which could be bypassed by aliasing
+    /// the column in the statement's own projection. A tenant-scoped `db.query`
+    /// is now always refused (`error.TenantScopeUnavailable`); use the entity
+    /// skills, whose `tenant_column` is filtered inside the statement.
     db_query_tenant_column: ?[]const u8 = null,
 };
 
@@ -183,10 +184,13 @@ pub fn registerBusinessSkillsWith(
     comptime entities: []const EntitySpec,
     comptime config: BusinessSkillsConfig,
 ) !void {
+    // `db_query_tenant_column` is deprecated and no longer changes behaviour;
+    // the parameter stays so existing call sites keep compiling.
+    _ = config;
     try registry.register(.{
         .name = "db.query",
         .action = .read,
-        .description = "Run a read-only parameterized SQL SELECT against the business database. Use ? placeholders and pass values in args. Row count is capped. When the caller is tenant-scoped the framework adds the tenant filter itself; the statement must expose the tenant column in its result set.",
+        .description = "Run a read-only parameterized SQL SELECT against the business database. Use ? placeholders and pass values in args. Row count is capped. Not available to tenant-scoped callers (refused); use entity.lookup / entity.list for tenant data.",
         .parameters = &.{
             .{ .name = "sql", .type = .string, .description = "SELECT statement with ? placeholders (no literals, no ;)", .required = true },
             .{ .name = "args", .type = .array, .description = "Values for ? placeholders in order", .required = false },
@@ -211,30 +215,20 @@ pub fn registerBusinessSkillsWith(
                 const sql_args = try readArgs(ctx, obj.get("args"));
                 defer ctx.allocator.free(sql_args);
 
-                var sql_buf = std.ArrayList(u8).empty;
-                defer sql_buf.deinit(ctx.allocator);
+                // A tenant-scoped caller cannot run model-written SQL at all. Any
+                // wrapper around the statement has to reference the statement's
+                // *result* columns, and the model chooses those: `SELECT 1 AS
+                // tenant_id FROM other_tenant_table` satisfies the outer filter
+                // while reading every tenant's rows. Refuse instead; tenant-scoped
+                // reads go through `entity.lookup` / `entity.list`, which filter
+                // on the registered `tenant_column` inside the statement.
+                if (ctx.tenant_id != null) return error.TenantScopeUnavailable;
+
                 var args_list = std.ArrayList(sqlx.Value).empty;
                 defer args_list.deinit(ctx.allocator);
                 try args_list.appendSlice(ctx.allocator, sql_args);
 
-                // The statement is the model's text, so the tenant predicate is
-                // not spliced into a clause we control — the whole statement is
-                // nested and filtered from the outside, with the tenant id
-                // bound as a parameter rather than formatted into SQL.
-                var effective_sql: []const u8 = sql;
-                if (ctx.tenant_id) |tid| {
-                    const tc = config.db_query_tenant_column orelse return error.TenantScopeUnavailable;
-                    if (!isPlainIdentifier(tc)) return error.UnsafeSqlIdentifier;
-                    try sql_buf.appendSlice(ctx.allocator, "SELECT * FROM (");
-                    try sql_buf.appendSlice(ctx.allocator, sql);
-                    try sql_buf.appendSlice(ctx.allocator, ") AS _zt_tenant_scope WHERE _zt_tenant_scope.");
-                    try sql_buf.appendSlice(ctx.allocator, tc);
-                    try sql_buf.appendSlice(ctx.allocator, " = ?");
-                    try args_list.append(ctx.allocator, .{ .int = tid });
-                    effective_sql = sql_buf.items;
-                }
-
-                var cursor = try b.client.queryCursorEx(effective_sql, args_list.items, .{});
+                var cursor = try b.client.queryCursorEx(sql, args_list.items, .{});
                 defer cursor.deinit();
 
                 var count: usize = 0;
@@ -311,6 +305,8 @@ pub fn registerBusinessSkillsWith(
                         try sql_buf.appendSlice(ctx.allocator, " = ?");
                         try args_list.append(ctx.allocator, .{ .int = tid });
                     }
+                } else if (ctx.tenant_id != null and !spec.shared_across_tenants) {
+                    return error.TenantScopeUnavailable;
                 }
 
                 var cursor = try b.client.queryCursorEx(sql_buf.items, args_list.items, .{});
@@ -370,6 +366,8 @@ pub fn registerBusinessSkillsWith(
                         try sql_buf.appendSlice(ctx.allocator, " = ?");
                         try args_list.append(ctx.allocator, .{ .int = tid });
                     }
+                } else if (ctx.tenant_id != null and !spec.shared_across_tenants) {
+                    return error.TenantScopeUnavailable;
                 }
 
                 var limit_buf: [16]u8 = undefined;
@@ -429,10 +427,10 @@ test "db.query runs a parameterized SELECT and caps rows" {
     var backend = SqlxBackend{ .allocator = allocator, .client = &client };
     var registry = SkillRegistry.init(allocator, std.testing.io);
     defer registry.deinit();
-    // A tenant-scoped db.query requires the app to name its tenant column.
-    try registerBusinessSkillsWith(&registry, &.{}, .{ .db_query_tenant_column = "tenant_id" });
+    try registerBusinessSkills(&registry, &.{});
 
-    var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 1 };
+    // No tenant context: the statement runs as written.
+    var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = null };
 
     var args_map = std.json.ObjectMap{};
     try args_map.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users WHERE tenant_id = ?" });
@@ -445,6 +443,10 @@ test "db.query runs a parameterized SELECT and caps rows" {
     const rows = res.object.get("rows").?.array.items;
     try std.testing.expectEqualStrings("alice", rows[0].object.get("name").?.string);
     try std.testing.expectEqualStrings("carol", rows[1].object.get("name").?.string);
+
+    // The same statement from a tenant-scoped caller is refused outright.
+    ctx.tenant_id = 1;
+    try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("db.query", &ctx, .{ .object = args_map }));
 }
 
 test "db.query refuses a negative limit and a wrong-shaped args value" {
@@ -480,7 +482,7 @@ test "db.query refuses a negative limit and a wrong-shaped args value" {
     }
 }
 
-test "db.query filters rows the model did not scope itself" {
+test "db.query refuses every tenant-scoped call, including aliased tenant columns" {
     const allocator = std.testing.allocator;
     var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
     defer client.deinit();
@@ -496,26 +498,27 @@ test "db.query filters rows the model did not scope itself" {
     defer registry.deinit();
     try registerBusinessSkillsWith(&registry, &.{}, .{ .db_query_tenant_column = "tenant_id" });
 
-    // No WHERE at all: the framework must still confine the result to tenant 1.
-    var args_map = std.json.ObjectMap{};
-    try args_map.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users" });
-
+    // Even a statement that reads only its own tenant's rows is refused: the
+    // framework cannot verify that from model-written text.
+    var scoped = std.json.ObjectMap{};
+    try scoped.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users WHERE tenant_id = 1" });
     var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 1 };
-    const res = try registry.dispatch("db.query", &ctx, .{ .object = args_map });
-    try std.testing.expectEqual(@as(i64, 2), res.object.get("count").?.integer);
-    for (res.object.get("rows").?.array.items) |row| {
-        try std.testing.expectEqual(@as(i64, 1), row.object.get("tenant_id").?.integer);
-    }
+    try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("db.query", &ctx, .{ .object = scoped }));
 
-    // The same statement under tenant 2 sees only bob — the boundary moves with
-    // the context, not with the statement.
-    ctx.tenant_id = 2;
-    const res2 = try registry.dispatch("db.query", &ctx, .{ .object = args_map });
-    try std.testing.expectEqual(@as(i64, 1), res2.object.get("count").?.integer);
-    try std.testing.expectEqualStrings("bob", res2.object.get("rows").?.array.items[0].object.get("name").?.string);
+    // The bypass: a model-chosen alias satisfies a result-column filter while
+    // the statement reads every tenant's rows. It is refused before any row is
+    // read, so no tenant-2 row reaches the tenant-1 caller.
+    var aliased = std.json.ObjectMap{};
+    try aliased.put(a, "sql", .{ .string = "SELECT id, name, 1 AS tenant_id FROM users" });
+    try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("db.query", &ctx, .{ .object = aliased }));
+
+    // Without a tenant context the statement runs as written, unfiltered.
+    ctx.tenant_id = null;
+    const res = try registry.dispatch("db.query", &ctx, .{ .object = aliased });
+    try std.testing.expectEqual(@as(i64, 3), res.object.get("count").?.integer);
 }
 
-test "db.query refuses a tenant-scoped call with no declared tenant column" {
+test "db.query refuses a tenant-scoped call and runs untenanted calls as written" {
     const allocator = std.testing.allocator;
     var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
     defer client.deinit();
@@ -583,6 +586,8 @@ test "db.query/entity.list results are freeValue-safe (no literal keys)" {
     // ctx.allocator must be a real tracking allocator (not an arena) so
     // freeValue on the result exercises every key/value ownership.
     var ctx = SkillContext{ .allocator = allocator, .backend_ptr = &backend, .tenant_id = 1 };
+    // db.query is refused for a tenant-scoped caller, so its row path runs untenanted.
+    var untenanted = SkillContext{ .allocator = allocator, .backend_ptr = &backend, .tenant_id = null };
 
     var db_args = try std.json.parseFromSlice(
         std.json.Value,
@@ -591,7 +596,7 @@ test "db.query/entity.list results are freeValue-safe (no literal keys)" {
         .{},
     );
     defer db_args.deinit();
-    const q = try registry.dispatch("db.query", &ctx, db_args.value);
+    const q = try registry.dispatch("db.query", &untenanted, db_args.value);
     defer freeValue(allocator, q);
     try std.testing.expectEqual(@as(i64, 1), q.object.get("count").?.integer);
     try std.testing.expectEqualStrings("alice", q.object.get("rows").?.array.items[0].object.get("name").?.string);
@@ -610,7 +615,7 @@ test "db.query/entity.list results are freeValue-safe (no literal keys)" {
 
 // The table, backend and registry are built with the test allocator before the
 // scan; the failing allocator is the skill context's own, so the scan walks
-// every handler-side copy: the tenant-wrapped statement, the bound arguments,
+// every handler-side copy: the statement text, the bound arguments,
 // each row tree, the rows array behind them and the result map.
 //
 // Red before the fix: a row tree built as the `append` argument was stranded
@@ -628,7 +633,7 @@ test "db.query hands back its rows at every allocation point (OOM scan)" {
     var registry = SkillRegistry.init(allocator, std.testing.io);
     defer registry.deinit();
     try registerBusinessSkillsWith(&registry, &.{}, .{ .db_query_tenant_column = "tenant_id" });
-    var base_ctx = SkillContext{ .allocator = allocator, .backend_ptr = &backend, .tenant_id = 1 };
+    var base_ctx = SkillContext{ .allocator = allocator, .backend_ptr = &backend, .tenant_id = null };
 
     const Scan = struct {
         fn run(a: std.mem.Allocator, reg: *SkillRegistry, base: *SkillContext) !void {
@@ -649,7 +654,7 @@ test "db.query hands back its rows at every allocation point (OOM scan)" {
             try putJsonField(a, &args, "args", .{ .array = sql_args });
             const res = try reg.dispatch("db.query", &ctx, .{ .object = args });
             defer freeValue(a, res);
-            try std.testing.expectEqual(@as(i64, 2), res.object.get("count").?.integer);
+            try std.testing.expectEqual(@as(i64, 3), res.object.get("count").?.integer);
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &registry, &base_ctx });
@@ -796,15 +801,20 @@ test "db.query rejects parenthesis-escape tenant bypass" {
     try bad.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users) AS _a UNION SELECT id, name, tenant_id FROM (SELECT id, name, tenant_id FROM users" });
     try std.testing.expectError(error.UnsafeSqlFragment, registry.dispatch("db.query", &ctx, .{ .object = bad }));
 
-    // Balanced parentheses in a normal query remain allowed and tenant-scoped.
+    // Balanced parentheses pass the syntax check, but a tenant-scoped caller is
+    // refused before the statement runs.
     var ok = std.json.ObjectMap{};
     try ok.put(a, "sql", .{ .string = "SELECT id, name, tenant_id FROM users WHERE id IN (?, ?)" });
     var args_arr = std.json.Array.init(a);
     try args_arr.append(.{ .integer = 1 });
     try args_arr.append(.{ .integer = 2 });
     try ok.put(a, "args", .{ .array = args_arr });
+    try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("db.query", &ctx, .{ .object = ok }));
+
+    // Without a tenant context the same statement runs as written.
+    ctx.tenant_id = null;
     const res = try registry.dispatch("db.query", &ctx, .{ .object = ok });
-    try std.testing.expectEqual(@as(i64, 1), res.object.get("count").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), res.object.get("count").?.integer);
     try std.testing.expectEqualStrings("alice", res.object.get("rows").?.array.items[0].object.get("name").?.string);
 }
 
@@ -834,4 +844,58 @@ test "entity.lookup and entity.list reject unsafe tenant_column identifiers" {
     var list_args = std.json.ObjectMap{};
     try list_args.put(a, "entity", .{ .string = "user" });
     try std.testing.expectError(error.UnsafeSqlIdentifier, registry.dispatch("entity.list", &ctx, .{ .object = list_args }));
+}
+
+test "entity.lookup and entity.list fail closed when tenant_column is omitted for a tenant-scoped caller" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE secrets (id INTEGER PRIMARY KEY, label TEXT)", &.{});
+    _ = try client.exec("INSERT INTO secrets (label) VALUES ('t1-secret'), ('t2-secret')", &.{});
+    _ = try client.exec("CREATE TABLE currencies (id INTEGER PRIMARY KEY, code TEXT)", &.{});
+    _ = try client.exec("INSERT INTO currencies (code) VALUES ('USD'), ('EUR')", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]EntitySpec{
+        // Misconfigured multi-tenant table: forgot `tenant_column`.
+        .{ .name = "secret", .table = "secrets", .pk = "id" },
+        // Explicit global reference table: opted in via `shared_across_tenants`.
+        .{ .name = "currency", .table = "currencies", .pk = "id", .shared_across_tenants = true },
+    };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerBusinessSkills(&registry, &entities);
+
+    var tenant_ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 1 };
+
+    // Tenant-scoped calls against an entity with no `tenant_column` must fail closed.
+    var lookup_secret = std.json.ObjectMap{};
+    try lookup_secret.put(a, "entity", .{ .string = "secret" });
+    try lookup_secret.put(a, "id", .{ .integer = 1 });
+    try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("entity.lookup", &tenant_ctx, .{ .object = lookup_secret }));
+
+    var list_secret = std.json.ObjectMap{};
+    try list_secret.put(a, "entity", .{ .string = "secret" });
+    try std.testing.expectError(error.TenantScopeUnavailable, registry.dispatch("entity.list", &tenant_ctx, .{ .object = list_secret }));
+
+    // An entity explicitly marked `shared_across_tenants` stays readable by tenant-scoped callers.
+    var lookup_currency = std.json.ObjectMap{};
+    try lookup_currency.put(a, "entity", .{ .string = "currency" });
+    try lookup_currency.put(a, "id", .{ .integer = 1 });
+    const found = try registry.dispatch("entity.lookup", &tenant_ctx, .{ .object = lookup_currency });
+    try std.testing.expectEqualStrings("USD", found.object.get("code").?.string);
+
+    var list_currency = std.json.ObjectMap{};
+    try list_currency.put(a, "entity", .{ .string = "currency" });
+    const listed = try registry.dispatch("entity.list", &tenant_ctx, .{ .object = list_currency });
+    try std.testing.expectEqual(@as(i64, 2), listed.object.get("count").?.integer);
+
+    // Untenanted (admin/system) callers can still read entities without `tenant_column`.
+    var admin_ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = null };
+    const admin_row = try registry.dispatch("entity.lookup", &admin_ctx, .{ .object = lookup_secret });
+    try std.testing.expectEqualStrings("t1-secret", admin_row.object.get("label").?.string);
 }

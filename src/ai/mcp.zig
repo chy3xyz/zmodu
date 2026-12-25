@@ -130,9 +130,28 @@ pub fn handleToolCall(
     ctx: *SkillContext,
     params: std.json.Value,
 ) !std.json.Value {
+    return handleToolCallFiltered(registry, ctx, params, .{});
+}
+
+/// `handleToolCall` under the same `ToolFilter` that governs `tools/list`.
+///
+/// A tool the filter hides is **not** callable either: filtering only the
+/// listing left every registered skill one `tools/call` away from a client
+/// that guessed its name. A hidden tool answers `error.ToolNotFound` — the same
+/// error an unregistered name gets — so a client cannot tell "exists but hidden"
+/// from "does not exist".
+pub fn handleToolCallFiltered(
+    registry: *SkillRegistry,
+    ctx: *SkillContext,
+    params: std.json.Value,
+    filter: ToolFilter,
+) !std.json.Value {
     const obj = try json_shape.object(params);
     const name = (try json_shape.getString(obj, "name")) orelse return error.MissingToolName;
     const args = obj.get("arguments") orelse @as(std.json.Value, .{ .object = .{} });
+    if (registry.get(name)) |tool| {
+        if (!filter.allows(tool)) return error.ToolNotFound;
+    }
     const result = try registry.dispatch(name, ctx, args);
     defer freeValue(ctx.allocator, result);
     const text = try std.json.Stringify.valueAlloc(ctx.allocator, result, .{});
@@ -278,7 +297,7 @@ fn serveLine(
         // `params` and `params.name` are peer-authored: a wrong shape is a
         // parameter error rather than the -32603 the stdio loop reports for an
         // internal failure — and rather than the abort it used to be.
-        const result = handleToolCall(registry, ctx, params) catch |err| switch (err) {
+        const result = handleToolCallFiltered(registry, ctx, params, filter) catch |err| switch (err) {
             error.MalformedJson, error.MissingToolName => return rpcError(allocator, id, -32602, "Invalid params"),
             error.OutOfMemory => return err,
             // Preserve the caller's JSON-RPC `id` on tool dispatch failures so
@@ -507,4 +526,48 @@ test "serveLine tools/list applies the filter" {
     defer allocator.free(resp);
     try std.testing.expect(std.mem.indexOf(u8, resp, "\"kpi.query\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "\"admin.reset\"") == null);
+}
+
+var hidden_tool_ran = false;
+
+test "serveLine tools/call refuses a tool the filter hides, exactly like an unknown name" {
+    const allocator = std.testing.allocator;
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    const Visible = struct {
+        fn h(_: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+            return .{ .bool = true };
+        }
+    };
+    const Hidden = struct {
+        fn h(_: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+            hidden_tool_ran = true;
+            return .{ .bool = true };
+        }
+    };
+    try registry.register(.{ .name = "kpi.query", .description = "read", .parameters = &.{}, .action = .read, .handler = Visible.h });
+    try registry.register(.{ .name = "admin.reset", .description = "reset", .parameters = &.{}, .action = .execute, .handler = Hidden.h });
+
+    // The session holds the permission the hidden tool would need, so only the
+    // allowlist stands between the client and it.
+    const perms = [_][]const u8{"admin:write"};
+    var ctx = SkillContext{ .allocator = allocator, .permissions = &perms };
+    const filter = ToolFilter{ .allowlist = &.{"kpi.query"}, .permissions = &perms };
+
+    hidden_tool_ran = false;
+    const hidden = try serveLine(allocator, &registry, &ctx, filter, "{\"method\":\"tools/call\",\"id\":7,\"params\":{\"name\":\"admin.reset\",\"arguments\":{}}}");
+    defer allocator.free(hidden);
+    const unknown = try serveLine(allocator, &registry, &ctx, filter, "{\"method\":\"tools/call\",\"id\":7,\"params\":{\"name\":\"no.such.tool\",\"arguments\":{}}}");
+    defer allocator.free(unknown);
+    try std.testing.expect(!hidden_tool_ran);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "\"result\"") == null);
+    // Hidden and nonexistent answer identically, so the reply does not reveal
+    // which names are registered.
+    try std.testing.expectEqualStrings(unknown, hidden);
+
+    // An allowed tool still runs through the same filter.
+    const allowed = try serveLine(allocator, &registry, &ctx, filter, "{\"method\":\"tools/call\",\"id\":8,\"params\":{\"name\":\"kpi.query\",\"arguments\":{}}}");
+    defer allocator.free(allowed);
+    try std.testing.expect(std.mem.indexOf(u8, allowed, "\"result\"") != null);
 }

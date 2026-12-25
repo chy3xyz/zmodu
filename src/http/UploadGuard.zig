@@ -166,6 +166,12 @@ pub fn checkForm(form: *const Multipart.Form, policy: Policy) Error!void {
 /// is classified as `.svg` / `.html` when it opens with one of those documents,
 /// `.plain` otherwise.
 pub fn sniff(data: []const u8) Format {
+    // A UTF-16 byte-order mark means text. Checked before the magic numbers
+    // because `FF FE` is also an MPEG frame sync: without this, UTF-16LE markup
+    // was sniffed as mp3 and its `<svg` never examined.
+    if (data.len >= 2 and ((data[0] == 0xFF and data[1] == 0xFE) or (data[0] == 0xFE and data[1] == 0xFF))) {
+        return classifyText(data);
+    }
     if (data.len >= 3 and std.mem.eql(u8, data[0..3], "\xFF\xD8\xFF")) return .jpeg;
     if (data.len >= 8 and std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n")) return .png;
     if (data.len >= 6 and (std.mem.eql(u8, data[0..6], "GIF87a") or std.mem.eql(u8, data[0..6], "GIF89a"))) return .gif;
@@ -184,27 +190,35 @@ pub fn sniff(data: []const u8) Format {
     if (data.len >= 3 and std.mem.eql(u8, data[0..3], "ID3")) return .mp3;
     if (data.len >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0) return .mp3;
 
-    // No magic number: decide from the text shape. Inspect a 1 KiB head window
-    // so leading comments/PIs cannot push `<svg`/`<script` past the check, and
-    // catch active HTML/SVG tags even when the document does not start with `<`.
-    const head = textHead(data);
-    if (head.len > 0) {
-        if (containsAsciiIgnoreCase(head, "<svg")) return .svg;
-        if (containsAsciiIgnoreCase(head, "<!doctype html") or
-            containsAsciiIgnoreCase(head, "<html") or
-            containsAsciiIgnoreCase(head, "<head") or
-            containsAsciiIgnoreCase(head, "<script") or
-            containsAsciiIgnoreCase(head, "<body") or
-            containsAsciiIgnoreCase(head, "<iframe") or
-            containsAsciiIgnoreCase(head, "<object") or
-            containsAsciiIgnoreCase(head, "<embed") or
-            containsAsciiIgnoreCase(head, "<img") or
-            containsAsciiIgnoreCase(head, "<style") or
-            containsAsciiIgnoreCase(head, "<math")) return .html;
-        return .plain;
-    }
+    // No magic number: decide from the text shape.
+    return classifyText(data);
+}
 
-    return .unknown;
+/// Text-shape classification for payloads with no magic number (and for UTF-16,
+/// which is recognised by its BOM first). Active markers are searched across the
+/// whole payload. A window cannot be used: a leading comment or processing
+/// instruction longer than the window pushes `<svg`/`<script` past it, and a
+/// browser that sniffs the file finds the tag wherever it is. The search ignores
+/// NUL bytes between characters, so UTF-16 text is judged by the same markers as
+/// its UTF-8 form.
+fn classifyText(data: []const u8) Format {
+    const body = textBody(data);
+    if (body.len == 0) return .unknown;
+    if (containsMarker(body, "<svg")) return .svg;
+    if (containsMarker(body, "<!doctype html") or
+        containsMarker(body, "<html") or
+        containsMarker(body, "<head") or
+        containsMarker(body, "<script") or
+        containsMarker(body, "<body") or
+        containsMarker(body, "<iframe") or
+        containsMarker(body, "<object") or
+        containsMarker(body, "<embed") or
+        containsMarker(body, "<img") or
+        containsMarker(body, "<style") or
+        containsMarker(body, "<math")) return .html;
+    // A NUL in the first bytes means binary, not text.
+    if (std.mem.indexOfScalar(u8, body[0..@min(body.len, 64)], 0) != null) return .unknown;
+    return .plain;
 }
 
 /// Lowercased extension of `filename`, without the dot. Null when there is none.
@@ -254,24 +268,38 @@ fn isIsoBmff(data: []const u8) bool {
     return size >= 8 and size <= data.len;
 }
 
-fn textHead(data: []const u8) []const u8 {
+/// The payload after a UTF-8 BOM and leading whitespace: where the text starts.
+fn textBody(data: []const u8) []const u8 {
     var i: usize = 0;
-    // Skip a UTF-8/UTF-16 BOM and leading whitespace before judging the shape.
     if (std.mem.startsWith(u8, data, "\xEF\xBB\xBF")) i = 3;
     while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\r' or data[i] == '\n')) i += 1;
-    const rest = data[i..];
-    // A NUL in the first bytes means binary, not text.
-    if (std.mem.indexOfScalar(u8, rest[0..@min(rest.len, 64)], 0) != null) return &.{};
-    return rest[0..@min(rest.len, 1024)];
+    return data[i..];
 }
 
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+/// ASCII case-insensitive search for `needle` (lowercase) across all of
+/// `haystack`. NUL bytes are transparent between the characters of a match, so
+/// `<\0s\0v\0g\0` (UTF-16LE) and `\0<\0s\0v\0g` (UTF-16BE) match `<svg`.
+fn containsMarker(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    var start: usize = 0;
+    while (start < haystack.len) : (start += 1) {
+        if (std.ascii.toLower(haystack[start]) != needle[0]) continue;
+        if (matchMarkerAt(haystack, start, needle)) return true;
     }
     return false;
+}
+
+fn matchMarkerAt(haystack: []const u8, start: usize, needle: []const u8) bool {
+    var i = start;
+    for (needle, 0..) |want, k| {
+        if (k > 0) {
+            while (i < haystack.len and haystack[i] == 0) i += 1;
+        }
+        if (i >= haystack.len) return false;
+        if (std.ascii.toLower(haystack[i]) != want) return false;
+        i += 1;
+    }
+    return true;
 }
 
 fn containsStr(list: []const []const u8, want: []const u8) bool {
@@ -570,4 +598,49 @@ test "uppercase extensions match case-insensitively and comment-padded XSS is re
     try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", padded_svg, .{}));
     try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", "hello <img src=x onerror=alert(1)>", .{}));
     try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", "<iframe src=javascript:alert(1)>", .{}));
+}
+
+fn utf16Le(comptime s: []const u8) [s.len * 2]u8 {
+    var out: [s.len * 2]u8 = undefined;
+    for (s, 0..) |c, i| {
+        out[2 * i] = c;
+        out[2 * i + 1] = 0;
+    }
+    return out;
+}
+
+fn utf16Be(comptime s: []const u8) [s.len * 2]u8 {
+    var out: [s.len * 2]u8 = undefined;
+    for (s, 0..) |c, i| {
+        out[2 * i] = 0;
+        out[2 * i + 1] = c;
+    }
+    return out;
+}
+
+test "active markers past any head window are refused" {
+    // A leading comment far longer than the old 1 KiB window pushed the tag
+    // past the check; the whole payload is searched now.
+    const pad: [4096]u8 = @splat('A');
+    const deep_svg = "<!-- " ++ pad ++ " --><svg onload=alert(1)/>";
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", deep_svg, .{}));
+    const deep_script = "<!-- " ++ pad ++ " --><script>alert(1)</script>";
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", deep_script, .{}));
+}
+
+test "UTF-16 markup is judged by its characters, with or without a BOM" {
+    // BOM-prefixed UTF-16LE and UTF-16BE script containers.
+    const le_svg = "\xFF\xFE" ++ comptime utf16Le("<svg onload=alert(1)>");
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", le_svg, .{}));
+    const be_html = "\xFE\xFF" ++ comptime utf16Be("<script>alert(1)</script>");
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", be_html, .{}));
+    // Same markup without a BOM.
+    const le_img = comptime utf16Le("<img src=x onerror=alert(1)>");
+    try std.testing.expectError(Error.ActiveContentNotAllowed, check("note.txt", &le_img, .{}));
+}
+
+test "ordinary UTF-8 text is still plain, and a stray '<' with no tag name is not active" {
+    try std.testing.expectEqual(Format.plain, sniff("id,name\n1,Zhang San\n"));
+    try std.testing.expectEqual(Format.plain, sniff("a < b and c > d\nnothing to see\n"));
+    _ = try check("report.csv", "id,name\n1,Zhang San\n", .{ .extensions = &.{"csv"} });
 }

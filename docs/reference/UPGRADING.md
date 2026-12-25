@@ -112,6 +112,21 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.23 之后（未发布批次）
+
+安全审计修复（破坏性：部分，见下）。
+
+- **行为收紧：`db.query` 在租户上下文下一律拒绝**（`error.TenantScopeUnavailable`）。旧的 `WHERE <tenant_col> = ?` 外层包裹会被模型写的 SELECT 别名绕过（`SELECT 1 AS tenant_id FROM other_table`），因此不再包裹、直接拒绝。`BusinessSkillsConfig.db_query_tenant_column` 保留以免破坏编译，但已被忽略。改法：租户数据走 `entity.lookup` / `entity.list`（在注册的 `tenant_column` 上过滤）。非租户上下文的 `db.query` 行为不变。
+- **行为收紧：幂等键按调用方作用域隔离**（`http.idempotencyMiddleware`）。存储键为 `tenant | user | method | path | Idempotency-Key`，另一用户或另一路由拿到同一个 key 不再复用响应。只缓存 2xx 响应（4xx/5xx 可重试）。同一 key 的并发重复请求返回 409，不再二次执行业务。手动路径 `wrapContextWithIdempotency` / `recordIdempotencyResponse` 不做作用域处理，调用方需自行加前缀。
+- **JWT 配置收紧**：`jwt_secret` 为空时签发与验签都返回 `error.EmptySigningSecret`（空密钥的 HMAC 任何人可算）。`kid` 为空、或在没有 keyring 的模块里出现 `kid`，返回 `error.UnknownKeyId`（此前回落到默认密钥）。`verifyToken` 错误集新增 `EmptySigningSecret`，`ErrorSetSnapshot` 上限 22 → 23。
+- **认证限速改为按客户端精确窗口**（`security.authRateLimitMiddleware`）。旧实现是 token bucket 且全局共享：5 次/60 秒实际放行约 65 次，且一个客户端能锁住所有人。新实现按 TCP 对端地址分桶，窗口内精确放行 `max_attempts` 次；`Retry-After` 为窗口长度。新增 `authRateLimitKeyedMiddleware(allocator, max, window, keyFn)` 可自定义客户端键。**HTTP/2 与 Reactor 路径的 `Context` 没有对端地址，这些请求仍共享一个桶**，需要按客户端限速时请传 `keyFn`（例如来自受信代理的客户端 IP）。
+- **web4 路径门禁**（`x402Middleware` / `didAuthMiddleware` 的 `path_prefix`）：比较前折叠重复的 `/`。此前 `//api/paid` 会绕过 402/401 门禁，而路由仍会分发到受保护的处理器。
+- **上传内容嗅探**（`UploadGuard.sniff`）：主动内容标记（`<svg` / `<script` 等）在整个 payload 中搜索，不再只看前 1 KiB；忽略 NUL 字节，UTF-16 LE/BE（带或不带 BOM）的 SVG/HTML 同样被拒绝。
+- **行为收紧：`EntitySpec` 缺 `tenant_column` 对租户调用 fail-closed**（`src/ai/ops/business.zig`、`src/ai/ops/actions.zig`）。此前租户作用域调用 `entity.lookup` / `entity.list` / `entity.create` / `entity.update` 时，若实体忘记填 `tenant_column` 会静默跳过租户过滤。现默认返回 `error.TenantScopeUnavailable`；若该表确为全局字典/共享表，请显式配置 `.shared_across_tenants = true`。
+- **行为收紧：MCP `tools/call` 同样受 `ToolFilter` 约束**（`src/ai/mcp.zig`）。此前只有 `tools/list` 按 `allowlist` / `permissions` 过滤，被隐藏的工具仍可直接调用。现在被隐藏的工具返回 `ToolNotFound`（与不存在的工具一致）。若你的会话依赖"只过滤列表、不过滤调用"的旧行为，请把需要的工具加入 `allowlist`，或在 `permissions` 中授予其 `required_permission`。新增 `handleToolCallFiltered(registry, ctx, params, filter)`；旧的 `handleToolCall` 保持不过滤。
+- **WebSocket 握手默认执行同源 `Origin` 校验**（`Server.Config.ws_allowed_origins` / `ws_require_origin`）。握手请求携带 `Origin` 头且未配置 `ws_allowed_origins` 时，现要求 `Origin` 为合法 `http(s)` 来源且与请求 `Host` 同源，否则在发送 101 与调用 `on_connect` 前返回 `403 Forbidden`。前后端分域部署的浏览器 WebSocket 客户端请配置 `.ws_allowed_origins = &.{"https://your-ui.example.com"}`（或显式 `"*"`）；不带 `Origin` 的非浏览器客户端默认不受影响（需强制时设 `.ws_require_origin = true`）。
+
+
 ## v0.43.23
 
 1. **`sqlx.Row.arena` / `Row.rowAllocator()` 移除（编译错误）**：`Row` 不再持有指向 `Rows.arena` 的易悬空自引用指针；需要查询结果同生命周期分配器时请从 `var rows` 调用 `rows.allocator()`。

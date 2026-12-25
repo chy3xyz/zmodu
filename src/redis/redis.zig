@@ -816,14 +816,19 @@ pub const Redis = struct {
             }
         }
 
-        try self.writeCmdEvicting(borrowed, cmd_builder.items);
-
+        // Allocate the reply table *before* the write. Once the batch is on the
+        // wire the connection owes us `commands.len` replies; an allocation that
+        // fails after that point returned without evicting, so the connection
+        // went back to the pool mid-batch and the next borrower read this
+        // batch's replies as its own. Failing here leaves nothing sent.
         const replies = self.allocator.alloc([]const u8, commands.len) catch return error.RedisError;
         var filled: usize = 0;
         errdefer {
             for (replies[0..filled]) |r| self.allocator.free(r);
             self.allocator.free(replies);
         }
+
+        try self.writeCmdEvicting(borrowed, cmd_builder.items);
 
         var reply_reader = ReplyReader{
             .stream = stream,
@@ -2334,6 +2339,53 @@ test "redis mget, mset, and pipeline round-trip in one write over socketpair" {
     try std.testing.expectEqualStrings("+OK\r\n", replies[0]);
     try std.testing.expectEqualStrings(":42\r\n", replies[1]);
     try std.testing.expectEqualStrings("$5\r\nhello\r\n", replies[2]);
+}
+
+test "redis pipeline: no allocation failure leaves a sent batch on a kept connection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const queued_replies = "+OK\r\n:42\r\n$5\r\nhello\r\n";
+    const cmd1 = [_][]const u8{ "SET", "x", "1" };
+    const cmd2 = [_][]const u8{ "INCR", "ctr" };
+    const cmd3 = [_][]const u8{ "GET", "msg" };
+    const cmds = [_][]const []const u8{ &cmd1, &cmd2, &cmd3 };
+
+    // Bytes the client wrote toward the peer: the peer's end of the socketpair
+    // is readable exactly when the batch went out.
+    const peerHasBytes = struct {
+        fn f(fd: std.posix.socket_t) bool {
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const n = std.posix.poll(&pfd, 0) catch return false;
+            return n > 0;
+        }
+    }.f;
+
+    // Fail each allocation the call makes in turn, on a fresh socketpair every
+    // time, until one run completes with every allocation succeeding.
+    var reached_success = false;
+    var fail_index: usize = 0;
+    while (fail_index < 64 and !reached_success) : (fail_index += 1) {
+        const fds = testPair() orelse return error.SkipZigTest;
+        peerWriteAll(fds[1], queued_replies);
+
+        var r = try Redis.new(allocator, io, .{ .pool_size = 1, .read_timeout_ms = 1000 });
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        r.allocator = failing.allocator();
+        r.stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+
+        if (r.pipeline(&cmds)) |replies| {
+            Redis.freePipelineResults(failing.allocator(), replies);
+            reached_success = true;
+        } else |_| {
+            // If the batch reached the peer, the connection must have been
+            // evicted: a kept connection would hand this batch's unread replies
+            // to the next borrower.
+            try std.testing.expect(!peerHasBytes(fds[1]) or r.stream == null);
+        }
+        r.deinit();
+        _ = std.posix.system.close(fds[1]);
+    }
+    try std.testing.expect(reached_success);
 }
 
 test "redis pool prefers existing idle slot and releases slot if dial fails outside lock" {

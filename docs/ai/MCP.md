@@ -13,11 +13,10 @@ const ai = zmodu.ai;
 var registry = ai.SkillRegistry.init(allocator, io);
 defer registry.deinit();
 
-// Multi-tenant applications MUST declare `db_query_tenant_column` so `db.query`
-// scopes queries to `ctx.tenant_id` (otherwise it fails closed with `error.TenantScopeUnavailable`).
-try ai.business.registerBusinessSkillsWith(&registry, &.{}, .{
-    .db_query_tenant_column = "tenant_id",
-});
+// `db.query` is refused for any tenant-scoped caller (`error.TenantScopeUnavailable`):
+// model-written SQL cannot be proven to stay inside a tenant. Serve tenant data
+// through registered entities (`entity.lookup` / `entity.list` with `tenant_column`).
+try ai.business.registerBusinessSkills(&registry, &entities);
 try ai.kpi.registerKpiSkills(&registry);
 try ai.actions.registerWriteSkills(&registry);
 
@@ -49,7 +48,7 @@ cd ../.. && python3 scripts/mcp-client-test.py examples/mcp-server/zig-out/bin/m
 ## 3. Security & Tenant Isolation
 
 - **Permission filtering on `tools/list` and `tools/call`**: `serveStdio` only advertises skills that `ctx_template.permissions` is authorized to call, and `SkillRegistry.dispatch` enforces `Tool.required_permission` on every `tools/call` (`error.PermissionDenied`). For custom filtering, call `serveStdioFiltered(io, allocator, &registry, ctx_template, .{ .allowlist = ..., .permissions = ... })`.
-- **Tenant isolation**: `ctx_template.tenant_id` is passed to every skill invocation. `entity.*` skills filter by the entity's `tenant_column`, and `db.query` wraps the query with `BusinessSkillsConfig.db_query_tenant_column` (failing closed with `error.TenantScopeUnavailable` if `tenant_id` is set without a configured column).
+- **Tenant isolation**: `ctx_template.tenant_id` is passed to every skill invocation. `entity.*` skills filter by the entity's `tenant_column`, and `db.query` is refused whenever `tenant_id` is set (`error.TenantScopeUnavailable`).
 
 ## 4. Programmatic API
 

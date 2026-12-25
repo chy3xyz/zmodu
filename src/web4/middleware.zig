@@ -70,6 +70,39 @@ fn trimmed(value: ?[]const u8) ?[]const u8 {
     return if (raw.len == 0) null else raw;
 }
 
+/// Whether `path` falls under a gate's `path_prefix`.
+///
+/// The router skips empty path segments (`Server.Router.match`,
+/// `ComptimeRouter.pathMatches`), so `//api/paid` and `/api//paid` dispatch to
+/// the same handler as `/api/paid`. A raw `startsWith` lets those spellings
+/// past the gate while the handler still runs, so both sides are compared with
+/// runs of `/` collapsed. Fails closed: an allocation failure is returned, not
+/// read as "not gated".
+fn pathUnderPrefix(allocator: std.mem.Allocator, path: []const u8, prefix: []const u8) !bool {
+    const p = try collapseSlashes(allocator, path);
+    defer allocator.free(p);
+    const q = try collapseSlashes(allocator, prefix);
+    defer allocator.free(q);
+    return std.mem.startsWith(u8, p, q);
+}
+
+/// Copy of `s` with every run of `/` reduced to one `/`.
+fn collapseSlashes(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var len: usize = 0;
+    for (s, 0..) |c, i| {
+        if (c == '/' and i > 0 and s[i - 1] == '/') continue;
+        len += 1;
+    }
+    const out = try allocator.alloc(u8, len);
+    var n: usize = 0;
+    for (s, 0..) |c, i| {
+        if (c == '/' and i > 0 and s[i - 1] == '/') continue;
+        out[n] = c;
+        n += 1;
+    }
+    return out;
+}
+
 /// x402 payment gate: no proof → 402 + invoice; invalid proof → 403; valid →
 /// downstream handler.
 pub fn x402Middleware(cfg: *X402Config) api.Middleware {
@@ -78,7 +111,7 @@ pub fn x402Middleware(cfg: *X402Config) api.Middleware {
             fn mw(ctx: *api.Context, next: api.HandlerFn, userdata: ?*anyopaque) anyerror!void {
                 const c: *X402Config = @ptrCast(@alignCast(userdata.?));
                 if (c.path_prefix) |p| {
-                    if (!std.mem.startsWith(u8, ctx.path, p)) {
+                    if (!try pathUnderPrefix(ctx.allocator, ctx.path, p)) {
                         try next(ctx);
                         return;
                     }
@@ -248,7 +281,7 @@ pub fn didAuthMiddleware(cfg: *DidAuthConfig) api.Middleware {
             fn mw(ctx: *api.Context, next: api.HandlerFn, userdata: ?*anyopaque) anyerror!void {
                 const c: *DidAuthConfig = @ptrCast(@alignCast(userdata.?));
                 if (c.path_prefix) |p| {
-                    if (!std.mem.startsWith(u8, ctx.path, p)) {
+                    if (!try pathUnderPrefix(ctx.allocator, ctx.path, p)) {
                         try next(ctx);
                         return;
                     }
@@ -367,6 +400,59 @@ test "x402Middleware allows valid proofs" {
     try std.testing.expect(State.reached);
     try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
     try std.testing.expect(!ctx.responded);
+}
+
+test "path gates cannot be stepped around with repeated slashes" {
+    const allocator = std.testing.allocator;
+    // Every spelling below dispatches to the gated `/api/paid` handler.
+    const spellings = [_][]const u8{ "//api/paid", "/api//paid", "/api/paid//x" };
+
+    const State = struct {
+        var reached = false;
+    };
+
+    // x402: the unpaid request must get 402 and never reach the handler.
+    var x402_cfg = X402Config{ .path_prefix = "/api/paid" };
+    const x402_mw = x402Middleware(&x402_cfg);
+    for (spellings) |path| {
+        State.reached = false;
+        var ctx = try api.Context.init(allocator, .GET, path);
+        defer ctx.deinit();
+        try x402_mw.func(&ctx, struct {
+            fn h(_: *api.Context) anyerror!void {
+                State.reached = true;
+            }
+        }.h, x402_mw.user_data);
+        try std.testing.expectEqual(@as(u16, 402), ctx.status_code);
+        try std.testing.expect(!State.reached);
+    }
+
+    // did:key: the anonymous request must get 401 and never reach the handler.
+    var did_cfg = DidAuthConfig{ .path_prefix = "/api/paid" };
+    const did_mw = didAuthMiddleware(&did_cfg);
+    for (spellings) |path| {
+        State.reached = false;
+        var ctx = try api.Context.init(allocator, .GET, path);
+        defer ctx.deinit();
+        try did_mw.func(&ctx, struct {
+            fn h(_: *api.Context) anyerror!void {
+                State.reached = true;
+            }
+        }.h, did_mw.user_data);
+        try std.testing.expectEqual(@as(u16, 401), ctx.status_code);
+        try std.testing.expect(!State.reached);
+    }
+
+    // Paths outside the gate still pass through untouched.
+    State.reached = false;
+    var open = try api.Context.init(allocator, .GET, "//open/thing");
+    defer open.deinit();
+    try x402_mw.func(&open, struct {
+        fn h(_: *api.Context) anyerror!void {
+            State.reached = true;
+        }
+    }.h, x402_mw.user_data);
+    try std.testing.expect(State.reached);
 }
 
 test "didAuthMiddleware with challenge store rejects replayed challenges" {

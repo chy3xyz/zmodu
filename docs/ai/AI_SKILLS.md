@@ -8,7 +8,7 @@ For how a tool is allowed to run, read [`AGENT_RUNTIME.md`](../reference/AGENT_R
 
 | Mechanism | Component | Default behaviour |
 |-----------|-----------|-------------------|
-| Tenant isolation | `SkillContext.tenant_id` | Entity queries filter on the declared `tenant_column`; `db.query` is wrapped by the framework with `WHERE <col> = ?`, which requires `BusinessSkillsConfig.db_query_tenant_column` (otherwise `error.TenantScopeUnavailable`) |
+| Tenant isolation | `SkillContext.tenant_id` | Entity queries filter on the declared `tenant_column`; `db.query` is refused for tenant-scoped callers (`error.TenantScopeUnavailable`) |
 | SQL safety | `validateSqlFragment` + bound parameters | `db.query` accepts SELECT only, rejects literals, comments and `;`, and caps rows |
 | Allowlist | Entity registry / allowlist | `entity.*` reaches registered entities only; admin skills are excluded by default |
 | Ownership | `ai.freeValue` | Result JSON is owned by `ctx.allocator`; the caller deep-frees |
@@ -49,13 +49,7 @@ defer if (health) |*h| h.deinit(allocator);
 
 `zmodu.ai.business.registerBusinessSkills(registry, comptime entities)` registers the data skills; `SkillContext.backend_ptr` carries a `*data.SqlxBackend`.
 
-Multi-tenant apps must use the explicit entry point. The default leaves `db_query_tenant_column` as `null`, so any `db.query` with a `tenant_id` fails closed with `error.TenantScopeUnavailable`.
-
-```zig
-try ai.business.registerBusinessSkillsWith(&registry, &.{}, .{
-    .db_query_tenant_column = "tenant_id", // the column name in your schema
-});
-```
+Any `db.query` from a tenant-scoped caller (`SkillContext.tenant_id` set) is refused with `error.TenantScopeUnavailable`. Model-written SQL cannot be proven to stay inside one tenant, so tenant data is read through `entity.lookup` / `entity.list`, which filter on the entity's `tenant_column`. `BusinessSkillsConfig.db_query_tenant_column` is deprecated and ignored.
 
 | Skill | Behaviour |
 |-------|-----------|

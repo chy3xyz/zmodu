@@ -4,7 +4,8 @@ const Time = @import("../core/Time.zig");
 const types = @import("../http/types.zig");
 const JwksKeyRing = @import("JwksKeyRing.zig").JwksKeyRing;
 const PasswordEncoder = @import("PasswordEncoder.zig").PasswordEncoder;
-const RateLimiter = @import("../resilience/RateLimiter.zig").RateLimiter;
+const SlidingWindowRateLimiter = @import("../resilience/RateLimiter.zig").SlidingWindowRateLimiter;
+const SpinLock = @import("../core/SpinLock.zig").SpinLock;
 
 /// Security module - provides authentication, authorization and encryption
 pub const SecurityModule = struct {
@@ -193,12 +194,14 @@ pub const SecurityModule = struct {
     };
 
     /// Verification secret for a token: the key its `kid` names, falling back
-    /// to the module secret for tokens issued before rotation. An unknown
-    /// `kid` is rejected rather than silently checked against the default key.
+    /// to the module secret only for tokens that carry no `kid` at all (issued
+    /// before rotation). A `kid` that is empty, names no key we hold, or arrives
+    /// without a keyring is rejected rather than silently checked against the
+    /// default secret — an empty `"kid":""` used to select that default.
     fn verificationSecret(self: *const Self, kid_opt: ?[]const u8) ![]const u8 {
         const kid = kid_opt orelse return self.jwt_secret;
-        if (kid.len == 0) return self.jwt_secret;
-        const ring = self.keyring orelse return self.jwt_secret;
+        if (kid.len == 0) return error.UnknownKeyId;
+        const ring = self.keyring orelse return error.UnknownKeyId;
         const key = ring.getKey(kid) orelse return error.UnknownKeyId;
         return key.secret;
     }
@@ -307,6 +310,10 @@ pub const SecurityModule = struct {
     }
 
     fn signWith(self: *Self, data: []const u8, secret: []const u8) ![]const u8 {
+        // HMAC keyed with the empty string is public knowledge: anyone can mint a
+        // token that verifies against it. Refuse to sign or verify with it — an
+        // empty `jwt_secret` is a configuration fault, not a usable key.
+        if (secret.len == 0) return error.EmptySigningSecret;
         var hmac = crypto.auth.hmac.sha2.HmacSha256.init(secret);
         hmac.update(data);
         // SAFETY: Buffer is immediately filled by hmac.final() before use
@@ -426,8 +433,123 @@ pub const SecurityModule = struct {
     }
 };
 
+/// Derives the client key an auth attempt is counted against. Writes into
+/// `scratch` when it needs storage; the returned slice is valid for the request.
+/// `null` puts the request in one shared bucket.
+pub const AuthClientKeyFn = *const fn (ctx: *types.Context, scratch: []u8) ?[]const u8;
+
+/// Default key: the TCP peer address when the transport exposes one (HTTP/1.1
+/// fiber path). HTTP/2 and reactor dispatch carry no peer address on the
+/// `Context`, so those requests share one bucket — pass a key function there.
+pub fn peerAddressKey(ctx: *types.Context, scratch: []u8) ?[]const u8 {
+    const stream = ctx.stream orelse return null;
+    switch (stream.socket.address) {
+        .ip4 => |a| {
+            scratch[0] = 4;
+            @memcpy(scratch[1..5], &a.bytes);
+            return scratch[0..5];
+        },
+        .ip6 => |a| {
+            scratch[0] = 6;
+            @memcpy(scratch[1..17], &a.bytes);
+            return scratch[0..17];
+        },
+    }
+}
+
+/// Per-client sliding-window counters behind `authRateLimitMiddleware`.
+///
+/// Each client gets an exact window (`SlidingWindowRateLimiter`): at most
+/// `max_attempts` accepted in any `window_seconds` interval. The earlier
+/// token-bucket used `ceil(max/window)` refill tokens per second on top of the
+/// burst, which admitted `max + window * refill` attempts per window (5 per 60s
+/// allowed about 65) and was one global bucket, so a single client could lock
+/// every other client out.
+const AuthAttemptLimits = struct {
+    /// Upper bound on tracked clients. At the cap, idle clients (empty window)
+    /// are reclaimed first; if every tracked client is still active, a new
+    /// client is refused rather than given an untracked budget.
+    const max_clients: usize = 65_536;
+
+    allocator: std.mem.Allocator,
+    max_attempts: u32,
+    window_seconds: u32,
+    guard: SpinLock = .{},
+    clients: std.StringHashMap(*SlidingWindowRateLimiter),
+
+    const Verdict = enum { allowed, limited };
+
+    fn init(allocator: std.mem.Allocator, max_attempts: u32, window_seconds: u32) AuthAttemptLimits {
+        return .{
+            .allocator = allocator,
+            .max_attempts = max_attempts,
+            .window_seconds = window_seconds,
+            .clients = std.StringHashMap(*SlidingWindowRateLimiter).init(allocator),
+        };
+    }
+
+    fn deinit(self: *AuthAttemptLimits) void {
+        var it = self.clients.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+        }
+        self.clients.deinit();
+        self.* = undefined;
+    }
+
+    /// Records one attempt by `client`. Allocation failure is returned to the
+    /// caller, which turns it into a failed request — never an admitted one.
+    fn tryAcquire(self: *AuthAttemptLimits, client: []const u8) !Verdict {
+        self.guard.lock();
+        defer self.guard.unlock();
+
+        if (self.clients.get(client)) |lim| {
+            return if (lim.tryAcquire()) .allowed else .limited;
+        }
+        if (self.clients.count() >= max_clients and !self.pruneIdleLocked()) return .limited;
+
+        const key = try self.allocator.dupe(u8, client);
+        errdefer self.allocator.free(key);
+        const lim = try self.allocator.create(SlidingWindowRateLimiter);
+        errdefer self.allocator.destroy(lim);
+        lim.* = try SlidingWindowRateLimiter.init(self.allocator, "auth_attempts", self.window_seconds, self.max_attempts);
+        errdefer lim.deinit();
+        try self.clients.put(key, lim);
+        return if (lim.tryAcquire()) .allowed else .limited;
+    }
+
+    /// Caller holds the guard. Drops one client whose window is empty; such a
+    /// client carries no budget that a fresh entry would not also have.
+    fn pruneIdleLocked(self: *AuthAttemptLimits) bool {
+        var it = self.clients.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.currentCount() != 0) continue;
+            const doomed = self.clients.fetchRemove(entry.key_ptr.*) orelse return false;
+            self.allocator.free(doomed.key);
+            doomed.value.deinit();
+            self.allocator.destroy(doomed.value);
+            return true;
+        }
+        return false;
+    }
+};
+
+/// State behind the middleware: the limits, how a request names its client, and
+/// the advertised `Retry-After` text.
+const AuthRateLimitState = struct {
+    limits: AuthAttemptLimits,
+    key_fn: AuthClientKeyFn,
+    retry_after: []const u8,
+};
+
 /// Rate-limited auth middleware — prevents brute-force attacks.
-/// Limits to `max_attempts` per `window_seconds`. Returns 429 on excess.
+///
+/// Allows `max_attempts` requests per client in any `window_seconds` window
+/// (exact sliding window), keyed by the TCP peer address. Returns 429 on excess.
+/// Use `authRateLimitKeyedMiddleware` to key by something else (for example a
+/// username, or a client IP taken from a trusted proxy header).
 ///
 /// The rejection is answered through the `Context` response channel
 /// (`status_code` + `response_headers` + `response_body`, i.e. `ctx.sendError`),
@@ -439,43 +561,51 @@ pub const SecurityModule = struct {
 /// Context lets each transport write the response it owns: `writeResponse` on
 /// H1, the `SiteResponse` on H2.
 ///
-/// `Retry-After` is advisory and carries the documented 60-second window
-/// (`RateLimiter` exposes no per-window remaining time). It reaches **both**
-/// transports: the H2 `SiteResponse` channel carries every response header the
-/// handler set, not just `content-type`.
+/// `Retry-After` carries the configured window length in seconds. It reaches
+/// **both** transports: the H2 `SiteResponse` channel carries every response
+/// header the handler set, not just `content-type`.
 ///
-/// `allocator` owns the limiter, which lives for the process (the returned
+/// `allocator` owns the limiter state, which lives for the process (the returned
 /// `Middleware` carries it as `user_data`; nothing frees it).
 pub fn authRateLimitMiddleware(
     allocator: std.mem.Allocator,
     max_attempts: u32,
     window_seconds: u32,
 ) !types.Middleware {
+    return authRateLimitKeyedMiddleware(allocator, max_attempts, window_seconds, peerAddressKey);
+}
+
+/// `authRateLimitMiddleware` with a caller-chosen client key.
+pub fn authRateLimitKeyedMiddleware(
+    allocator: std.mem.Allocator,
+    max_attempts: u32,
+    window_seconds: u32,
+    key_fn: AuthClientKeyFn,
+) !types.Middleware {
     if (max_attempts == 0 or window_seconds == 0) return error.InvalidArgument;
-    // Ceiling division prevents integer truncation to 0 when
-    // `max_attempts < window_seconds` (e.g. 5 attempts / 60s), which previously
-    // stalled token refill permanently after the initial burst.
-    const refill_rate: u32 = @max(@as(u32, 1), std.math.divCeil(u32, max_attempts, window_seconds) catch 1);
-    const limiter = try allocator.create(RateLimiter);
-    errdefer allocator.destroy(limiter);
-    limiter.* = try RateLimiter.init(
-        allocator,
-        "auth_rate_limit",
-        max_attempts,
-        refill_rate,
-    );
+    const state = try allocator.create(AuthRateLimitState);
+    errdefer allocator.destroy(state);
+    const retry_after = try allocator.print("{d}", .{window_seconds});
+    errdefer allocator.free(retry_after);
+    state.* = .{
+        .limits = AuthAttemptLimits.init(allocator, max_attempts, window_seconds),
+        .key_fn = key_fn,
+        .retry_after = retry_after,
+    };
     const S = struct {
         fn handler(ctx: *types.Context, next: types.HandlerFn, user_data: ?*anyopaque) anyerror!void {
-            const lim: *RateLimiter = @ptrCast(@alignCast(user_data orelse return error.InternalError));
-            if (!lim.tryAcquire()) {
-                ctx.setHeader("Retry-After", "60") catch |err| std.log.err("[RateLimit] setHeader failed: {}", .{err});
+            const st: *AuthRateLimitState = @ptrCast(@alignCast(user_data orelse return error.InternalError));
+            var scratch: [32]u8 = undefined;
+            const client = st.key_fn(ctx, &scratch) orelse "";
+            if (try st.limits.tryAcquire(client) == .limited) {
+                ctx.setHeader("Retry-After", st.retry_after) catch |err| std.log.err("[RateLimit] setHeader failed: {}", .{err});
                 try ctx.sendError(429, "Too many requests. Try again later.");
                 return;
             }
             try next(ctx);
         }
     };
-    return .{ .func = S.handler, .user_data = @ptrCast(@constCast(limiter)) };
+    return .{ .func = S.handler, .user_data = @ptrCast(state) };
 }
 
 /// Constant-time slice comparison (Zig 0.16 `timing_safe.eql` only accepts arrays/vectors)
@@ -803,6 +933,78 @@ test "keyring rotation: old tokens stay valid, unknown kid is rejected" {
     try std.testing.expectError(error.UnknownKeyId, sec.verifyToken(forged));
 }
 
+/// Build a compact JWT from raw header/payload JSON signed with `secret`, the
+/// way an attacker would — no `SecurityModule` involved. Caller frees.
+fn forgeToken(allocator: std.mem.Allocator, header_json: []const u8, payload_json: []const u8, secret: []const u8) ![]const u8 {
+    const h = try base64UrlEncode(allocator, header_json);
+    defer allocator.free(h);
+    const p = try base64UrlEncode(allocator, payload_json);
+    defer allocator.free(p);
+    const base = try allocator.print("{s}.{s}", .{ h, p });
+    defer allocator.free(base);
+    var mac: [crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
+    crypto.auth.hmac.sha2.HmacSha256.create(&mac, base, secret);
+    const sig = try base64UrlEncode(allocator, &mac);
+    defer allocator.free(sig);
+    return allocator.print("{s}.{s}", .{ base, sig });
+}
+
+const forge_payload =
+    "{\"sub\":\"mallory\",\"iss\":\"zmodu\",\"aud\":\"t\",\"exp\":4102444800,\"iat\":0,\"roles\":[\"admin\"]}";
+
+test "an empty jwt_secret cannot mint or accept tokens (HMAC keyed with \"\" is public)" {
+    const allocator = std.testing.allocator;
+    var sec = SecurityModule.init(allocator, "", 3600);
+
+    // Issuing with the empty key is refused outright.
+    try std.testing.expectError(error.EmptySigningSecret, sec.generateTokenWithTenant("u", &.{"user"}, "t"));
+
+    // A token forged with the empty key verifies against nothing.
+    const forged = try forgeToken(allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", forge_payload, "");
+    defer allocator.free(forged);
+    try std.testing.expectError(error.EmptySigningSecret, sec.verifyToken(forged));
+}
+
+test "an empty kid is rejected, not checked against the default secret" {
+    const allocator = std.testing.allocator;
+    // A real, correctly-signed token under the module secret, but the header
+    // names the key as "" — which used to select that same default secret.
+    var sec = SecurityModule.init(allocator, "legacy-default-secret", 3600);
+    const forged = try forgeToken(allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"\"}", forge_payload, "legacy-default-secret");
+    defer allocator.free(forged);
+    try std.testing.expectError(error.UnknownKeyId, sec.verifyToken(forged));
+}
+
+test "a kid arriving at a module with no keyring is rejected" {
+    const allocator = std.testing.allocator;
+    var sec = SecurityModule.init(allocator, "legacy-default-secret", 3600);
+    const forged = try forgeToken(allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"v1\"}", forge_payload, "legacy-default-secret");
+    defer allocator.free(forged);
+    try std.testing.expectError(error.UnknownKeyId, sec.verifyToken(forged));
+}
+
+test "a keyring-only deployment with an empty jwt_secret cannot accept kid-less forgeries" {
+    const allocator = std.testing.allocator;
+    var ring = JwksKeyRing.init(allocator);
+    defer ring.deinit();
+    try ring.addKey("v1", "secret-2026-cccccccccccccccccccccccc", true);
+
+    var sec = SecurityModule.init(allocator, "", 3600);
+    sec.setKeyring(&ring);
+
+    // Legacy kid-less tokens fall back to `jwt_secret`, which is empty: refused.
+    const forged = try forgeToken(allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", forge_payload, "");
+    defer allocator.free(forged);
+    try std.testing.expectError(error.EmptySigningSecret, sec.verifyToken(forged));
+
+    // And a real token from the ring still verifies.
+    const good = try sec.generateTokenWithTenant("alice", &.{"user"}, "t");
+    defer allocator.free(good);
+    const payload = try sec.verifyToken(good);
+    defer sec.freePayload(payload);
+    try std.testing.expectEqualStrings("alice", payload.sub);
+}
+
 test "without a keyring the header has no kid (previous behavior)" {
     const allocator = std.testing.allocator;
     var sec = SecurityModule.init(allocator, "plain-secret", 3600);
@@ -961,10 +1163,67 @@ test "authRateLimitMiddleware: handles max_attempts < window_seconds without zer
     try std.testing.expectError(error.InvalidArgument, authRateLimitMiddleware(arena.allocator(), 5, 0));
     try std.testing.expectError(error.InvalidArgument, authRateLimitMiddleware(arena.allocator(), 0, 60));
 
-    // 5 attempts per 60s previously truncated `5 / 60` to 0 tokens/sec.
+    // Requests without a peer address share one bucket; that bucket admits
+    // exactly `max_attempts` per window — the old token-bucket let 5-per-60s
+    // through about 65 times in a minute.
     const mw = try authRateLimitMiddleware(arena.allocator(), 5, 60);
-    const lim: *RateLimiter = @ptrCast(@alignCast(mw.user_data.?));
-    try std.testing.expect(lim.refill_rate >= 1);
+    const Passed = struct {
+        var count: usize = 0;
+        fn handler(_: *types.Context) anyerror!void {
+            count += 1;
+        }
+    };
+    Passed.count = 0;
+    for (0..70) |_| {
+        var ctx = try types.Context.init(allocator, .POST, "/login");
+        defer ctx.deinit();
+        try mw.func(&ctx, Passed.handler, mw.user_data);
+    }
+    try std.testing.expectEqual(@as(usize, 5), Passed.count);
+}
+
+test "authRateLimitKeyedMiddleware: one client exhausting its budget does not lock out another" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const Keyed = struct {
+        fn byHeader(ctx: *types.Context, _: []u8) ?[]const u8 {
+            return ctx.header("x-client");
+        }
+        var count: usize = 0;
+        fn handler(_: *types.Context) anyerror!void {
+            count += 1;
+        }
+    };
+    const mw = try authRateLimitKeyedMiddleware(arena.allocator(), 2, 60, Keyed.byHeader);
+
+    // Client A spends its two attempts, then the third is refused with 429.
+    Keyed.count = 0;
+    for (0..2) |_| {
+        var ctx = try types.Context.init(allocator, .POST, "/login");
+        defer ctx.deinit();
+        try ctx.putRequestHeader("x-client", "a");
+        try mw.func(&ctx, Keyed.handler, mw.user_data);
+    }
+    {
+        var ctx = try types.Context.init(allocator, .POST, "/login");
+        defer ctx.deinit();
+        try ctx.putRequestHeader("x-client", "a");
+        try mw.func(&ctx, Keyed.handler, mw.user_data);
+        try std.testing.expectEqual(@as(u16, 429), ctx.status_code);
+    }
+    try std.testing.expectEqual(@as(usize, 2), Keyed.count);
+
+    // Client B is unaffected by A's exhaustion.
+    Keyed.count = 0;
+    for (0..2) |_| {
+        var ctx = try types.Context.init(allocator, .POST, "/login");
+        defer ctx.deinit();
+        try ctx.putRequestHeader("x-client", "b");
+        try mw.func(&ctx, Keyed.handler, mw.user_data);
+    }
+    try std.testing.expectEqual(@as(usize, 2), Keyed.count);
 }
 
 test "SecurityModule.verifyPassword rejects missing leading '$' and trailing segments" {
