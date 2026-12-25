@@ -1,27 +1,123 @@
+<div align="center">
+
+<img src="docs/assets/banner.svg" alt="zmodu — Zig 模块化单体框架" width="100%" />
+
 # zmodu v0.43.22
 
-zmodu 是面向 Zig 0.17 的模块化单体框架：一个库里包含 HTTP API、模块生命周期，以及可选的有界 Worker 运行时。路由和模块依赖在开始接流量之前就会被检查。Worker 独占自己的状态；邮箱满了返回 `error.Full`，队列不会自行膨胀。
+**用 Zig 构建生产级模块化单体 —— 单一原生二进制、零 GC、编译期校验。**
 
-[![Zig](https://img.shields.io/badge/Zig-0.17.1-orange?style=flat-square)](https://ziglang.org/)
-[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/github/v/release/chy3xyz/zmodu?style=flat-square)](https://github.com/chy3xyz/zmodu/releases)
+[![Zig](https://img.shields.io/badge/Zig-0.17.1-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
+[![License](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/chy3xyz/zmodu?style=flat-square&color=0ea5e9)](https://github.com/chy3xyz/zmodu/releases)
 [![CI](https://github.com/chy3xyz/zmodu/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/chy3xyz/zmodu/actions/workflows/ci.yml)
+[![Stars](https://img.shields.io/github/stars/chy3xyz/zmodu?style=flat-square&color=eab308)](https://github.com/chy3xyz/zmodu/stargazers)
 
-[English](README.md) | 中文
+[English](README.md) · 中文 · [文档站](https://chy3xyz.github.io/zmodu/) · [示例](examples/README.md) · [FAQ](docs/FAQ.md) · [llms.txt](llms.txt)
 
-- 文档：https://chy3xyz.github.io/zmodu/
-- 问答：[docs/FAQ.md](docs/FAQ.md)（英文，与文档站一致）
-- 给编码助手：[llms.txt](llms.txt)、[AGENTS.md](AGENTS.md)
+</div>
 
-## 什么时候用
+---
 
-适合希望先保持一个 Zig 进程的服务：多个模块、JWT 与租户校验、SQLite 或 PostgreSQL、指标，之后再上集群。模块图在构建和启动时检查，缺依赖或成环会在部署前失败。
+**zmodu** 是面向 **Zig 0.17.1** 的开箱即用模块化单体框架：集成了 HTTP/1.1 & HTTP/2、WebSocket、gRPC、SQLx & ORM、分片缓存、Redis、JWT/RBAC、多租户、可观测性，以及**按需启用的有界 Worker 运行时** —— 全部编译为单一原生可执行文件。
 
-不适合单文件 HTTP 玩具，也不适合还没升到 Zig 0.17.1 的项目。1.0 之前，应用侧公开 API 只增不减；`zmodu.runtime` 在 0.x 期间仍可能破坏性变更。目前没有独立的第三方安全审计。
+- **接流量前完成校验** —— 模块依赖图与编译期路由表在构建与启动阶段检查；缺依赖、循环依赖、路由冲突在部署前直接失败。
+- **显式背压，零隐藏线程** —— `app.runtime()` 完全按需启用。Worker 独占自身状态，邮箱满时返回 `error.Full`，绝不静默膨胀内存。
+- **为开发者与 AI 编码助手而生** —— `zmodu scaffold` 从 SQL 一键生成分层模块（`model` / `persistence` / `service` / `api`）及 `AGENTS.md` / Coding Skills，并由 `zmodu doctor` 与 `zmodu harden` 守住架构与生产边界。
 
-## 先跑起来
+---
 
-需要 Zig **0.17.1**，与 `.github/workflows/ci.yml` 中的版本一致。
+## 一眼看懂代码风格
+
+用编译期路由表声明接口、鉴权与 RBAC —— 零反射、零运行时黑魔法：
+
+```zig
+const zmodu = @import("zmodu");
+const http = zmodu.http;
+
+pub const OrderApi = struct {
+    service: *OrderService,
+
+    pub const module_name = "order";
+    pub const nest = .{"orders"};
+    pub const State = @This();
+
+    pub const routes = [_]http.RouteSpec(State){
+        .{ .method = .GET,    .path = "{id}", .handler = getOrder, .meta = .{ .auth = .jwt } },
+        .{ .method = .DELETE, .path = "{id}", .handler = cancel,   .meta = .{ .permission = "order:cancel" } },
+        .{ .method = .POST,   .path = "login", .handler = login,   .meta = .{ .auth = .public } },
+    };
+
+    fn getOrder(ctx: *http.Context, self: *State) !void {
+        const id = try ctx.paramInt(i64, "id");
+        const tenant = ctx.getAttr("tenant_id");
+        const order = try self.service.find(tenant, id);
+        try ctx.jsonStruct(200, order);
+    }
+};
+```
+
+将模块装配进 `Application` —— 成环或缺失依赖在 `start()` 之前就会被拦截：
+
+```zig
+var b = zmodu.builder(allocator, io);
+defer b.deinit();
+
+var app = try b.withName("shop").build(.{ UserModule, OrderModule, BillingModule });
+defer app.deinit();
+
+try app.start();
+defer app.stop();
+```
+
+---
+
+## 核心能力一览
+
+| 能力域 | 开箱即得 |
+|---|---|
+| **编译期路由与鉴权** | 声明式 `RouteSpec` 表、路径/查询/JSON 提取器、RFC 7807 错误、OpenAPI + Swagger/Scalar UI、JWT + 多门户 RBAC + 多租户隔离 |
+| **高性能网络协议** | HTTP/1.1（`kqueue`/`epoll` reactor 模式）、HTTP/2、WebSocket（text + binary）、gRPC（unary + streaming）、SSE、慢连接/请求体/空闲超时预算 |
+| **数据与缓存** | 按需链接 SQLx 驱动（`-Ddb=sqlite\|postgres\|mysql\|none\|all`）、ORM、迁移、Outbox、32 分片 `ShardedCache`（Singleflight + 负缓存 + TTL 抖动）、4 KiB 缓冲 RESP Redis 客户端与 Pipeline |
+| **按需 Worker 运行时** | Actor 风格 Worker + 有界邮箱（`error.Full`）、`HotBus` 无锁扇出、定时器、监督树（`one_for_one` / `one_for_all` / `rest_for_one`）、线程池调度 |
+| **架构与上线门禁** | `zmodu scaffold`（SQL -> 完整模块）、`zmodu doctor`（模块与子域边界）、`zmodu harden`（生产接线与安全扫描）、`zmodu ci` |
+| **可观测性与集群** | Prometheus `/metrics` + scrape hook、HTTP/HTTPS OTLP 链路追踪、Raft 与 `ClusterView` 读侧路由、分布式表锁 |
+
+---
+
+## 架构：双平面，单二进制
+
+```mermaid
+flowchart TB
+    subgraph Binary["单一原生 Zig 二进制（零 GC）"]
+        direction TB
+        subgraph App["应用平面（默认）"]
+            HTTP["HTTP/1.1 · HTTP/2 · WS · gRPC · SSE"]
+            MW["Auth Path A (JWT + RBAC + 多租户) · 限流 · 幂等"]
+            MOD["编译期校验模块图 (DI + EventBus + Outbox)"]
+            DATA["SQLx (-Ddb=...) · ShardedCache · 缓冲 Redis · zent 适配层"]
+            HTTP --> MW --> MOD --> DATA
+        end
+
+        subgraph RT["运行时平面（调用 app.runtime() 按需启用）"]
+            MB["有界邮箱 (error.Full)"]
+            WK["状态独占 Worker & 池化调度器"]
+            SUP["监督树 · HotBus · 定时器"]
+            MB --> WK --> SUP
+        end
+
+        MOD -. "按需：订单簿 / 实时网关 / Agent 循环" .-> MB
+    end
+```
+
+从不调用 `app.runtime()` 的服务启动**零个**运行时线程。普通 CRUD 留在请求路径上；需要单线程状态独占、确定性背压或后台 Agent 循环时再启用 Worker。
+
+---
+
+## 60 秒快速上手
+
+需要 **Zig 0.17.1**（与 `.github/workflows/ci.yml` 锁定版本一致）。
+
+### 1. 运行示例
 
 ```bash
 git clone https://github.com/chy3xyz/zmodu.git
@@ -29,17 +125,15 @@ cd zmodu/examples/shopdemo
 zig build run
 ```
 
-另开一个终端：
+另开终端验证：
 
 ```bash
 curl -s http://127.0.0.1:8080/health/live
 ```
 
-多租户参考应用是 [`examples/tenant-mgmt`](examples/tenant-mgmt/)。完整列表见 [`examples/README.md`](examples/README.md)。
+### 2. 从 SQL 一键生成完整应用
 
-## 新建项目
-
-在本仓库根目录：
+在仓库根目录：
 
 ```bash
 zig build zmodu
@@ -51,22 +145,18 @@ zig build zmodu
 cd /tmp/my_app && zig build run
 ```
 
-`scaffold` 按表生成 `model`、`persistence`、`service`、`api`，并写入 `AGENTS.md`，以及 `.agents/skills/`、`.cursor/skills/`、`.claude/skills/` 下的编码 skill。上线前跑 `zmodu doctor` 查模块边界，跑 `zmodu harden` 查生产接线。详见 [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) 和 [Quick Start](docs/guide/QUICK-START.md)。
+`scaffold` 按表生成 `model`、`persistence`、`service`、`api`，并写入 `AGENTS.md` 及 `.agents/skills/`、`.cursor/skills/`、`.claude/skills/` 下的编码 skill。上线前跑 `zmodu doctor` 和 `zmodu harden`。
 
-自己的项目用 git tag 做依赖钉扎。tag 是包的钉扎物；GitHub Release 发得更少，所以版本徽章可能落后于最新 tag。
+### 3. 在自己的项目中引入
 
-```zig
-.dependencies = .{
-    .zmodu = .{
-        .url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.22.tar.gz",
-        .hash = "REPLACE_WITH_HASH_FROM_zig_fetch",
-    },
-},
+用 git tag 钉扎依赖（tag 是包钉扎物；GitHub Release 发布频率更低）：
+
+```bash
+zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.22.tar.gz
 ```
 
-用 `zig fetch --save` 取得 hash。`build.zig` 里只链接用到的 SQL 驱动（`sqlite`、`postgres`、`mysql`、`none` 或 `all`）：
-
 ```zig
+// build.zig — 只链接用到的 SQL 驱动：sqlite | postgres | mysql | none | all
 const zmodu_dep = b.dependency("zmodu", .{
     .target = target,
     .optimize = optimize,
@@ -75,63 +165,74 @@ const zmodu_dep = b.dependency("zmodu", .{
 exe_mod.addImport("zmodu", zmodu_dep.module("zmodu"));
 ```
 
-## 两个平面
+---
 
-| 平面 | 内容 | 从这里读 |
-|------|------|----------|
-| 应用平面（默认） | 模块图、生命周期、DI、HTTP/1.1、HTTP/2、WebSocket、gRPC、SQLx、ORM、迁移、Redis、EventBus、Outbox、JWT、RBAC、多租户、Prometheus、OTLP | [Quick Start](docs/guide/QUICK-START.md) |
-| 运行时（按需） | Worker、有界邮箱、`HotBus`、定时器、监督树、投递日志回放 | [Runtime](docs/reference/RUNTIME.md) |
+## 适用场景与坦诚边界
 
-从不调用 `app.runtime()` 的进程不会启动运行时线程。订单簿、实时网关、Agent 循环再用 Worker。普通 CRUD 留在请求路径上。
+- **适合：** 希望长期保持单一高性能 Zig 二进制的服务 —— 多模块后端、带 JWT/RBAC/多租户的 SaaS、SQLite/PostgreSQL/MySQL API、实时网关、有严格边界的 AI Agent 后端。
+- **不适合：** 50 行的单文件 HTTP 玩具，或暂时无法升级到 **Zig 0.17.1** 的团队。
+- **坦诚边界：**
+  - **1.0 之前：** 应用契约（`Application`、模块、DI、EventBus、HTTP）只增不减；`zmodu.runtime` 在 0.x 期间仍可能有破坏性变更（均记录在 [UPGRADING.md](docs/reference/UPGRADING.md)）。见 [API_FREEZE.md](docs/reference/API_FREEZE.md) 与 [SECURITY.md](SECURITY.md)。目前尚无独立第三方安全审计。
+  - **TLS：** HTTP 服务不自终结 TLS，生产请在前面放 Nginx 或 Envoy（[production-deploy](examples/production-deploy/)）。
+  - **集群流量：** Raft 与 `DistributedEventBus` 帧使用 HMAC-SHA256 认证而不加密，请部署在内网或 mTLS sidecar（[cluster-sidecar](examples/production-deploy/cluster-sidecar/)）。
+  - **实验性：** `SagaOrchestrator`、`DistributedEventBus`、`ClusterMembership`、`TwoPhaseCommit`、`PluginManager`、`WebMonitor`、`HotReloader`。
+
+---
+
+## 示例项目
+
+| 示例 | 亮点 |
+|---|---|
+| [`tenant-mgmt`](examples/tenant-mgmt/) | 旗舰多租户 SaaS、目录 RBAC、`productionProfile` |
+| [`shopdemo`](examples/shopdemo/) | 最小可运行 HTTP 服务 —— 最佳起步点 |
+| [`tenant-shop`](examples/tenant-shop/) | 完整 `model` / `persistence` / `service` / `api` 分层 + Outbox |
+| [`modulith-domains`](examples/modulith-domains/) | `Module.domains` 与子域公开边界 |
+| [`runtime-workers`](examples/runtime-workers/) | Worker、有界邮箱、线程池、监督树 |
+| [`zent-modulith`](examples/zent-modulith/) | 搭配平行栈 [zent ORM](docs/reference/ZENT.md) 与 `zmodu_zent` 适配层 |
+| [`production-deploy`](examples/production-deploy/) | Nginx、Envoy、Kubernetes、systemd 与 mTLS 集群边车 |
+
+完整列表见 [`examples/README.md`](examples/README.md)。
+
+---
+
+## 文档与 AI 入口
+
+| 主题 | 阅读 |
+|---|---|
+| 第一个应用与 CLI | [Quick Start](docs/guide/QUICK-START.md) · [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
+| 模块与分层 | [Modulith](docs/guide/MODULITH.md) · [模块分层](docs/guide/MODULE_LAYERS.md) |
+| 路由、鉴权与最佳实践 | [路由表](docs/reference/ROUTE_TABLE.md) · [最佳实践](docs/guide/BEST_PRACTICES.md) |
+| 数据与 ORM | [SQLx 驱动](docs/guide/SQLX_DRIVERS.md) · [zent](docs/reference/ZENT.md) |
+| 运行时与分布式 | [Runtime](docs/reference/RUNTIME.md) · [分布式](docs/reference/DISTRIBUTED.md) |
+| 上线与 AI | [可观测性](docs/reference/OBSERVABILITY.md) · [升级](docs/reference/UPGRADING.md) · [AI 概览](docs/ai/README.md) · [Agent 运行时](docs/reference/AGENT_RUNTIME.md) |
+| 编码助手 | [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [`.agents/skills/zmodu/SKILL.md`](.agents/skills/zmodu/SKILL.md) |
+
+---
 
 ## 常见问题
 
-**Zig 版本？** 0.17.1。更早的 Zig 编不过这棵树。
+**需要什么 Zig 版本？** Zig **0.17.1**，更早版本编不过本仓库。
 
-**集群流量加密了吗？** 没有。Raft 和 `DistributedEventBus` 的帧用 HMAC-SHA256 做认证，不做加密。集群端口放在内网，或用 sidecar 做 mTLS（[示例](examples/production-deploy/cluster-sidecar/)）。
+**WebSocket 回调能拿到 HTTP Context 吗？** 只有 `on_connect` 能。`on_message` 和 `on_close` 需要的状态请存到 session 上，见 [ROUTE_TABLE.md](docs/reference/ROUTE_TABLE.md) §2.3.1。
 
-**WebSocket 回调能拿到 HTTP Context 吗？** 只有 `on_connect` 能。`on_message` 和 `on_close` 需要的状态放在 session 上。见 [ROUTE_TABLE.md](docs/reference/ROUTE_TABLE.md) §2.3.1。
-
-**sqlx 还是 zent？** `data.sqlx` 随框架提供。[zent](docs/reference/ZENT.md) 是另一套 ORM。两者不要共用驱动，也不要共用事务。
-
-**编码助手从哪读？** 先 [llms.txt](llms.txt)，再 [AGENTS.md](AGENTS.md)。自动加载的编码 skill 是 [`.agents/skills/zmodu/SKILL.md`](.agents/skills/zmodu/SKILL.md)。skill 与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准。
+**sqlx 还是 zent？** `data.sqlx` 随框架自带。[zent](docs/reference/ZENT.md) 是独立的平行栈 ORM，搭配使用时走 `adapters/zent`（`zmodu_zent`），不要跨两者共用事务。
 
 更多见 [docs/FAQ.md](docs/FAQ.md)。
 
-## 文档
+---
 
-| 目的 | 阅读 |
-|------|------|
-| 第一个应用 | [Quick Start](docs/guide/QUICK-START.md) · [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
-| 模块与分层 | [Modulith](docs/guide/MODULITH.md) · [模块分层](docs/guide/MODULE_LAYERS.md) |
-| 路由与鉴权 | [路由表](docs/reference/ROUTE_TABLE.md) · [最佳实践](docs/guide/BEST_PRACTICES.md) |
-| 应用门禁 | `zmodu doctor` · `zmodu harden` · `zmodu ci` — [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
-| 数据 | [SQLx 驱动](docs/guide/SQLX_DRIVERS.md) · [zent](docs/reference/ZENT.md) |
-| 运行时与集群 | [Runtime](docs/reference/RUNTIME.md) · [分布式](docs/reference/DISTRIBUTED.md) |
-| 上线 | [可观测性](docs/reference/OBSERVABILITY.md) · [升级](docs/reference/UPGRADING.md) |
-| AI | [AI 概览](docs/ai/README.md) · [Agent 运行时](docs/reference/AGENT_RUNTIME.md) |
+## 贡献与许可证
 
-## 边界
+框架门禁（含全量测试）见 [AGENTS.md](AGENTS.md)：
 
-- **1.0 之前。** 应用契约（`Application`、模块、DI、EventBus、HTTP）只增不减。`runtime.*` 在 0.x 可能破坏性变更，每次都记在 [UPGRADING.md](docs/reference/UPGRADING.md)。见 [API_FREEZE.md](docs/reference/API_FREEZE.md) 和 [SECURITY.md](SECURITY.md)。
-- **TLS。** HTTP 服务自己不终结 TLS。前面放 Nginx 或 Envoy（[production-deploy](examples/production-deploy/)）。
-- **实验性。** `SagaOrchestrator`、`DistributedEventBus`、`ClusterMembership`、`TwoPhaseCommit`、`PluginManager`、`WebMonitor`、`HotReloader` 标记为实验性。
+```bash
+ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test
+```
 
-## 示例
+欢迎贡献，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。采用 [MIT](LICENSE) 许可证。
 
-| 示例 | 看什么 |
-|------|--------|
-| [`tenant-mgmt`](examples/tenant-mgmt/) | 多租户 SaaS、目录 RBAC、`productionProfile` |
-| [`shopdemo`](examples/shopdemo/) | 能对外提供 HTTP 的最小应用 |
-| [`tenant-shop`](examples/tenant-shop/) | model / persistence / service / api 与 outbox |
-| [`modulith-domains`](examples/modulith-domains/) | `Module.domains` 与子域公开文件 |
-| [`runtime-workers`](examples/runtime-workers/) | Worker、邮箱、线程池、监督 |
-| [`production-deploy`](examples/production-deploy/) | Nginx、Envoy、Kubernetes、systemd |
+<div align="center">
 
-## 贡献者
+如果 zmodu 帮你用 Zig 更快构建后端服务，欢迎点一颗 **Star** 支持！
 
-框架门禁（含全量测试）见 [AGENTS.md](AGENTS.md)。先跑 `ZIG_GLOBAL_CACHE_DIR=.zig-global-cache zig build test`。
-
-## 许可证
-
-[MIT](LICENSE)。贡献说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+</div>
