@@ -98,7 +98,7 @@ pub fn OrderApi(comptime Client: type) type {
             // Nested beginTx on the same connection degrades to a SAVEPOINT:
             // the stock decrement is its own unit that can be rolled back
             // without aborting the outer work.
-            var inner = zent.codegen.client.beginTx(persist.infos, self.client.*) catch |err| return http.respondErr(ctx, err);
+            var inner = zent.codegen.client.beginTx(persist.infos, tx.client) catch |err| return http.respondErr(ctx, err);
             defer inner.deinit();
             {
                 var u = inner.client.inventory.Update();

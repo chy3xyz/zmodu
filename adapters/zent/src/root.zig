@@ -16,6 +16,7 @@ pub const scan = @import("scan.zig");
 pub const sqlite = @import("sqlite.zig");
 pub const pool = @import("pool.zig");
 pub const preflight = @import("preflight.zig");
+pub const sqlx_bridge = @import("sqlx_bridge.zig");
 
 pub const optionsFromZentPool = pool.optionsFromZentPool;
 pub const optionsFromSettings = pool.optionsFromSettings;
@@ -24,6 +25,10 @@ pub const openPooledSqlite = pool.openPooledSqlite;
 pub const openPooledSqliteFromSettings = pool.openPooledSqliteFromSettings;
 pub const dbCheckPing = preflight.dbCheckPing;
 pub const dbCheckFn = preflight.dbCheckFn;
+pub const sqlxClient = sqlx_bridge.sqlxClient;
+pub const sqlxClientFromPool = sqlx_bridge.sqlxClientFromPool;
+pub const sqlxClientFromEnv = sqlx_bridge.sqlxClientFromEnv;
+pub const BridgeOptions = sqlx_bridge.BridgeOptions;
 
 // Re-export environment assemblers so apps need one glue import.
 pub const StoreEnv = zent.helpers.StoreEnv;
@@ -72,4 +77,5 @@ test {
     _ = sqlite;
     _ = pool;
     _ = preflight;
+    _ = sqlx_bridge;
 }

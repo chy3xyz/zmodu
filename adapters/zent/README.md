@@ -4,17 +4,17 @@ Best-practice glue for apps that combine **zmodu** (HTTP / JWT / modules) with
 **zent** (schema-as-code ORM). The framework core stays free of a zent
 dependency; this package is opt-in.
 
-Pin the same **zent** tag the adapter uses (currently **v0.99.1**). See
+Pin the same **zent** commit the adapter uses (currently **v0.99.7 + `Row.columnType`**, `85f980e2`). See
 [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) § Adapter.
 
 ## Depend
 
 ```zon
 .dependencies = .{
-    .zmodu = .{ .path = "…" }, // or git tag
+    .zmodu = .{ .path = "…" }, // or git tag (with .db = "none" when zent owns the DB)
     .zent = .{
-        .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.1#14ee9e2c9ce52227f7363db8fb717bcab34576d7",
-        .hash = "zent-0.99.1-oiur-wvENAApxcXinxFrX-IvevGPNpcaVAIibvgSCqa0",
+        .url = "git+https://github.com/chy3xyz/zent?ref=main#85f980e2e20bfd085194220739b3ab52503f25b5",
+        .hash = "zent-0.99.7-oiur-4I-OwBZUYoRJFA5q4bkN9SGTrc3KifupTvtHDuN",
     },
     .zmodu_zent = .{ .path = "…/adapters/zent" },
 },
@@ -46,7 +46,23 @@ Use the **same** `zmodu` / `zent` dependency instances the adapter resolves so
 | `openPooledSqlite` / `openPooledSqliteFromSettings` | 文件库 → `PooledEnv` + `ZENT_POOL_*`；`:memory:` → `error.MemorySqliteNeedsStoreEnv` |
 | `requireFileSqlite` | 池化前守卫（拒绝 `:memory:`） |
 | `dbCheckPing` / `dbCheckFn` | Preflight probes without sqlx `queryRows` |
+| `sqlxClient` / `sqlxClientFromPool` / `sqlxClientFromEnv` | Wrap a zent `Driver` / `ConnPool` / `StoreEnv` / `PooledEnv` as `zmodu.data.sqlx.Client` (via `openExternal`), enabling AI / DistributedLock / Outbox / CatalogPermDb / TransactionJournal / X402Store to share zent's DB even with `zmodu` `.db = "none"` |
 | `StoreEnv` / `TestEnv` / … | Re-export of `zent.helpers` |
+
+## Bridging zmodu SQL components onto zent
+
+```zig
+var sqlx_client = zmodu_zent.sqlxClientFromEnv(allocator, io, &env);
+defer sqlx_client.deinit();
+
+var backend = zmodu.data.SqlxBackend{ .client = &sqlx_client, .allocator = allocator };
+var audit = zmodu.ai.run_audit.RunAuditStore.init(allocator, &backend);
+const LockT = zmodu.DistributedLock.SqlLock(zmodu.data.sqlx.Client);
+var lock = try LockT.init(allocator, io, &sqlx_client, "zmodu_locks", .sqlite);
+defer lock.deinit();
+```
+
+Uses zent's `Row.columnType` hook for exact SQL cell typing (numeric `TEXT` stays `.string`), translates `?` → `$N` on PostgreSQL, and maps zent driver errors to `sqlx.errors.Error`. Keep business entity transactions on zent and framework component calls on the bridged client separate (do not interleave one open transaction across both APIs).
 
 ## Startup (recommended)
 
