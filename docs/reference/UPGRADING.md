@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.43.22 之后（未发布批次）
+## v0.43.23
 
 1. **`sqlx.Row.arena` / `Row.rowAllocator()` 移除（编译错误）**：`Row` 不再持有指向 `Rows.arena` 的易悬空自引用指针；需要查询结果同生命周期分配器时请从 `var rows` 调用 `rows.allocator()`。
 2. **`ApplicationBuilder.buildUnchecked(modules)`（非破坏）**：Zig 会在编译期分析 `@compileError` 分支，运行期 `bool`（`.withCompileTimeGraphCheck(false)`）无法跳过编译期图校验；动态组装模块集时改调 `b.buildUnchecked(.{...})`（仍保留启动期 `validateModules`）。

@@ -1,7 +1,7 @@
 # CLAUDE.md — zmodu Framework for Claude Code
 
 ## Project
-zmodu **v0.43.22** — modular app framework for Zig **0.17.1**.
+zmodu **v0.43.23** — modular app framework for Zig **0.17.1**.
 
 **AI 权威指南：[`AGENTS.md`](AGENTS.md)**（文档地图 + 近期栈 DO/DON'T）。冲突时以 AGENTS 为准。  
 编码 skill：`.agents/skills/zmodu/SKILL.md`。

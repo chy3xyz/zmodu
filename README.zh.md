@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.svg" alt="zmodu — Zig 模块化单体框架" width="100%" />
 
-# zmodu v0.43.22
+# zmodu v0.43.23
 
 **用 Zig 构建生产级模块化单体 —— 单一原生二进制、零 GC、编译期校验。**
 
@@ -152,7 +152,7 @@ cd /tmp/my_app && zig build run
 用 git tag 钉扎依赖（tag 是包钉扎物；GitHub Release 发布频率更低）：
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.22.tar.gz
+zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.23.tar.gz
 ```
 
 ```zig
