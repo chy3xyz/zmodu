@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### CI 无损加速（**破坏性：否**）
+
+- **工具链复用与增量缓存（`.github/actions/setup-zig/action.yml`、`.github/workflows/ci.yml`）**：抽取本地 Composite Action 缓存解压后的 Zig 工具链（替代 12 处重复 `curl` + `tar`）；全部 `actions/cache@v4` key 改为含 `ZIG_VERSION` + `github.sha` 的滚动键（附前缀 `restore-keys`），修复原静态 `build.zig.zon` key 命中旧快照后永不保存新 `.zig-cache` 的问题；同时为 `windows-cross`/`benchmark`/`soak`/`bench-x86_64` 与示例目录补齐缓存。
+- **消除二次冷编与实库全量重跑（`scripts/test-runner.zig`、`.github/workflows/ci.yml`）**：`scripts/test-runner.zig` 支持逗号分隔多子串过滤与通配符 `*`；`Build & Test` 主套改为 `-Dtest-filter=*` 使 `Test-collection gate` 100% 命中编译缓存（实测 **145s → 1.2s**）；`test-postgres`、`test-mysql`、`test-live-services` 精准过滤各自实库用例（含 `tools/zmodu` 实库内省用例），避免每次重跑 3×3065 全量测试。
+- **平台无关门禁分流与去重（`.github/workflows/ci.yml`、`scripts/ci-integration.sh`）**：`Lint & Audit` 去掉未使用的 DB 开发包安装并承接 `check-api`、`check-production`、`check-doc-paths`、`check-observability-assets`；`Build & Test` 将平台无关 CLI/门禁限定在 `ubuntu-latest` 执行一次，并由并行 `Build Examples` 专职负责 `ubuntu-latest` 全部 18 个示例构建、单测与 `runtime-workers`/`quant-replay`/`zent-modulith` 冒烟；macOS 增设 `HOMEBREW_NO_AUTO_UPDATE=1`；`ci-integration.sh` 的 `gen-jwt-token` 改为 Debug 编译并复用 CI 的 `~/.cache/zig`。
+
+### 性能优化：Redis 缓冲读帧/批量命令 + 高并发分片缓存与防击穿（**破坏性：否**）
+
+- **Redis 客户端（`src/redis/redis.zig`）**：
+  - `ReplyReader` 升级为 4 KiB 栈上缓冲读帧（消除 `readLine` 逐字节 `poll` + `read(1)` 系统调用，`readExact` 对 `>= 4 KiB` 负载直读入输出缓冲减少拷贝）；
+  - `acquireStream` 改为优先复用已有空闲连接、空槽先占位再**锁外**执行 TCP 建连与 `AUTH`/`SELECT` 握手（避免慢建连阻塞整池），并新增 `RedisConfig.pool_wait_timeout_ms` 有界等待；
+  - 新增单 RTT 批量与流水线命令：`mget`（+ `freeMgetResults`）、`mset`（`KvPair`）、`pipeline`（+ `freePipelineResults`）。
+- **生产级分片缓存与多租户隔离（`src/cache/ShardedCache.zig`，经 `zmodu.data` 导出 `ShardedCache` / `ShardedCacheN` / `TenantCache`）**：
+  - 默认 32 分片（64 字节缓存行对齐防伪共享），每分片 O(1) 采样 LRU/TTL 淘汰（8 样本轮转指针，淘汰过期项优先）；
+  - 内置按 key 合并并发回源的 **Singleflight**（`getOrLoad`，loader 锁外执行防惊群击穿）、**负缓存**（`setNegative` / `LookupResult.negative` 防穿透）与 **TTL 抖动**（`jitter_pct` 防雪崩）；
+  - `TenantCache` 强制校验 `tenant_id`（拒绝空串与 `:`/控制字符防前缀注入）并自动拼装 `t:<tenant_id>:<key>`，支持 `invalidateTenant` 按租户全分片清理。
+- **既有缓存组件加固（`src/cache/CacheAside.zig`、`src/cache/Lru.zig`、`src/sqlx/sqlx.zig`）**：
+  - `CacheAside` 新增带上下文回调的 `getWith` / `setWith` / `invalidateWith` / `deleteWith`（免模块级全局变量）；
+  - `Lru.Cache` 新增线程安全值拷贝接口 `getCopy`；
+  - `sqlx.StringCache.evictIfFullLocked` 由自旋锁内 O(N) 全表扫描改为 16 样本 O(1) 采样淘汰。
+
+### 新增能力：`sqlx.Client.openExternal` + `zmodu_zent` 通用 DB 桥接（**破坏性：否**）
+
+- **`src/sqlx/sqlx.zig`**：新增 `ExternalConnFactory`、`Client.openExternal(allocator, io, driver, factory)` 并导出 `sqlx.errors`，支持外部驱动/连接池注入 `sqlx.Client` 且绕过 `DriverFeatures.isEnabled` 检查（消费者可用 `.db = "none"` 零链接 zmodu 原生 C 驱动），事务层支持 `internally_pooled` 外部池按事务借还轻量 `Conn` 包装。
+- **`adapters/zent/src/sqlx_bridge.zig`（经 `zmodu_zent` 导出）**：新增 `sqlxClient`、`sqlxClientFromPool`、`sqlxClientFromEnv`、`mapDialect`、`mapError`，把 zent `Driver` / `ConnPool` / `StoreEnv` / `PooledEnv` 一行包装为 `zmodu.data.sqlx.Client`，使 zmodu 的 AI（`RunAuditStore` / `PersistentApprovalQueue` / `BusinessAlert` / `kpi`）、分布式（`DistributedLock.SqlLock` / `TransactionJournal`）、Outbox、安全（`CatalogPermDb` / `X402Store`）等 SQL 组件直接复用 zent 数据库连接池。利用 zent 新增的 `Row.columnType` 钩子（`85f980e2`）保留精确列类型（数字型 `TEXT` 不被误转整数），自动将 PostgreSQL `?` 占位符翻译为 `$N`，并完整映射驱动错误码。
+
+### 依赖：zent v0.99.1 → v0.99.7 + `Row.columnType`（**破坏性：否**）
+
+- `adapters/zent`、`examples/zent-modulith`、`examples/metaverse-creative` 与相关文档统一升级锁定至 **zent v0.99.7 + `Row.columnType`**（`85f980e2e20bfd085194220739b3ab52503f25b5`，hash `zent-0.99.7-oiur-4I-OwBZUYoRJFA5q4bkN9SGTrc3KifupTvtHDuN`）。
+- 修复 `examples/zent-modulith/src/tx_demo.zig` 嵌套 savepoint `beginTx` 误传连接池 `self.client.*`（现改为传外层事务 `tx.client`，适配 zent v0.99.7 `ConnPool.driverInTransaction` 不再阻塞借连接的行为）。
+
 ### 安全与性能加固：SQLx 驱动（SQLite / PostgreSQL / MySQL）、连接池与断路器（**破坏性：否**）
 
 - **MySQL/MariaDB TLS 选项 ABI 修复与 fail-closed（`src/sqlx/libmysql_c.zig`、`src/sqlx/libmysql_c_stub.zig`、`src/sqlx/sqlx.zig`）**：修正 `MYSQL_OPT_SSL_MODE` 枚举值（`1053` → `35`，补齐 `VERIFY_CA`/`VERIFY_IDENTITY` 及 MariaDB `MYSQL_OPT_SSL_ENFORCE`/`MYSQL_OPT_SSL_VERIFY_SERVER_CERT`），按客户端库版本自动区分 MariaDB Connector/C 与 Oracle MySQL 并在 `mysql_options` 失败时 fail-closed；`connect` 改用 `allocZ` 并对密码缓冲 `secureZero`，校验 `mysql_set_character_set("utf8mb4")` 返回值，修复 `127.0.0.1` 误走 Unix socket。
