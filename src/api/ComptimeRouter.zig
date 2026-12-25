@@ -150,18 +150,22 @@ pub const RouteCatalog = struct {
         self.* = undefined;
     }
 
-    /// Exact or `{param}` segment match; prefers exact over param when both would match.
+    /// Segment match aligned with `Server.Router.match`: skips empty segments
+    /// (trailing/duplicate slashes) and strictly prefers static segments over
+    /// `{param}` segments at the earliest differing level.
     pub fn findEntry(self: *const RouteCatalog, method: Method, path: []const u8) ?CatalogEntry {
         const norm = normalizePath(path);
-        var param_hit: ?CatalogEntry = null;
+        var best: ?CatalogEntry = null;
         for (self.entries) |e| {
             if (e.is_ws) continue;
             if (e.method != method) continue;
             const pat = normalizePath(e.path);
-            if (std.mem.eql(u8, pat, norm)) return e;
-            if (param_hit == null and pathMatches(pat, norm)) param_hit = e;
+            if (!pathMatches(pat, norm)) continue;
+            if (best == null or patternMoreSpecific(pat, normalizePath(best.?.path))) {
+                best = e;
+            }
         }
-        return param_hit;
+        return best;
     }
 
     pub fn isPublic(self: *const RouteCatalog, method: Method, path: []const u8) bool {
@@ -181,15 +185,23 @@ pub const RouteCatalog = struct {
         return e.auth;
     }
 
+    /// Module name for `(method, path)`, matching `Server.Router.match` priority.
+    pub fn moduleForMethod(self: *const RouteCatalog, method: Method, path: []const u8) ?[]const u8 {
+        const e = self.findEntry(method, path) orelse return null;
+        return e.module;
+    }
+
     pub fn moduleFor(self: *const RouteCatalog, path: []const u8) ?[]const u8 {
         const norm = normalizePath(path);
-        var param_hit: ?[]const u8 = null;
+        var best: ?CatalogEntry = null;
         for (self.entries) |e| {
             const pat = normalizePath(e.path);
-            if (std.mem.eql(u8, pat, norm)) return e.module;
-            if (param_hit == null and pathMatches(pat, norm)) param_hit = e.module;
+            if (!pathMatches(pat, norm)) continue;
+            if (best == null or patternMoreSpecific(pat, normalizePath(best.?.path))) {
+                best = e;
+            }
         }
-        return param_hit;
+        return if (best) |b| b.module else null;
     }
 
     pub fn permissionFor(self: *const RouteCatalog, method: Method, path: []const u8) ?[]const u8 {
@@ -611,6 +623,30 @@ fn pathMatches(pattern: []const u8, incoming: []const u8) bool {
         const is = i.?;
         if (ps.len >= 2 and ps[0] == '{' and ps[ps.len - 1] == '}') continue;
         if (!std.mem.eql(u8, ps, is)) return false;
+    }
+}
+
+fn isParamSegment(seg: []const u8) bool {
+    return seg.len >= 2 and seg[0] == '{' and seg[seg.len - 1] == '}';
+}
+
+/// True iff `candidate` has strictly higher Trie priority than `current` (both
+/// having already matched the same incoming path): at the first segment where
+/// one is static and the other is `{param}`, static wins.
+fn patternMoreSpecific(candidate: []const u8, current: []const u8) bool {
+    var c_it = std.mem.splitScalar(u8, candidate, '/');
+    var cur_it = std.mem.splitScalar(u8, current, '/');
+    while (true) {
+        const cs = while (c_it.next()) |seg| {
+            if (seg.len > 0) break seg;
+        } else null;
+        const curs = while (cur_it.next()) |seg| {
+            if (seg.len > 0) break seg;
+        } else null;
+        if (cs == null or curs == null) return false;
+        const c_param = isParamSegment(cs.?);
+        const cur_param = isParamSegment(curs.?);
+        if (c_param != cur_param) return !c_param;
     }
 }
 
@@ -1921,4 +1957,37 @@ test "exportOpenApi marks optional-auth routes as non-authenticated without 401"
     try std.testing.expect(std.mem.indexOf(u8, json, "\"description\": \"optional\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"401\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"security\"") == null);
+}
+
+test "RouteCatalog.findEntry matches trailing/duplicate slashes and prioritizes static over param" {
+    const allocator = std.testing.allocator;
+    var entries = try allocator.alloc(CatalogEntry, 4);
+    entries[0] = .{ .method = .GET, .path = try allocator.dupe(u8, "api/users/{id}"), .auth = .public, .module = "user-param" };
+    entries[1] = .{ .method = .GET, .path = try allocator.dupe(u8, "api/users/me"), .auth = .jwt, .module = "user-me" };
+    entries[2] = .{ .method = .GET, .path = try allocator.dupe(u8, "api/{a}/static"), .auth = .public, .module = "param-first" };
+    entries[3] = .{ .method = .GET, .path = try allocator.dupe(u8, "api/static/{b}"), .auth = .jwt, .module = "static-first" };
+    var cat = RouteCatalog{ .allocator = allocator, .entries = entries };
+    defer cat.deinit();
+
+    // Trailing slash & duplicate slash match the same static route as the Trie.
+    const e1 = cat.findEntry(.GET, "/api/users/me/").?;
+    try std.testing.expectEqual(Auth.jwt, e1.auth);
+    try std.testing.expectEqualStrings("user-me", e1.module);
+
+    const e2 = cat.findEntry(.GET, "//api//users//me///").?;
+    try std.testing.expectEqual(Auth.jwt, e2.auth);
+
+    // At the earliest differing segment, static strictly beats {param} (Trie order).
+    const e3 = cat.findEntry(.GET, "/api/static/static").?;
+    try std.testing.expectEqual(Auth.jwt, e3.auth);
+    try std.testing.expectEqualStrings("static-first", e3.module);
+
+    // Method-aware module lookup distinguishes routes sharing the same path.
+    var m_entries = try allocator.alloc(CatalogEntry, 2);
+    m_entries[0] = .{ .method = .GET, .path = try allocator.dupe(u8, "api/items"), .auth = .public, .module = "reader" };
+    m_entries[1] = .{ .method = .POST, .path = try allocator.dupe(u8, "api/items"), .auth = .jwt, .module = "writer" };
+    var m_cat = RouteCatalog{ .allocator = allocator, .entries = m_entries };
+    defer m_cat.deinit();
+    try std.testing.expectEqualStrings("reader", m_cat.moduleForMethod(.GET, "/api/items").?);
+    try std.testing.expectEqualStrings("writer", m_cat.moduleForMethod(.POST, "/api/items").?);
 }

@@ -112,6 +112,12 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.43.22 之后（未发布批次）
+
+1. **`sqlx.Row.arena` / `Row.rowAllocator()` 移除（编译错误）**：`Row` 不再持有指向 `Rows.arena` 的易悬空自引用指针；需要查询结果同生命周期分配器时请从 `var rows` 调用 `rows.allocator()`。
+2. **`ApplicationBuilder.buildUnchecked(modules)`（非破坏）**：Zig 会在编译期分析 `@compileError` 分支，运行期 `bool`（`.withCompileTimeGraphCheck(false)`）无法跳过编译期图校验；动态组装模块集时改调 `b.buildUnchecked(.{...})`（仍保留启动期 `validateModules`）。
+3. **无池单连接事务持锁与 `.optional` 权限加载（行为变化）**：`max_open_conns <= 1` 无池模式下 `beginTx` 会在整个事务期间持有 `Client.single_conn_mu` 直至 `commit`/`rollback`（同一线程勿在活跃 `tx` 内再对同一 `Client` 发起非事务查询，会自死锁）；`.optional` 路由携带合法 token 时现会同步调用已配置的权限加载器，与 `.jwt` 行为一致。
+
 ## v0.43.21
 
 1. **子域聚合目录（非破坏）**：`Module` 新增可选字段 `aggregate`。默认空。声明了 `domains` 的模块里，模块根目录和 `aggregate` 列出的目录是组合层：这些目录下的 `.zig` 文件只能 import 子域的公开文件或命名接口。子域文件不要 import 组合层。`module.zig` 与 `root.zig` 仍可组合子域内部文件。聚合路径不能与子域 `path` 相同。

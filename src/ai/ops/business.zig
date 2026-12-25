@@ -550,14 +550,12 @@ test "db.query refuses a tenant-scoped call with no declared tenant column" {
 // point is a key or value copy, the map growth behind them and the string.
 test "rowToJson hands back its object at every allocation point (OOM scan)" {
     const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
     const columns = [_][]const u8{ "run_id", "amount", "note" };
     const values = [_]?sqlx.Value{ .{ .string = "run-1" }, .{ .int = 7 }, .null };
 
     const Scan = struct {
-        fn run(a: std.mem.Allocator, ar: *std.heap.ArenaAllocator, cols: []const []const u8, vals: []const ?sqlx.Value) !void {
-            var row = sqlx.Row{ .arena = ar, .columns = cols, .values = vals };
+        fn run(a: std.mem.Allocator, cols: []const []const u8, vals: []const ?sqlx.Value) !void {
+            var row = sqlx.Row{ .columns = cols, .values = vals };
             const value = try rowToJson(&row, a);
             defer freeValue(a, value);
             try std.testing.expectEqualStrings("run-1", value.object.get("run_id").?.string);
@@ -565,7 +563,7 @@ test "rowToJson hands back its object at every allocation point (OOM scan)" {
             try std.testing.expect(value.object.get("note").? == .null);
         }
     };
-    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &arena, &columns, &values });
+    try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &columns, &values });
 }
 
 test "db.query/entity.list results are freeValue-safe (no literal keys)" {

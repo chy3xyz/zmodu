@@ -288,6 +288,10 @@ const Conn = struct {
 
     /// Index inside `shard.conns` for O(1) swap-remove on close.
     shard_index: usize = 0,
+    /// Intrusive link for `Shard.done_head` (zero-allocation, infallible `postDone`).
+    next_done: ?*Conn = null,
+    /// Intrusive link for `Shard.pending_free_head` (zero-allocation deferred destroy).
+    next_pending_free: ?*Conn = null,
 
     fn available(self: *const Conn) []const u8 {
         return self.read_buf[self.read_off..self.read_end];
@@ -349,6 +353,8 @@ const Conn = struct {
         self.write_armed = false;
         self.read_armed = false;
         self.closed = false;
+        self.next_done = null;
+        self.next_pending_free = null;
     }
 
     fn shrinkWriteBufIfOversized(self: *Conn, allocator: std.mem.Allocator) void {
@@ -501,14 +507,16 @@ const Shard = struct {
     incoming: std.ArrayList(std.Io.net.Stream) = .empty,
 
     done_mutex: std.Io.Mutex = .init,
-    done: std.ArrayList(*Conn) = .empty,
+    /// Intrusive FIFO queue of completed worker connections (zero-allocation `postDone`).
+    done_head: ?*Conn = null,
+    done_tail: ?*Conn = null,
 
     /// Owned exclusively by the shard thread.
     conns: std.ArrayList(*Conn) = .empty,
     free_conns: std.ArrayList(*Conn) = .empty,
-    /// Deferred destruction list drained after each poller batch so a second
-    /// event for the same `udata` in the same batch always observes `closed`.
-    pending_free: std.ArrayList(*Conn) = .empty,
+    /// Intrusive deferred-destruction list drained after each poller batch so a
+    /// second event for the same `udata` in the same batch always observes `closed`.
+    pending_free_head: ?*Conn = null,
     last_sweep_ms: i64 = 0,
     thread: ?std.Thread = null,
 
@@ -566,17 +574,15 @@ const Shard = struct {
     }
 
     fn postDone(self: *Shard, conn: *Conn) void {
+        conn.next_done = null;
         self.done_mutex.lockUncancelable(self.io);
-        self.done.append(self.allocator, conn) catch |err| {
-            // OOM posting completion: close connection directly so active_connections
-            // and fd never leak.
-            self.done_mutex.unlock(self.io);
-            std.log.warn("[Reactor] done queue append failed ({s}); dropping connection", .{@errorName(err)});
-            _ = self.server.active_connections.fetchSub(1, .monotonic);
-            conn.stream.close(self.io);
-            conn.destroy(self.allocator);
-            return;
-        };
+        if (self.done_tail) |tail| {
+            tail.next_done = conn;
+            self.done_tail = conn;
+        } else {
+            self.done_head = conn;
+            self.done_tail = conn;
+        }
         self.done_mutex.unlock(self.io);
         self.wake();
     }
@@ -597,11 +603,11 @@ const Shard = struct {
             s.close(self.io);
         }
         self.incoming.deinit(self.allocator);
-        self.done.deinit(self.allocator);
+        self.done_head = null;
+        self.done_tail = null;
         for (self.free_conns.items) |c| c.destroy(self.allocator);
         self.free_conns.deinit(self.allocator);
-        for (self.pending_free.items) |c| c.destroy(self.allocator);
-        self.pending_free.deinit(self.allocator);
+        self.drainPendingFree();
         self.conns.deinit(self.allocator);
         self.poller.deinit();
         if (self.wake_r >= 0) _ = std.c.close(self.wake_r);
@@ -675,24 +681,30 @@ const Shard = struct {
         _ = self.server.reactor_connections_active.fetchSub(1, .monotonic);
     }
 
+    fn pushPendingFree(self: *Shard, conn: *Conn) void {
+        conn.next_pending_free = self.pending_free_head;
+        self.pending_free_head = conn;
+    }
+
     fn retireConn(self: *Shard, conn: *Conn) void {
         conn.releaseBuffersForFreelist(self.allocator);
         if (self.free_conns.items.len < max_free_conns) {
             self.free_conns.append(self.allocator, conn) catch {
-                self.pending_free.append(self.allocator, conn) catch {
-                    conn.destroy(self.allocator);
-                };
+                self.pushPendingFree(conn);
             };
         } else {
-            self.pending_free.append(self.allocator, conn) catch {
-                conn.destroy(self.allocator);
-            };
+            self.pushPendingFree(conn);
         }
     }
 
     fn drainPendingFree(self: *Shard) void {
-        for (self.pending_free.items) |c| c.destroy(self.allocator);
-        self.pending_free.clearRetainingCapacity();
+        var cur = self.pending_free_head;
+        self.pending_free_head = null;
+        while (cur) |c| {
+            const next = c.next_pending_free;
+            c.destroy(self.allocator);
+            cur = next;
+        }
     }
 
     fn closeConn(self: *Shard, conn: *Conn) void {
@@ -735,8 +747,6 @@ const Shard = struct {
         var events: [128]ReadyEvent = undefined;
         var batch_streams: std.ArrayList(std.Io.net.Stream) = .empty;
         defer batch_streams.deinit(self.allocator);
-        var batch_done: std.ArrayList(*Conn) = .empty;
-        defer batch_done.deinit(self.allocator);
 
         while (true) {
             // Dekker ordering against `wake()`: clear `wake_pending` *after*
@@ -756,18 +766,20 @@ const Shard = struct {
             for (batch_streams.items) |s| self.addConn(s);
             batch_streams.clearRetainingCapacity();
 
-            // Drain completed worker jobs.
+            // Drain completed worker jobs (intrusive FIFO, zero allocation).
+            var done_list: ?*Conn = null;
             {
                 self.done_mutex.lockUncancelable(self.io);
-                if (self.done.items.len > 0) {
-                    std.mem.swap(std.ArrayList(*Conn), &self.done, &batch_done);
-                }
+                done_list = self.done_head;
+                self.done_head = null;
+                self.done_tail = null;
                 self.done_mutex.unlock(self.io);
             }
-            for (batch_done.items) |c| {
+            while (done_list) |c| {
+                done_list = c.next_done;
+                c.next_done = null;
                 self.finishExecution(c, c.keep_alive_next);
             }
-            batch_done.clearRetainingCapacity();
 
             if (self.stopping.load(.acquire)) {
                 // Keep looping while any connection is still executing on a worker
@@ -796,11 +808,10 @@ const Shard = struct {
                     if (conn.closed) continue;
                 }
                 if (ev.eof_or_err and !conn.closed and conn.state != .in_worker) {
-                    // Drain any remaining bytes on EOF before closing if reading;
-                    // if still in idle/writing state, close cleanly.
-                    if (conn.state == .writing_response or (conn.state == .reading_head and conn.dataLen() == 0)) {
-                        self.closeConn(conn);
-                    }
+                    // `onReadable` already drained any readable bytes above (when
+                    // not stopping). Closing unconditionally prevents level-triggered
+                    // `EPOLLERR`/`EPOLLHUP` from spinning at 100% CPU until timeout.
+                    self.closeConn(conn);
                 }
             }
             self.drainPendingFree();
@@ -940,9 +951,21 @@ const Shard = struct {
         }
     }
 
-    /// Returns true if the read loop should continue (pipelining), false if it
-    /// transitioned out of `reading_head`, blocked on `EAGAIN`, or closed.
+    /// Returns true if the read loop should continue (more bytes needed / reading_body),
+    /// false if it transitioned out of `reading_head`, blocked, or closed.
     fn tryAdvanceHead(self: *Shard, conn: *Conn) bool {
+        return self.tryAdvanceHeadMode(conn, true);
+    }
+
+    /// Variant called from inside `onWritable`'s iterative pipelining loop:
+    /// prepares the next response in `conn.write_buf` and sets `conn.state = .writing_response`
+    /// without recursing into `onWritable`. Returns true iff `conn` is ready to flush.
+    fn tryAdvanceHeadNoFlush(self: *Shard, conn: *Conn) bool {
+        _ = self.tryAdvanceHeadMode(conn, false);
+        return !conn.closed and conn.state == .writing_response;
+    }
+
+    fn tryAdvanceHeadMode(self: *Shard, conn: *Conn, flush_immediately: bool) bool {
         const avail = conn.available();
         const search_start = if (conn.scan_from > 3) conn.scan_from - 3 else 0;
         const rel = std.mem.indexOf(u8, avail[search_start..], "\r\n\r\n") orelse {
@@ -960,7 +983,7 @@ const Shard = struct {
                 return false;
             },
             .transport_error => |te| {
-                self.sendTransportErrorAndClose(conn, te.status, te.message, te.is_head);
+                self.prepareTransportErrorAndClose(conn, te.status, te.message, te.is_head, flush_immediately);
                 return false;
             },
             .ready => |ready| {
@@ -970,7 +993,7 @@ const Shard = struct {
                     conn.body_from_buf = 0;
                     conn.body_needed = 0;
                     conn.body_buf = .empty;
-                    self.startExecution(conn);
+                    self.startExecutionMode(conn, flush_immediately);
                     return false;
                 }
                 const window = conn.available();
@@ -981,13 +1004,13 @@ const Shard = struct {
                     conn.body_from_buf = ready.content_len;
                     conn.body_needed = ready.content_len;
                     conn.body_buf = .empty;
-                    self.startExecution(conn);
+                    self.startExecutionMode(conn, flush_immediately);
                     return false;
                 }
                 const initial_cap = @min(ready.content_len, @max(extra, initial_body_alloc_bytes));
                 var body_buf: std.ArrayList(u8) = .empty;
                 body_buf.ensureTotalCapacityPrecise(arena_alloc, initial_cap) catch {
-                    self.sendTransportErrorAndClose(conn, 500, "Internal Server Error", ready.request.method == .HEAD);
+                    self.prepareTransportErrorAndClose(conn, 500, "Internal Server Error", ready.request.method == .HEAD, flush_immediately);
                     return false;
                 };
                 conn.body_from_buf = extra;
@@ -1004,6 +1027,10 @@ const Shard = struct {
     }
 
     fn startExecution(self: *Shard, conn: *Conn) void {
+        self.startExecutionMode(conn, true);
+    }
+
+    fn startExecutionMode(self: *Shard, conn: *Conn, flush_immediately: bool) void {
         conn.write_buf.clearRetainingCapacity();
         conn.write_off = 0;
         if (self.worker_pool) |pool| {
@@ -1021,7 +1048,7 @@ const Shard = struct {
                     const is_head = if (conn.parsed_req) |r| r.method == .HEAD else false;
                     if (conn.parsed_req) |*r| r.deinit(conn.arena.allocator());
                     conn.parsed_req = null;
-                    self.sendTransportErrorAndClose(conn, 503, "Service Unavailable", is_head);
+                    self.prepareTransportErrorAndClose(conn, 503, "Service Unavailable", is_head, flush_immediately);
                     return;
                 }
                 if (conn.parsed_req) |*r| r.deinit(conn.arena.allocator());
@@ -1038,10 +1065,14 @@ const Shard = struct {
             &conn.write_buf,
         );
         conn.parsed_req = null;
-        self.finishExecution(conn, keep_alive);
+        self.finishExecutionMode(conn, keep_alive, flush_immediately);
     }
 
     fn sendTransportErrorAndClose(self: *Shard, conn: *Conn, status: u16, message: []const u8, is_head: bool) void {
+        self.prepareTransportErrorAndClose(conn, status, message, is_head, true);
+    }
+
+    fn prepareTransportErrorAndClose(self: *Shard, conn: *Conn, status: u16, message: []const u8, is_head: bool, flush_immediately: bool) void {
         conn.write_buf.clearRetainingCapacity();
         conn.write_off = 0;
         conn.parsed_req = null;
@@ -1050,10 +1081,15 @@ const Shard = struct {
             return;
         };
         conn.close_after_write = true;
-        self.beginWrite(conn);
+        conn.state = .writing_response;
+        if (flush_immediately) self.onWritable(conn);
     }
 
     fn finishExecution(self: *Shard, conn: *Conn, keep_alive: bool) void {
+        self.finishExecutionMode(conn, keep_alive, true);
+    }
+
+    fn finishExecutionMode(self: *Shard, conn: *Conn, keep_alive: bool, flush_immediately: bool) void {
         // Consume the completed request from `read_buf` (borrowed slices were
         // already dropped inside `dispatchReactorRequest`).
         conn.consume(conn.head_bytes + conn.body_from_buf);
@@ -1067,84 +1103,87 @@ const Shard = struct {
             conn.req_count >= self.server.max_requests_per_conn or
             !self.server.running.load(.monotonic);
 
-        self.beginWrite(conn);
-    }
-
-    fn beginWrite(self: *Shard, conn: *Conn) void {
         conn.state = .writing_response;
-        self.onWritable(conn);
+        if (flush_immediately) self.onWritable(conn);
     }
 
+    /// Flush `conn.write_buf` and, if pipelined requests are already buffered in
+    /// `read_buf` (inline mode), drive them iteratively rather than recursing
+    /// through `onWritable -> tryAdvanceHead -> startExecution -> onWritable`.
     fn onWritable(self: *Shard, conn: *Conn) void {
-        const bytes = conn.write_buf.items;
-        while (conn.write_off < bytes.len) {
-            const rc = std.c.send(
-                conn.fd,
-                bytes[conn.write_off..].ptr,
-                bytes.len - conn.write_off,
-                std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT,
-            );
-            switch (std.posix.errno(rc)) {
-                .SUCCESS => {
-                    const n: usize = @intCast(rc);
-                    if (n == 0) {
-                        self.closeConn(conn);
-                        return;
-                    }
-                    conn.write_off += n;
-                },
-                .INTR => continue,
-                .AGAIN => {
-                    conn.deadline_ms = deadlineAfter(Time.monotonicNowMilliseconds(), self.server.response_write_timeout_ms);
-                    if (!conn.write_armed) {
-                        self.poller.setEvents(conn.fd, @intFromPtr(conn), false, true) catch {
+        while (!conn.closed and conn.state == .writing_response) {
+            const bytes = conn.write_buf.items;
+            while (conn.write_off < bytes.len) {
+                const rc = std.c.send(
+                    conn.fd,
+                    bytes[conn.write_off..].ptr,
+                    bytes.len - conn.write_off,
+                    std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT,
+                );
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => {
+                        const n: usize = @intCast(rc);
+                        if (n == 0) {
                             self.closeConn(conn);
                             return;
-                        };
-                        conn.read_armed = false;
-                        conn.write_armed = true;
-                    }
-                    return;
-                },
-                else => {
-                    self.closeConn(conn);
-                    return;
-                },
+                        }
+                        conn.write_off += n;
+                    },
+                    .INTR => continue,
+                    .AGAIN => {
+                        conn.deadline_ms = deadlineAfter(Time.monotonicNowMilliseconds(), self.server.response_write_timeout_ms);
+                        if (!conn.write_armed) {
+                            self.poller.setEvents(conn.fd, @intFromPtr(conn), false, true) catch {
+                                self.closeConn(conn);
+                                return;
+                            };
+                            conn.read_armed = false;
+                            conn.write_armed = true;
+                        }
+                        return;
+                    },
+                    else => {
+                        self.closeConn(conn);
+                        return;
+                    },
+                }
             }
-        }
 
-        // Response completely written.
-        conn.shrinkWriteBufIfOversized(self.allocator);
-        conn.write_off = 0;
+            // Response completely written.
+            conn.shrinkWriteBufIfOversized(self.allocator);
+            conn.write_off = 0;
 
-        if (conn.close_after_write) {
-            self.closeConn(conn);
-            return;
-        }
-
-        // Transition cleanly back to keep-alive reading.
-        conn.state = .reading_head;
-        conn.head_started = false;
-        conn.is_idle = conn.dataLen() == 0;
-        const next_timeout_ms = if (conn.is_idle)
-            self.server.effectiveIdleTimeoutMs()
-        else
-            self.server.header_timeout_ms;
-        conn.deadline_ms = deadlineAfter(Time.monotonicNowMilliseconds(), next_timeout_ms);
-
-        if (!conn.read_armed or conn.write_armed) {
-            self.poller.setEvents(conn.fd, @intFromPtr(conn), true, false) catch {
+            if (conn.close_after_write) {
                 self.closeConn(conn);
                 return;
-            };
-            conn.read_armed = true;
-            conn.write_armed = false;
-        }
+            }
 
-        // Process pipelined bytes already sitting in `read_buf`.
-        if (conn.dataLen() > 0) {
+            // Transition cleanly back to keep-alive reading.
+            conn.state = .reading_head;
+            conn.head_started = false;
+            conn.is_idle = conn.dataLen() == 0;
+            const next_timeout_ms = if (conn.is_idle)
+                self.server.effectiveIdleTimeoutMs()
+            else
+                self.server.header_timeout_ms;
+            conn.deadline_ms = deadlineAfter(Time.monotonicNowMilliseconds(), next_timeout_ms);
+
+            if (!conn.read_armed or conn.write_armed) {
+                self.poller.setEvents(conn.fd, @intFromPtr(conn), true, false) catch {
+                    self.closeConn(conn);
+                    return;
+                };
+                conn.read_armed = true;
+                conn.write_armed = false;
+            }
+
+            // Process pipelined bytes already sitting in `read_buf`.
+            if (conn.dataLen() == 0) return;
             conn.head_started = true;
-            _ = self.tryAdvanceHead(conn);
+            if (!self.tryAdvanceHeadNoFlush(conn)) return;
+            // `tryAdvanceHeadNoFlush` transitioned `conn.state` to `.writing_response`
+            // (inline execution) or `.reading_body` / `.in_worker`; loop only when
+            // there is another response ready to flush immediately.
         }
     }
 };
@@ -1938,4 +1977,48 @@ test "Reactor: Conn.releaseBuffersForFreelist shrinks oversized write_buf and re
     conn.releaseBuffersForFreelist(allocator);
     try std.testing.expectEqual(@as(usize, 0), conn.write_buf.capacity);
     try std.testing.expectEqual(@as(usize, 0), conn.write_buf.items.len);
+}
+
+test "Reactor: intrusive postDone and pending_free require zero allocations" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var shard = Shard{
+        .allocator = failing.allocator(),
+        .io = io,
+        .server = undefined,
+        .worker_pool = null,
+    };
+
+    const c1 = try allocator.create(Conn);
+    c1.* = .{
+        .shard = &shard,
+        .stream = undefined,
+        .fd = -1,
+        .read_buf = try allocator.alloc(u8, 16),
+        .arena = std.heap.ArenaAllocator.init(allocator),
+    };
+    const c2 = try allocator.create(Conn);
+    c2.* = .{
+        .shard = &shard,
+        .stream = undefined,
+        .fd = -1,
+        .read_buf = try allocator.alloc(u8, 16),
+        .arena = std.heap.ArenaAllocator.init(allocator),
+    };
+
+    // Must not allocate (failing allocator fails on first alloc) and must preserve FIFO order.
+    shard.postDone(c1);
+    shard.postDone(c2);
+    try std.testing.expectEqual(c1, shard.done_head.?);
+    try std.testing.expectEqual(c2, shard.done_head.?.next_done.?);
+    try std.testing.expectEqual(@as(?*Conn, null), c2.next_done);
+
+    // Intrusive deferred free also requires zero allocations.
+    shard.pushPendingFree(c1);
+    shard.pushPendingFree(c2);
+    shard.allocator = allocator;
+    shard.drainPendingFree();
+    try std.testing.expectEqual(@as(?*Conn, null), shard.pending_free_head);
 }

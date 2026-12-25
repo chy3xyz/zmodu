@@ -230,7 +230,7 @@ pub inline fn analyze(comptime modules: []const type, comptime limits: Limits) R
 /// configurable limit, so they live in startup validation and `zmodu doctor`
 /// rather than in the comptime path; `report.ok()` already ignores them.
 ///
-/// Opt out with `.withCompileTimeGraphCheck(false)` when the module set is
+/// Opt out by calling `.buildUnchecked(modules)` when the module set is
 /// assembled at runtime (a plugin registry), in which case `validateModules`
 /// still runs at startup.
 pub fn validateOrFail(comptime modules: []const type) void {
@@ -266,7 +266,7 @@ fn renderErrors(comptime report: Report) []const u8 {
             else => {},
         }
     }
-    return text ++ "  (fix the declarations, or pass .withCompileTimeGraphCheck(false) to build())";
+    return text ++ "  (fix the declarations, or call .buildUnchecked(modules) instead of .build(modules))";
 }
 
 fn collect(comptime modules: []const type) []const Node {

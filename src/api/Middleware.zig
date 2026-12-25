@@ -108,18 +108,17 @@ pub fn clearDefaultReject() void {
 /// Rejection renderer for an envelope dialect: 401 → `ctx.unauth` (ThinkPHP
 /// `{code:-1}` etc.); other statuses keep the HTTP status with an aligned code.
 pub fn envelopeReject(dialect: api.EnvelopeDialect) AuthRejectFn {
-    const S = struct {
-        var d: api.EnvelopeDialect = .default;
-        fn reject(ctx: *api.Context, status: u16, message: []const u8) anyerror!void {
-            if (status == 401) {
-                ctx.setEnvelope(d);
-                return ctx.unauth(message);
+    return switch (dialect) {
+        inline else => |d| struct {
+            fn reject(ctx: *api.Context, status: u16, message: []const u8) anyerror!void {
+                if (status == 401) {
+                    ctx.setEnvelope(d);
+                    return ctx.unauth(message);
+                }
+                try ctx.respondEnvelope(status, @intCast(status), message, "null");
             }
-            try ctx.respondEnvelope(status, @intCast(status), message, "null");
-        }
+        }.reject,
     };
-    S.d = dialect;
-    return S.reject;
 }
 
 // ==== §2  CORS ====
@@ -338,7 +337,7 @@ pub fn requestTimeout(timeout_ms: u64) api.Middleware {
                 const start_ms = Time.monotonicNowMilliseconds();
                 try next(ctx);
                 if (Time.monotonicNowMilliseconds() - start_ms > budget_ms and !ctx.responded) {
-                    ctx.status_code = 504;
+                    try ctx.sendError(504, "Gateway Timeout");
                 }
             }
         }.mw,
@@ -458,14 +457,18 @@ pub const CatalogPermissionLoader = *const fn (
 /// `user_id` without `roles`: every role gate reads that as "no roles granted",
 /// and no handler can tell it apart from an identity with no roles.
 pub fn attachIdentityBestEffort(sec: *SecurityModule, ctx: *api.Context) !void {
-    const auth = ctx.headers.get("authorization") orelse return;
+    _ = try attachIdentityBestEffortWithResult(sec, ctx);
+}
+
+fn attachIdentityBestEffortWithResult(sec: *SecurityModule, ctx: *api.Context) !bool {
+    const auth = ctx.headers.get("authorization") orelse return false;
     const token = SecurityModule.extractBearerToken(auth) orelse {
         std.log.debug("[auth] optional route {s} {s}: malformed Authorization header", .{ ctx.method.toString(), ctx.path });
-        return;
+        return false;
     };
     const payload = sec.verifyToken(token) catch |err| {
         if (noteVerifyFailure(ctx, err)) return err;
-        return;
+        return false;
     };
     defer sec.freePayload(payload);
 
@@ -485,6 +488,38 @@ pub fn attachIdentityBestEffort(sec: *SecurityModule, ctx: *api.Context) !void {
     try ctx.setAttr("user_id", payload.sub);
     if (payload.aud.len > 0) try ctx.setAttr("tenant_id", payload.aud);
     try ctx.setAttr("roles", roles_csv);
+    return true;
+}
+
+/// Shared permission-loader helper for routes where identity attrs (`user_id`,
+/// `tenant_id`, `roles`) are already populated on `ctx`. Returns `false` if it
+/// already rejected the request with 500.
+fn loadCatalogPermissionsForCtx(
+    ctx: *api.Context,
+    load: CatalogPermissionLoader,
+    reject: AuthRejectFn,
+) !bool {
+    var roles_list = std.ArrayList([]const u8).empty;
+    defer roles_list.deinit(ctx.allocator);
+    if (ctx.rolesCsv()) |csv| {
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |r| {
+            const trimmed = std.mem.trim(u8, r, " \t");
+            if (trimmed.len > 0) try roles_list.append(ctx.allocator, trimmed);
+        }
+    }
+    const perms_csv = load(ctx.allocator, .{
+        .sub = ctx.userId() orelse "",
+        .aud = ctx.tenantId() orelse "",
+        .roles = roles_list.items,
+    }) catch |err| {
+        std.log.warn("auth perm loader failed: {s}", .{@errorName(err)});
+        try reject(ctx, 500, "Failed to load permissions");
+        return false;
+    };
+    defer ctx.allocator.free(perms_csv);
+    try ctx.setAttr("permissions", perms_csv);
+    return true;
 }
 
 fn verifyJwtLoadPermsAndNext(
@@ -621,7 +656,9 @@ pub fn jwtAuthFromCatalogWithPermissions(
                         return;
                     }
                     if (cat.isOptionalAuth(ctx.method, ctx.path)) {
-                        try attachIdentityBestEffort(st.sec, ctx);
+                        if (try attachIdentityBestEffortWithResult(st.sec, ctx)) {
+                            if (!try loadCatalogPermissionsForCtx(ctx, st.load, st.cfg.reject)) return;
+                        }
                         try next(ctx);
                         return;
                     }
@@ -805,12 +842,19 @@ pub fn authFromCatalog(slot: *comptime_router.CatalogSlot, backend: AuthBackend,
                 if (st.catalog_slot.get()) |cat| {
                     if (cat.isOptionalAuth(ctx.method, ctx.path)) {
                         // `.optional`: verify when a token is present, attach the
-                        // identity, never reject for the token's own failures (see
-                        // Auth.optional). A failure on our side is different: the
-                        // backend may already have written part of an identity, so
-                        // the request must not proceed as if it had none.
-                        if (st.backend.verify(ctx)) |_| {} else |err| {
+                        // identity (and permissions when verified), never reject
+                        // for the token's own failures (see Auth.optional). A
+                        // failure on our side is different: the backend may
+                        // already have written part of an identity, so the request
+                        // must not proceed as if it had none.
+                        const authed = st.backend.verify(ctx) catch |err| blk: {
                             if (noteVerifyFailure(ctx, err)) return err;
+                            break :blk false;
+                        };
+                        if (authed) {
+                            if (st.backend.loadPermissions) |load| {
+                                if (!try loadCatalogPermissionsForCtx(ctx, load, st.cfg.reject)) return;
+                            }
                         }
                         try next(ctx);
                         return;
@@ -1066,10 +1110,10 @@ pub fn moduleGate(slot: *comptime_router.CatalogSlot, config: ModuleGateConfig) 
             fn mw(ctx: *api.Context, next: api.HandlerFn, user_data: ?*anyopaque) anyerror!void {
                 const st: *const Store = @ptrCast(@alignCast(user_data.?));
                 const cat = st.catalog_slot.get() orelse {
-                    try next(ctx);
+                    try st.cfg.reject(ctx, 503, "Route catalog not ready");
                     return;
                 };
-                if (cat.moduleFor(ctx.path)) |mod| {
+                if (cat.moduleForMethod(ctx.method, ctx.path)) |mod| {
                     try ctx.setAttr(st.cfg.attr_key, mod);
                     if (st.cfg.allowed) |allow| {
                         var ok = false;
@@ -3607,4 +3651,79 @@ test "attachIdentityBestEffort never leaves a half-written identity (allocation 
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &sec, token });
+}
+
+test "optional auth populates permissions when bearer token is valid" {
+    const allocator = std.testing.allocator;
+    var sec = SecurityModule.init(allocator, "optional-perms-secret-0123456789", 3600);
+    const token = try sec.generateTokenWithTenant("u-9", &.{"member"}, "t-1");
+    defer allocator.free(token);
+
+    var entries = try allocator.alloc(comptime_router.CatalogEntry, 1);
+    entries[0] = .{ .method = .GET, .path = try allocator.dupe(u8, "api/feed"), .auth = .optional, .module = "feed" };
+    var slot: comptime_router.CatalogSlot = .{};
+    defer slot.deinit();
+    slot.set(.{ .allocator = allocator, .entries = entries });
+
+    const Loader = struct {
+        fn load(a: std.mem.Allocator, in: CatalogPermLoadInput) anyerror![]u8 {
+            if (std.mem.eql(u8, in.sub, "u-9")) return try a.dupe(u8, "feed:read,feed:vip");
+            return try a.dupe(u8, "");
+        }
+    };
+    const next = struct {
+        fn n(c: *api.Context) anyerror!void {
+            try c.text(200, c.getAttr("permissions") orelse "anon");
+        }
+    }.n;
+
+    // 1. jwtAuthFromCatalogWithPermissions
+    {
+        const mw = try jwtAuthFromCatalogWithPermissions(&sec, &slot, Loader.load, .{});
+        var ctx = try api.Context.init(allocator, .GET, "/api/feed");
+        defer ctx.deinit();
+        try putBearerAuth(&ctx, token);
+        try mw.func(&ctx, next, mw.user_data);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+        try std.testing.expectEqualStrings("feed:read,feed:vip", ctx.response_body.items);
+
+        // Anonymous request still passes without permissions.
+        var anon = try api.Context.init(allocator, .GET, "/api/feed");
+        defer anon.deinit();
+        try mw.func(&anon, next, mw.user_data);
+        try std.testing.expectEqual(@as(u16, 200), anon.status_code);
+        try std.testing.expectEqualStrings("anon", anon.response_body.items);
+    }
+
+    // 2. authFromCatalog
+    {
+        var backend = jwtBackend(&sec);
+        backend.loadPermissions = Loader.load;
+        const mw = try authFromCatalog(&slot, backend, .{});
+        var ctx = try api.Context.init(allocator, .GET, "/api/feed");
+        defer ctx.deinit();
+        try putBearerAuth(&ctx, token);
+        try mw.func(&ctx, next, mw.user_data);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+        try std.testing.expectEqualStrings("feed:read,feed:vip", ctx.response_body.items);
+    }
+}
+
+test "moduleGate fails closed 503 when catalog slot is not yet populated" {
+    const allocator = std.testing.allocator;
+    var slot: comptime_router.CatalogSlot = .{};
+    const mw = try moduleGate(&slot, .{ .allowed = &.{"order"} });
+    var ctx = try api.Context.init(allocator, .GET, "/api/orders");
+    defer ctx.deinit();
+    var called = false;
+    const Next = struct {
+        var flag: *bool = undefined;
+        fn n(_: *api.Context) anyerror!void {
+            flag.* = true;
+        }
+    };
+    Next.flag = &called;
+    try mw.func(&ctx, Next.n, mw.user_data);
+    try std.testing.expect(!called);
+    try std.testing.expectEqual(@as(u16, 503), ctx.status_code);
 }

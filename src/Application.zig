@@ -82,6 +82,7 @@ pub const Application = struct {
     /// `runtime()` call and shut down by `stop()`. Null means "this app never
     /// used it" — the module lifecycle is unchanged either way.
     runtime_state: ?*rt_mod.Runtime = null,
+    runtime_mu: std.Io.Mutex = .init,
     /// Per-Application module state slots (`ctx.state(T)`), torn down after the
     /// modules stop so a module's `deinit` can still read its state.
     module_states: ModuleState,
@@ -250,6 +251,7 @@ pub const Application = struct {
             .services = &self.services,
             .states = &self.module_states,
             .runtime_provider = .{ .ctx = self, .get = provideRuntime },
+            .on_before_rollback = .{ .ctx = self, .run = shutdownRuntimeHook },
         };
         try Lifecycle.startAllWith(&self.modules, &module_ctx);
         // Startup wiring complete: further registration is rejected, and
@@ -329,6 +331,8 @@ pub const Application = struct {
     /// Modules reach the same runtime through `ModuleContext.runtime()`, so a
     /// worker spawned in `initWith` is joined by `stop()` like any other.
     pub fn runtime(self: *Self) !*rt_mod.Runtime {
+        self.runtime_mu.lockUncancelable(self.io);
+        defer self.runtime_mu.unlock(self.io);
         if (self.runtime_state) |rt| return rt;
         const rt = try self.allocator.create(rt_mod.Runtime);
         errdefer self.allocator.destroy(rt);
@@ -352,6 +356,17 @@ pub const Application = struct {
     fn provideRuntime(ud: ?*anyopaque) anyerror!*rt_mod.Runtime {
         const app: *Application = @ptrCast(@alignCast(ud orelse return error.RuntimeUnavailable));
         return app.runtime();
+    }
+
+    /// Invoked by `Lifecycle.startAllWith` before rolling back started modules
+    /// on partial-startup failure, preserving the "workers join before modules
+    /// deinit" teardown invariant and preventing leaked runtime threads.
+    fn shutdownRuntimeHook(ud: ?*anyopaque) void {
+        const app: *Application = @ptrCast(@alignCast(ud orelse return));
+        app.runtime_mu.lockUncancelable(app.io);
+        const rt = app.runtime_state;
+        app.runtime_mu.unlock(app.io);
+        if (rt) |r| r.shutdown();
     }
 
     /// Get or create the shared thread-safe bus for event type `T`.
@@ -481,6 +496,10 @@ pub const ApplicationBuilder = struct {
     /// Turn off the compile-time module-graph check. Only for setups where the
     /// module set is assembled dynamically (a plugin registry): the runtime
     /// `validateModules` check still runs at startup.
+    /// Compile-time module graph check is always active in `build()`; a
+    /// runtime `bool` cannot suppress Zig's `@compileError` analysis. Call
+    /// `buildUnchecked(modules)` to opt out when modules are assembled
+    /// dynamically (kept for source compatibility).
     pub fn withCompileTimeGraphCheck(self: *ApplicationBuilder, enabled: bool) *ApplicationBuilder {
         self.comptime_graph_check = enabled;
         return self;
@@ -601,10 +620,21 @@ pub const ApplicationBuilder = struct {
     }
 
     pub fn build(self: *ApplicationBuilder, comptime modules: anytype) !Application {
+        return self.buildInternal(modules, true);
+    }
+
+    /// Build without the compile-time `ModuleGraph.validateOrFail` gate.
+    /// Use when the module set is assembled dynamically at runtime; startup
+    /// `validateModules` still runs unless `withValidation(false)` is set.
+    pub fn buildUnchecked(self: *ApplicationBuilder, comptime modules: anytype) !Application {
+        return self.buildInternal(modules, false);
+    }
+
+    fn buildInternal(self: *ApplicationBuilder, comptime modules: anytype, comptime check_graph: bool) !Application {
         // Compile-time architecture check: a cyclic or misspelled dependency is a
         // build error with the cycle spelled out, not a startup abort. `Application`
         // still re-checks at startup for the dynamic path.
-        if (self.comptime_graph_check) {
+        if (check_graph) {
             const module_list: []const type = comptime blk: {
                 const arr: [modules.len]type = modules;
                 break :blk &arr;
@@ -1503,4 +1533,82 @@ test "withServices registers a declarative tuple before build" {
     try app.start();
     try std.testing.expectEqual(&db, app.services.get(Db, "db").?);
     try std.testing.expectEqual(&cache, app.services.get(Cache, "cache").?);
+}
+
+test "ApplicationBuilder.deinit before Application.deinit keeps service keys valid" {
+    const allocator = std.testing.allocator;
+    const Svc = struct { id: u32 = 7 };
+    var svc: Svc = .{};
+
+    var app = blk: {
+        var b = ApplicationBuilder.init(allocator, std.testing.io);
+        defer b.deinit();
+        const key = try allocator.dupe(u8, "dynamic-db");
+        defer allocator.free(key);
+        _ = try b.withService(Svc, key, &svc);
+        break :blk try b.build(.{});
+    };
+    defer app.deinit();
+    try app.start();
+    try std.testing.expectEqual(&svc, app.services.get(Svc, "dynamic-db").?);
+}
+
+test "ApplicationBuilder.buildUnchecked skips comptime graph validation" {
+    const allocator = std.testing.allocator;
+    const Dangling = struct {
+        pub const info = api.Module{
+            .name = "dangling",
+            .dependencies = &.{"missing_dep"},
+        };
+        pub fn init() !void {}
+        pub fn deinit() void {}
+    };
+
+    var b = ApplicationBuilder.init(allocator, std.testing.io);
+    defer b.deinit();
+    // Compiles even though `missing_dep` is absent; runtime validation catches it at start().
+    var app = try b.buildUnchecked(.{Dangling});
+    defer app.deinit();
+    try std.testing.expectError(error.DependencyNotFound, app.start());
+}
+
+test "Application.start rollback shuts down runtime before rolling back module deinit" {
+    const allocator = std.testing.allocator;
+    const Order = struct {
+        var runtime_stopped_before_deinit: bool = false;
+        var worker_deinited: std.atomic.Value(bool) = .init(false);
+    };
+    Order.runtime_stopped_before_deinit = false;
+    Order.worker_deinited.store(false, .release);
+
+    const ProbeWorker = struct {
+        pub const Message = u8;
+        pub fn handle(_: *@This(), _: u8, _: anytype) !void {}
+        pub fn deinit(_: *@This()) void {
+            Order.worker_deinited.store(true, .release);
+        }
+    };
+
+    const ModA = struct {
+        pub const info = api.Module{ .name = "mod_a", .dependencies = &.{} };
+        pub fn initWith(ctx: *ModuleContext) !void {
+            const rt = try ctx.runtime();
+            _ = try rt.spawn(ProbeWorker, .{}, 8);
+        }
+        pub fn deinit() void {
+            Order.runtime_stopped_before_deinit = Order.worker_deinited.load(.acquire);
+        }
+    };
+    const ModB = struct {
+        pub const info = api.Module{ .name = "mod_b", .dependencies = &.{"mod_a"} };
+        pub fn init() !void {
+            return error.InitFailed;
+        }
+        pub fn deinit() void {}
+    };
+
+    var app = try Application.init(std.testing.io, allocator, "rollback-rt", .{ ModA, ModB }, .{});
+    defer app.deinit();
+    try std.testing.expectError(error.ModuleInitializationFailed, app.start());
+    try std.testing.expect(Order.runtime_stopped_before_deinit);
 }

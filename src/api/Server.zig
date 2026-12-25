@@ -3431,9 +3431,18 @@ pub const Server = struct {
             ctx.sendError(408, "Request Timeout") catch |err| std.log.err("[Server] failed to send 408: {}", .{err});
         }
 
+        if (!ctx.responded) {
+            // A handler returned without writing a response; close with 500
+            // instead of writing zero bytes and leaving a keep-alive client hanging.
+            ctx.sendError(500, "Internal Server Error") catch |err| std.log.err("[Server] failed to send 500: {}", .{err});
+        }
+
         var keep_alive = true;
         if (ctx.headers.get("connection")) |conn_val| {
-            if (std.ascii.eqlIgnoreCase(conn_val, "close")) keep_alive = false;
+            if (connectionHasToken(conn_val, "close")) keep_alive = false;
+        }
+        if (headerLookup(ctx.response_headers, "Connection")) |resp_conn| {
+            if (connectionHasToken(resp_conn, "close")) keep_alive = false;
         }
 
         if (ctx.responded) {
@@ -3503,12 +3512,16 @@ fn asciiContainsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn connectionHasUpgrade(value: []const u8) bool {
+fn connectionHasToken(value: []const u8, needle: []const u8) bool {
     var tokens = std.mem.splitScalar(u8, value, ',');
     while (tokens.next()) |token| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, token, " \t"), "upgrade")) return true;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, token, " \t"), needle)) return true;
     }
     return false;
+}
+
+fn connectionHasUpgrade(value: []const u8) bool {
+    return connectionHasToken(value, "upgrade");
 }
 
 /// The RFC 6455 §4.2.1 conditions a client handshake request must satisfy
@@ -4182,7 +4195,10 @@ fn connFiberWithPrefetch(
         // `consume` below shifts the buffer and would invalidate those borrows.
         const peer_wants_close = blk: {
             if (ctx.headers.get("connection")) |conn_val| {
-                break :blk std.ascii.eqlIgnoreCase(conn_val, "close");
+                if (connectionHasToken(conn_val, "close")) break :blk true;
+            }
+            if (headerLookup(ctx.response_headers, "Connection")) |resp_conn| {
+                if (connectionHasToken(resp_conn, "close")) break :blk true;
             }
             break :blk false;
         };

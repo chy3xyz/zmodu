@@ -79,6 +79,7 @@ const builder_methods = [_][]const u8{
     ".withCompileTimeGraphCheck(",
     ".security(",
     ".build(",
+    ".buildUnchecked(",
 };
 
 const fix_hint =

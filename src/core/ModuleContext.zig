@@ -33,6 +33,10 @@ pub const ModuleContext = struct {
     /// Supplied by the host; a bare `Lifecycle.startAllWith` harness leaves it
     /// null, and then `runtime()` returns `error.RuntimeUnavailable`.
     runtime_provider: ?RuntimeProvider = null,
+    /// Optional host hook invoked by `Lifecycle.startAllWith` *before* rolling
+    /// back already-started modules on partial-startup failure (e.g., so the
+    /// Application can stop & join runtime workers before modules `deinit()`).
+    on_before_rollback: ?RollbackHook = null,
 
     /// Host callback: hand back the app's runtime, creating it on first call.
     /// The host owns the returned runtime and shuts it down, so a module cannot
@@ -40,6 +44,11 @@ pub const ModuleContext = struct {
     pub const RuntimeProvider = struct {
         ctx: ?*anyopaque = null,
         get: *const fn (ctx: ?*anyopaque) anyerror!*rt_mod.Runtime,
+    };
+
+    pub const RollbackHook = struct {
+        ctx: ?*anyopaque = null,
+        run: *const fn (ctx: ?*anyopaque) void,
     };
 
     /// Get or create the shared bus for event type `T`.

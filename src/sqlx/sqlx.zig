@@ -132,6 +132,8 @@ fn validateSqlChars(sql: []const u8) error{UnsafeSqlFragment}!void {
     while (i < sql.len) : (i += 1) {
         switch (sql[i]) {
             '\'', '"', '`', ';', '#', 0 => return error.UnsafeSqlFragment,
+            // Block PostgreSQL dollar-quoted string literals (`$$...$$` / `$tag$...$tag$`).
+            '$' => if (i + 1 < sql.len and (sql[i + 1] == '$' or std.ascii.isAlphabetic(sql[i + 1]) or sql[i + 1] == '_')) return error.UnsafeSqlFragment,
             '-' => if (i + 1 < sql.len and sql[i + 1] == '-') return error.UnsafeSqlFragment,
             '/' => if (i + 1 < sql.len and (sql[i + 1] == '*' or sql[i + 1] == '/')) return error.UnsafeSqlFragment,
             '*' => if (i + 1 < sql.len and sql[i + 1] == '/') return error.UnsafeSqlFragment,
@@ -189,18 +191,11 @@ pub const Value = union(enum) {
 
 /// Row of query results
 pub const Row = struct {
-    /// Pointer to the Rows arena. Stable across arena relocation (move from
-    /// stack to Rows struct). Use .allocator() to get a working Allocator.
-    arena: *std.heap.ArenaAllocator,
     columns: []const []const u8,
     values: []const ?Value,
     /// Single-entry lazy column-name → index cache for hot repeated lookups.
     cached_col: ?[]const u8 = null,
     cached_idx: usize = 0,
-
-    pub fn rowAllocator(self: Row) std.mem.Allocator {
-        return self.arena.allocator();
-    }
 
     pub fn get(self: *Row, column: []const u8) ?Value {
         if (self.cached_col) |c| {
@@ -230,10 +225,12 @@ pub const Row = struct {
 /// Query results
 pub const Rows = struct {
     arena: std.heap.ArenaAllocator,
-    /// Mutable — queryRows/queryRow update row.arena to point to this Rows.arena.
-    /// Using `[]Row` (not `[]const Row`) avoids @constCast, which Zig 0.17
-    /// may optimize away in certain monomorphized instances.
     rows: []Row,
+
+    /// Allocator backed by this result set's arena (valid until `deinit()`).
+    pub fn allocator(self: *Rows) std.mem.Allocator {
+        return self.arena.allocator();
+    }
 
     pub fn deinit(self: *Rows) void {
         self.arena.deinit();
@@ -468,11 +465,6 @@ pub const Cursor = struct {
             .buffered => |*rows| {
                 if (self.pos >= rows.rows.len) return null;
                 const row = &rows.rows[self.pos];
-                // The buffered path hands back rows whose `arena` still points
-                // wherever the driver left it (a stack frame, or `undefined`) —
-                // `Row.rowAllocator()` / `scan()` on those is UB. The other
-                // buffered entry points patch it the same way.
-                row.arena = &rows.arena;
                 self.pos += 1;
                 return row;
             },
@@ -563,7 +555,6 @@ const MySqlCursor = struct {
             }
         }
         self.row = .{
-            .arena = &self.arena,
             .columns = self.columns,
             .values = values,
         };
@@ -701,7 +692,6 @@ const PgCursor = struct {
             values[c] = try pgReadCell(self.arena.allocator(), res, 0, @intCast(c));
         }
         self.row = .{
-            .arena = &self.arena,
             .columns = self.columns,
             .values = values,
         };
@@ -1092,9 +1082,7 @@ pub const Conn = struct {
     };
 
     pub fn query(self: Conn, allocator: std.mem.Allocator, sql_str: []const u8, args: []const Value) errors.ResultT(Rows) {
-        var rows = try self.vtable.query(self.ptr, allocator, sql_str, args);
-        for (rows.rows) |*row| row.arena = &rows.arena;
-        return rows;
+        return self.vtable.query(self.ptr, allocator, sql_str, args);
     }
 
     pub fn exec(self: Conn, sql_str: []const u8, args: []const Value) errors.ResultT(ExecResult) {
@@ -1164,8 +1152,6 @@ fn buildColumnIndices(allocator: std.mem.Allocator, comptime T: type, columns: [
 /// Scan all rows into []T using a one-shot column→field index map (O(F+C) setup, O(F) per row).
 /// String fields are duplicated into `allocator` (caller owns them via freeScanned).
 fn scanRowsToSlice(allocator: std.mem.Allocator, comptime T: type, rows: *Rows, partial: bool) ![]T {
-    for (rows.rows) |*row| row.arena = &rows.arena;
-
     const indices: ?[]?usize = if (rows.rows.len > 0)
         try buildColumnIndices(allocator, T, rows.rows[0].columns)
     else
@@ -1188,7 +1174,6 @@ fn scanRowsToSlice(allocator: std.mem.Allocator, comptime T: type, rows: *Rows, 
 /// Scan into QueryResult owning the Rows arena — string fields borrow arena memory (no second dupe).
 /// On success, steals `rows.arena`; caller must NOT call `rows.deinit()`.
 pub fn scanRowsToOwned(comptime T: type, rows: *Rows, partial: bool) !QueryResult(T) {
-    for (rows.rows) |*row| row.arena = &rows.arena;
     const arena_alloc = rows.arena.allocator();
 
     const indices: ?[]?usize = if (rows.rows.len > 0)
@@ -1724,7 +1709,7 @@ pub const SQLiteConn = struct {
             for (0..@intCast(col_count)) |i| {
                 values[i] = try readSQLiteValue(arena_alloc, stmt, @intCast(i));
             }
-            try rows_list.append(arena_alloc, .{ .arena = undefined, .columns = shared_columns, .values = values });
+            try rows_list.append(arena_alloc, .{ .columns = shared_columns, .values = values });
             step_rc = sqlite3_c.sqlite3_step(stmt);
         }
         // Check if step ended with an error (not DONE)
@@ -2138,6 +2123,9 @@ fn pgDecodeNumeric(allocator: std.mem.Allocator, bytes: []const u8) !Value {
     if (bytes.len < 8 + n * 2) return error.DatabaseError;
 
     const digits_before_dot: usize = if (weight >= 0) @intCast((@as(isize, @intCast(weight)) + 1) * 4) else 0;
+    // When weight < -1, PG omits (-1 - weight) all-zero base-10000 fractional
+    // groups between the decimal point and digits[0].
+    const extra_frac_zeros: usize = if (weight < -1) @intCast((-1 - @as(isize, @intCast(weight))) * 4) else 0;
     const is_neg = sign == 0x4000;
 
     // Phase 1: expand digits to flat decimal array.
@@ -2210,8 +2198,8 @@ fn pgDecodeNumeric(allocator: std.mem.Allocator, bytes: []const u8) !Value {
     // Phase 2: heap buffer (was fixed [256]u8 — overflowed on large numeric / high dscale).
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    // Upper bound: sign + int digits + '.' + dscale padding.
-    const cap_hint = 1 + total + dscale_usz + 2;
+    // Upper bound: sign + int digits + '.' + extra fractional zeros + dscale padding.
+    const cap_hint = 1 + total + extra_frac_zeros + dscale_usz + 2;
     try out.ensureTotalCapacity(allocator, cap_hint);
 
     if (is_neg) try out.append(allocator, '-');
@@ -2220,7 +2208,7 @@ fn pgDecodeNumeric(allocator: std.mem.Allocator, bytes: []const u8) !Value {
         // Pure fraction: "0.00...xxx"
         try out.append(allocator, '0');
         try out.append(allocator, '.');
-        const lead_zeros = true_fnz - digits_before_dot;
+        const lead_zeros = extra_frac_zeros + (true_fnz - digits_before_dot);
         try out.appendNTimes(allocator, '0', lead_zeros);
         const frac_room = if (lead_zeros < dscale_usz) dscale_usz - lead_zeros else 0;
         const frac_chars = @min(total - fnz, frac_room);
@@ -2406,13 +2394,14 @@ fn pgFormatInet(allocator: std.mem.Allocator, family: u8, prefix_len: u8, is_cid
         if (is_cidr and prefix_len < 128) {
             const byte_idx: usize = @intCast(prefix_len / 8);
             const bit_in_byte: u8 = prefix_len % 8;
-            // Zero bytes at and after byte_idx, then restore partial byte prefix
-            for (byte_idx..16) |i| masked[i] = 0;
             if (bit_in_byte > 0 and byte_idx < 16) {
-                // mask: keep top bit_in_byte bits, zero lower (8 - bit_in_byte) bits
+                // Keep top bit_in_byte bits of masked[byte_idx], zero remaining bytes after it.
                 const shift = @as(u3, @intCast(8 - bit_in_byte));
                 const m: u8 = @truncate(@as(u16, 0xFF) << shift);
                 masked[byte_idx] &= m;
+                for (byte_idx + 1..16) |i| masked[i] = 0;
+            } else {
+                for (byte_idx..16) |i| masked[i] = 0;
             }
         }
         return allocator.print("{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}/{d}", .{
@@ -2647,7 +2636,7 @@ pub const PostgresConn = struct {
             for (0..n_cols_usize) |c| {
                 values[c] = try pgReadCell(arena_alloc, res.?, @intCast(r), @intCast(c));
             }
-            rows_list.appendAssumeCapacity(.{ .arena = undefined, .columns = shared_columns, .values = values });
+            rows_list.appendAssumeCapacity(.{ .columns = shared_columns, .values = values });
         }
 
         return Rows{ .arena = arena, .rows = rows_list.items };
@@ -3392,27 +3381,41 @@ pub const PostgresConn = struct {
         defer if (begin) |b| libpq_c.PQclear(b);
         if (begin == null or libpq_c.PQresultStatus(begin.?) != libpq_c.ExecStatusType.PGRES_COMMAND_OK) return error.DatabaseError;
 
-        // Every failure from here on must leave the connection *usable*: it goes
-        // back to the pool (`release`), and the driver's `ping` only checks
-        // `PQstatus` — which stays CONNECTION_OK inside an aborted transaction. A
-        // slot left in that state answers 25P02 ("current transaction is aborted")
-        // to every later statement until lifetime/idle eviction, and the server
-        // keeps whatever locks the transaction took.
-        errdefer {
+        const affected = self.copyFromInTx(sql_z, columns, rows) catch |err| {
+            // Every failure from here on must leave the connection usable — if
+            // ROLLBACK itself fails, return `DatabaseConnectionFailed` so the
+            // caller treats the connection as poisoned and discards it instead
+            // of returning an aborted/COPY_IN session to the pool.
             const rb = libpq_c.PQexec(self.conn, "ROLLBACK");
-            defer if (rb) |r| libpq_c.PQclear(r);
-            if (rb == null or libpq_c.PQresultStatus(rb.?) != libpq_c.ExecStatusType.PGRES_COMMAND_OK) {
-                std.log.err("[sqlx] COPY-in failed and ROLLBACK did not succeed; this pooled connection may be unusable", .{});
+            const rb_ok = rb != null and libpq_c.PQresultStatus(rb.?) == libpq_c.ExecStatusType.PGRES_COMMAND_OK;
+            if (rb) |r| libpq_c.PQclear(r);
+            if (!rb_ok) {
+                std.log.warn("[sqlx] COPY-in failed and ROLLBACK did not succeed; poisoning connection", .{});
+                return error.DatabaseConnectionFailed;
             }
-        }
+            return err;
+        };
 
+        const commit = libpq_c.PQexec(self.conn, "COMMIT");
+        const commit_ok = commit != null and libpq_c.PQresultStatus(commit.?) == libpq_c.ExecStatusType.PGRES_COMMAND_OK;
+        if (commit) |c| libpq_c.PQclear(c);
+        if (!commit_ok) {
+            const rb = libpq_c.PQexec(self.conn, "ROLLBACK");
+            const rb_ok = rb != null and libpq_c.PQresultStatus(rb.?) == libpq_c.ExecStatusType.PGRES_COMMAND_OK;
+            if (rb) |r| libpq_c.PQclear(r);
+            if (!rb_ok) return error.DatabaseConnectionFailed;
+            return error.DatabaseError;
+        }
+        return ExecResult{ .rows_affected = affected };
+    }
+
+    fn copyFromInTx(self: *PostgresConn, sql_z: [:0]const u8, columns: []const []const u8, rows: []const []const Value) errors.ResultT(u64) {
         const res = libpq_c.PQexec(self.conn, @ptrCast(sql_z.ptr));
         defer if (res) |r| libpq_c.PQclear(r);
         if (res == null or libpq_c.PQresultStatus(res.?) != libpq_c.ExecStatusType.PGRES_COPY_IN) return error.DatabaseError;
 
         // If any error occurs while in COPY_IN mode, exit COPY_IN via
-        // PQputCopyEnd + drain PQgetResult BEFORE the outer errdefer runs
-        // ROLLBACK — otherwise ROLLBACK fails on the COPY_IN protocol state.
+        // PQputCopyEnd + drain PQgetResult BEFORE the caller runs ROLLBACK.
         var in_copy_in = true;
         errdefer if (in_copy_in) {
             _ = libpq_c.PQputCopyEnd(self.conn, "copy aborted");
@@ -3459,13 +3462,8 @@ pub const PostgresConn = struct {
             return pgResultToError(final.?);
         }
 
-        const commit = libpq_c.PQexec(self.conn, "COMMIT");
-        defer if (commit) |c| libpq_c.PQclear(c);
-        if (commit == null or libpq_c.PQresultStatus(commit.?) != libpq_c.ExecStatusType.PGRES_COMMAND_OK) return error.DatabaseError;
-
         const cmd = std.mem.span(libpq_c.PQcmdTuples(final.?));
-        const affected = std.fmt.parseInt(u64, cmd, 10) catch 0;
-        return ExecResult{ .rows_affected = affected };
+        return std.fmt.parseInt(u64, cmd, 10) catch 0;
     }
 
     fn batchInsertFn(ptr: *anyopaque, allocator: std.mem.Allocator, table: []const u8, columns: []const []const u8, rows: []const []const Value) errors.ResultT(ExecResult) {
@@ -3714,7 +3712,7 @@ fn mysqlReadRowsAfterQuery(mysql: ?*libmysql_c.MYSQL, arena: std.heap.ArenaAlloc
                 }
             }
             // Share field_names across rows (same arena lifetime).
-            rows_list.appendAssumeCapacity(.{ .arena = undefined, .columns = field_names, .values = values });
+            rows_list.appendAssumeCapacity(.{ .columns = field_names, .values = values });
         }
 
         return Rows{ .arena = arena_mut, .rows = rows_list.items };
@@ -3770,7 +3768,13 @@ const MysqlBindBuffer = union(enum) {
 
 /// Bind `args` onto a prepared statement. Scratch storage lives in `arena`.
 fn mysqlBindParams(stmt: *libmysql_c.MYSQL_STMT, arena: std.mem.Allocator, args: []const Value) !void {
-    if (args.len == 0) return;
+    if (args.len == 0) {
+        // Reject `args.len == 0` when the prepared statement expects params:
+        // skipping `mysql_stmt_bind_param` on a reused statement would execute
+        // against dangling scratch pointers from the previous call.
+        if (libmysql_c.mysql_stmt_param_count(stmt) != 0) return error.DatabaseError;
+        return;
+    }
     const binds = try arena.alloc(libmysql_c.MYSQL_BIND, args.len);
     @memset(binds, .{});
     const null_flags = try arena.alloc(libmysql_c.my_bool, args.len);
@@ -3778,6 +3782,11 @@ fn mysqlBindParams(stmt: *libmysql_c.MYSQL_STMT, arena: std.mem.Allocator, args:
     const int_bufs = try arena.alloc(i64, args.len);
     const float_bufs = try arena.alloc(f64, args.len);
     const bool_bufs = try arena.alloc(u8, args.len);
+
+    // Validate param count right before touching C-side `mysql_stmt_bind_param`:
+    // fewer args than `param_count` would make libmysql read past `binds`.
+    const expected: usize = @intCast(libmysql_c.mysql_stmt_param_count(stmt));
+    if (args.len != expected) return error.DatabaseError;
 
     for (args, 0..) |arg, i| {
         switch (arg) {
@@ -4219,7 +4228,7 @@ fn mysqlStmtReadRows(stmt: *libmysql_c.MYSQL_STMT, arena: *std.heap.ArenaAllocat
                 };
             }
         }
-        try rows_list.append(arena_alloc, .{ .arena = undefined, .columns = shared_columns, .values = values });
+        try rows_list.append(arena_alloc, .{ .columns = shared_columns, .values = values });
     }
 
     return Rows{ .arena = arena.*, .rows = rows_list.items };
@@ -4764,12 +4773,44 @@ pub const MySqlConn = struct {
             return mysqlErrnoToError(err_no);
         }
 
+        // Wrap the whole batch in a transaction so a mid-batch failure rolls
+        // back all prior rows atomically — preventing duplicate writes if the
+        // caller falls back to SQL mode or retries.
+        const begin_sql = "START TRANSACTION";
+        if (libmysql_c.mysql_real_query(self.mysql, @ptrCast(begin_sql.ptr), @intCast(begin_sql.len)) != 0) {
+            return mysqlErrnoToError(libmysql_c.mysql_errno(self.mysql));
+        }
+        const exec_res = self.batchInsertPreparedInTx(stmt, columns.len, rows) catch |err| {
+            const rb_sql = "ROLLBACK";
+            if (libmysql_c.mysql_real_query(self.mysql, @ptrCast(rb_sql.ptr), @intCast(rb_sql.len)) != 0) {
+                std.log.warn("[sqlx] MySQL batch ROLLBACK failed; poisoning connection", .{});
+                return error.DatabaseConnectionFailed;
+            }
+            return err;
+        };
+        const commit_sql = "COMMIT";
+        if (libmysql_c.mysql_real_query(self.mysql, @ptrCast(commit_sql.ptr), @intCast(commit_sql.len)) != 0) {
+            const rb_sql = "ROLLBACK";
+            if (libmysql_c.mysql_real_query(self.mysql, @ptrCast(rb_sql.ptr), @intCast(rb_sql.len)) != 0) {
+                return error.DatabaseConnectionFailed;
+            }
+            return mysqlErrnoToError(libmysql_c.mysql_errno(self.mysql));
+        }
+        return exec_res;
+    }
+
+    fn batchInsertPreparedInTx(
+        self: *MySqlConn,
+        stmt: *libmysql_c.MYSQL_STMT,
+        col_count: usize,
+        rows: []const []const Value,
+    ) errors.ResultT(ExecResult) {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         var total_affected: u64 = 0;
         var last_insert_id: ?i64 = null;
         for (rows) |row| {
-            if (row.len != columns.len) return error.DatabaseError;
+            if (row.len != col_count) return error.DatabaseError;
             // `mysqlBindParams` builds its bind arrays in `scratch` (this
             // process's memory), so its failure keeps its own name — an
             // allocation failure must not read as the server rejecting the row.
@@ -4831,9 +4872,7 @@ pub const Stmt = struct {
     };
 
     pub fn query(self: Stmt, allocator: std.mem.Allocator, args: []const Value) errors.ResultT(Rows) {
-        var rows = try self.vtable.query(self.ptr, allocator, args);
-        for (rows.rows) |*row| row.arena = &rows.arena;
-        return rows;
+        return self.vtable.query(self.ptr, allocator, args);
     }
 
     pub fn exec(self: Stmt, args: []const Value) errors.ResultT(ExecResult) {
@@ -4890,7 +4929,7 @@ pub const SQLiteStmt = struct {
             for (0..col_count) |i| {
                 values[i] = try readSQLiteValue(arena_alloc, self.stmt, @intCast(i));
             }
-            try rows_list.append(arena_alloc, .{ .arena = undefined, .columns = shared_columns, .values = values });
+            try rows_list.append(arena_alloc, .{ .columns = shared_columns, .values = values });
         }
         if (step_rc != sqlite3_c.SQLITE_DONE) {
             const ext_code = sqlite3_c.sqlite3_extended_errcode(self.db);
@@ -5062,7 +5101,7 @@ pub const PostgresStmt = struct {
             for (0..n_cols) |c| {
                 values[c] = try pgReadCell(arena_alloc, res, @intCast(r), @intCast(c));
             }
-            rows_list.appendAssumeCapacity(.{ .arena = undefined, .columns = shared_columns, .values = values });
+            rows_list.appendAssumeCapacity(.{ .columns = shared_columns, .values = values });
         }
         return Rows{ .arena = arena, .rows = rows_list.items };
     }
@@ -5370,9 +5409,17 @@ const ConnPool = struct {
                     error.Timeout => {},
                     error.Canceled => {
                         const maybe_conn = self.cancelWaiter(&waiter);
+                        const was_closed = self.closed.load(.acquire);
                         self.leaveWaitLocked();
                         self.mutex.unlock(self.io);
-                        if (maybe_conn) |conn| return conn;
+                        if (maybe_conn) |conn| {
+                            if (was_closed) {
+                                conn.close();
+                                _ = self.active.fetchSub(1, .monotonic);
+                                return error.ConnectionFailed;
+                            }
+                            return conn;
+                        }
                         return error.Timeout;
                     },
                 }
@@ -5464,41 +5511,39 @@ const ConnPool = struct {
             return;
         }
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        var should_close = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
-        // Re-check closed under mutex so a concurrent `deinit` cannot observe
-        // entries appended after it drained `self.idle` / `self.waiters`.
-        if (self.closed.load(.acquire)) {
-            conn.close();
-            _ = self.active.fetchSub(1, .monotonic);
-            return;
-        }
-
-        // FIFO handoff to the oldest waiting acquire().
-        if (self.waiters.items.len > 0) {
-            const waiter = self.waiters.orderedRemove(0);
-            waiter.ready = true;
-            waiter.conn = conn;
-            waiter.cond.signal(self.io);
-            return;
-        }
-
-        // Return to idle pool if not full, otherwise close.
-        if (self.idle.items.len < self.max_idle) {
-            self.idle.append(self.allocator, .{
-                .conn = conn,
-                .created_at_ms = created_at,
-                .idle_since_ms = now,
-            }) catch {
-                conn.close();
+            // Re-check closed under mutex so a concurrent `deinit` cannot observe
+            // entries appended after it drained `self.idle` / `self.waiters`.
+            if (self.closed.load(.acquire)) {
                 _ = self.active.fetchSub(1, .monotonic);
+                should_close = true;
+            } else if (self.waiters.items.len > 0) {
+                // FIFO handoff to the oldest waiting acquire().
+                const waiter = self.waiters.orderedRemove(0);
+                waiter.ready = true;
+                waiter.conn = conn;
+                waiter.cond.signal(self.io);
                 return;
-            };
-        } else {
-            conn.close();
-            _ = self.active.fetchSub(1, .monotonic);
+            } else if (self.idle.items.len < self.max_idle) {
+                // Return to idle pool if not full, otherwise close outside mutex.
+                self.idle.append(self.allocator, .{
+                    .conn = conn,
+                    .created_at_ms = created_at,
+                    .idle_since_ms = now,
+                }) catch {
+                    _ = self.active.fetchSub(1, .monotonic);
+                    should_close = true;
+                };
+            } else {
+                _ = self.active.fetchSub(1, .monotonic);
+                should_close = true;
+            }
         }
+        if (should_close) conn.close();
     }
 
     /// Retire a connection that must not be reused: ROLLBACK/COMMIT itself
@@ -5541,27 +5586,34 @@ const ConnPool = struct {
                 return error.ConnectionFailed;
             };
         }
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (conns.items) |conn| {
-            if (self.closed.load(.acquire) or
-                self.idle.items.len >= self.max_idle or
-                self.active.load(.monotonic) >= self.max_open)
-            {
-                conn.close();
-                continue;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            // Keep any rejected connections compacted at the front of `conns`
+            // so the outer `defer` closes them *after* releasing `self.mutex`.
+            var rejected: usize = 0;
+            for (conns.items) |conn| {
+                if (self.closed.load(.acquire) or
+                    self.idle.items.len >= self.max_idle or
+                    self.active.load(.monotonic) >= self.max_open)
+                {
+                    conns.items[rejected] = conn;
+                    rejected += 1;
+                    continue;
+                }
+                self.idle.append(self.allocator, .{
+                    .conn = conn,
+                    .created_at_ms = conn.created_at_ms orelse now,
+                    .idle_since_ms = now,
+                }) catch {
+                    conns.items[rejected] = conn;
+                    rejected += 1;
+                    continue;
+                };
+                _ = self.active.fetchAdd(1, .monotonic);
             }
-            self.idle.append(self.allocator, .{
-                .conn = conn,
-                .created_at_ms = conn.created_at_ms orelse now,
-                .idle_since_ms = now,
-            }) catch {
-                conn.close();
-                continue;
-            };
-            _ = self.active.fetchAdd(1, .monotonic);
+            conns.items.len = rejected;
         }
-        conns.items.len = 0;
     }
 
     /// Ping all idle connections without holding the pool mutex across network
@@ -5587,34 +5639,44 @@ const ConnPool = struct {
             i += 1;
         }
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (batch.items) |entry| {
-            if (self.closed.load(.acquire)) {
-                entry.conn.close();
-                _ = self.active.fetchSub(1, .monotonic);
-                continue;
-            }
-            if (self.waiters.items.len > 0) {
-                const waiter = self.waiters.orderedRemove(0);
-                waiter.ready = true;
-                waiter.conn = entry.conn;
-                waiter.cond.signal(self.io);
-                continue;
-            }
-            if (self.idle.items.len < self.max_idle) {
-                self.idle.append(self.allocator, entry) catch {
-                    entry.conn.close();
+        var rejected: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (batch.items) |entry| {
+                if (self.closed.load(.acquire)) {
                     _ = self.active.fetchSub(1, .monotonic);
-                };
-            } else {
-                entry.conn.close();
-                _ = self.active.fetchSub(1, .monotonic);
+                    batch.items[rejected] = entry;
+                    rejected += 1;
+                    continue;
+                }
+                if (self.waiters.items.len > 0) {
+                    const waiter = self.waiters.orderedRemove(0);
+                    waiter.ready = true;
+                    waiter.conn = entry.conn;
+                    waiter.cond.signal(self.io);
+                    continue;
+                }
+                if (self.idle.items.len < self.max_idle) {
+                    self.idle.append(self.allocator, entry) catch {
+                        _ = self.active.fetchSub(1, .monotonic);
+                        batch.items[rejected] = entry;
+                        rejected += 1;
+                    };
+                } else {
+                    _ = self.active.fetchSub(1, .monotonic);
+                    batch.items[rejected] = entry;
+                    rejected += 1;
+                }
+            }
+            // Wake a waiter if dead connections freed active slots.
+            if (!all_healthy and self.waiters.items.len > 0) {
+                self.waiters.items[0].cond.signal(self.io);
             }
         }
-        // Wake a waiter if dead connections freed active slots.
-        if (!all_healthy and self.waiters.items.len > 0) {
-            self.waiters.items[0].cond.signal(self.io);
+        // Close overflow/closed connections outside `self.mutex`.
+        for (batch.items[0..rejected]) |entry| {
+            entry.conn.close();
         }
         return all_healthy;
     }
@@ -5628,24 +5690,35 @@ const ConnPool = struct {
     }
 
     fn evictIdle(self: *ConnPool) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
+        if (self.max_idle_time_ms == 0) return;
         const now = Time.monotonicNowMilliseconds();
-        var i: usize = 0;
-        while (i < self.idle.items.len) {
-            const idle_since = self.idle.items[i].idle_since_ms orelse {
-                i += 1;
-                continue;
-            };
-            if (self.max_idle_time_ms > 0 and now - idle_since >= self.max_idle_time_ms) {
-                self.idle.items[i].conn.close();
-                _ = self.active.fetchSub(1, .monotonic);
-                _ = self.idle.swapRemove(i);
-                _ = self.evict_idle_count.fetchAdd(1, .monotonic);
-                continue;
+        var to_close: [32]Conn = undefined;
+
+        while (true) {
+            var count: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+
+                var i: usize = 0;
+                while (i < self.idle.items.len and count < to_close.len) {
+                    const idle_since = self.idle.items[i].idle_since_ms orelse {
+                        i += 1;
+                        continue;
+                    };
+                    if (now - idle_since >= self.max_idle_time_ms) {
+                        to_close[count] = self.idle.items[i].conn;
+                        count += 1;
+                        _ = self.active.fetchSub(1, .monotonic);
+                        _ = self.idle.swapRemove(i);
+                        _ = self.evict_idle_count.fetchAdd(1, .monotonic);
+                        continue;
+                    }
+                    i += 1;
+                }
             }
-            i += 1;
+            for (to_close[0..count]) |*c| c.close();
+            if (count < to_close.len) break;
         }
     }
 
@@ -6007,6 +6080,7 @@ pub const Client = struct {
     /// `PrometheusMetrics.setScrapeHook`) so pool exhaustion is visible before
     /// requests start timing out.
     pub fn poolMetrics(self: *Client) ?ConnPool.PoolMetrics {
+        if (!self.pool_ready.load(.acquire)) return null;
         if (self.pool) |*p| return p.metrics();
         return null;
     }
@@ -6196,13 +6270,12 @@ pub const Client = struct {
         if (!self.cb.allow(self.io)) return error.CircuitBreakerOpen;
 
         const t0 = Time.monotonicNow();
-        var rows = self.doQuery(sql_str, args) catch |err| {
+        const rows = self.doQuery(sql_str, args) catch |err| {
             const elapsed: u64 = @intCast(@max(@as(i64, 0), Time.monotonicNow() - t0));
             if (self.metrics_callback) |cb| cb(elapsed, sql_str, false, @errorName(err));
             self.recordOutcomeError(err);
             return err;
         };
-        for (rows.rows) |*row| row.arena = &rows.arena;
         const elapsed: u64 = @intCast(@max(@as(i64, 0), Time.monotonicNow() - t0));
         if (self.metrics_callback) |cb| cb(elapsed, sql_str, true, null);
         self.cb.recordSuccess(self.io);
@@ -6524,7 +6597,14 @@ pub const Client = struct {
             self.single_conn_mu.lockUncancelable(self.io);
             defer self.single_conn_mu.unlock(self.io);
             if (self.conn == null) try self.connect();
-            break :blk self.conn.?.batchInsert(self.allocator, table, columns, rows);
+            const r = self.conn.?.batchInsert(self.allocator, table, columns, rows);
+            if (r) |_| {} else |err| {
+                if (isConnPoisonError(err)) {
+                    self.conn.?.close();
+                    self.conn = null;
+                }
+            }
+            break :blk r;
         };
         return res catch |err| {
             if (!shouldFallbackBatchInsert(err)) return err;
@@ -6595,7 +6675,7 @@ pub const Client = struct {
             return Transaction{ .conn = conn, .pool = p, .allocator = self.allocator };
         }
         self.single_conn_mu.lockUncancelable(self.io);
-        defer self.single_conn_mu.unlock(self.io);
+        errdefer self.single_conn_mu.unlock(self.io);
         if (self.conn == null) {
             self.connect() catch |err| {
                 self.recordOutcomeError(err);
@@ -6612,7 +6692,9 @@ pub const Client = struct {
             return errors.Error.DatabaseError;
         };
         self.cb.recordSuccess(self.io);
-        return Transaction{ .conn = self.conn.?, .allocator = self.allocator };
+        // Transfer `single_conn_mu` ownership to `Transaction` until commit/rollback
+        // so concurrent callers cannot interleave on the same connection or close it.
+        return Transaction{ .conn = self.conn.?, .owner = self, .allocator = self.allocator };
     }
 
     pub fn transact(self: *Client, comptime T: type, fn_tx: *const fn (*Transaction) errors.ResultT(T)) errors.ResultT(T) {
@@ -6656,7 +6738,6 @@ pub const Client = struct {
     pub fn queryRow(self: *Client, comptime T: type, sql_str: []const u8, args: []const Value) !T {
         var rows = try self.query(sql_str, args);
         defer rows.deinit();
-        for (rows.rows) |*row| row.arena = &rows.arena;
         if (rows.rows.len == 0) return error.NotFound;
         const indices = try buildColumnIndices(self.allocator, T, rows.rows[0].columns);
         defer self.allocator.free(indices);
@@ -6678,7 +6759,6 @@ pub const Client = struct {
     pub fn queryRowBorrowed(self: *Client, comptime T: type, sql_str: []const u8, args: []const Value) !BorrowedRow(T) {
         var rows = try self.query(sql_str, args);
         errdefer rows.deinit();
-        for (rows.rows) |*row| row.arena = &rows.arena;
         if (rows.rows.len == 0) return error.NotFound;
         const indices = try buildColumnIndices(self.allocator, T, rows.rows[0].columns);
         defer self.allocator.free(indices);
@@ -6701,7 +6781,6 @@ pub const Client = struct {
     pub fn queryRowPartial(self: *Client, comptime T: type, sql_str: []const u8, args: []const Value) !T {
         var rows = try self.query(sql_str, args);
         defer rows.deinit();
-        for (rows.rows) |*row| row.arena = &rows.arena;
         if (rows.rows.len == 0) return error.NotFound;
         const indices = try buildColumnIndices(self.allocator, T, rows.rows[0].columns);
         defer self.allocator.free(indices);
@@ -6721,7 +6800,6 @@ pub const Client = struct {
     pub fn queryRowPartialBorrowed(self: *Client, comptime T: type, sql_str: []const u8, args: []const Value) !BorrowedRow(T) {
         var rows = try self.query(sql_str, args);
         errdefer rows.deinit();
-        for (rows.rows) |*row| row.arena = &rows.arena;
         if (rows.rows.len == 0) return error.NotFound;
         const indices = try buildColumnIndices(self.allocator, T, rows.rows[0].columns);
         defer self.allocator.free(indices);
@@ -6917,6 +6995,10 @@ pub const Client = struct {
 pub const Transaction = struct {
     conn: Conn,
     pool: ?*ConnPool = null,
+    /// Owning single-connection client when `pool == null`; `single_conn_mu`
+    /// is held for the lifetime of this transaction and released on
+    /// `releaseConn`/`discardConn`.
+    owner: ?*Client = null,
     allocator: std.mem.Allocator,
     finished: bool = false,
 
@@ -6940,20 +7022,33 @@ pub const Transaction = struct {
         return self.exec(sql_str, args);
     }
 
-    /// Return the pooled connection after a clean COMMIT/ROLLBACK.
+    /// Return the pooled connection (or release single-connection mutex) after
+    /// a clean COMMIT/ROLLBACK.
     fn releaseConn(self: *Transaction) void {
         if (self.pool) |p| {
             p.release(self.conn);
             self.pool = null;
         }
+        if (self.owner) |owner| {
+            self.owner = null;
+            owner.single_conn_mu.unlock(owner.io);
+        }
     }
 
     /// Failure-path counterpart of `releaseConn`: ending the transaction failed,
-    /// so the connection's state is unknown and it must not be pooled.
+    /// so the connection's state is unknown and it must not be reused.
     fn discardConn(self: *Transaction) void {
         if (self.pool) |p| {
             p.discard(self.conn);
             self.pool = null;
+        }
+        if (self.owner) |owner| {
+            self.owner = null;
+            if (owner.conn) |*c| {
+                c.close();
+                owner.conn = null;
+            }
+            owner.single_conn_mu.unlock(owner.io);
         }
     }
 
@@ -7068,7 +7163,6 @@ pub const Transaction = struct {
     pub fn queryRowBorrowed(self: *Transaction, allocator: std.mem.Allocator, comptime T: type, sql_str: []const u8, args: []const Value) !BorrowedRow(T) {
         var rows = try self.query(allocator, sql_str, args);
         errdefer rows.deinit();
-        for (rows.rows) |*row| row.arena = &rows.arena;
         if (rows.rows.len == 0) return error.NotFound;
         const indices = try buildColumnIndices(allocator, T, rows.rows[0].columns);
         defer allocator.free(indices);
@@ -7091,7 +7185,6 @@ pub const Transaction = struct {
     pub fn queryRowPartialBorrowed(self: *Transaction, allocator: std.mem.Allocator, comptime T: type, sql_str: []const u8, args: []const Value) !BorrowedRow(T) {
         var rows = try self.query(allocator, sql_str, args);
         errdefer rows.deinit();
-        for (rows.rows) |*row| row.arena = &rows.arena;
         if (rows.rows.len == 0) return error.NotFound;
         const indices = try buildColumnIndices(allocator, T, rows.rows[0].columns);
         defer allocator.free(indices);
@@ -11303,12 +11396,39 @@ test "transaction scan helpers match client for the same query" {
     };
     const Count = struct { n: i64 };
 
+    // Collect all client-side baselines BEFORE opening the single-connection
+    // transaction (`beginTx` exclusively holds `single_conn_mu` for the tx lifetime).
+    const c_partial = try client.queryRowsPartial(PartialUser, "SELECT id, name FROM users ORDER BY id", &.{});
+    defer c_partial.deinit(allocator);
+    const c_user = try client.queryRow(User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 1 }});
+    defer freeScanned(allocator, User, c_user);
+    const c_partial_row = try client.queryRowPartial(PartialUser, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 2 }});
+    defer freeScanned(allocator, PartialUser, c_partial_row);
+    try std.testing.expectError(error.NotFound, client.queryRow(User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 777 }}));
+    const c_rows = try client.queryRows(User, "SELECT id, name FROM users ORDER BY id", &.{});
+    defer c_rows.deinit(allocator);
+    var c_borrowed = try client.queryRowBorrowed(User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 1 }});
+    defer c_borrowed.deinit();
+    var c_partial_borrowed = try client.queryRowPartialBorrowed(PartialUser, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 2 }});
+    defer c_partial_borrowed.deinit();
+    const c_count = try client.queryScalar(Count, "SELECT COUNT(*) AS n FROM users", &.{});
+    const c_missing = try client.queryScalar(Count, "SELECT id AS n FROM users WHERE id = ?1", &.{.{ .int = 999 }});
+    const c_found = try client.findOne(User, "users", "id = ?1", &.{.{ .int = 2 }});
+    defer freeScanned(allocator, User, c_found);
+    const c_found_partial = try client.findOnePartial(PartialUser, "users", "name = ?1", &.{.{ .string = "Alice" }});
+    defer freeScanned(allocator, PartialUser, c_found_partial);
+    const c_all = try client.findAll(User, "users", null, &.{});
+    defer c_all.deinit(allocator);
+    const c_all_partial = try client.findAllPartial(PartialUser, "users", "name = ?1", &.{.{ .string = "Bob" }});
+    defer c_all_partial.deinit(allocator);
+    try std.testing.expectError(error.InvalidSqlIdentifier, client.findOne(User, "users; DROP TABLE users", "id = 1", &.{}));
+    try std.testing.expectError(error.UnsafeSqlFragment, client.findOne(User, "users", "id = 1; DROP TABLE users", &.{}));
+    try client.ping();
+
     var tx = try client.beginTx();
     defer tx.rollback() catch {};
 
     // --- queryRowsPartial ------------------------------------------------
-    const c_partial = try client.queryRowsPartial(PartialUser, "SELECT id, name FROM users ORDER BY id", &.{});
-    defer c_partial.deinit(allocator);
     const t_partial = try tx.queryRowsPartial(allocator, PartialUser, "SELECT id, name FROM users ORDER BY id", &.{});
     defer t_partial.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), c_partial.items.len);
@@ -11320,16 +11440,12 @@ test "transaction scan helpers match client for the same query" {
     }
 
     // --- queryRow / queryRowPartial (owned copies, tx names the allocator) --
-    const c_user = try client.queryRow(User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 1 }});
-    defer freeScanned(allocator, User, c_user);
     const t_user = try tx.queryRow(allocator, User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 1 }});
     defer freeScanned(allocator, User, t_user);
     try std.testing.expectEqual(c_user.id, t_user.id);
     try std.testing.expectEqualStrings(c_user.name, t_user.name);
     try std.testing.expectEqualStrings("Alice", t_user.name);
 
-    const c_partial_row = try client.queryRowPartial(PartialUser, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 2 }});
-    defer freeScanned(allocator, PartialUser, c_partial_row);
     const t_partial_row = try tx.queryRowPartial(allocator, PartialUser, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 2 }});
     defer freeScanned(allocator, PartialUser, t_partial_row);
     try std.testing.expectEqual(c_partial_row.id, t_partial_row.id);
@@ -11337,12 +11453,9 @@ test "transaction scan helpers match client for the same query" {
     try std.testing.expectEqual(c_partial_row.bio.len, t_partial_row.bio.len);
 
     // NotFound semantics are identical on both surfaces.
-    try std.testing.expectError(error.NotFound, client.queryRow(User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 777 }}));
     try std.testing.expectError(error.NotFound, tx.queryRow(allocator, User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 777 }}));
 
     // --- queryRows --------------------------------------------------------
-    const c_rows = try client.queryRows(User, "SELECT id, name FROM users ORDER BY id", &.{});
-    defer c_rows.deinit(allocator);
     const t_rows = try tx.queryRows(allocator, User, "SELECT id, name FROM users ORDER BY id", &.{});
     defer t_rows.deinit(allocator);
     try std.testing.expectEqual(c_rows.items.len, t_rows.items.len);
@@ -11350,57 +11463,43 @@ test "transaction scan helpers match client for the same query" {
 
     // --- queryRowBorrowed / queryRowPartialBorrowed ------------------------
     {
-        var c_row = try client.queryRowBorrowed(User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 1 }});
-        defer c_row.deinit();
         var t_row = try tx.queryRowBorrowed(allocator, User, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 1 }});
         defer t_row.deinit();
-        try std.testing.expectEqual(c_row.get().id, t_row.get().id);
-        try std.testing.expectEqualStrings(c_row.get().name, t_row.get().name);
+        try std.testing.expectEqual(c_borrowed.get().id, t_row.get().id);
+        try std.testing.expectEqualStrings(c_borrowed.get().name, t_row.get().name);
     }
     {
-        var c_row = try client.queryRowPartialBorrowed(PartialUser, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 2 }});
-        defer c_row.deinit();
         var t_row = try tx.queryRowPartialBorrowed(allocator, PartialUser, "SELECT id, name FROM users WHERE id = ?1", &.{.{ .int = 2 }});
         defer t_row.deinit();
-        try std.testing.expectEqual(c_row.get().id, t_row.get().id);
-        try std.testing.expectEqualStrings(c_row.get().name, t_row.get().name);
-        try std.testing.expectEqual(c_row.get().bio.len, t_row.get().bio.len);
+        try std.testing.expectEqual(c_partial_borrowed.get().id, t_row.get().id);
+        try std.testing.expectEqualStrings(c_partial_borrowed.get().name, t_row.get().name);
+        try std.testing.expectEqual(c_partial_borrowed.get().bio.len, t_row.get().bio.len);
         try std.testing.expectEqual(@as(usize, 0), t_row.get().bio.len);
     }
 
     // --- queryScalar (value copy; no freeScanned; NotFound → null) ---------
-    const c_count = try client.queryScalar(Count, "SELECT COUNT(*) AS n FROM users", &.{});
     const t_count = try tx.queryScalar(allocator, Count, "SELECT COUNT(*) AS n FROM users", &.{});
     try std.testing.expectEqual(c_count.?.n, t_count.?.n);
     try std.testing.expectEqual(@as(i64, 2), t_count.?.n);
-    const c_missing = try client.queryScalar(Count, "SELECT id AS n FROM users WHERE id = ?1", &.{.{ .int = 999 }});
     const t_missing = try tx.queryScalar(allocator, Count, "SELECT id AS n FROM users WHERE id = ?1", &.{.{ .int = 999 }});
     try std.testing.expect(c_missing == null);
     try std.testing.expect(t_missing == null);
 
     // --- findOne / findOnePartial / findAll / findAllPartial ---------------
-    const c_found = try client.findOne(User, "users", "id = ?1", &.{.{ .int = 2 }});
-    defer freeScanned(allocator, User, c_found);
     const t_found = try tx.findOne(allocator, User, "users", "id = ?1", &.{.{ .int = 2 }});
     defer freeScanned(allocator, User, t_found);
     try std.testing.expectEqual(c_found.id, t_found.id);
     try std.testing.expectEqualStrings(c_found.name, t_found.name);
 
-    const c_found_partial = try client.findOnePartial(PartialUser, "users", "name = ?1", &.{.{ .string = "Alice" }});
-    defer freeScanned(allocator, PartialUser, c_found_partial);
     const t_found_partial = try tx.findOnePartial(allocator, PartialUser, "users", "name = ?1", &.{.{ .string = "Alice" }});
     defer freeScanned(allocator, PartialUser, t_found_partial);
     try std.testing.expectEqual(c_found_partial.id, t_found_partial.id);
     try std.testing.expectEqual(c_found_partial.bio.len, t_found_partial.bio.len);
 
-    const c_all = try client.findAll(User, "users", null, &.{});
-    defer c_all.deinit(allocator);
     const t_all = try tx.findAll(allocator, User, "users", null, &.{});
     defer t_all.deinit(allocator);
     try std.testing.expectEqual(c_all.items.len, t_all.items.len);
 
-    const c_all_partial = try client.findAllPartial(PartialUser, "users", "name = ?1", &.{.{ .string = "Bob" }});
-    defer c_all_partial.deinit(allocator);
     const t_all_partial = try tx.findAllPartial(allocator, PartialUser, "users", "name = ?1", &.{.{ .string = "Bob" }});
     defer t_all_partial.deinit(allocator);
     try std.testing.expectEqual(c_all_partial.items.len, t_all_partial.items.len);
@@ -11408,15 +11507,12 @@ test "transaction scan helpers match client for the same query" {
     try std.testing.expectEqual(c_all_partial.items[0].bio.len, t_all_partial.items[0].bio.len);
 
     // The injection gates fire identically on both surfaces.
-    try std.testing.expectError(error.InvalidSqlIdentifier, client.findOne(User, "users; DROP TABLE users", "id = 1", &.{}));
     try std.testing.expectError(error.InvalidSqlIdentifier, tx.findOne(allocator, User, "users; DROP TABLE users", "id = 1", &.{}));
-    try std.testing.expectError(error.UnsafeSqlFragment, client.findOne(User, "users", "id = 1; DROP TABLE users", &.{}));
     try std.testing.expectError(error.UnsafeSqlFragment, tx.findOne(allocator, User, "users", "id = 1; DROP TABLE users", &.{}));
     try std.testing.expectError(error.UnsafeSqlFragment, tx.findAll(allocator, User, "users", "name = 'Alice'", &.{}));
 
     // --- Ctx variants: every new method is instantiated, not just declared --
     const ctx = SqlContext.withTimeout(5_000);
-    try client.ping();
     try tx.ping();
     try tx.pingCtx(ctx);
     {
@@ -11484,19 +11580,22 @@ test "transaction scan helpers match client for the same query" {
     }
 
     // --- batchExec (write path; compared on affected rows) -----------------
-    const client_batch = [_][]const Value{
-        &.{ .{ .string = "ClientBatch1" }, .{ .string = "cb1@example.com" } },
-        &.{ .{ .string = "ClientBatch2" }, .{ .string = "cb2@example.com" } },
-    };
-    const c_batch = try client.batchExec("INSERT INTO users (name, email) VALUES (?1, ?2)", &client_batch);
-    defer allocator.free(c_batch);
-
     const ctx_batch = [_][]const Value{
         &.{ .{ .string = "TxBatch1" }, .{ .string = "tb1@example.com" } },
         &.{ .{ .string = "TxBatch2" }, .{ .string = "tb2@example.com" } },
     };
     const t_batch = try tx.batchExecCtx(ctx, allocator, "INSERT INTO users (name, email) VALUES (?1, ?2)", &ctx_batch);
     defer allocator.free(t_batch);
+
+    // End the single-connection tx before calling `client.batchExec`.
+    try tx.rollback();
+
+    const client_batch = [_][]const Value{
+        &.{ .{ .string = "ClientBatch1" }, .{ .string = "cb1@example.com" } },
+        &.{ .{ .string = "ClientBatch2" }, .{ .string = "cb2@example.com" } },
+    };
+    const c_batch = try client.batchExec("INSERT INTO users (name, email) VALUES (?1, ?2)", &client_batch);
+    defer allocator.free(c_batch);
 
     try std.testing.expectEqual(c_batch.len, t_batch.len);
     for (c_batch, t_batch) |c, t| try std.testing.expectEqual(c.rows_affected, t.rows_affected);
@@ -11864,7 +11963,7 @@ test "scanStruct indexed string-dupe allocation failure is OutOfMemory" {
     const allocator = std.testing.allocator;
     const columns = [_][]const u8{"name"};
     const values = [_]?Value{.{ .string = "ada" }};
-    const row = Row{ .arena = undefined, .columns = &columns, .values = &values };
+    const row = Row{ .columns = &columns, .values = &values };
     const Named = struct { name: []const u8 };
 
     // The column-indexed path, the one `buildColumnIndices` feeds.
@@ -11878,7 +11977,7 @@ test "scanStruct linear-scan string-dupe allocation failure is OutOfMemory" {
     const allocator = std.testing.allocator;
     const columns = [_][]const u8{"name"};
     const values = [_]?Value{.{ .string = "ada" }};
-    const row = Row{ .arena = undefined, .columns = &columns, .values = &values };
+    const row = Row{ .columns = &columns, .values = &values };
     const Named = struct { name: []const u8 };
 
     // The fallback that matches the field name against the row's column names.
@@ -12715,17 +12814,17 @@ test "scanStruct rejects type mismatch and integer overflow without panicking" {
 
     // Non-string value mapped into []const u8 must return DatabaseError (not panic).
     const bad_str_vals = [_]?Value{ .{ .int = 1 }, .{ .int = 2 }, .{ .int = 99 } };
-    const bad_str_row = Row{ .arena = undefined, .columns = &cols, .values = &bad_str_vals };
+    const bad_str_row = Row{ .columns = &cols, .values = &bad_str_vals };
     try std.testing.expectError(error.DatabaseError, scanStruct(allocator, S, bad_str_row, false, null, false));
 
     // Out-of-range integer for i32 must return DatabaseError (not @intCast panic).
     const bad_i32_vals = [_]?Value{ .{ .int = @as(i64, std.math.maxInt(i32)) + 1 }, .{ .int = 2 }, .{ .string = "ok" } };
-    const bad_i32_row = Row{ .arena = undefined, .columns = &cols, .values = &bad_i32_vals };
+    const bad_i32_row = Row{ .columns = &cols, .values = &bad_i32_vals };
     try std.testing.expectError(error.DatabaseError, scanStruct(allocator, S, bad_i32_row, false, null, false));
 
     // Negative integer for u8 must return DatabaseError.
     const bad_u8_vals = [_]?Value{ .{ .int = 1 }, .{ .int = -1 }, .{ .string = "ok" } };
-    const bad_u8_row = Row{ .arena = undefined, .columns = &cols, .values = &bad_u8_vals };
+    const bad_u8_row = Row{ .columns = &cols, .values = &bad_u8_vals };
     try std.testing.expectError(error.DatabaseError, scanStruct(allocator, S, bad_u8_row, false, null, false));
 }
 
@@ -12737,7 +12836,7 @@ test "scanStruct frees partially duped string fields on OOM" {
     };
     const cols = [_][]const u8{ "a", "b", "c" };
     const vals = [_]?Value{ .{ .string = "alpha" }, .{ .string = "beta" }, .{ .string = "gamma" } };
-    const row = Row{ .arena = undefined, .columns = &cols, .values = &vals };
+    const row = Row{ .columns = &cols, .values = &vals };
 
     var fail_idx: usize = 0;
     while (fail_idx < 5) : (fail_idx += 1) {
@@ -13421,4 +13520,58 @@ test "typeHasStrings detects bare and optional string slices and mysqlErrnoToErr
     try std.testing.expect(!typeHasStrings(i64));
     try std.testing.expect(!typeHasStrings(?i64));
     try std.testing.expectEqual(error.ConstraintViolation, mysqlErrnoToError(3819));
+}
+
+test "pgDecodeNumeric preserves leading fractional zeros when weight < -1" {
+    const a = std.testing.allocator;
+    // PostgreSQL binary NUMERIC format: ndigits(u16), weight(i16), sign(u16), dscale(u16), digits[ndigits](u16)
+    // 0.00005 => ndigits=1, weight=-2, sign=0, dscale=5, digit[0]=5000 (5000 * 10000^-2 = 0.00005000)
+    const raw_5e5 = [_]u8{ 0, 1, 0xff, 0xfe, 0, 0, 0, 5, 0x13, 0x88 };
+    const v1 = try pgDecodeNumeric(a, &raw_5e5);
+    defer a.free(v1.string);
+    try std.testing.expectEqualStrings("0.00005", v1.string);
+
+    // -0.00000001 => ndigits=1, weight=-2, sign=0x4000, dscale=8, digit[0]=1
+    const raw_neg = [_]u8{ 0, 1, 0xff, 0xfe, 0x40, 0x00, 0, 8, 0, 1 };
+    const v2 = try pgDecodeNumeric(a, &raw_neg);
+    defer a.free(v2.string);
+    try std.testing.expectEqualStrings("-0.00000001", v2.string);
+}
+
+test "pgFormatInet masks non-byte-aligned IPv6 CIDR host bits" {
+    const a = std.testing.allocator;
+    // IPv6 family=3, prefix_len=36, is_cidr=true, addr_len=16
+    // bytes: 20 01 0d b8 ff ff ... with /36 -> byte[4] (0xff) must be masked to 0xf0, bytes[5..16] zeroed.
+    const addr = [_]u8{
+        0x20, 0x01, 0x0d, 0xb8,
+        0xff, 0xff, 0xaa, 0xbb,
+        0xcc, 0xdd, 0xee, 0xff,
+        0x11, 0x22, 0x33, 0x44,
+    };
+    const formatted = try pgFormatInet(a, 3, 36, true, &addr);
+    defer a.free(formatted);
+    try std.testing.expectEqualStrings("2001:0db8:f000:0000:0000:0000:0000:0000/36", formatted);
+}
+
+test "validateSqlChars rejects PostgreSQL dollar-quoted string literals" {
+    try std.testing.expectError(error.UnsafeSqlFragment, validateSqlChars("SELECT $$admin$$"));
+    try std.testing.expectError(error.UnsafeSqlFragment, validateSqlChars("SELECT $tag$value$tag$"));
+    // Positional PG parameters ($1, $2) remain valid.
+    try validateSqlChars("SELECT id FROM users WHERE id = $1 AND tenant_id = $2");
+}
+
+test "Rows.allocator stays valid after Rows is returned by value" {
+    if (!DriverFeatures.sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var db = try Client.open(allocator, std.testing.io, .{
+        .driver = .sqlite,
+        .sqlite_path = ":memory:",
+    });
+    defer db.deinit();
+
+    var rows = try db.query("SELECT 42 AS answer", &.{});
+    defer rows.deinit();
+    try std.testing.expectEqual(@as(usize, 1), rows.rows.len);
+    const scratch = try rows.allocator().dupe(u8, "arena-owned");
+    try std.testing.expectEqualStrings("arena-owned", scratch);
 }

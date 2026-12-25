@@ -64,6 +64,7 @@ pub const Container = struct {
         self.deinitialized = true;
         var iter = self.services.iterator();
         while (iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.*.destroy(self.allocator);
         }
         self.services.deinit();
@@ -85,6 +86,11 @@ pub const Container = struct {
         const gop = try self.services.getOrPut(name);
         if (gop.found_existing) {
             gop.value_ptr.*.destroy(self.allocator);
+        } else {
+            gop.key_ptr.* = self.allocator.dupe(u8, name) catch |err| {
+                self.services.removeByPtr(gop.key_ptr);
+                return err;
+            };
         }
         gop.value_ptr.* = wrapper;
     }
@@ -99,6 +105,11 @@ pub const Container = struct {
         const gop = try self.services.getOrPut(name);
         if (gop.found_existing) {
             gop.value_ptr.*.destroy(self.allocator);
+        } else {
+            gop.key_ptr.* = self.allocator.dupe(u8, name) catch |err| {
+                self.services.removeByPtr(gop.key_ptr);
+                return err;
+            };
         }
         gop.value_ptr.* = wrapper;
     }
@@ -161,6 +172,7 @@ pub const Container = struct {
             return;
         }
         if (self.services.fetchRemove(name)) |kv| {
+            self.allocator.free(kv.key);
             kv.value.destroy(self.allocator);
         }
     }
@@ -400,4 +412,20 @@ test "Container register overwrite destroys previous owned service without leak"
 
     try std.testing.expectEqual(@as(usize, 1), container.serviceCount());
     try std.testing.expectEqual(@as(i32, 2), container.get(Svc, "svc").?.v);
+}
+
+test "Container owns key copies after caller frees dynamic name" {
+    const allocator = std.testing.allocator;
+    var container = Container.init(allocator);
+    defer container.deinit();
+
+    var val: u64 = 99;
+    {
+        const dyn_name = try allocator.dupe(u8, "ephemeral-service-key");
+        defer allocator.free(dyn_name);
+        try container.registerBorrowed(u64, dyn_name, &val);
+    }
+    try std.testing.expectEqual(@as(u64, 99), container.get(u64, "ephemeral-service-key").?.*);
+    container.remove("ephemeral-service-key");
+    try std.testing.expect(!container.contains("ephemeral-service-key"));
 }

@@ -22,6 +22,11 @@ pub fn startAllWith(modules: *ApplicationModules, ctx: ?*ModuleContext) !void {
 
     var started_count: usize = 0;
     errdefer {
+        // Give the host a chance to stop & join runtime workers/tickers before
+        // started modules tear down their state (matches `Application.stop()`).
+        if (ctx) |base| {
+            if (base.on_before_rollback) |hook| hook.run(hook.ctx);
+        }
         // Stop already-started modules in REVERSE order on failure
         var i: usize = started_count;
         while (i > 0) {
@@ -43,7 +48,7 @@ pub fn startAllWith(modules: *ApplicationModules, ctx: ?*ModuleContext) !void {
             const base = ctx orelse {
                 if (module.init_fn) |init| {
                     init(module.ptr) catch |err| {
-                        std.log.err("Failed to start module '{s}': {s}", .{ module_name, @errorName(err) });
+                        std.log.warn("Failed to start module '{s}': {s}", .{ module_name, @errorName(err) });
                         return ZmoduError.ModuleInitializationFailed;
                     };
                     started_count = idx + 1;
@@ -59,12 +64,12 @@ pub fn startAllWith(modules: *ApplicationModules, ctx: ?*ModuleContext) !void {
             var module_ctx = base.*;
             module_ctx.module_name = module_name;
             init_ctx(module.ptr, &module_ctx) catch |err| {
-                std.log.err("Failed to start module '{s}': {s}", .{ module_name, @errorName(err) });
+                std.log.warn("Failed to start module '{s}': {s}", .{ module_name, @errorName(err) });
                 return ZmoduError.ModuleInitializationFailed;
             };
         } else if (module.init_fn) |init| {
             init(module.ptr) catch |err| {
-                std.log.err("Failed to start module '{s}': {s}", .{ module_name, @errorName(err) });
+                std.log.warn("Failed to start module '{s}': {s}", .{ module_name, @errorName(err) });
                 return ZmoduError.ModuleInitializationFailed;
             };
         }
