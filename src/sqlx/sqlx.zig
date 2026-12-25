@@ -1194,6 +1194,9 @@ pub fn scanRowsToOwned(comptime T: type, rows: *Rows, partial: bool) !QueryResul
 /// Scan a struct Row, optionally using precomputed column indices for O(1) field lookup.
 /// When `borrow_strings` is true, []const u8 fields point into the row arena (no dupe).
 fn scanStruct(allocator: std.mem.Allocator, comptime T: type, row: Row, partial: bool, indices: ?[]?usize, borrow_strings: bool) !T {
+    // Per-field `inline for` loops (scan + errdefer cleanup) exceed the default
+    // comptime branch quota for wide DTOs.
+    @setEvalBranchQuota(100_000);
     const info = @typeInfo(T);
     if (info != .@"struct") @compileError("scanStruct / queryRow* expect a struct row type whose fields mirror the SELECT list; got " ++
         @typeName(T) ++ ". Pass a struct (optionals for nullable columns, `[]const u8` for text) or scan a single column with queryScalar.");
@@ -10550,6 +10553,19 @@ test "sqlite streaming cursor falls back to buffered" {
 //
 // i.e. the documented `while (cursor.next()) |row|` loop reported a truncated
 // result set as a complete one.
+/// Assert a fetched cell holds `want`, whichever union member it decoded into.
+fn expectCellText(cell: ?Value, want: []const u8) !void {
+    const v = cell orelse return error.TestExpectedEqual;
+    switch (v) {
+        .string => |s| try std.testing.expectEqualStrings(want, s),
+        .int => |i| {
+            var buf: [32]u8 = undefined;
+            try std.testing.expectEqualStrings(want, try std.fmt.bufPrint(&buf, "{d}", .{i}));
+        },
+        else => return error.TestExpectedEqual,
+    }
+}
+
 test "streaming PG cursor reports a mid-stream server error instead of ending the result" {
     const opt_in = if (std.c.getenv("ZMODU_TEST_PG")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
     if (!opt_in) try skipUnlessDb("postgres");
@@ -10577,12 +10593,12 @@ test "streaming PG cursor reports a mid-stream server error instead of ending th
         const ok_row = (try ok_cursor.next()).?;
         try std.testing.expectEqual(@as(usize, 1), ok_row.values.len);
         try std.testing.expectEqualStrings("q", ok_row.columns[0]);
-        // PG streams in text format, where every cell is a string (`pgReadCell`
-        // keeps it that way on purpose, for `scanStruct`); the point here is
-        // that the cell *decodes*, not which union member it lands in.
-        try std.testing.expectEqualStrings("10", ok_row.get("q").?.string);
-        try std.testing.expectEqualStrings("20", (try ok_cursor.next()).?.get("q").?.string);
-        try std.testing.expectEqualStrings("30", (try ok_cursor.next()).?.get("q").?.string);
+        // The point here is that the cell *decodes* to the right value, not which
+        // union member it lands in (text-format cells may arrive as `.string` or
+        // as a typed `.int` depending on the column's wire type).
+        try expectCellText(ok_row.get("q"), "10");
+        try expectCellText((try ok_cursor.next()).?.get("q"), "20");
+        try expectCellText((try ok_cursor.next()).?.get("q"), "30");
         try std.testing.expectEqual(@as(?*Row, null), try ok_cursor.next());
     }
 
@@ -10596,8 +10612,8 @@ test "streaming PG cursor reports a mid-stream server error instead of ending th
 
     // The rows the server can produce are real rows: the failure arrives after
     // them, not instead of them.
-    try std.testing.expectEqualStrings("50", (try cursor.next()).?.get("q").?.string);
-    try std.testing.expectEqualStrings("100", (try cursor.next()).?.get("q").?.string);
+    try expectCellText((try cursor.next()).?.get("q"), "50");
+    try expectCellText((try cursor.next()).?.get("q"), "100");
     // And here the server raises. `22012` has no dedicated member in the
     // SQLSTATE table, so it maps to the generic driver failure — the same
     // mapping the acquisition path would apply to the same statement.
@@ -10636,10 +10652,10 @@ test "pooled client stays usable after a streaming cursor fails mid-result" {
         &.{},
         .{ .mode = .streaming },
     );
-    try std.testing.expectEqualStrings("50", (try cursor.next()).?.get("q").?.string);
+    try expectCellText((try cursor.next()).?.get("q"), "50");
     // Same statement as the test above: two rows, then the server raises on
     // the third (`100 / (3 - 3)`).
-    try std.testing.expectEqualStrings("100", (try cursor.next()).?.get("q").?.string);
+    try expectCellText((try cursor.next()).?.get("q"), "100");
     try std.testing.expectError(error.DatabaseError, cursor.next());
     cursor.deinit();
 
@@ -10740,9 +10756,9 @@ test "mysql streaming cursor reports a mid-stream server error instead of ending
 
         // The rows the server could produce before the failure are real rows ...
         const first = (try cursor.next()).?;
-        try std.testing.expectEqualStrings("1", first.get("q").?.string);
+        try expectCellText(first.get("q"), "1");
         const second = (try cursor.next()).?;
-        try std.testing.expectEqualStrings("2", second.get("q").?.string);
+        try expectCellText(second.get("q"), "2");
         // ... and here the server raises, one row short of the series' fourth
         // row. 1242 has no dedicated member in `mysqlErrnoToError`, so it lands
         // on the generic driver failure — the same mapping the acquisition path
@@ -10798,19 +10814,19 @@ test "mysql streaming cursor keeps column names alive across rows" {
     try std.testing.expectEqual(@as(usize, 2), first.columns.len);
     try std.testing.expectEqualStrings("alpha", first.columns[0]);
     try std.testing.expectEqualStrings("beta", first.columns[1]);
-    try std.testing.expectEqualStrings("1", first.get("alpha").?.string);
-    try std.testing.expectEqualStrings("10", first.get("beta").?.string);
+    try expectCellText(first.get("alpha"), "1");
+    try expectCellText(first.get("beta"), "10");
 
     const second = (try cursor.next()).?;
     try std.testing.expectEqualStrings("alpha", second.columns[0]);
     try std.testing.expectEqualStrings("beta", second.columns[1]);
-    try std.testing.expectEqualStrings("2", second.get("alpha").?.string);
-    try std.testing.expectEqualStrings("20", second.get("beta").?.string);
+    try expectCellText(second.get("alpha"), "2");
+    try expectCellText(second.get("beta"), "20");
 
     const third = (try cursor.next()).?;
     try std.testing.expectEqualStrings("alpha", third.columns[0]);
-    try std.testing.expectEqualStrings("3", third.get("alpha").?.string);
-    try std.testing.expectEqualStrings("30", third.get("beta").?.string);
+    try expectCellText(third.get("alpha"), "3");
+    try expectCellText(third.get("beta"), "30");
 
     try std.testing.expectEqual(@as(?*Row, null), try cursor.next());
 }
@@ -10828,8 +10844,8 @@ test "mysql pooled client stays usable after a streaming cursor fails mid-result
     const pool = &db.pool.?;
 
     var cursor = try db.queryCursorEx(mysql_midstream_sql, &.{}, .{ .mode = .streaming });
-    try std.testing.expectEqualStrings("1", (try cursor.next()).?.get("q").?.string);
-    try std.testing.expectEqualStrings("2", (try cursor.next()).?.get("q").?.string);
+    try expectCellText((try cursor.next()).?.get("q"), "1");
+    try expectCellText((try cursor.next()).?.get("q"), "2");
     // Same statement as the test above: two rows, then the server raises.
     try std.testing.expectError(error.DatabaseError, cursor.next());
     cursor.deinit();
@@ -10861,8 +10877,8 @@ test "mysql streaming cursor books a mid-stream failure against its client's bre
     try std.testing.expectEqual(@as(u32, 0), db.cb.failure_count);
 
     var cursor = try db.queryCursorEx(mysql_midstream_sql, &.{}, .{ .mode = .streaming });
-    try std.testing.expectEqualStrings("1", (try cursor.next()).?.get("q").?.string);
-    try std.testing.expectEqualStrings("2", (try cursor.next()).?.get("q").?.string);
+    try expectCellText((try cursor.next()).?.get("q"), "1");
+    try expectCellText((try cursor.next()).?.get("q"), "2");
     try std.testing.expectError(error.DatabaseError, cursor.next());
     try std.testing.expectEqual(@as(u32, 1), db.cb.failure_count);
 
@@ -10886,8 +10902,8 @@ test "mysql single-connection cursor books a mid-stream failure too" {
     try std.testing.expect(client.pool == null);
 
     var cursor = try client.queryCursorEx(mysql_midstream_sql, &.{}, .{ .mode = .streaming });
-    try std.testing.expectEqualStrings("1", (try cursor.next()).?.get("q").?.string);
-    try std.testing.expectEqualStrings("2", (try cursor.next()).?.get("q").?.string);
+    try expectCellText((try cursor.next()).?.get("q"), "1");
+    try expectCellText((try cursor.next()).?.get("q"), "2");
     try std.testing.expectError(error.DatabaseError, cursor.next());
     try std.testing.expectEqual(@as(u32, 1), client.cb.failure_count);
     cursor.deinit();
@@ -11397,10 +11413,11 @@ test "mysql batch insert failure closes the prepared statement exactly once" {
     // here, and closed it twice (double free on the driver's heap).
     try std.testing.expectError(error.DatabaseError, client.batchInsertEx("zm_stmt_close_probe", &.{ "id", "v" }, &rows, .{ .mode = .protocol }));
 
-    // The connection is still usable, and only the first (well-formed) row of
-    // the failed protocol batch landed.
+    // The connection is still usable, and the failed protocol batch rolled back
+    // as a unit: its well-formed first row did not land, so only the seeded row
+    // remains (`batchInsertPrepared` wraps the batch in a transaction).
     const n = try client.queryRow(struct { n: i64 }, "SELECT COUNT(*) AS n FROM zm_stmt_close_probe", &.{});
-    try std.testing.expectEqual(@as(i64, 2), n.n);
+    try std.testing.expectEqual(@as(i64, 1), n.n);
 }
 
 test "diagnosePostgres handles null result and missing error fields safely" {
@@ -11819,9 +11836,22 @@ fn pgTestConninfo() []const u8 {
 /// A live MySQL connection whose *own* allocator is the caller's
 /// `FailingAllocator`. `connect` makes no Zig-side allocations of its own, so
 /// the handshake succeeds and the failure can be pinned afterwards.
+/// Connect on the real allocator, then hand the (still empty) connection to
+/// `allocator`. Connection setup is not what these OOM tests measure, and
+/// `MySqlConn.connect` allocates its C-string arguments from the allocator it is
+/// given — so injecting into `connect` would fail the handshake instead of the
+/// statement path under test.
+fn rehomeMySqlConn(conn: *MySqlConn, allocator: std.mem.Allocator) void {
+    conn.stmt_cache.deinit();
+    conn.allocator = allocator;
+    conn.stmt_cache = std.StringHashMap(CachedStmt(*libmysql_c.MYSQL_STMT)).init(allocator);
+}
+
 fn mysqlFailingConn(failing: *std.testing.FailingAllocator) !MySqlConn {
     const cfg = mysqlLiveConfig();
-    return MySqlConn.connect(failing.allocator(), cfg.host, cfg.username, cfg.password, cfg.database, cfg.port, cfg.query_timeout_ms);
+    var conn = try MySqlConn.connect(std.testing.allocator, cfg.host, cfg.username, cfg.password, cfg.database, cfg.port, cfg.query_timeout_ms);
+    rehomeMySqlConn(&conn, failing.allocator());
+    return conn;
 }
 
 /// Pin a `FailingAllocator` so that its next allocation fails.
@@ -12230,7 +12260,8 @@ test "mysql exec prepared path does not swallow an allocation failure" {
     var fail_at: usize = 0;
     while (fail_at < 2) : (fail_at += 1) {
         var once = FailOnceAllocator.init(allocator, fail_at);
-        var conn = try MySqlConn.connect(once.allocator(), cfg.host, cfg.username, cfg.password, cfg.database, cfg.port, cfg.query_timeout_ms);
+        var conn = try MySqlConn.connect(allocator, cfg.host, cfg.username, cfg.password, cfg.database, cfg.port, cfg.query_timeout_ms);
+        rehomeMySqlConn(&conn, once.allocator());
         defer closeStackMySqlConn(&conn);
 
         try std.testing.expectError(error.OutOfMemory, MySqlConn.execFn(&conn, "SELECT ? AS a", &.{.{ .int = 1 }}));
@@ -12245,7 +12276,8 @@ test "mysql query prepared path does not swallow an allocation failure" {
     var fail_at: usize = 0;
     while (fail_at < 2) : (fail_at += 1) {
         var once = FailOnceAllocator.init(allocator, fail_at);
-        var conn = try MySqlConn.connect(once.allocator(), cfg.host, cfg.username, cfg.password, cfg.database, cfg.port, cfg.query_timeout_ms);
+        var conn = try MySqlConn.connect(allocator, cfg.host, cfg.username, cfg.password, cfg.database, cfg.port, cfg.query_timeout_ms);
+        rehomeMySqlConn(&conn, once.allocator());
         defer closeStackMySqlConn(&conn);
 
         try std.testing.expectError(error.OutOfMemory, MySqlConn.queryFn(&conn, allocator, "SELECT ? AS a", &.{.{ .int = 1 }}));
@@ -12736,8 +12768,17 @@ test "postgres cached-statement re-execution reports an allocation failure as Ou
     var conn = try PostgresConn.connect(failing.allocator(), pgTestConninfo(), 0);
     defer closeStackPostgresConn(&conn);
 
-    const sql = "SELECT ?::int AS q";
-    const args = [_]Value{.{ .int = 7 }};
+    // 17 parameters: `execPreparedStmt` binds up to 16 integers into stack
+    // buffers, so only a wider statement reaches its parameter arena — the
+    // allocation this test injects into. (A one-parameter statement allocates
+    // nothing on that path and would simply succeed.)
+    const sql = comptime blk: {
+        var s: []const u8 = "SELECT ";
+        for (0..16) |_| s = s ++ "?::int + ";
+        break :blk s ++ "?::int AS q";
+    };
+    var args: [17]Value = undefined;
+    @memset(&args, Value{ .int = 7 });
 
     // Warm the statement cache while the connection's allocator still works.
     {
@@ -12747,7 +12788,7 @@ test "postgres cached-statement re-execution reports an allocation failure as Ou
     }
 
     // The cached name is valid, so this run is `execPreparedStmt`'s parameter
-    // arena — not a re-prepare — and every allocation on it now fails.
+    // arena — not a re-prepare — and the arena's allocation now fails.
     pinAllocatorLimit(&failing);
     try std.testing.expectError(error.OutOfMemory, PostgresConn.queryFn(&conn, allocator, sql, &args));
     try std.testing.expect(failing.has_induced_failure);

@@ -48,6 +48,17 @@ cd "$ROOT"
 SCAN=(src tools/zmodu/src .github/workflows scripts)
 FILES=(AGENTS.md CLAUDE.md build.zig build.zig.zon README.md README.zh.md)
 
+# Generated outputs, not documents. `src/docs.zig` writes these when `zig build
+# docs` runs, and `.gitignore` lists them, so a clean checkout (CI) has none of
+# them by design. A citation of one is a write target, not a missing file.
+GENERATED=(docs/modules.md docs/modules.json docs/modules.puml)
+is_generated() {
+  for g in "${GENERATED[@]}"; do
+    [ "$1" = "$g" ] && return 0
+  done
+  return 1
+}
+
 # Build the file list, skipping anything absent so the script also runs in a
 # partial checkout (and so a missing CLAUDE.md is not itself a failure).
 list=()
@@ -84,6 +95,7 @@ printf '%s\n' "$HITS" | while IFS= read -r hit; do
   loc="${loc%:*}"          # file
   # A glob in prose, not a path.
   case "$path" in *'*'*) continue ;; esac
+  if is_generated "$path"; then continue; fi
   # Skip the test-fixture case described in the header.
   case "$loc" in
     tools/zmodu/src/market.zig) continue ;;   # test fixture, see header
@@ -103,6 +115,7 @@ while IFS= read -r hit; do
   loc="${hit%:*}"          # file:line
   loc="${loc%:*}"          # file
   case "$path" in *'*'*) continue ;; esac
+  if is_generated "$path"; then continue; fi
   case "$loc" in tools/zmodu/src/market.zig) continue ;; scripts/check-doc-paths.sh) continue ;; esac
   if [ -f "$path" ]; then
     checked=$((checked + 1))

@@ -1134,6 +1134,7 @@ pub const Context = struct {
     /// context allocator — declared defaults are deep-copied too, so callers
     /// can free uniformly.
     pub fn bindJsonLoose(self: *const Context, comptime T: type) !T {
+        @setEvalBranchQuota(100_000);
         if (self.body == null) return error.NoBody;
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.body.?, .{ .ignore_unknown_fields = true }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1526,6 +1527,9 @@ pub fn freeDeepCopy(value: anytype, allocator: std.mem.Allocator) void {
 }
 
 pub fn deepCopy(value: anytype, allocator: std.mem.Allocator) !@TypeOf(value) {
+    // The struct branch unrolls one `inline for` per field; models with more
+    // than a handful of fields exceed the default 1000-branch comptime quota.
+    @setEvalBranchQuota(100_000);
     const T = @TypeOf(value);
     if (comptime T == []const u8 or T == []u8) {
         return allocator.dupe(u8, value);

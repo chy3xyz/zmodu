@@ -472,11 +472,17 @@ pub fn build(b: *std.Build) void {
     // are never analyzed — linking them would make every `bench-http`
     // invocation pay a full Debug compile of three C drivers.
 
+    // These load/bench tools drive raw POSIX sockets (`src/core/sockread.zig`:
+    // setsockopt, shutdown, MSG_NOSIGNAL) and do not build for Windows. They are
+    // installed only where they can compile, so `zig build -Dtarget=x86_64-windows`
+    // still checks the library and every other executable.
+    const posix_only_tools = target.result.os.tag != .windows;
+
     const bench_http_exe = b.addExecutable(.{
         .name = "bench-http",
         .root_module = bench_http_mod,
     });
-    b.installArtifact(bench_http_exe);
+    if (posix_only_tools) b.installArtifact(bench_http_exe);
     const run_bench_http = b.addRunArtifact(bench_http_exe);
     run_bench_http.addPassthruArgs();
     // A cached run would print nothing on the second invocation.
@@ -497,7 +503,7 @@ pub fn build(b: *std.Build) void {
         .name = "bench-bus-fanout",
         .root_module = bench_bus_mod,
     });
-    b.installArtifact(bench_bus_exe);
+    if (posix_only_tools) b.installArtifact(bench_bus_exe);
     const run_bench_bus = b.addRunArtifact(bench_bus_exe);
     run_bench_bus.addPassthruArgs();
     run_bench_bus.has_side_effects = true;
@@ -517,7 +523,7 @@ pub fn build(b: *std.Build) void {
         .name = "ws-capacity",
         .root_module = ws_cap_mod,
     });
-    b.installArtifact(ws_cap_exe);
+    if (posix_only_tools) b.installArtifact(ws_cap_exe);
     // Install-only (like cluster-node): the process serves until killed; OrbStack
     // soak drives `zig-out/bin/ws-capacity` inside Docker — do not attach a run step.
     const ws_cap_step = b.step("ws-capacity", "Build WS capacity server (#14): zig build ws-capacity -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu.2.34 -Ddb=none");
