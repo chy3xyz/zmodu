@@ -33,7 +33,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Time = @import("../core/Time.zig");
-const errors = @import("errors.zig");
+pub const errors = @import("errors.zig");
 const breaker = @import("breaker.zig");
 
 const enable_sqlite = blk: {
@@ -5939,12 +5939,28 @@ pub const Span = struct {
     }
 };
 
+/// External connection factory for adapting a third-party or already-pooled
+/// SQL driver (such as `zmodu_zent` wrapping `zent.driver.Driver` / `ConnPool`)
+/// into `sqlx.Client`, without linking zmodu's C drivers (`-Ddb=none` works).
+pub const ExternalConnFactory = struct {
+    ptr: *anyopaque,
+    open: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) errors.ResultT(Conn),
+    /// Optional teardown called by `Client.deinit()` after all connections are closed.
+    deinit: ?*const fn (ptr: *anyopaque) void = null,
+    /// Set `true` when the underlying driver is already thread-safe and pooled
+    /// (e.g. `zent.sql_pool.ConnPool.asDriver()`). Queries and execs then bypass
+    /// `single_conn_mu`, and each `beginTx()` opens an independent `Conn`
+    /// wrapper that is closed on `commit()`/`rollback()`.
+    internally_pooled: bool = false,
+};
+
 /// SQLx client - unified SQL client
 pub const Client = struct {
     allocator: std.mem.Allocator,
     config: Config,
     conn: ?Conn = null,
     pool: ?ConnPool = null,
+    external: ?ExternalConnFactory = null,
     /// Guard for lazy `ConnPool` creation/rebind (fast-path read via `pool_ready`).
     init_mu: std.Io.Mutex = .init,
     pool_ready: std.atomic.Value(bool) = .init(false),
@@ -5990,6 +6006,34 @@ pub const Client = struct {
         var client = Client.init(allocator, io, cfg);
         try client.connect();
         return client;
+    }
+
+    /// Build a `Client` backed by an external `Conn` factory (for example,
+    /// `zmodu_zent.sqlxClient` bridging `zent.driver.Driver`). Works even when
+    /// `zmodu` is compiled with `-Ddb=none` because built-in C drivers are
+    /// bypassed. `driver` sets the SQL dialect (`config.driver`) so dialect-
+    /// aware components (`SqlLock`, `Outbox`, `RunAuditStore`, `X402Store`,
+    /// `CatalogPermDb`, etc.) emit matching SQL automatically.
+    pub fn openExternal(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        driver: Driver,
+        factory: ExternalConnFactory,
+    ) !Client {
+        var client = Client.init(allocator, io, .{
+            .driver = driver,
+            .max_open_conns = 1,
+            .max_idle_conns = 1,
+        });
+        client.external = factory;
+        errdefer client.deinit();
+        try client.connect();
+        return client;
+    }
+
+    fn isInternallyPooled(self: *const Client) bool {
+        if (self.external) |ext| return ext.internally_pooled;
+        return false;
     }
 
     /// Create the connection pool (if configured) and optionally warm idle
@@ -6091,11 +6135,19 @@ pub const Client = struct {
             p.deinit();
             self.pool = null;
         }
-        if (self.conn) |*c| c.close();
+        if (self.conn) |*c| {
+            c.close();
+            self.conn = null;
+        }
+        if (self.external) |ext| {
+            if (ext.deinit) |d| d(ext.ptr);
+            self.external = null;
+        }
         self.* = undefined;
     }
 
     fn ensurePool(self: *Client) void {
+        if (self.external != null) return;
         if (self.config.max_open_conns <= 1) return;
         if (self.pool_ready.load(.acquire)) {
             if (self.pool) |*p| {
@@ -6139,6 +6191,7 @@ pub const Client = struct {
     }
 
     fn newConn(self: *Client) !Conn {
+        if (self.external) |ext| return ext.open(ext.ptr, self.allocator);
         if (!DriverFeatures.isEnabled(self.config.driver)) return error.DriverNotEnabled;
         switch (self.config.driver) {
             .sqlite => {
@@ -6223,6 +6276,9 @@ pub const Client = struct {
     }
 
     fn doQuery(self: *Client, sql_str: []const u8, args: []const Value) !Rows {
+        if (self.isInternallyPooled()) {
+            if (self.conn) |c| return c.query(self.allocator, sql_str, args);
+        }
         self.ensurePool();
         if (self.pool) |*p| {
             const conn = try p.acquire();
@@ -6358,6 +6414,13 @@ pub const Client = struct {
     /// acquisition (mid-stream driver errors) are booked against that client's
     /// breaker, and this is the only place that knows which client that is.
     fn doQueryCursor(self: *Client, sql_str: []const u8, args: []const Value, opts: CursorOptions) !Cursor {
+        if (self.isInternallyPooled()) {
+            if (self.conn) |c| {
+                var cursor = try c.queryCursor(self.allocator, sql_str, args, opts);
+                cursor.owner = self;
+                return cursor;
+            }
+        }
         self.ensurePool();
         if (self.pool) |*p| {
             const conn = try p.acquire();
@@ -6397,6 +6460,9 @@ pub const Client = struct {
     }
 
     fn doExec(self: *Client, sql_str: []const u8, args: []const Value) !ExecResult {
+        if (self.isInternallyPooled()) {
+            if (self.conn) |c| return c.exec(sql_str, args);
+        }
         self.ensurePool();
         if (self.pool) |*p| {
             const conn = try p.acquire();
@@ -6614,6 +6680,9 @@ pub const Client = struct {
     }
 
     fn doPing(self: *Client) !void {
+        if (self.isInternallyPooled()) {
+            if (self.conn) |c| return c.ping();
+        }
         self.ensurePool();
         if (self.pool) |*p| {
             const conn = try p.acquire();
@@ -6652,6 +6721,22 @@ pub const Client = struct {
 
     pub fn beginTxOpts(self: *Client, opts: TxOptions) errors.Error!Transaction {
         if (!self.cb.allow(self.io)) return errors.Error.CircuitBreakerOpen;
+        if (self.isInternallyPooled()) {
+            const conn = self.newConn() catch |err| {
+                self.recordOutcomeError(err);
+                if (err == error.OutOfMemory) return errors.Error.OutOfMemory;
+                if (err == error.Timeout) return errors.Error.Timeout;
+                return errors.Error.DatabaseError;
+            };
+            errdefer conn.close();
+            conn.begin() catch |err| {
+                self.recordOutcomeError(err);
+                if (err == error.Timeout) return errors.Error.Timeout;
+                return errors.Error.DatabaseError;
+            };
+            self.cb.recordSuccess(self.io);
+            return Transaction{ .conn = conn, .close_on_finish = true, .allocator = self.allocator };
+        }
         self.ensurePool();
         const sql = beginSql(self.config.driver, opts);
         if (self.pool) |*p| {
@@ -6683,14 +6768,22 @@ pub const Client = struct {
                 return errors.Error.DatabaseError;
             };
         }
-        _ = self.conn.?.exec(sql, &.{}) catch |err| {
-            if (isConnPoisonError(err)) {
-                self.conn.?.close();
-                self.conn = null;
-            }
-            self.recordOutcomeError(err);
-            return errors.Error.DatabaseError;
-        };
+        if (self.external != null) {
+            self.conn.?.begin() catch |err| {
+                self.recordOutcomeError(err);
+                if (err == error.Timeout) return errors.Error.Timeout;
+                return errors.Error.DatabaseError;
+            };
+        } else {
+            _ = self.conn.?.exec(sql, &.{}) catch |err| {
+                if (isConnPoisonError(err)) {
+                    self.conn.?.close();
+                    self.conn = null;
+                }
+                self.recordOutcomeError(err);
+                return errors.Error.DatabaseError;
+            };
+        }
         self.cb.recordSuccess(self.io);
         // Transfer `single_conn_mu` ownership to `Transaction` until commit/rollback
         // so concurrent callers cannot interleave on the same connection or close it.
@@ -6999,6 +7092,9 @@ pub const Transaction = struct {
     /// is held for the lifetime of this transaction and released on
     /// `releaseConn`/`discardConn`.
     owner: ?*Client = null,
+    /// Close `conn` when the transaction finishes (used by internally-pooled
+    /// external factories that allocate a lightweight per-transaction wrapper).
+    close_on_finish: bool = false,
     allocator: std.mem.Allocator,
     finished: bool = false,
 
@@ -7033,6 +7129,10 @@ pub const Transaction = struct {
             self.owner = null;
             owner.single_conn_mu.unlock(owner.io);
         }
+        if (self.close_on_finish) {
+            self.close_on_finish = false;
+            self.conn.close();
+        }
     }
 
     /// Failure-path counterpart of `releaseConn`: ending the transaction failed,
@@ -7049,6 +7149,10 @@ pub const Transaction = struct {
                 owner.conn = null;
             }
             owner.single_conn_mu.unlock(owner.io);
+        }
+        if (self.close_on_finish) {
+            self.close_on_finish = false;
+            self.conn.close();
         }
     }
 
@@ -7422,10 +7526,12 @@ pub const StringCache = struct {
     };
 
     pub const DEFAULT_MAX_ENTRIES: usize = 4096;
+    const EVICTION_SAMPLE_SIZE: usize = 16;
 
     allocator: std.mem.Allocator,
     map: std.StringHashMap(Entry),
     max_entries: usize = DEFAULT_MAX_ENTRIES,
+    evict_cursor: usize = 0,
     lock_flag: std.atomic.Value(bool) = .init(false),
 
     pub fn init(allocator: std.mem.Allocator) StringCache {
@@ -7478,12 +7584,25 @@ pub const StringCache = struct {
     }
 
     fn evictIfFullLocked(self: *StringCache, now_ms: i64) void {
-        if (self.max_entries == 0 or self.map.count() < self.max_entries) return;
-        // First pass: remove one expired entry if any, else track earliest expiry.
+        const n = self.map.count();
+        if (self.max_entries == 0 or n < self.max_entries) return;
+        // Bounded O(1) sampled eviction under spinlock (up to EVICTION_SAMPLE_SIZE entries):
+        // prefer any expired entry first, else earliest expiry among the sample.
+        const skip = if (n > 0) self.evict_cursor % n else 0;
+        self.evict_cursor +%= EVICTION_SAMPLE_SIZE;
+
         var victim_key: ?[]const u8 = null;
         var earliest_exp: i64 = std.math.maxInt(i64);
+        var seen: usize = 0;
+        var checked: usize = 0;
+
         var it = self.map.iterator();
         while (it.next()) |e| {
+            if (seen < skip) {
+                seen += 1;
+                continue;
+            }
+            checked += 1;
             if (now_ms > e.value_ptr.expires_at_ms) {
                 victim_key = e.key_ptr.*;
                 break;
@@ -7492,7 +7611,25 @@ pub const StringCache = struct {
                 earliest_exp = e.value_ptr.expires_at_ms;
                 victim_key = e.key_ptr.*;
             }
+            if (checked >= EVICTION_SAMPLE_SIZE) break;
         }
+
+        if (victim_key == null) {
+            var wrap_it = self.map.iterator();
+            while (wrap_it.next()) |e| {
+                if (now_ms > e.value_ptr.expires_at_ms) {
+                    victim_key = e.key_ptr.*;
+                    break;
+                }
+                if (e.value_ptr.expires_at_ms < earliest_exp) {
+                    earliest_exp = e.value_ptr.expires_at_ms;
+                    victim_key = e.key_ptr.*;
+                }
+                checked += 1;
+                if (checked >= EVICTION_SAMPLE_SIZE) break;
+            }
+        }
+
         if (victim_key) |vk| {
             if (self.map.fetchRemove(vk)) |removed| {
                 self.allocator.free(removed.value.value);

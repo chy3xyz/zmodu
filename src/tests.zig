@@ -230,6 +230,7 @@ test "compile all source files" {
     // Cache
     _ = @import("cache/CacheManager.zig");
     _ = @import("cache/Lru.zig");
+    _ = @import("cache/ShardedCache.zig");
 
     // SQLx
     _ = @import("sqlx/sqlx.zig");

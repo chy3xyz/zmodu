@@ -96,6 +96,26 @@ pub fn Cache(comptime K: type, comptime V: type) type {
             return &node_ptr.value;
         }
 
+        /// Thread-safe value copy variant of `get`.
+        /// Prefer `getCopy` over `get` under concurrent eviction/deletion so the
+        /// caller never holds a pointer into a node after the mutex is released.
+        pub fn getCopy(self: *Self, key: K) ?V {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            const node_ptr = self.map.get(key) orelse return null;
+
+            if (node_ptr.expires_at) |expires| {
+                if (Time.monotonicNowMilliseconds() > expires) {
+                    self.removeNode(node_ptr);
+                    return null;
+                }
+            }
+
+            self.moveToTail(&node_ptr.list_node);
+            return node_ptr.value;
+        }
+
         /// Set value in cache with optional TTL.
         ///
         /// A canceled lock wait surfaces as `error.Canceled` (see `get`): the old
@@ -219,9 +239,11 @@ test "cache basic" {
 
     try cache.set(1, "hello", null);
     try std.testing.expectEqualStrings("hello", cache.get(1).?.*);
+    try std.testing.expectEqualStrings("hello", cache.getCopy(1).?);
 
     cache.delete(1);
     try std.testing.expect(cache.get(1) == null);
+    try std.testing.expect(cache.getCopy(1) == null);
 }
 
 test "cache ttl" {

@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const errors = @import("../sqlx/errors.zig");
 const netdial = @import("../core/netdial.zig");
 const sockread = @import("../core/sockread.zig");
+const Time = @import("../core/Time.zig");
 
 // ==== §1  RESP framing ====
 
@@ -36,6 +37,9 @@ const ReplyReader = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     timeout_ms: u32,
+    buf: [4096]u8 = undefined,
+    pos: usize = 0,
+    len: usize = 0,
 
     fn deadlineExpired(self: *ReplyReader) !void {
         if (self.timeout_ms == 0) return;
@@ -48,28 +52,46 @@ const ReplyReader = struct {
         if (ready == 0) return error.RedisTimeout;
     }
 
-    fn readByte(self: *ReplyReader) !u8 {
+    fn fillBuf(self: *ReplyReader) !void {
         try self.deadlineExpired();
-        var one: [1]u8 = undefined;
-        const n = sockread.readSome(self.stream, &one) catch return error.RedisError;
+        const n = sockread.readSome(self.stream, &self.buf) catch return error.RedisError;
         if (n == 0) return error.RedisError;
-        return one[0];
+        self.pos = 0;
+        self.len = n;
+    }
+
+    fn readByte(self: *ReplyReader) !u8 {
+        if (self.pos == self.len) try self.fillBuf();
+        const b = self.buf[self.pos];
+        self.pos += 1;
+        return b;
     }
 
     /// Append one CRLF-terminated line, CRLF included, so `out` holds the exact
     /// wire bytes the pre-framing code used to hand to the parsers.
     fn readLine(self: *ReplyReader, out: *std.ArrayList(u8), max_total_bytes: u64) !void {
         while (true) {
-            if (out.items.len >= max_total_bytes) return error.RedisError;
-            const c = try self.readByte();
-            try out.append(self.allocator, c);
-            if (c == '\r') {
-                if (out.items.len >= max_total_bytes) return error.RedisError;
+            if (self.pos == self.len) try self.fillBuf();
+            const avail = self.buf[self.pos..self.len];
+            if (std.mem.indexOfScalar(u8, avail, '\r')) |cr_off| {
+                const take = cr_off + 1; // include '\r'
+                if (@as(u64, take) > max_total_bytes or @as(u64, out.items.len) > max_total_bytes - @as(u64, take)) {
+                    return error.RedisError;
+                }
+                try out.appendSlice(self.allocator, avail[0..take]);
+                self.pos += take;
+                if (@as(u64, out.items.len) >= max_total_bytes) return error.RedisError;
                 const nl = try self.readByte();
                 if (nl != '\n') return error.RedisError;
                 try out.append(self.allocator, nl);
                 return;
             }
+            // No '\r' yet in the current buffered chunk: append all of it and refill.
+            if (@as(u64, avail.len) > max_total_bytes or @as(u64, out.items.len) > max_total_bytes - @as(u64, avail.len)) {
+                return error.RedisError;
+            }
+            try out.appendSlice(self.allocator, avail);
+            self.pos = self.len;
         }
     }
 
@@ -77,15 +99,35 @@ const ReplyReader = struct {
         if (@as(u64, count) > max_total_bytes or @as(u64, out.items.len) > max_total_bytes - @as(u64, count)) {
             return error.RedisError;
         }
-        var i: usize = 0;
-        var chunk: [512]u8 = undefined;
-        while (i < count) {
-            const want = @min(chunk.len, count - i);
+        var remaining = count;
+        // 1. Drain whatever is already buffered.
+        if (self.pos < self.len and remaining > 0) {
+            const avail = self.len - self.pos;
+            const take = @min(avail, remaining);
+            try out.appendSlice(self.allocator, self.buf[self.pos .. self.pos + take]);
+            self.pos += take;
+            remaining -= take;
+        }
+        if (remaining == 0) return;
+
+        // 2. For large payloads (>= buf.len), read directly into `out` to avoid an extra copy.
+        try out.ensureUnusedCapacity(self.allocator, remaining);
+        while (remaining >= self.buf.len) {
             try self.deadlineExpired();
-            const n = sockread.readSome(self.stream, chunk[0..want]) catch return error.RedisError;
+            const dst = out.allocatedSlice()[out.items.len .. out.items.len + remaining];
+            const n = sockread.readSome(self.stream, dst) catch return error.RedisError;
             if (n == 0) return error.RedisError;
-            try out.appendSlice(self.allocator, chunk[0..n]);
-            i += n;
+            out.items.len += n;
+            remaining -= n;
+        }
+
+        // 3. Tail (< buf.len): refill `self.buf` so trailing `\r\n` or pipelined replies come along for free.
+        while (remaining > 0) {
+            if (self.pos == self.len) try self.fillBuf();
+            const take = @min(self.len - self.pos, remaining);
+            try out.appendSlice(self.allocator, self.buf[self.pos .. self.pos + take]);
+            self.pos += take;
+            remaining -= take;
         }
     }
 
@@ -212,6 +254,9 @@ pub const RedisConfig = struct {
     /// Logical DB index. Non-zero → `SELECT` after AUTH on every new connection.
     db: u32 = 0,
     pool_size: u32 = 100,
+    /// Optional bounded wait (ms) when all pooled connections are busy.
+    /// `0` fails fast with `error.RedisError` (pre-existing behavior).
+    pool_wait_timeout_ms: u32 = 0,
     read_timeout_ms: u32 = 3000,
     write_timeout_ms: u32 = 3000,
     /// Bound on the TCP dial itself; `0` keeps the kernel's default (the
@@ -414,27 +459,62 @@ pub const Redis = struct {
     /// under concurrency with `pool_size = 1`).
     fn acquireStream(self: *Redis) errors.ResultT(Borrowed) {
         if (self.pool) |*p| {
-            self.pool_mu.lock(self.io) catch return error.RedisError;
-            defer self.pool_mu.unlock(self.io);
-            for (p.streams, 0..) |*slot, i| {
-                if (p.in_use[i]) continue;
-                if (slot.*) |_| {
-                    p.in_use[i] = true;
-                    return .{ .stream = slot.*.?, .pool_idx = i };
+            const wait_ms = self.config.pool_wait_timeout_ms;
+            const deadline_ms: i64 = if (wait_ms > 0)
+                Time.monotonicNowMilliseconds() +| @as(i64, wait_ms)
+            else
+                0;
+
+            while (true) {
+                var dial_slot: ?usize = null;
+                {
+                    self.pool_mu.lock(self.io) catch return error.RedisError;
+                    defer self.pool_mu.unlock(self.io);
+
+                    // Pass 1: reuse an already-open idle connection before dialing a new one.
+                    for (p.streams, 0..) |slot, i| {
+                        if (!p.in_use[i] and slot != null) {
+                            p.in_use[i] = true;
+                            return .{ .stream = slot.?, .pool_idx = i };
+                        }
+                    }
+
+                    // Pass 2: reserve an empty slot and dial OUTSIDE `pool_mu` so a slow
+                    // connect/AUTH/SELECT never stalls other pooled commands.
+                    for (p.streams, 0..) |slot, i| {
+                        if (!p.in_use[i] and slot == null) {
+                            p.in_use[i] = true;
+                            dial_slot = i;
+                            break;
+                        }
+                    }
                 }
-                if (self.config.use_tls) return error.RedisTlsNotSupported;
-                const address = std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port) catch return error.RedisError;
-                const s = netdial.connectTimeout(self.io, address, self.config.connect_timeout_ms) catch return error.RedisError;
-                sockread.setSendTimeout(s, self.config.write_timeout_ms);
-                self.handshakeStream(s) catch |err| {
-                    s.close(self.io);
-                    return err;
-                };
-                slot.* = s;
-                p.in_use[i] = true;
-                return .{ .stream = s, .pool_idx = i };
+
+                if (dial_slot) |idx| {
+                    errdefer {
+                        self.pool_mu.lockUncancelable(self.io);
+                        p.in_use[idx] = false;
+                        self.pool_mu.unlock(self.io);
+                    }
+                    if (self.config.use_tls) return error.RedisTlsNotSupported;
+                    const address = std.Io.net.IpAddress.parseIp4(self.config.host, self.config.port) catch return error.RedisError;
+                    const s = netdial.connectTimeout(self.io, address, self.config.connect_timeout_ms) catch return error.RedisError;
+                    sockread.setSendTimeout(s, self.config.write_timeout_ms);
+                    self.handshakeStream(s) catch |err| {
+                        s.close(self.io);
+                        return err;
+                    };
+                    self.pool_mu.lockUncancelable(self.io);
+                    p.streams[idx] = s;
+                    self.pool_mu.unlock(self.io);
+                    return .{ .stream = s, .pool_idx = idx };
+                }
+
+                if (wait_ms == 0 or Time.monotonicNowMilliseconds() >= deadline_ms) {
+                    return error.RedisError; // pool exhausted
+                }
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(1), .awake) catch return error.RedisError;
             }
-            return error.RedisError; // pool exhausted
         }
         self.stream_mu.lock(self.io) catch return error.RedisError;
         const s = self.stream orelse {
@@ -628,6 +708,182 @@ pub const Redis = struct {
             return val;
         }
         return error.RedisError;
+    }
+
+    pub const KvPair = struct {
+        key: []const u8,
+        value: []const u8,
+    };
+
+    /// Free the slice returned by `mget`.
+    pub fn freeMgetResults(allocator: std.mem.Allocator, items: []?[]const u8) void {
+        for (items) |maybe| {
+            if (maybe) |v| allocator.free(v);
+        }
+        allocator.free(items);
+    }
+
+    /// Batch-fetch multiple keys in a single round-trip (`MGET k1 k2 ...`).
+    /// Caller owns the returned slice and each non-null value; release with `freeMgetResults`.
+    pub fn mget(self: *Redis, keys: []const []const u8) errors.ResultT([]?[]const u8) {
+        if (keys.len == 0) {
+            return self.allocator.alloc(?[]const u8, 0) catch return error.RedisError;
+        }
+        const borrowed = try self.acquireStream();
+        defer self.releaseStream(borrowed.pool_idx);
+        const stream = borrowed.stream;
+
+        var cmd_builder = std.ArrayList(u8).empty;
+        defer cmd_builder.deinit(self.allocator);
+        cmd_builder.print(self.allocator, "*{d}\r\n$4\r\nMGET\r\n", .{keys.len + 1}) catch return error.RedisError;
+        for (keys) |key| {
+            cmd_builder.print(self.allocator, "${d}\r\n{s}\r\n", .{ key.len, key }) catch return error.RedisError;
+        }
+
+        try self.writeCmdEvicting(borrowed, cmd_builder.items);
+
+        var response_list = std.ArrayList(u8).empty;
+        defer response_list.deinit(self.allocator);
+        var reply_reader = ReplyReader{ .stream = stream, .io = self.io, .allocator = self.allocator, .timeout_ms = self.config.read_timeout_ms };
+        readWholeReply(&reply_reader, &response_list) catch {
+            self.evictStream(borrowed);
+            return error.RedisError;
+        };
+
+        return parseBulkArray(self.allocator, response_list.items, keys.len);
+    }
+
+    /// Batch-write multiple key/value pairs in a single round-trip (`MSET k1 v1 k2 v2 ...`).
+    pub fn mset(self: *Redis, pairs: []const KvPair) errors.Result {
+        if (pairs.len == 0) return;
+        const borrowed = try self.acquireStream();
+        defer self.releaseStream(borrowed.pool_idx);
+        const stream = borrowed.stream;
+
+        const arg_count = std.math.mul(usize, pairs.len, 2) catch return error.RedisError;
+        const total_args = std.math.add(usize, arg_count, 1) catch return error.RedisError;
+
+        var cmd_builder = std.ArrayList(u8).empty;
+        defer cmd_builder.deinit(self.allocator);
+        cmd_builder.print(self.allocator, "*{d}\r\n$4\r\nMSET\r\n", .{total_args}) catch return error.RedisError;
+        for (pairs) |pair| {
+            cmd_builder.print(self.allocator, "${d}\r\n{s}\r\n${d}\r\n{s}\r\n", .{
+                pair.key.len,
+                pair.key,
+                pair.value.len,
+                pair.value,
+            }) catch return error.RedisError;
+        }
+
+        try self.writeCmdEvicting(borrowed, cmd_builder.items);
+
+        var response_list = std.ArrayList(u8).empty;
+        defer response_list.deinit(self.allocator);
+        var reply_reader = ReplyReader{ .stream = stream, .io = self.io, .allocator = self.allocator, .timeout_ms = self.config.read_timeout_ms };
+        readWholeReply(&reply_reader, &response_list) catch {
+            self.evictStream(borrowed);
+            return error.RedisError;
+        };
+        const response = response_list.items;
+        if (response.len >= 3 and response[0] == '+') return;
+        return error.RedisError;
+    }
+
+    /// Free the raw RESP reply slices returned by `pipeline`.
+    pub fn freePipelineResults(allocator: std.mem.Allocator, replies: [][]const u8) void {
+        for (replies) |r| allocator.free(r);
+        allocator.free(replies);
+    }
+
+    /// Execute `commands` (each command is a slice of RESP argument strings, e.g. `&.{ "GET", "k1" }`)
+    /// in one batched write and read back all framed raw RESP replies via a single buffered reader.
+    /// Caller owns the returned array and each reply slice; release with `freePipelineResults`.
+    pub fn pipeline(self: *Redis, commands: []const []const []const u8) errors.ResultT([][]const u8) {
+        if (commands.len == 0) {
+            return self.allocator.alloc([]const u8, 0) catch return error.RedisError;
+        }
+        const borrowed = try self.acquireStream();
+        defer self.releaseStream(borrowed.pool_idx);
+        const stream = borrowed.stream;
+
+        var cmd_builder = std.ArrayList(u8).empty;
+        defer cmd_builder.deinit(self.allocator);
+        for (commands) |argv| {
+            if (argv.len == 0) return error.RedisError;
+            cmd_builder.print(self.allocator, "*{d}\r\n", .{argv.len}) catch return error.RedisError;
+            for (argv) |arg| {
+                cmd_builder.print(self.allocator, "${d}\r\n{s}\r\n", .{ arg.len, arg }) catch return error.RedisError;
+            }
+        }
+
+        try self.writeCmdEvicting(borrowed, cmd_builder.items);
+
+        const replies = self.allocator.alloc([]const u8, commands.len) catch return error.RedisError;
+        var filled: usize = 0;
+        errdefer {
+            for (replies[0..filled]) |r| self.allocator.free(r);
+            self.allocator.free(replies);
+        }
+
+        var reply_reader = ReplyReader{
+            .stream = stream,
+            .io = self.io,
+            .allocator = self.allocator,
+            .timeout_ms = self.config.read_timeout_ms,
+        };
+        for (0..commands.len) |i| {
+            var response_list = std.ArrayList(u8).empty;
+            errdefer response_list.deinit(self.allocator);
+            readWholeReply(&reply_reader, &response_list) catch {
+                self.evictStream(borrowed);
+                return error.RedisError;
+            };
+            replies[i] = response_list.toOwnedSlice(self.allocator) catch {
+                self.evictStream(borrowed);
+                return error.RedisError;
+            };
+            filled = i + 1;
+        }
+        return replies;
+    }
+
+    fn parseBulkArray(allocator: std.mem.Allocator, response: []const u8, expected_len: usize) errors.ResultT([]?[]const u8) {
+        if (response.len < 4 or response[0] != '*') return error.RedisError;
+        const head_end = std.mem.indexOfPos(u8, response, 1, "\r\n") orelse return error.RedisError;
+        const count_i64 = std.fmt.parseInt(i64, response[1..head_end], 10) catch return error.RedisError;
+        if (count_i64 < 0) return error.RedisError;
+        const count = std.math.cast(usize, count_i64) orelse return error.RedisError;
+        if (count != expected_len) return error.RedisError;
+
+        const out = allocator.alloc(?[]const u8, count) catch return error.RedisError;
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |maybe| {
+                if (maybe) |v| allocator.free(v);
+            }
+            allocator.free(out);
+        }
+
+        var pos = head_end + 2;
+        for (0..count) |i| {
+            if (pos >= response.len or response[pos] != '$') return error.RedisError;
+            const len_end = std.mem.indexOfPos(u8, response, pos + 1, "\r\n") orelse return error.RedisError;
+            const blen = std.fmt.parseInt(i64, response[pos + 1 .. len_end], 10) catch return error.RedisError;
+            pos = len_end + 2;
+            if (blen == -1) {
+                out[i] = null;
+                filled = i + 1;
+                continue;
+            }
+            if (blen < 0) return error.RedisError;
+            const n = std.math.cast(usize, blen) orelse return error.RedisError;
+            if (n > response.len - pos or response.len - pos - n < 2) return error.RedisError;
+            if (!std.mem.eql(u8, response[pos + n .. pos + n + 2], "\r\n")) return error.RedisError;
+            out[i] = allocator.dupe(u8, response[pos .. pos + n]) catch return error.RedisError;
+            filled = i + 1;
+            pos += n + 2;
+        }
+        return out;
     }
 
     /// Check if key exists
@@ -2038,4 +2294,72 @@ test "parseBulkString distinguishes empty string from nil, and set/expire reject
     const ok_reply = "+OK\r\n";
     try std.testing.expectEqual(@as(isize, @intCast(ok_reply.len)), std.c.write(fds[1], ok_reply.ptr, ok_reply.len));
     try std.testing.expect(try r.lock("lk", "tok", 5_000_000));
+}
+
+test "redis mget, mset, and pipeline round-trip in one write over socketpair" {
+    const allocator = std.testing.allocator;
+    const fds = testPair() orelse return error.SkipZigTest;
+    defer _ = std.posix.system.close(fds[1]);
+
+    var r = try Redis.new(allocator, std.testing.io, .{ .pool_size = 1, .read_timeout_ms = 1000 });
+    r.stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    defer r.deinit();
+
+    // 1. MGET: 3 keys -> hit, miss, empty string
+    const mget_reply = "*3\r\n$3\r\nfoo\r\n$-1\r\n$0\r\n\r\n";
+    peerWriteAll(fds[1], mget_reply);
+    const vals = try r.mget(&.{ "k1", "k2", "k3" });
+    defer Redis.freeMgetResults(allocator, vals);
+    try std.testing.expectEqual(@as(usize, 3), vals.len);
+    try std.testing.expectEqualStrings("foo", vals[0].?);
+    try std.testing.expect(vals[1] == null);
+    try std.testing.expectEqualStrings("", vals[2].?);
+
+    // 2. MSET: 2 pairs -> +OK
+    peerWriteAll(fds[1], "+OK\r\n");
+    try r.mset(&.{
+        .{ .key = "a", .value = "1" },
+        .{ .key = "b", .value = "two" },
+    });
+
+    // 3. Pipeline: 3 back-to-back replies written in a single burst (buffered reader drains all 3)
+    peerWriteAll(fds[1], "+OK\r\n:42\r\n$5\r\nhello\r\n");
+    const cmd1 = [_][]const u8{ "SET", "x", "1" };
+    const cmd2 = [_][]const u8{ "INCR", "ctr" };
+    const cmd3 = [_][]const u8{ "GET", "msg" };
+    const cmds = [_][]const []const u8{ &cmd1, &cmd2, &cmd3 };
+    const replies = try r.pipeline(&cmds);
+    defer Redis.freePipelineResults(allocator, replies);
+    try std.testing.expectEqual(@as(usize, 3), replies.len);
+    try std.testing.expectEqualStrings("+OK\r\n", replies[0]);
+    try std.testing.expectEqualStrings(":42\r\n", replies[1]);
+    try std.testing.expectEqualStrings("$5\r\nhello\r\n", replies[2]);
+}
+
+test "redis pool prefers existing idle slot and releases slot if dial fails outside lock" {
+    const allocator = std.testing.allocator;
+    const fds = testPair() orelse return error.SkipZigTest;
+    defer _ = std.posix.system.close(fds[1]);
+
+    // Configure an invalid host so any fresh dial fails immediately (outside pool_mu).
+    var r = try Redis.new(allocator, std.testing.io, .{
+        .host = "not-an-ip",
+        .pool_size = 2,
+        .read_timeout_ms = 500,
+    });
+    defer r.deinit();
+
+    const pool = if (r.pool) |*p| p else return error.TestUnexpectedResult;
+    // Place an open idle stream in slot 1 while slot 0 is empty.
+    // Pass 1 must prefer slot 1 instead of dialing slot 0!
+    pool.streams[1] = .{ .socket = .{ .handle = fds[0], .address = undefined } };
+
+    const b1 = try r.acquireStream();
+    try std.testing.expectEqual(@as(?usize, 1), b1.pool_idx);
+    // While slot 1 is in use, acquiring again reserves slot 0 and fails dial cleanly,
+    // releasing slot 0 so `in_use[0]` returns to false.
+    try std.testing.expectError(error.RedisError, r.acquireStream());
+    try std.testing.expect(!pool.in_use[0]);
+    r.releaseStream(b1.pool_idx);
+    try std.testing.expect(!pool.in_use[1]);
 }

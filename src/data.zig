@@ -42,6 +42,12 @@ pub const CacheManager = @import("cache/CacheManager.zig").CacheManager;
 pub const cache = @import("cache/Lru.zig");
 /// Cache-aside wrapper: read-through on miss, write-through on updates.
 pub const CacheAside = @import("cache/CacheAside.zig").CacheAside;
+/// Production sharded cache: O(1) sampled LRU/TTL, Singleflight, negative caching, TTL jitter.
+pub const sharded_cache = @import("cache/ShardedCache.zig");
+pub const ShardedCache = sharded_cache.ShardedCache;
+pub const ShardedCacheN = sharded_cache.ShardedCacheN;
+/// Multi-tenant namespace wrapper over `ShardedCache` (`t:<tenant_id>:<key>`).
+pub const TenantCache = sharded_cache.TenantCache;
 
 /// Applies/rolls back migrations; give it a `DistributedLock` for multi-replica.
 pub const MigrationRunner = @import("migration/Migration.zig").MigrationRunner;

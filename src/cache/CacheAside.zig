@@ -66,6 +66,56 @@ pub const CacheAside = struct {
         _ = self.cache.remove(key);
     }
 
+    /// Context-aware Read-Through: passes `ctx` (e.g. `*Service` / `*Client`) to `db_loader`,
+    /// avoiding module-level global state.
+    pub fn getWith(
+        self: *Self,
+        key: []const u8,
+        ctx: anytype,
+        comptime db_loader: fn (@TypeOf(ctx), []const u8) anyerror![]const u8,
+    ) anyerror![]const u8 {
+        if (self.cache.get(key)) |cached| {
+            return cached;
+        }
+        const value = try db_loader(ctx, key);
+        try self.cache.set(key, value);
+        return value;
+    }
+
+    /// Context-aware Write-Through: writes to DB via `ctx`, then updates cache.
+    pub fn setWith(
+        self: *Self,
+        key: []const u8,
+        value: []const u8,
+        ctx: anytype,
+        comptime db_writer: fn (@TypeOf(ctx), []const u8, []const u8) anyerror!void,
+    ) anyerror!void {
+        try db_writer(ctx, key, value);
+        try self.cache.set(key, value);
+    }
+
+    /// Context-aware Write-Invalidate: writes to DB via `ctx`, then invalidates cache.
+    pub fn invalidateWith(
+        self: *Self,
+        key: []const u8,
+        ctx: anytype,
+        comptime db_writer: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) anyerror!void {
+        try db_writer(ctx, key);
+        _ = self.cache.remove(key);
+    }
+
+    /// Context-aware Delete: deletes from DB via `ctx`, then removes from cache.
+    pub fn deleteWith(
+        self: *Self,
+        key: []const u8,
+        ctx: anytype,
+        comptime db_deleter: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) anyerror!void {
+        try db_deleter(ctx, key);
+        _ = self.cache.remove(key);
+    }
+
     /// Warm up the cache: load the given keys from the DB in bulk
     pub fn warmup(self: *Self, keys: []const []const u8, db_loader: *const fn ([]const u8) anyerror![]const u8) !void {
         for (keys) |key| {
@@ -220,4 +270,47 @@ test "CacheAside warmup" {
     try std.testing.expectEqual(@as(usize, 3), stats.entries);
     try std.testing.expectEqual(@as(u64, 3), stats.hits);
     try std.testing.expectEqual(@as(u64, 3), stats.misses);
+}
+
+test "CacheAside context-aware getWith/setWith/invalidateWith/deleteWith" {
+    const allocator = std.testing.allocator;
+    var cache = CacheManager.init(allocator, 10, 0, .LRU);
+    defer cache.deinit();
+
+    var aside = CacheAside.init(allocator, &cache);
+
+    const Repo = struct {
+        loads: usize = 0,
+        writes: usize = 0,
+        deletes: usize = 0,
+
+        fn load(self: *@This(), _: []const u8) ![]const u8 {
+            self.loads += 1;
+            return "ctx-val";
+        }
+        fn write(self: *@This(), _: []const u8, _: []const u8) !void {
+            self.writes += 1;
+        }
+        fn touch(self: *@This(), _: []const u8) !void {
+            self.writes += 1;
+        }
+        fn del(self: *@This(), _: []const u8) !void {
+            self.deletes += 1;
+        }
+    };
+
+    var repo = Repo{};
+    const v1 = try aside.getWith("u:1", &repo, Repo.load);
+    const v2 = try aside.getWith("u:1", &repo, Repo.load);
+    try std.testing.expectEqualStrings("ctx-val", v1);
+    try std.testing.expectEqualStrings("ctx-val", v2);
+    try std.testing.expectEqual(@as(usize, 1), repo.loads);
+
+    try aside.setWith("u:1", "updated", &repo, Repo.write);
+    try std.testing.expectEqualStrings("updated", cache.get("u:1").?);
+    try aside.invalidateWith("u:1", &repo, Repo.touch);
+    try std.testing.expect(cache.get("u:1") == null);
+    try aside.deleteWith("u:1", &repo, Repo.del);
+    try std.testing.expectEqual(@as(usize, 2), repo.writes);
+    try std.testing.expectEqual(@as(usize, 1), repo.deletes);
 }
