@@ -565,18 +565,6 @@ const ConnReadBuf = struct {
         }
     }
 
-    /// Read exactly `out.len` bytes with an optional body deadline, without
-    /// touching the buffered head region (caller copies leftovers itself).
-    fn readExactFromSocket(self: *ConnReadBuf, out: []u8, timeout_ms: u32) !void {
-        const deadline = self.deadlineFromTimeout(timeout_ms);
-        var filled: usize = 0;
-        while (filled < out.len) {
-            self.timed_out = false;
-            const n = try self.readInto(out[filled..], deadline);
-            filled += n;
-        }
-    }
-
     const initial_body_alloc_bytes: usize = 16 * 1024;
 
     /// Incrementally allocate and read a `Content-Length` body up to
