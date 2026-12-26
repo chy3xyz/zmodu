@@ -116,10 +116,10 @@ pub fn validateIdentifier(name: []const u8) error{InvalidSqlIdentifier}!void {
 
 fn isReservedSqlIdent(name: []const u8) bool {
     const reserved = [_][]const u8{
-        "order", "group", "user", "table", "index", "select", "from", "where",
-        "check", "default", "primary", "foreign", "references", "constraint",
-        "unique", "limit", "offset", "join", "left", "right", "inner", "outer",
-        "into", "values", "set", "by", "having", "union", "all", "distinct",
+        "order",  "group",   "user",    "table",   "index",      "select",     "from",   "where",
+        "check",  "default", "primary", "foreign", "references", "constraint", "unique", "limit",
+        "offset", "join",    "left",    "right",   "inner",      "outer",      "into",   "values",
+        "set",    "by",      "having",  "union",   "all",        "distinct",
     };
     for (reserved) |word| {
         if (std.ascii.eqlIgnoreCase(name, word)) return true;
