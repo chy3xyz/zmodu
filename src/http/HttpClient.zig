@@ -1705,15 +1705,6 @@ fn parseContentLength(value: []const u8) ?usize {
     }
     return found;
 }
-fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
-    }
-    return false;
-}
 
 fn streamContentLengthBody(
     stream: std.Io.net.Stream,
@@ -1736,22 +1727,6 @@ fn streamContentLengthBody(
         const to_copy = @min(@as(usize, more), content_length - copied);
         try on_chunk(cb_ctx, buf[0..to_copy]);
         copied += to_copy;
-    }
-}
-
-fn streamUntilEofBody(
-    stream: std.Io.net.Stream,
-    buf: []u8,
-    initial: []const u8,
-    deadline: HttpClient.Deadline,
-    cb_ctx: *anyopaque,
-    on_chunk: HttpClient.OnBodyChunk,
-) !void {
-    if (initial.len > 0) try on_chunk(cb_ctx, initial);
-    while (true) {
-        const more = try HttpClient.blockingRead(stream, buf, deadline);
-        if (more == 0) break;
-        try on_chunk(cb_ctx, buf[0..more]);
     }
 }
 
