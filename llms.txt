@@ -1,6 +1,6 @@
 # zmodu
 
-> zmodu is an MIT-licensed Zig 0.17.1 backend framework for modular monoliths and fail-closed AI delivery. It checks module dependencies and HTTP routes before serving traffic, offers an optional worker runtime whose mailboxes are bounded, and ships zmodu.ai: default-deny Guard, Shadow/dry-run, staged approvals, offline EvalSuite, replay, redaction and SSRF-guarded connectors. Cluster frames are HMAC-authenticated, not encrypted. The current package version is 0.43.23.
+> zmodu is an MIT-licensed Zig 0.17.1 backend framework for modular monoliths and fail-closed AI delivery. It checks module dependencies and HTTP routes before serving traffic, offers an optional worker runtime whose mailboxes are bounded, and ships zmodu.ai: default-deny Guard, Shadow/dry-run, staged approvals, offline EvalSuite, replay, redaction and SSRF-guarded connectors. Cluster frames are HMAC-authenticated, not encrypted. The current package version is 0.44.0.
 
 Docs site: https://chy3xyz.github.io/zmodu/
 Source: https://github.com/chy3xyz/zmodu

@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.svg" alt="zmodu — Modular Monolith Framework for Zig" width="100%" />
 
-# zmodu v0.43.23
+# zmodu v0.44.0
 
 **Build modular monoliths and fail-closed AI backends in Zig — one native binary, zero GC, compile-time verified.**
 
@@ -169,7 +169,7 @@ cd /tmp/my_app && zig build run
 Pin a git tag in `build.zig.zon` (tags are the package pin; GitHub Releases are published less often):
 
 ```bash
-zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.43.23.tar.gz
+zig fetch --save https://github.com/chy3xyz/zmodu/archive/refs/tags/v0.44.0.tar.gz
 ```
 
 ```zig
