@@ -9,7 +9,7 @@ const SkillContext = @import("skill.zig").SkillContext;
 const OutboxPublisher = @import("../messaging/OutboxPublisher.zig").OutboxPublisher;
 const sqlx = @import("../data.zig").sqlx;
 const skill = @import("skill.zig");
-const business = @import("ops/business.zig");
+const sql_guard = @import("sql_guard.zig");
 
 /// A rule whose SQL returns a row when the risk factor applies; each match
 /// adds `score` to the subject's risk score.
@@ -52,7 +52,7 @@ pub const RiskReview = struct {
     pub fn review(self: *RiskReview, allocator: std.mem.Allocator, ctx: *SkillContext, subject: []const u8) !RiskResult {
         var score: i32 = 0;
         for (self.rules) |rule| {
-            try business.requireReadOnlySelect(rule.sql, true);
+            try sql_guard.requireReadOnlySelect(rule.sql, true);
             var cursor = try self.backend.client.queryCursorEx(rule.sql, rule.args, .{});
             defer cursor.deinit();
             if ((try cursor.next()) != null) score +|= rule.score;

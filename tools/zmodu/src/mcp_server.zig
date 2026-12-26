@@ -347,7 +347,9 @@ fn callModuleCmd(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Valu
     defer if (dest_dir) |dir| dir.close(io);
     var orig_dir: ?Io.Dir = null;
     defer if (orig_dir) |dir| {
-        std.process.setCurrentDir(io, dir) catch {};
+        std.process.setCurrentDir(io, dir) catch |err| {
+            std.log.debug("[mcp] failed to restore working directory: {s}", .{@errorName(err)});
+        };
         dir.close(io);
     };
     if (getStringArg(arguments, "output_dir") catch return callStub(allocator, "Invalid output_dir")) |output_dir| {
