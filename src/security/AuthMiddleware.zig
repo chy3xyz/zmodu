@@ -145,6 +145,10 @@ fn runJwtAuth(
         try ctx.sendErrorResponse(401, 401, "Invalid token: sub claim is not a valid user ID");
         return;
     };
+    if (user_id <= 0) {
+        try ctx.sendErrorResponse(401, 401, "Invalid token: sub claim is not a valid user ID");
+        return;
+    }
     const tenant_id = std.fmt.parseInt(i64, payload.aud, 10) catch {
         try ctx.sendErrorResponse(401, 401, "Invalid token: aud claim is not a valid tenant ID");
         return;

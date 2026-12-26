@@ -4,8 +4,12 @@ Best-practice glue for apps that combine **zmodu** (HTTP / JWT / modules) with
 **zent** (schema-as-code ORM). The framework core stays free of a zent
 dependency; this package is opt-in.
 
-Pin the same **zent** commit the adapter uses (currently **v0.99.7 + `Row.columnType`**, `85f980e2`). See
+Pin the same **zent** commit the adapter uses (currently **v1.0.0**, `7efb6c60`). See
 [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) § Adapter.
+
+zent's published package does not include `gen_schema` / `check_sql`. Build those
+CLIs from a v1.0.0 checkout and invoke them through `zmodu zent gen-schema` /
+`zmodu zent check-sql` (`ZENT_HOME` or `ZENT_GEN_SCHEMA` / `ZENT_CHECK_SQL`).
 
 ## Depend
 
@@ -13,8 +17,8 @@ Pin the same **zent** commit the adapter uses (currently **v0.99.7 + `Row.column
 .dependencies = .{
     .zmodu = .{ .path = "…" }, // or git tag (with .db = "none" when zent owns the DB)
     .zent = .{
-        .url = "git+https://github.com/chy3xyz/zent?ref=main#85f980e2e20bfd085194220739b3ab52503f25b5",
-        .hash = "zent-0.99.7-oiur-4I-OwBZUYoRJFA5q4bkN9SGTrc3KifupTvtHDuN",
+        .url = "git+https://github.com/chy3xyz/zent?ref=v1.0.0#7efb6c60e8fcca282fd85afe4984e2eca5e7285b",
+        .hash = "zent-1.0.0-oiur-7t4RQDdksAuxV-44P9imVyifXc5cXqjUmdrFQc1",
     },
     .zmodu_zent = .{ .path = "…/adapters/zent" },
 },
@@ -76,7 +80,7 @@ zmodu_zent.installZentErrorMapExtra(&.{
 ## Rules that stay in force
 
 - Never share a transaction or driver between zent and `data.sqlx`.
-- Production CRUD: `tenant_source = .attr` (audit b22 rejects `.query`).
+- Production CRUD: `tenant_source = .attr` (audit b22 rejects `.query`). Attr tenant and `privacyFromCtx` reject tenant / user `<= 0`.
 - `getOwned` rows belong to the request allocator — do not `deinitRow` them.
 - `Scan` / `ScanStrict` → `respondScan` / `deinitScanRows`; `ScanIn*` →
   `arena.deinit()` only (never mix).

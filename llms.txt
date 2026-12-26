@@ -1,6 +1,6 @@
 # zmodu
 
-> zmodu is an MIT-licensed Zig 0.17.1 framework for modular monoliths. It checks module dependencies and HTTP routes before serving traffic, and it offers an optional worker runtime whose mailboxes are bounded. Cluster frames are HMAC-authenticated, not encrypted. The current package version is 0.43.23.
+> zmodu is an MIT-licensed Zig 0.17.1 backend framework for modular monoliths and fail-closed AI delivery. It checks module dependencies and HTTP routes before serving traffic, offers an optional worker runtime whose mailboxes are bounded, and ships zmodu.ai: default-deny Guard, Shadow/dry-run, staged approvals, offline EvalSuite, replay, redaction and SSRF-guarded connectors. Cluster frames are HMAC-authenticated, not encrypted. The current package version is 0.43.23.
 
 Docs site: https://chy3xyz.github.io/zmodu/
 Source: https://github.com/chy3xyz/zmodu
@@ -34,8 +34,17 @@ Pin Zig 0.17.1. Prefer a git tag over the GitHub Release badge: tags are publish
 - [Upgrading](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/UPGRADING.md): breaking changes by version
 - [API freeze](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/API_FREEZE.md): which contracts only grow before 1.0
 
+## AI and FDE delivery
+
+- [FDE Playbook](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/ai/FDE_PLAYBOOK.md): customer SQL → layered modules + read-only EntitySpec → Shadow trace → offline proof → approval/enforce → single-binary handoff
+- [AI & FDE overview](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/ai/README.md): L1 runtime core, L2 delivery kit, L3 domain packs; Guard, EvalSuite, TraceLog replay, policy packs, redaction, ExternalConnector
+- [Agent runtime](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/AGENT_RUNTIME.md): default-deny Guard (shadow/enforce), Proposal -> Risk -> Approval -> Execute, AgentWorker
+- [AI boundary](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/AI_BOUNDARY.md): one-way import rules and the three-layer split
+- [AI development guide](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/ai/AI_DEV_GUIDE.md): provider → skill registry → Agent → HTTP / Cron / Outbox / MCP
+- [Positioning & message](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/POSITIONING.md): category, canonical one-liners and proof points
+
 ## Optional
 
 - [zent ORM](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/reference/ZENT.md): separate ORM; do not share drivers or transactions with sqlx
-- [AI overview](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/ai/AI.md): product AI modules, not the coding-agent guide
+- [AI chat and agent runtime](https://raw.githubusercontent.com/chy3xyz/zmodu/master/docs/ai/AI.md): AI chat module and tool-calling runtime, not the coding-agent guide
 - [Chinese README](https://raw.githubusercontent.com/chy3xyz/zmodu/master/README.zh.md): the same overview in Chinese

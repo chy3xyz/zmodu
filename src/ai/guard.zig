@@ -46,6 +46,15 @@ pub const Action = enum {
     execute,
 };
 
+pub const Mode = enum {
+    /// Enforce policy normally; permitted `execute` actions run.
+    enforce,
+    /// Dry-run / shadow mode: `read` and `propose` behave normally, while any
+    /// `execute` action that passes `deny`/`allow`/`allow_execute`/budget is
+    /// intercepted with `shadow_would_execute` instead of running.
+    shadow,
+};
+
 pub const Decision = enum {
     allowed,
     /// Not on the allow list (which is empty by default).
@@ -58,6 +67,9 @@ pub const Decision = enum {
     denied_execute_class,
     /// Token budget exhausted.
     denied_budget,
+    /// Policy and budget permit this `execute` action, but `mode == .shadow`
+    /// intercepted it before any side effect could occur.
+    shadow_would_execute,
 };
 
 pub const Permissions = struct {
@@ -69,6 +81,9 @@ pub const Permissions = struct {
     /// Execution is a second switch on purpose: listing "order.submit" in `allow`
     /// is not enough, someone has to say "this agent may execute" too.
     allow_execute: bool = false,
+    /// Enforcement mode. `.shadow` intercepts permitted `execute` actions with
+    /// `.shadow_would_execute` so an agent can dry-run against production data.
+    mode: Mode = .enforce,
 
     /// Pure decision, no accounting. `Guard.check` is the accounting version.
     ///
@@ -81,6 +96,7 @@ pub const Permissions = struct {
         if (contains(self.deny, name)) return .denied_explicitly;
         if (!contains(self.allow, name)) return .denied_not_listed;
         if (action == .execute and !self.allow_execute) return .denied_execute_class;
+        if (action == .execute and self.mode == .shadow) return .shadow_would_execute;
         return .allowed;
     }
 
@@ -109,6 +125,7 @@ pub const Guard = struct {
     denied_explicitly: u64 = 0,
     denied_execute_class: u64 = 0,
     denied_budget: u64 = 0,
+    shadow_would_execute: u64 = 0,
 
     pub fn init(permissions: Permissions) Guard {
         return .{ .permissions = permissions };
@@ -118,18 +135,37 @@ pub const Guard = struct {
     /// log *why* (the counters make that distinction visible across the process).
     ///
     /// `estimated_tokens` is charged only when the action is allowed — a refused
-    /// action must not cost budget, or a misconfigured agent would starve itself
-    /// by trying.
+    /// or shadow-intercepted action must not cost execution budget, while still
+    /// honoring budget limits so shadow runs observe realistic exhaustion.
     pub fn check(self: *Guard, action: Action, name: []const u8, estimated_tokens: u64) Decision {
         const decision = self.permissions.permits(action, name);
         switch (decision) {
-            .denied_not_listed => _ = @atomicRmw(u64, &self.denied_not_listed, .Add, 1, .monotonic),
-            .denied_explicitly => _ = @atomicRmw(u64, &self.denied_explicitly, .Add, 1, .monotonic),
-            .denied_execute_class => _ = @atomicRmw(u64, &self.denied_execute_class, .Add, 1, .monotonic),
-            .denied_budget => _ = @atomicRmw(u64, &self.denied_budget, .Add, 1, .monotonic),
+            .denied_not_listed => {
+                _ = @atomicRmw(u64, &self.denied_not_listed, .Add, 1, .monotonic);
+                return .denied_not_listed;
+            },
+            .denied_explicitly => {
+                _ = @atomicRmw(u64, &self.denied_explicitly, .Add, 1, .monotonic);
+                return .denied_explicitly;
+            },
+            .denied_execute_class => {
+                _ = @atomicRmw(u64, &self.denied_execute_class, .Add, 1, .monotonic);
+                return .denied_execute_class;
+            },
+            .denied_budget => {
+                _ = @atomicRmw(u64, &self.denied_budget, .Add, 1, .monotonic);
+                return .denied_budget;
+            },
+            .shadow_would_execute => {
+                if (estimated_tokens > 0 and self.budget.remainingTokens() < estimated_tokens) {
+                    _ = @atomicRmw(u64, &self.denied_budget, .Add, 1, .monotonic);
+                    return .denied_budget;
+                }
+                _ = @atomicRmw(u64, &self.shadow_would_execute, .Add, 1, .monotonic);
+                return .shadow_would_execute;
+            },
             .allowed => {},
         }
-        if (decision != .allowed) return decision;
 
         if (estimated_tokens > 0) {
             if (!self.budget.tryConsume(estimated_tokens)) {
@@ -139,6 +175,11 @@ pub const Guard = struct {
         }
         _ = @atomicRmw(u64, &self.allowed, .Add, 1, .monotonic);
         return .allowed;
+    }
+
+    /// Number of permitted `execute` actions intercepted by `.shadow` mode.
+    pub fn shadowCount(self: *const Guard) u64 {
+        return @atomicLoad(u64, &self.shadow_would_execute, .monotonic);
     }
 
     /// True when every action would be refused — the policy grants nothing, so the
@@ -155,6 +196,7 @@ pub const Guard = struct {
             .denied_explicitly = @atomicLoad(u64, &self.denied_explicitly, .monotonic),
             .denied_execute_class = @atomicLoad(u64, &self.denied_execute_class, .monotonic),
             .denied_budget = @atomicLoad(u64, &self.denied_budget, .monotonic),
+            .shadow_would_execute = @atomicLoad(u64, &self.shadow_would_execute, .monotonic),
             .tokens_used = self.budget.usedTokens(),
             .tokens_remaining = self.budget.remainingTokens(),
         };
@@ -166,6 +208,7 @@ pub const Guard = struct {
         denied_explicitly: u64,
         denied_execute_class: u64,
         denied_budget: u64,
+        shadow_would_execute: u64 = 0,
         tokens_used: u64,
         tokens_remaining: u64,
     };
@@ -250,4 +293,40 @@ test "Guard: deny shadowing every allow entry is inert and concurrent checks kee
     t1.join();
     t2.join();
     try std.testing.expectEqual(@as(u64, 2000), guard.stats().allowed);
+}
+
+test "Guard shadow mode allows read/propose, intercepts execute, and enforces gates" {
+    var guard = Guard.init(.{
+        .allow = &.{ "market.quote", "order.draft", "order.submit", "order.cancel" },
+        .deny = &.{"order.cancel"},
+        .allow_execute = true,
+        .mode = .shadow,
+    });
+    guard.budget = budget_mod.Budget.init(100);
+
+    // read and propose still execute normally (and consume budget when charged).
+    try std.testing.expectEqual(Decision.allowed, guard.check(.read, "market.quote", 20));
+    try std.testing.expectEqual(Decision.allowed, guard.check(.propose, "order.draft", 10));
+    try std.testing.expectEqual(@as(u64, 30), guard.stats().tokens_used);
+
+    // Permitted execute is intercepted with shadow_would_execute and does NOT consume execution tokens.
+    try std.testing.expectEqual(Decision.shadow_would_execute, guard.check(.execute, "order.submit", 50));
+    try std.testing.expectEqual(@as(u64, 1), guard.shadowCount());
+    try std.testing.expectEqual(@as(u64, 1), guard.stats().shadow_would_execute);
+    try std.testing.expectEqual(@as(u64, 30), guard.stats().tokens_used);
+
+    // Budget exhaustion still denies even in shadow mode.
+    try std.testing.expectEqual(Decision.denied_budget, guard.check(.execute, "order.submit", 71));
+    try std.testing.expectEqual(@as(u64, 1), guard.stats().denied_budget);
+    try std.testing.expectEqual(@as(u64, 1), guard.shadowCount());
+
+    // deny and allow-list gates still bind before shadow interception.
+    try std.testing.expectEqual(Decision.denied_explicitly, guard.check(.execute, "order.cancel", 0));
+    try std.testing.expectEqual(Decision.denied_not_listed, guard.check(.execute, "unknown.tool", 0));
+
+    // When allow_execute is false, denied_execute_class binds before shadow mode.
+    guard.permissions.allow_execute = false;
+    try std.testing.expectEqual(Decision.denied_execute_class, guard.check(.execute, "order.submit", 0));
+    try std.testing.expectEqual(@as(u64, 1), guard.stats().denied_execute_class);
+    try std.testing.expectEqual(@as(u64, 1), guard.shadowCount());
 }

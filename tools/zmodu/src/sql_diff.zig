@@ -3,7 +3,7 @@ const std = @import("std");
 const main_mod = @import("main.zig");
 
 pub const ChangeType = enum { added, removed, modified };
-pub const ColumnChangeType = enum { added, removed, type_changed, nullable_changed, default_changed };
+pub const ColumnChangeType = enum { added, removed, type_changed, nullable_changed, default_changed, primary_key_changed, unique_changed };
 
 pub const ColumnChange = struct {
     column_name: []const u8,
@@ -46,7 +46,7 @@ pub fn diffTables(allocator: std.mem.Allocator, old_tables: []const main_mod.Tab
     for (new_tables) |*new_t| {
         if (old_map.get(new_t.name)) |old_t| {
             const changes = try diffColumns(allocator, old_t.columns, new_t.columns);
-            if (changes.len > 0) {
+            if (changes.len > 0 or !sameForeignKeys(old_t.foreign_keys, new_t.foreign_keys)) {
                 errdefer allocator.free(changes);
                 try diffs.append(allocator, .{
                     .table_name = new_t.name,
@@ -75,6 +75,24 @@ pub fn diffTables(allocator: std.mem.Allocator, old_tables: []const main_mod.Tab
     }
 
     return diffs.toOwnedSlice(allocator);
+}
+
+pub fn sameForeignKeys(old_fks: []const main_mod.ForeignKey, new_fks: []const main_mod.ForeignKey) bool {
+    if (old_fks.len != new_fks.len) return false;
+    for (old_fks) |old_fk| {
+        var found = false;
+        for (new_fks) |new_fk| {
+            if (std.mem.eql(u8, old_fk.column_name, new_fk.column_name) and
+                std.mem.eql(u8, old_fk.ref_table, new_fk.ref_table) and
+                std.mem.eql(u8, old_fk.ref_column, new_fk.ref_column))
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
 }
 
 fn diffColumns(allocator: std.mem.Allocator, old_cols: []const main_mod.ColumnDef, new_cols: []const main_mod.ColumnDef) ![]ColumnChange {
@@ -112,12 +130,30 @@ fn diffColumns(allocator: std.mem.Allocator, old_cols: []const main_mod.ColumnDe
                     .new_type = if (new_c.nullable) "nullable" else "not_null",
                 });
             }
-            if (old_c.has_default != new_c.has_default) {
+            const old_default = old_c.default_sql orelse "";
+            const new_default = new_c.default_sql orelse "";
+            if (old_c.has_default != new_c.has_default or !std.mem.eql(u8, old_default, new_default)) {
                 try changes.append(allocator, .{
                     .column_name = new_c.name,
                     .change_type = .default_changed,
-                    .old_type = if (old_c.has_default) "has_default" else "no_default",
-                    .new_type = if (new_c.has_default) "has_default" else "no_default",
+                    .old_type = if (old_c.default_sql) |d| d else if (old_c.has_default) "has_default" else "no_default",
+                    .new_type = if (new_c.default_sql) |d| d else if (new_c.has_default) "has_default" else "no_default",
+                });
+            }
+            if (old_c.is_primary_key != new_c.is_primary_key) {
+                try changes.append(allocator, .{
+                    .column_name = new_c.name,
+                    .change_type = .primary_key_changed,
+                    .old_type = if (old_c.is_primary_key) "primary_key" else "not_primary_key",
+                    .new_type = if (new_c.is_primary_key) "primary_key" else "not_primary_key",
+                });
+            }
+            if (old_c.is_unique != new_c.is_unique) {
+                try changes.append(allocator, .{
+                    .column_name = new_c.name,
+                    .change_type = .unique_changed,
+                    .old_type = if (old_c.is_unique) "unique" else "not_unique",
+                    .new_type = if (new_c.is_unique) "unique" else "not_unique",
                 });
             }
         } else {
@@ -245,6 +281,51 @@ test "diffTables detects type change" {
     }
     try std.testing.expectEqual(@as(usize, 1), diffs.len);
     try std.testing.expect(diffs[0].column_changes[0].change_type == .type_changed);
+}
+
+test "diffTables reports primary key and unique changes" {
+    const allocator = std.testing.allocator;
+    var old_cols = [_]main_mod.ColumnDef{
+        .{ .name = "id", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null },
+        .{ .name = "email", .col_type = .string, .nullable = true, .is_primary_key = false, .is_unique = false, .has_default = false, .comment = null },
+    };
+    var new_cols = [_]main_mod.ColumnDef{
+        .{ .name = "id", .col_type = .int, .nullable = false, .is_primary_key = false, .is_unique = false, .has_default = false, .comment = null },
+        .{ .name = "email", .col_type = .string, .nullable = true, .is_primary_key = true, .is_unique = true, .has_default = false, .comment = null },
+    };
+    const old_tables = [_]main_mod.TableDef{.{ .name = "users", .columns = &old_cols, .foreign_keys = &.{} }};
+    const new_tables = [_]main_mod.TableDef{.{ .name = "users", .columns = &new_cols, .foreign_keys = &.{} }};
+
+    const diffs = try diffTables(allocator, &old_tables, &new_tables);
+    defer {
+        for (diffs) |d| if (d.column_changes.len > 0) allocator.free(d.column_changes);
+        allocator.free(diffs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), diffs.len);
+    try std.testing.expect(diffs[0].change_type == .modified);
+    try std.testing.expect(diffs[0].column_changes.len > 0);
+}
+
+test "diffTables reports foreign key and default literal changes" {
+    const allocator = std.testing.allocator;
+    var old_cols = [_]main_mod.ColumnDef{
+        .{ .name = "id", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null },
+        .{ .name = "user_id", .col_type = .int, .nullable = true, .is_primary_key = false, .is_unique = false, .has_default = true, .comment = null },
+    };
+    var new_cols = [_]main_mod.ColumnDef{
+        .{ .name = "id", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null },
+        .{ .name = "user_id", .col_type = .int, .nullable = true, .is_primary_key = false, .is_unique = false, .has_default = true, .comment = null },
+    };
+    var old_fks = [_]main_mod.ForeignKey{};
+    var new_fks = [_]main_mod.ForeignKey{.{ .column_name = "user_id", .ref_table = "users", .ref_column = "id" }};
+    const old_tables = [_]main_mod.TableDef{.{ .name = "posts", .columns = &old_cols, .foreign_keys = old_fks[0..] }};
+    const new_tables = [_]main_mod.TableDef{.{ .name = "posts", .columns = &new_cols, .foreign_keys = new_fks[0..] }};
+    const diffs = try diffTables(allocator, &old_tables, &new_tables);
+    defer {
+        for (diffs) |d| if (d.column_changes.len > 0) allocator.free(d.column_changes);
+        allocator.free(diffs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), diffs.len);
 }
 
 test "diffTables no changes produces empty diff" {

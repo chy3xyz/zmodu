@@ -107,7 +107,9 @@ pub fn CrudApi(
             switch (opts.tenant_source) {
                 .attr => {
                     const s = ctx.getAttr(opts.tenant_col) orelse return error.Unauthorized;
-                    return std.fmt.parseInt(i64, s, 10) catch error.Unauthorized;
+                    const n = std.fmt.parseInt(i64, s, 10) catch return error.Unauthorized;
+                    if (n <= 0) return error.Unauthorized;
+                    return n;
                 },
                 .query => {
                     const v = ctx.queryInt(i64, opts.tenant_col, 0);
@@ -293,6 +295,22 @@ test "CrudApi rejects overflow page, missing tenant, bad id, empty body, and sta
     {
         var ctx = try http.Context.init(allocator, .GET, "/items");
         defer ctx.deinit();
+        try Api.routes[0].handler(&ctx, &api);
+        try std.testing.expectEqual(@as(u16, 401), ctx.status_code);
+    }
+
+    // leftover batch35: attr tenant 0 / negative must not list tenant-0 rows.
+    {
+        var ctx = try http.Context.init(allocator, .GET, "/items");
+        defer ctx.deinit();
+        try ctx.setAttr("tenant_id", "0");
+        try Api.routes[0].handler(&ctx, &api);
+        try std.testing.expectEqual(@as(u16, 401), ctx.status_code);
+    }
+    {
+        var ctx = try http.Context.init(allocator, .GET, "/items");
+        defer ctx.deinit();
+        try ctx.setAttr("tenant_id", "-1");
         try Api.routes[0].handler(&ctx, &api);
         try std.testing.expectEqual(@as(u16, 401), ctx.status_code);
     }

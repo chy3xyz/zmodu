@@ -4,7 +4,7 @@
 
 # zmodu v0.43.23
 
-**Build production modular monoliths in Zig — one native binary, zero GC, compile-time verified.**
+**Build modular monoliths and fail-closed AI backends in Zig — one native binary, zero GC, compile-time verified.**
 
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-f7a41d?style=flat-square&logo=zig&logoColor=white)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/License-MIT-2563eb?style=flat-square)](LICENSE)
@@ -18,10 +18,12 @@
 
 ---
 
-**zmodu** is a batteries-included **Zig 0.17.1** framework for modular monoliths: HTTP/1.1 & HTTP/2, WebSocket, gRPC, SQLx & ORM, sharded caching, Redis, JWT/RBAC, multi-tenancy, observability, and an **opt-in bounded worker runtime** — all compiled into a single native binary.
+**zmodu** is a batteries-included **Zig 0.17.1** backend framework for modular monoliths and production AI: HTTP/1.1 & HTTP/2, WebSocket, gRPC, SQLx & ORM, sharded caching, Redis, JWT/RBAC, multi-tenancy and observability sit beside an **opt-in bounded worker runtime** and a **fail-closed AI + FDE delivery kit**. One native binary takes you from a customer SQL schema to a shadowed, evaluated, auditable agent release.
 
 - **Verified before traffic** — module dependency graphs and comptime route tables are checked at build and startup. Missing dependencies, cycles, and route conflicts fail fast before deploy.
 - **Explicit backpressure, zero hidden threads** — `app.runtime()` is 100% opt-in. Workers own their state exclusively, and a full mailbox returns `error.Full` instead of silently growing memory.
+- **AI with an explicit authority model** — `zmodu.ai` starts from a default-deny `Guard` with `.shadow` / `.enforce` modes. Mutating tools pass staged `Proposal -> Risk -> Approval -> Execute`, tenant-scoped `EntitySpec` skills, a host-allowlisted SSRF-guarded `ExternalConnector`, and audit logs.
+- **Proof before rollout, not after** — deterministic offline `EvalSuite`, bounded `TraceLog` JSONL replay, offline policy diff (`.shadow -> .enforce`), `redact`, and `zmodu ai audit` turn "the agent seems fine" into a reviewable sign-off. `zmodu scaffold --sql ... --with-agent` generates the fail-closed, read-only entity bindings.
 - **Built for humans and coding agents** — `zmodu scaffold` turns a SQL schema into layered modules (`model` / `persistence` / `service` / `api`) plus `AGENTS.md` and coding skills, guarded by `zmodu doctor` and `zmodu harden`.
 
 ---
@@ -79,8 +81,23 @@ defer app.stop();
 | **High-Throughput Networking** | HTTP/1.1 (`kqueue`/`epoll` reactor mode), HTTP/2, WebSocket (text + binary), gRPC (unary + streaming), SSE, Slowloris/body/idle budgets |
 | **Data & Caching** | Selective SQLx drivers (`-Ddb=sqlite\|postgres\|mysql\|none\|all`), ORM, migrations, Outbox, 32-shard `ShardedCache` (Singleflight + negative cache + TTL jitter), 4 KiB buffered RESP Redis client with pipelining |
 | **Opt-in Worker Runtime** | Actor-style workers with bounded mailboxes (`error.Full`), `HotBus` lock-free fan-out, timers, supervision trees (`one_for_one` / `one_for_all` / `rest_for_one`), worker pools |
-| **Architecture & Ops Gates** | `zmodu scaffold` (SQL -> full modules), `zmodu doctor` (module & subdomain boundaries), `zmodu harden` (production wiring & security scan), `zmodu ci` |
+| **Fail-Closed AI & FDE Kit** | Default-deny `Guard` (enforce + shadow/dry-run), `Proposal -> Risk -> Approval -> Execute`, `AgentWorker`, offline `EvalSuite`, `TraceLog` JSONL replay + policy diff, redaction, SSRF-guarded `ExternalConnector`, SQL-to-`EntitySpec` scaffolding, MCP stdio bridge, `zmodu ai audit` |
+| **Architecture & Ops Gates** | `zmodu scaffold` (SQL -> full modules + agent specs), `zmodu doctor` (module & subdomain boundaries), `zmodu harden` (production wiring & security scan), `zmodu ci` |
 | **Observability & Cluster** | Prometheus `/metrics` + scrape hooks, OTLP tracing over HTTP/HTTPS, Raft & `ClusterView` read-side routing, distributed table locks |
+
+---
+
+## The FDE delivery loop: from customer SQL to a signed-off agent
+
+Most stacks assemble a web framework, a job runner and an agent SDK — and leave the control plane as an exercise for the application. zmodu ships that loop as part of the framework:
+
+1. **Bootstrap** — `zmodu scaffold --sql schema.sql --with-agent` generates layered modules and read-only, tenant-scoped `EntitySpec` bindings; secret-shaped columns stay out of the model's readable view.
+2. **Shadow** — run in `.shadow` mode. Read and propose tools still work, while every permitted `.execute` is intercepted as `shadow_would_execute` and written to a bounded trace.
+3. **Prove** — replay the JSONL trace offline, diff a candidate policy (for example `.shadow` → `.enforce`), and gate on `EvalSuite` assertions for tools, guard denials, budgets and answers.
+4. **Enforce** — escalate high-impact actions through persistent approvals and transactional Outbox writes, with tenant scope carried through to the outbox row.
+5. **Ship** — `zmodu ai audit`, `zmodu doctor`, `zmodu harden` and `zmodu ci` gate delivery; the same single binary runs in the customer environment.
+
+Read the full workflow in the [FDE Playbook](docs/ai/FDE_PLAYBOOK.md). The short version: **the agent never gets authority it cannot prove.**
 
 ---
 
@@ -145,7 +162,7 @@ zig build zmodu
 cd /tmp/my_app && zig build run
 ```
 
-`scaffold` generates `model`, `persistence`, `service`, and `api` per table, plus `AGENTS.md` and coding skills under `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. Before shipping, run `zmodu doctor` and `zmodu harden`.
+`scaffold` generates `model`, `persistence`, `service`, and `api` per table (add `--with-agent` to also generate read-only, fail-closed `EntitySpec` agent bindings), plus `AGENTS.md` and coding skills under `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. Before shipping, run `zmodu doctor` and `zmodu harden`. For field deployments, see the [FDE Playbook](docs/ai/FDE_PLAYBOOK.md).
 
 ### 3. Add zmodu to your project
 
@@ -169,12 +186,13 @@ exe_mod.addImport("zmodu", zmodu_dep.module("zmodu"));
 
 ## When to Use zmodu (and When Not To)
 
-- **Great fit:** Services that should stay a single fast Zig binary for a long time — multi-module backends, SaaS with JWT/RBAC/multi-tenancy, SQLite/PostgreSQL/MySQL APIs, realtime gateways, or AI agent backends with strict boundaries.
-- **Skip it if:** You want a 50-line single-file HTTP toy, or your team cannot use **Zig 0.17.1**.
+- **Great fit:** Services that should stay a single fast Zig binary for a long time — multi-module backends, SaaS with JWT/RBAC/multi-tenancy, SQLite/PostgreSQL/MySQL APIs, realtime gateways, or FDE teams delivering customer AI backends with approvals, tenant isolation and audit trails.
+- **Not for:** a hosted no-code agent platform, a model provider, a 50-line single-file HTTP toy, or teams that cannot use **Zig 0.17.1**.
 - **Honest boundaries:**
   - **Pre-1.0:** Application contracts (`Application`, modules, DI, EventBus, HTTP) only grow. `zmodu.runtime` may still break during 0.x (tracked in [UPGRADING.md](docs/reference/UPGRADING.md)). See [API_FREEZE.md](docs/reference/API_FREEZE.md) and [SECURITY.md](SECURITY.md). No independent third-party security audit yet.
   - **TLS:** HTTP does not terminate TLS in-process — put Nginx or Envoy in front ([production-deploy](examples/production-deploy/)).
   - **Cluster traffic:** Raft and `DistributedEventBus` frames are HMAC-SHA256 authenticated, not encrypted — run on a private network or mTLS sidecar ([cluster-sidecar](examples/production-deploy/cluster-sidecar/)).
+  - **AI is policy, not magic:** `Guard` enforces application-defined authority; it does not make an LLM truthful or sandbox arbitrary code. Review the [AI Boundary](docs/reference/AI_BOUNDARY.md) before promising autonomy.
   - **Experimental:** `SagaOrchestrator`, `DistributedEventBus`, `ClusterMembership`, `TwoPhaseCommit`, `PluginManager`, `WebMonitor`, and `HotReloader`.
 
 ---
@@ -200,11 +218,13 @@ Browse the full catalog in [`examples/README.md`](examples/README.md).
 | Topic | Start here |
 |---|---|
 | First app & CLI | [Quick Start](docs/guide/QUICK-START.md) · [CLI](docs/guide/ZMODU_CLI_INTEGRATION.md) |
+| Positioning & message | [Canonical positioning](docs/POSITIONING.md) |
 | Modules & layers | [Modulith](docs/guide/MODULITH.md) · [Module layers](docs/guide/MODULE_LAYERS.md) |
 | Routes, auth & best practices | [Route table](docs/reference/ROUTE_TABLE.md) · [Best practices](docs/guide/BEST_PRACTICES.md) |
 | Data & ORM | [SQLx drivers](docs/guide/SQLX_DRIVERS.md) · [zent](docs/reference/ZENT.md) |
 | Runtime & distributed | [Runtime](docs/reference/RUNTIME.md) · [Distributed](docs/reference/DISTRIBUTED.md) |
-| Operations & AI | [Observability](docs/reference/OBSERVABILITY.md) · [Upgrading](docs/reference/UPGRADING.md) · [AI](docs/ai/README.md) · [Agent runtime](docs/reference/AGENT_RUNTIME.md) |
+| AI & FDE delivery | [FDE Playbook](docs/ai/FDE_PLAYBOOK.md) · [AI Overview](docs/ai/README.md) · [Agent Runtime](docs/reference/AGENT_RUNTIME.md) · [AI Boundary](docs/reference/AI_BOUNDARY.md) |
+| Operations | [Observability](docs/reference/OBSERVABILITY.md) · [Upgrading](docs/reference/UPGRADING.md) |
 | Coding agents | [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [`.agents/skills/zmodu/SKILL.md`](.agents/skills/zmodu/SKILL.md) |
 
 ---

@@ -114,6 +114,40 @@ pub fn validateIdentifier(name: []const u8) error{InvalidSqlIdentifier}!void {
     }
 }
 
+fn isReservedSqlIdent(name: []const u8) bool {
+    const reserved = [_][]const u8{
+        "order", "group", "user", "table", "index", "select", "from", "where",
+        "check", "default", "primary", "foreign", "references", "constraint",
+        "unique", "limit", "offset", "join", "left", "right", "inner", "outer",
+        "into", "values", "set", "by", "having", "union", "all", "distinct",
+    };
+    for (reserved) |word| {
+        if (std.ascii.eqlIgnoreCase(name, word)) return true;
+    }
+    return false;
+}
+
+/// Append a schema identifier, quoting reserved words. `schema.table` quotes
+/// each segment independently. MySQL uses backticks; SQLite/Postgres use `"`.
+pub fn appendSqlIdent(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, driver: Driver) !void {
+    const quote: u8 = if (driver == .mysql) '`' else '"';
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= name.len) : (i += 1) {
+        if (i != name.len and name[i] != '.') continue;
+        if (start > 0) try buf.append(allocator, '.');
+        const seg = name[start..i];
+        if (isReservedSqlIdent(seg)) {
+            try buf.append(allocator, quote);
+            try buf.appendSlice(allocator, seg);
+            try buf.append(allocator, quote);
+        } else {
+            try buf.appendSlice(allocator, seg);
+        }
+        start = i + 1;
+    }
+}
+
 /// Statement keywords rejected as whole tokens (case-insensitive) inside SQL
 /// fragments. Fragments are WHERE-style predicates; a statement keyword means
 /// the caller is smuggling a second statement or subquery, not a predicate.
@@ -1896,18 +1930,9 @@ fn markUndecodedSqliteType(t: c_int) bool {
 /// `error.OutOfMemory`, the way `pgReadCell` does; reporting it as `null` gave
 /// the caller a wrong value with no error at all.
 ///
-/// The other `null` cannot leave through the error channel either: a row's
-/// columns are all decoded before any of them is scanned, so erroring here would
-/// fail a query that merely *lists* such a column — `SELECT *` on a table with a
-/// BLOB, including for the callers that never read it. BLOB is the only SQLite
-/// type this does not decode, and the other two drivers carry one as a `.string`
-/// (`pgDecodeBinary`'s bytea, `mysqlStmtReadRows`' `MYSQL_TYPE_BLOB`); doing the
-/// same here needs `sqlite3_column_blob` / `sqlite3_column_bytes`, which are
-/// declared in `sqlite3_c.zig`, not in this file. So the value channel keeps
-/// reporting `null` until that lands, and what this arm changes is that the type
-/// is *said* instead of silent: the first cell of a given type logs a warning
-/// once per process, which is what tells a caller's truncated-looking NULL apart
-/// from a column that really is SQL NULL.
+/// SQLite BLOB cells decode as `.string`, matching PostgreSQL bytea and MySQL
+/// BLOB. An empty blob is an empty string; SQL NULL stays `null`. Any remaining
+/// undecoded type still reports `null` and logs once per process.
 fn readSQLiteValue(allocator: std.mem.Allocator, stmt: ?*sqlite3_c.sqlite3_stmt, col: c_int) !?Value {
     const t = sqlite3_c.sqlite3_column_type(stmt, col);
     return switch (t) {
@@ -1921,6 +1946,15 @@ fn readSQLiteValue(allocator: std.mem.Allocator, stmt: ?*sqlite3_c.sqlite3_stmt,
             }
             const text = raw_text[0..@intCast(raw_len)];
             break :blk Value{ .string = try allocator.dupe(u8, text) };
+        },
+        sqlite3_c.SQLITE_BLOB => blk: {
+            const raw_blob = sqlite3_c.sqlite3_column_blob(stmt, col);
+            const raw_len = sqlite3_c.sqlite3_column_bytes(stmt, col);
+            if (raw_blob == null or raw_len <= 0) {
+                break :blk Value{ .string = try allocator.dupe(u8, "") };
+            }
+            const bytes: [*]const u8 = @ptrCast(raw_blob.?);
+            break :blk Value{ .string = try allocator.dupe(u8, bytes[0..@intCast(raw_len)]) };
         },
         sqlite3_c.SQLITE_NULL => null,
         else => blk: {
@@ -3369,11 +3403,11 @@ pub const PostgresConn = struct {
         var sql = std.ArrayList(u8).empty;
         defer sql.deinit(self.allocator);
         try sql.appendSlice(self.allocator, "COPY ");
-        try sql.appendSlice(self.allocator, table);
+        try appendSqlIdent(&sql, self.allocator, table, .postgres);
         try sql.appendSlice(self.allocator, " (");
         for (columns, 0..) |col, i| {
             if (i > 0) try sql.appendSlice(self.allocator, ",");
-            try sql.appendSlice(self.allocator, col);
+            try appendSqlIdent(&sql, self.allocator, col, .postgres);
         }
         try sql.appendSlice(self.allocator, ") FROM STDIN WITH (FORMAT csv)");
 
@@ -4748,11 +4782,11 @@ pub const MySqlConn = struct {
         var sql = std.ArrayList(u8).empty;
         defer sql.deinit(self.allocator);
         try sql.appendSlice(self.allocator, "INSERT INTO ");
-        try sql.appendSlice(self.allocator, table);
+        try appendSqlIdent(&sql, self.allocator, table, .mysql);
         try sql.appendSlice(self.allocator, " (");
         for (columns, 0..) |col, i| {
             if (i > 0) try sql.appendSlice(self.allocator, ",");
-            try sql.appendSlice(self.allocator, col);
+            try appendSqlIdent(&sql, self.allocator, col, .mysql);
         }
         try sql.appendSlice(self.allocator, ") VALUES (");
         for (0..columns.len) |c| {
@@ -6584,11 +6618,11 @@ pub const Client = struct {
             try sql.ensureTotalCapacity(self.allocator, 32 + table.len + est_tuple_bytes);
         }
         try sql.appendSlice(self.allocator, "INSERT INTO ");
-        try sql.appendSlice(self.allocator, table);
+        try appendSqlIdent(&sql, self.allocator, table, self.config.driver);
         try sql.appendSlice(self.allocator, " (");
         for (columns, 0..) |col, i| {
             if (i > 0) try sql.appendSlice(self.allocator, ",");
-            try sql.appendSlice(self.allocator, col);
+            try appendSqlIdent(&sql, self.allocator, col, self.config.driver);
         }
         try sql.appendSlice(self.allocator, ") VALUES ");
         for (0..rows.len) |r| {
@@ -12018,15 +12052,9 @@ test "sqlite text cell: allocation failure is OutOfMemory, SQL NULL stays null" 
 // a column (`SELECT *`) — but the arm no longer drops the driver's information on
 // the floor: the type is logged once per process, which is what tells a
 // truncated-looking NULL from a column that really is SQL NULL.
-test "sqlite blob cell reads as SQL NULL, but the type is reported" {
+test "sqlite blob cell decodes as bytes and SQL NULL stays absent" {
     if (!DriverFeatures.sqlite) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-
-    // The once-per-type guard is process-global; clear it for this run and put it
-    // back, so the assertions hold whatever test ran before.
-    undecoded_sqlite_type_warn_mask.store(0, .monotonic);
-    defer undecoded_sqlite_type_warn_mask.store(0, .monotonic);
-    const blob_bit = @as(u32, 1) << @as(u5, @intCast(@as(u32, sqlite3_c.SQLITE_BLOB) & 31));
 
     var conn = try SQLiteConn.open(allocator, ":memory:");
     defer closeStackSQLiteConn(&conn);
@@ -12038,24 +12066,34 @@ test "sqlite blob cell reads as SQL NULL, but the type is reported" {
     try std.testing.expectEqual(@as(c_int, sqlite3_c.SQLITE_ROW), sqlite3_c.sqlite3_step(stmt));
     try std.testing.expectEqual(@as(c_int, sqlite3_c.SQLITE_BLOB), sqlite3_c.sqlite3_column_type(stmt, 0));
 
-    // A real SQL NULL is a value, not a report: it leaves the guard untouched.
     try std.testing.expect((try readSQLiteValue(allocator, stmt, 1)) == null);
-    try std.testing.expectEqual(@as(u32, 0), undecoded_sqlite_type_warn_mask.load(.monotonic));
 
-    // The BLOB is still `null` in the value channel …
-    try std.testing.expect((try readSQLiteValue(allocator, stmt, 0)) == null);
-    // … and the type it could not decode is reported — once, not per cell.
-    try std.testing.expectEqual(blob_bit, undecoded_sqlite_type_warn_mask.load(.monotonic));
-    try std.testing.expect(!markUndecodedSqliteType(sqlite3_c.SQLITE_BLOB));
-    try std.testing.expectEqual(blob_bit, undecoded_sqlite_type_warn_mask.load(.monotonic));
+    const decoded = (try readSQLiteValue(allocator, stmt, 0)) orelse return error.BlobUnread;
+    defer allocator.free(decoded.string);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0xff, 0x10 }, decoded.string);
 
-    // And that is what a scan sees: the optional field is simply absent.
     const BlobRow = struct { b: ?[]const u8 };
     var rows = try SQLiteConn.queryFn(&conn, allocator, "SELECT b FROM t", &.{});
     defer rows.deinit();
     try std.testing.expectEqual(@as(usize, 1), rows.rows.len);
     const scanned = try rows.rows[0].scan(allocator, BlobRow);
-    try std.testing.expect(scanned.b == null);
+    defer if (scanned.b) |b| allocator.free(b);
+    try std.testing.expect(scanned.b != null);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0xff, 0x10 }, scanned.b.?);
+}
+
+test "leftover batch29: sqlite blob cells decode as bytes" {
+    if (!DriverFeatures.sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try SQLiteConn.open(allocator, ":memory:");
+    defer closeStackSQLiteConn(&conn);
+    _ = try SQLiteConn.execFn(&conn, "CREATE TABLE t (b BLOB)", &.{});
+    _ = try SQLiteConn.execFn(&conn, "INSERT INTO t VALUES (x'00ff10')", &.{});
+    const stmt = try SQLiteConn.getCachedStmt(&conn, "SELECT b FROM t");
+    try std.testing.expectEqual(@as(c_int, sqlite3_c.SQLITE_ROW), sqlite3_c.sqlite3_step(stmt));
+    const decoded = (try readSQLiteValue(allocator, stmt, 0)) orelse return error.BlobUnread;
+    defer allocator.free(decoded.string);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0xff, 0x10 }, decoded.string);
 }
 
 /// One scan on a connection of its own — `SQLiteConn.queryFn` builds its result

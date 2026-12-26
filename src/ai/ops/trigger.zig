@@ -86,14 +86,27 @@ pub const Trigger = struct {
                     .{ .key = "message", .value = .{ .string = result.message } },
                 });
                 defer allocator.free(payload);
-                const insert = try ob.buildInsert(self.outbox_topic, payload);
-                _ = try b.exec(insert.sql, &.{
-                    .{ .string = insert.params.topic },
-                    .{ .string = insert.params.payload },
-                    .{ .int = @intCast(insert.params.max_retries) },
-                    .{ .int = insert.params.created_at },
-                    .{ .int = insert.params.updated_at },
-                });
+                if (run_ctx.tenant_id) |tid| {
+                    if (tid <= 0) return error.TenantRequired;
+                    const insert = try ob.buildInsertForTenant(self.outbox_topic, payload, tid);
+                    _ = try b.exec(insert.sql, &.{
+                        .{ .string = insert.params.topic },
+                        .{ .string = insert.params.payload },
+                        .{ .int = tid },
+                        .{ .int = @intCast(insert.params.max_retries) },
+                        .{ .int = insert.params.created_at },
+                        .{ .int = insert.params.updated_at },
+                    });
+                } else {
+                    const insert = try ob.buildInsert(self.outbox_topic, payload);
+                    _ = try b.exec(insert.sql, &.{
+                        .{ .string = insert.params.topic },
+                        .{ .string = insert.params.payload },
+                        .{ .int = @intCast(insert.params.max_retries) },
+                        .{ .int = insert.params.created_at },
+                        .{ .int = insert.params.updated_at },
+                    });
+                }
             }
         }
         return result;
@@ -192,6 +205,34 @@ test "trigger writes run outcome to the outbox" {
     const payload = row.get("payload").?.string;
     try std.testing.expect(std.mem.indexOf(u8, payload, "run-1") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "\"ok\":true") != null);
+}
+
+test "leftover batch30: trigger outbox records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var sqlx_client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer sqlx_client.deinit();
+    try sqlx_client.connect();
+    _ = try sqlx_client.exec(@import("../test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &sqlx_client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    const T = struct {
+        fn run(_: std.mem.Allocator, _: *SkillContext, _: []const u8, out: *TriggerResult) anyerror!void {
+            out.ok = true;
+            out.run_id = "run-1";
+            out.message = "ok";
+        }
+    };
+    const ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    var trigger = Trigger.init(allocator, std.testing.io, T.run, ctx);
+    defer trigger.deinit();
+    trigger.outbox = &outbox;
+    trigger.backend = &backend;
+    _ = try trigger.fire(allocator, "webhook");
+    var cursor = try sqlx_client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
 }
 
 test "trigger registerCron fires on scheduler tick" {

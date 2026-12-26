@@ -7,9 +7,9 @@
 			<p class="eyebrow"><span class="dot"></span> Zig 0.17.1 · v0.43.23 · MIT</p>
 			<h1>Modules at compile time.<br>Execution under control.</h1>
 			<p class="lede">
-				zmodu is a Zig framework for modular monoliths. Routes and dependencies are
-				checked before the process serves traffic. Workers are optional, and a full
-				mailbox returns an error instead of growing.
+				zmodu is a Zig framework for modular monoliths and fail-closed AI. Routes and
+				dependencies are checked before traffic; workers are optional and bounded;
+				and agents earn execution through Shadow runs, offline evals and replayable traces.
 			</p>
 			<div class="actions">
 				<a class="btn" href="/zmodu/docs/guide/QUICK-START/">Get started</a>
@@ -71,8 +71,12 @@ pub fn main(init: std.process.Init) !void {
 				<p>Structured logs, Prometheus metrics, OTLP tracing and runtime readings ship with the framework.</p>
 			</article>
 			<article class="feature">
-				<h3>AI and data</h3>
-				<p>Agents, RAG, approvals and quotas compose as modules. SQLx, Redis, Kafka and the zent ORM stay at the application layer.</p>
+				<h3>Fail-closed AI delivery</h3>
+				<p>Default-deny Guard, Shadow/dry-run, staged approvals, tenant-scoped EntitySpec tools, an SSRF-guarded connector, redaction and offline EvalSuite sign-off live beside the API.</p>
+			</article>
+			<article class="feature">
+				<h3>From customer SQL to sign-off</h3>
+				<p><code>zmodu scaffold --with-agent</code> writes read-only EntitySpecs. TraceLog records each decision; replay, policy diff and EvalSuite turn a Shadow run into evidence.</p>
 			</article>
 		</div>
 	</section>
@@ -98,8 +102,8 @@ pub fn main(init: std.process.Init) !void {
 	</section>
 
 	<section class="cta">
-		<h2>Start with one route, or one worker.</h2>
-		<p>The documentation is organised by task: HTTP, modules, runtime, data and AI each stand alone.</p>
+		<h2>Start with one route, one worker, or one governed agent.</h2>
+		<p>The documentation is organised by task: HTTP, modules, runtime, data and AI/FDE each stand alone.</p>
 		<div class="actions">
 			<a class="btn" href="/zmodu/docs/">Read the docs</a>
 			<a class="btn ghost" href="/zmodu/docs/guide/BEST_PRACTICES/">Best practices</a>

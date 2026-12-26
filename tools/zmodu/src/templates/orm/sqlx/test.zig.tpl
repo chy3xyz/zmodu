@@ -23,21 +23,51 @@ const Row = model.<<MODEL_NAME>>;
 const Service = service.<<PASCAL_MODULE>>Service;
 const Api = api.<<PASCAL_MODULE>>Api;
 
+fn pkName() []const u8 {
+    if (@hasDecl(Row, "sql_primary_key")) return Row.sql_primary_key;
+    return "id";
+}
+
+fn quoteIdent(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    return allocator.print("\"{s}\"", .{name});
+}
+
 /// The scaffold emits no migrations, so the test builds the table its model
-/// describes: one column per struct field, `id` as the primary key.
+/// describes: one column per struct field, using the model's primary key.
 fn createTableSql(allocator: std.mem.Allocator, comptime T: type) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    const table = try quoteIdent(allocator, T.sql_table_name);
+    defer allocator.free(table);
     try buf.appendSlice(allocator, "CREATE TABLE IF NOT EXISTS ");
-    try buf.appendSlice(allocator, T.sql_table_name);
-    try buf.appendSlice(allocator, " (id INTEGER PRIMARY KEY AUTOINCREMENT");
+    try buf.appendSlice(allocator, table);
+    try buf.appendSlice(allocator, " (");
+    var first = true;
     inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, FieldType| {
-        if (comptime !std.mem.eql(u8, name, "id")) {
-            try buf.print(allocator, ", {s} {s}", .{ name, columnType(FieldType) });
+        if (!first) try buf.appendSlice(allocator, ", ");
+        first = false;
+        const col = try quoteIdent(allocator, name);
+        defer allocator.free(col);
+        if (comptime std.mem.eql(u8, name, pkName())) {
+            if (comptime isIntPk(FieldType)) {
+                try buf.print(allocator, "{s} INTEGER PRIMARY KEY AUTOINCREMENT", .{col});
+            } else {
+                try buf.print(allocator, "{s} {s} PRIMARY KEY", .{ col, columnType(FieldType) });
+            }
+        } else {
+            try buf.print(allocator, "{s} {s}", .{ col, columnType(FieldType) });
         }
     }
     try buf.append(allocator, ')');
     return buf.toOwnedSlice(allocator);
+}
+
+fn isIntPk(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => true,
+        .optional => isIntPk(@typeInfo(T).optional.child),
+        else => false,
+    };
 }
 
 fn columnType(comptime T: type) []const u8 {
@@ -60,12 +90,44 @@ fn sampleRow() Row {
             .int => 0,
             .float => 0,
             .bool => false,
-            .pointer => "zmodu",
-            .optional => null,
+            .pointer => if (comptime std.mem.indexOf(u8, name, "email") != null or std.mem.indexOf(u8, name, "mail") != null) "zmodu@example.com" else "zmodu",
+            .optional => if (comptime std.mem.eql(u8, name, pkName()) and !isIntPk(FieldType))
+                switch (@typeInfo(@typeInfo(FieldType).optional.child)) {
+                    .pointer => if (comptime std.mem.indexOf(u8, name, "email") != null or std.mem.indexOf(u8, name, "mail") != null) "zmodu@example.com" else "zmodu",
+                    .bool => false,
+                    .float => 0,
+                    .int => 0,
+                    else => @compileError("unsupported primary key type: " ++ @typeName(FieldType)),
+                }
+            else
+                null,
             else => @compileError("unsupported field type: " ++ @typeName(FieldType)),
         };
     }
     return row;
+}
+
+fn rowPk(row: Row) @FieldType(Row, pkName()) {
+    return @field(row, pkName());
+}
+
+/// Integer primary keys are assigned by the database. Other key types are
+/// supplied by the client, so two tenant rows cannot share `sampleRow`'s
+/// single sentinel or the second INSERT hits UNIQUE.
+fn assignDistinctPk(row: *Row, comptime slot: u8) void {
+    const FieldType = @FieldType(Row, pkName());
+    if (comptime isIntPk(FieldType)) return;
+    const Child = switch (@typeInfo(FieldType)) {
+        .optional => @typeInfo(FieldType).optional.child,
+        else => FieldType,
+    };
+    @field(row, pkName()) = switch (@typeInfo(Child)) {
+        .pointer => if (slot == 0) "zmodu-a" else "zmodu-b",
+        .bool => slot != 0,
+        .float => if (slot == 0) 1 else 2,
+        .int => if (slot == 0) 1 else 2,
+        else => @compileError("unsupported primary key type: " ++ @typeName(FieldType)),
+    };
 }
 
 /// `:memory:` is per-connection, so pin the pool to the connection that holds
@@ -113,10 +175,13 @@ test "<<MODULE_NAME>>: repository insert / findById round-trip" {
     var svc = Service.init(&store);
 
     const created = try svc.create<<MODEL_NAME>>(sampleRow());
-    const id = created.id orelse return error.MissingGeneratedId;
-    try std.testing.expect(id > 0);
+    const id = rowPk(created);
+    if (@typeInfo(@TypeOf(id)) == .optional) {
+        try std.testing.expect(id != null);
+    }
 
-    const fetched = (try svc.get<<MODEL_NAME>>(id)) orelse return error.RowNotFound;
+    const lookup = if (@typeInfo(@TypeOf(id)) == .optional) id.? else id;
+    const fetched = (try svc.get<<MODEL_NAME>>(lookup)) orelse return error.RowNotFound;
     // `findById` hands back an owned row (strings included) — release it with
     // the framework helper, exactly like a production handler must.
     defer zmodu.data.sqlx.freeScanned(allocator, Row, fetched);
@@ -126,8 +191,8 @@ test "<<MODULE_NAME>>: repository insert / findById round-trip" {
         }
     }
 
-    try svc.delete<<MODEL_NAME>>(id);
-    try std.testing.expect((try svc.get<<MODEL_NAME>>(id)) == null);
+    try svc.delete<<MODEL_NAME>>(lookup);
+    try std.testing.expect((try svc.get<<MODEL_NAME>>(lookup)) == null);
 }
 
 test "<<MODULE_NAME>>: the POST create route answers through http.Testkit.dispatch" {
@@ -172,10 +237,15 @@ test "<<MODULE_NAME>>: the POST create route answers through http.Testkit.dispat
 
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"code\":0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"id\":1") != null);
 
-    // The row really landed: a second request over the same database sees it.
-    const stored = (try svc.get<<MODEL_NAME>>(1)) orelse return error.RowNotFound;
+    const stored_pk = rowPk(sampleRow());
+    const lookup = if (@typeInfo(@TypeOf(stored_pk)) == .optional)
+        (if (comptime isIntPk(@TypeOf(stored_pk))) @as(@TypeOf(stored_pk.?), 1) else stored_pk.?)
+    else if (comptime isIntPk(@TypeOf(stored_pk)))
+        @as(@TypeOf(stored_pk), 1)
+    else
+        stored_pk;
+    const stored = (try svc.get<<MODEL_NAME>>(lookup)) orelse return error.RowNotFound;
     defer zmodu.data.sqlx.freeScanned(allocator, Row, stored);
 
     // A path outside the route table still 404s — the assertions above are

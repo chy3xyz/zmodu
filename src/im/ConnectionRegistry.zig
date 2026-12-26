@@ -9,6 +9,13 @@ const SHARDS = 64;
 pub const ConnectionRegistry = struct {
     const Self = @This();
 
+    /// Tenant-aware routing key. `tenant_id == 0` is the legacy single-tenant
+    /// slot used by `register` / `sendToUser`.
+    pub const RouteKey = struct {
+        tenant_id: i64 = 0,
+        user_id: u64,
+    };
+
     allocator: std.mem.Allocator,
     io: std.Io,
     shards: [SHARDS]Shard,
@@ -37,7 +44,16 @@ pub const ConnectionRegistry = struct {
     }
 
     fn shard(self: *Self, user_id: u64) *Shard {
-        return &self.shards[user_id & (SHARDS - 1)];
+        return self.shardKey(.{ .user_id = user_id });
+    }
+
+    fn shardKey(self: *Self, key: RouteKey) *Shard {
+        return &self.shards[routeMix(key) & (SHARDS - 1)];
+    }
+
+    fn routeMix(key: RouteKey) u64 {
+        if (key.tenant_id == 0) return key.user_id;
+        return key.user_id ^ (@as(u64, @bitCast(key.tenant_id)) *% 0x9E3779B97F4A7C15);
     }
 
     /// Register a user connection. Replaces old connection.
@@ -50,12 +66,24 @@ pub const ConnectionRegistry = struct {
     /// and a caller that freed the session on 0 left `by_user` pointing at freed
     /// memory (the next `sendToUser` was a use-after-free).
     pub fn register(self: *Self, user_id: u64, ctx: *anyopaque, send_fn: SendFn) u32 {
-        return self.shard(user_id).register(self.allocator, user_id, ctx, send_fn);
+        return self.registerForTenant(0, user_id, ctx, send_fn);
+    }
+
+    /// Register a connection scoped to a tenant. The same `user_id` in two
+    /// tenants stays two live sockets instead of replacing each other.
+    pub fn registerForTenant(self: *Self, tenant_id: i64, user_id: u64, ctx: *anyopaque, send_fn: SendFn) u32 {
+        const key = RouteKey{ .tenant_id = tenant_id, .user_id = user_id };
+        return self.shardKey(key).register(self.allocator, key, ctx, send_fn);
     }
 
     /// Remove a user's connection.
     pub fn unregister(self: *Self, user_id: u64) void {
-        self.shard(user_id).unregister(self.allocator, user_id);
+        self.unregisterForTenant(0, user_id);
+    }
+
+    pub fn unregisterForTenant(self: *Self, tenant_id: i64, user_id: u64) void {
+        const key = RouteKey{ .tenant_id = tenant_id, .user_id = user_id };
+        self.shardKey(key).unregister(self.allocator, key);
     }
 
     /// Unregister by connection id (O(1): the owning shard is encoded in the top 6 bits).
@@ -67,7 +95,12 @@ pub const ConnectionRegistry = struct {
 
     /// Send a text message to a specific user. Returns true if delivered.
     pub fn sendToUser(self: *Self, user_id: u64, msg: []const u8) bool {
-        return self.shard(user_id).sendToUser(user_id, msg);
+        return self.sendToTenantUser(0, user_id, msg);
+    }
+
+    pub fn sendToTenantUser(self: *Self, tenant_id: i64, user_id: u64, msg: []const u8) bool {
+        const key = RouteKey{ .tenant_id = tenant_id, .user_id = user_id };
+        return self.shardKey(key).sendToUser(key, msg);
     }
 
     /// Send a message to multiple users.
@@ -81,7 +114,12 @@ pub const ConnectionRegistry = struct {
 
     /// Check if a user is online.
     pub fn isOnline(self: *Self, user_id: u64) bool {
-        return self.shard(user_id).isOnline(user_id);
+        return self.isOnlineForTenant(0, user_id);
+    }
+
+    pub fn isOnlineForTenant(self: *Self, tenant_id: i64, user_id: u64) bool {
+        const key = RouteKey{ .tenant_id = tenant_id, .user_id = user_id };
+        return self.shardKey(key).isOnline(key);
     }
 
     /// Update heartbeat for a connection (O(1): the owning shard is encoded in the top 6 bits).
@@ -123,7 +161,7 @@ pub const SendFn = *const fn (ctx: *anyopaque, msg: []const u8) anyerror!void;
 const Shard = struct {
     const SelfShard = @This();
 
-    by_user: std.AutoHashMap(u64, *ConnectionEntry),
+    by_user: std.AutoHashMap(ConnectionRegistry.RouteKey, *ConnectionEntry),
     by_conn: std.AutoHashMap(u32, *ConnectionEntry),
     free_list: ?*ConnectionEntry = null,
     mutex: std.Io.Mutex,
@@ -139,7 +177,7 @@ const Shard = struct {
 
     fn initCapacity(allocator: std.mem.Allocator, io: std.Io, id: u8, capacity: usize) SelfShard {
         const cap_u32: u32 = std.math.cast(u32, capacity) orelse std.math.maxInt(u32);
-        var by_user = std.AutoHashMap(u64, *ConnectionEntry).init(allocator);
+        var by_user = std.AutoHashMap(ConnectionRegistry.RouteKey, *ConnectionEntry).init(allocator);
         by_user.ensureTotalCapacity(cap_u32) catch |err| {
             std.log.warn("[im.registry] by_user pre-allocate failed ({s}); registration may fail", .{@errorName(err)});
         };
@@ -225,7 +263,7 @@ const Shard = struct {
         return (@as(u32, shard_id) << 26) | 1;
     }
 
-    fn register(self: *SelfShard, allocator: std.mem.Allocator, user_id: u64, ctx: *anyopaque, send_fn: SendFn) u32 {
+    fn register(self: *SelfShard, allocator: std.mem.Allocator, key: ConnectionRegistry.RouteKey, ctx: *anyopaque, send_fn: SendFn) u32 {
         _ = allocator;
         self.mutex.lock(self.io) catch return 0;
         defer self.mutex.unlock(self.io);
@@ -249,7 +287,8 @@ const Shard = struct {
         }
         entry.* = .{
             .conn_id = conn_id,
-            .user_id = user_id,
+            .user_id = key.user_id,
+            .tenant_id = key.tenant_id,
             .ctx = ctx,
             .send_fn = send_fn,
             .last_tick = self.tick,
@@ -275,7 +314,7 @@ const Shard = struct {
         // leaving its key in place points `by_user` at a struct that is back on the
         // free list — one the next `acquireEntry` may hand to a **different** user,
         // after which `sendToUser` delivers to the wrong session.
-        if (self.by_user.fetchRemove(user_id)) |old| {
+        if (self.by_user.fetchRemove(key)) |old| {
             _ = self.by_conn.remove(old.value.conn_id);
             self.releaseEntry(old.value);
         }
@@ -283,7 +322,7 @@ const Shard = struct {
         // Re-inserting a key that was just removed cannot need to grow (the map fit
         // it a moment ago), so this failing means the allocator is already gone —
         // roll back and leave nothing half-registered.
-        self.by_user.put(user_id, entry) catch {
+        self.by_user.put(key, entry) catch {
             _ = self.by_conn.remove(conn_id);
             self.releaseEntry(entry);
             return 0;
@@ -291,7 +330,7 @@ const Shard = struct {
         return conn_id;
     }
 
-    fn unregister(self: *SelfShard, allocator: std.mem.Allocator, user_id: u64) void {
+    fn unregister(self: *SelfShard, allocator: std.mem.Allocator, key: ConnectionRegistry.RouteKey) void {
         _ = allocator;
         // Uncancelable: `std.Io.Mutex.lock` fails only with `error.Canceled`, and
         // this is the WS disconnect path — a task that is already being torn down
@@ -307,7 +346,7 @@ const Shard = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.by_user.fetchRemove(user_id)) |kv| {
+        if (self.by_user.fetchRemove(key)) |kv| {
             _ = self.by_conn.remove(kv.value.conn_id);
             // Recycle entry to free list instead of destroying
             self.releaseEntry(kv.value);
@@ -328,7 +367,7 @@ const Shard = struct {
         defer self.mutex.unlock(self.io);
 
         if (self.by_conn.fetchRemove(conn_id)) |kv| {
-            _ = self.by_user.remove(kv.value.user_id);
+            _ = self.by_user.remove(.{ .tenant_id = kv.value.tenant_id, .user_id = kv.value.user_id });
             // Recycle, do **not** destroy. The pool is finite and has no refill
             // path (`free_list` is written only by `initCapacity` and
             // `releaseEntry`), so destroying here shrank it for good: after
@@ -343,11 +382,11 @@ const Shard = struct {
         return false;
     }
 
-    fn sendToUser(self: *SelfShard, user_id: u64, msg: []const u8) bool {
+    fn sendToUser(self: *SelfShard, key: ConnectionRegistry.RouteKey, msg: []const u8) bool {
         self.mutex.lock(self.io) catch return false;
         defer self.mutex.unlock(self.io);
 
-        const entry = self.by_user.getPtr(user_id) orelse return false;
+        const entry = self.by_user.getPtr(key) orelse return false;
         if (!entry.*.is_connected) return false;
 
         entry.*.send_fn(entry.*.ctx, msg) catch {
@@ -357,7 +396,7 @@ const Shard = struct {
         return true;
     }
 
-    fn isOnline(self: *SelfShard, user_id: u64) bool {
+    fn isOnline(self: *SelfShard, key: ConnectionRegistry.RouteKey) bool {
         // Uncancelable: `false` claims "this user has no connection" — the
         // gateway routes on it (a user it believes offline gets the message
         // stored instead of pushed) and cannot tell a fabricated answer from the
@@ -367,7 +406,7 @@ const Shard = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const entry = self.by_user.getPtr(user_id) orelse return false;
+        const entry = self.by_user.getPtr(key) orelse return false;
         return entry.*.is_connected;
     }
 
@@ -387,7 +426,7 @@ const Shard = struct {
 
         self.tick +|= 1;
         const current = self.tick;
-        var dead: [32]u64 = undefined;
+        var dead: [32]ConnectionRegistry.RouteKey = undefined;
         var count: usize = 0;
 
         // Sweep in stack-allocated batches of 32 until no stale/disconnected
@@ -404,8 +443,8 @@ const Shard = struct {
             }
             if (dead_len == 0) break;
 
-            for (dead[0..dead_len]) |uid| {
-                if (self.by_user.fetchRemove(uid)) |kv| {
+            for (dead[0..dead_len]) |route| {
+                if (self.by_user.fetchRemove(route)) |kv| {
                     _ = self.by_conn.remove(kv.value.conn_id);
                     // Recycle, not destroy — same pool as `unregisterByConn`, so the
                     // same exhaustion applies to the stale-connection sweep.
@@ -440,7 +479,7 @@ const Shard = struct {
         while (it.next()) |kv| {
             if (count >= buf.len) break;
             if (kv.value_ptr.*.is_connected) {
-                buf[count] = kv.key_ptr.*;
+                buf[count] = kv.key_ptr.user_id;
                 count += 1;
             }
         }
@@ -451,6 +490,7 @@ const Shard = struct {
 const ConnectionEntry = struct {
     conn_id: u32,
     user_id: u64,
+    tenant_id: i64 = 0,
     ctx: *anyopaque,
     send_fn: SendFn,
     last_tick: u64,
@@ -461,6 +501,7 @@ const ConnectionEntry = struct {
         return .{
             .conn_id = 0,
             .user_id = 0,
+            .tenant_id = 0,
             .ctx = undefined,
             .send_fn = undefined,
             .last_tick = 0,
@@ -475,6 +516,39 @@ const ConnectionEntry = struct {
 };
 
 // ── Tests ──
+
+test "ConnectionRegistry same user_id in two tenants stay isolated" {
+    const allocator = std.testing.allocator;
+    var reg = ConnectionRegistry.init(allocator, std.testing.io);
+    defer reg.deinit();
+
+    const Probe = struct {
+        var t1: usize = 0;
+        var t2: usize = 0;
+        fn sendT1(_: *anyopaque, _: []const u8) anyerror!void {
+            t1 += 1;
+        }
+        fn sendT2(_: *anyopaque, _: []const u8) anyerror!void {
+            t2 += 1;
+        }
+    };
+    Probe.t1 = 0;
+    Probe.t2 = 0;
+    var dummy: u8 = 0;
+    const id1 = reg.registerForTenant(1, 7, @ptrCast(&dummy), Probe.sendT1);
+    const id2 = reg.registerForTenant(2, 7, @ptrCast(&dummy), Probe.sendT2);
+    try std.testing.expect(id1 > 0);
+    try std.testing.expect(id2 > 0);
+    try std.testing.expect(reg.isOnlineForTenant(1, 7));
+    try std.testing.expect(reg.isOnlineForTenant(2, 7));
+    try std.testing.expect(reg.sendToTenantUser(1, 7, "t1"));
+    try std.testing.expectEqual(@as(usize, 1), Probe.t1);
+    try std.testing.expectEqual(@as(usize, 0), Probe.t2);
+    try std.testing.expect(reg.sendToTenantUser(2, 7, "t2"));
+    try std.testing.expectEqual(@as(usize, 1), Probe.t1);
+    try std.testing.expectEqual(@as(usize, 1), Probe.t2);
+    try std.testing.expect(!reg.sendToUser(7, "legacy"));
+}
 
 test "sharded register unregister" {
     const allocator = std.testing.allocator;

@@ -108,14 +108,27 @@ pub const NotificationHub = struct {
         // No channel configured/matched → durable outbox fallback.
         if (channels.len == 0) {
             if (self.outbox) |ob| {
-                const insert = try ob.buildInsert(self.outbox_topic, body);
-                _ = try self.backend.exec(insert.sql, &.{
-                    .{ .string = insert.params.topic },
-                    .{ .string = insert.params.payload },
-                    .{ .int = @intCast(insert.params.max_retries) },
-                    .{ .int = insert.params.created_at },
-                    .{ .int = insert.params.updated_at },
-                });
+                if (ctx.tenant_id) |tid| {
+                    if (tid <= 0) return error.TenantRequired;
+                    const insert = try ob.buildInsertForTenant(self.outbox_topic, body, tid);
+                    _ = try self.backend.exec(insert.sql, &.{
+                        .{ .string = insert.params.topic },
+                        .{ .string = insert.params.payload },
+                        .{ .int = tid },
+                        .{ .int = @intCast(insert.params.max_retries) },
+                        .{ .int = insert.params.created_at },
+                        .{ .int = insert.params.updated_at },
+                    });
+                } else {
+                    const insert = try ob.buildInsert(self.outbox_topic, body);
+                    _ = try self.backend.exec(insert.sql, &.{
+                        .{ .string = insert.params.topic },
+                        .{ .string = insert.params.payload },
+                        .{ .int = @intCast(insert.params.max_retries) },
+                        .{ .int = insert.params.created_at },
+                        .{ .int = insert.params.updated_at },
+                    });
+                }
                 delivered += 1;
             }
         }
@@ -128,6 +141,7 @@ pub const NotificationHub = struct {
 pub const NotificationCtx = struct {
     hub: *NotificationHub,
     /// Channels the LLM may address by name (subset of `hub.channels`).
+    /// Empty is fail-closed: the model cannot address any channel.
     allowed: []const []const u8 = &.{},
 };
 
@@ -154,7 +168,7 @@ pub fn registerNotifySkills(registry: *SkillRegistry) !void {
                 const body_v = obj.get("body") orelse return error.InvalidArguments;
                 if (ch_v != .string or title_v != .string or body_v != .string) return error.InvalidArguments;
 
-                var allowed = nc.allowed.len == 0;
+                var allowed = false;
                 for (nc.allowed) |a| {
                     if (std.mem.eql(u8, a, ch_v.string)) allowed = true;
                 }
@@ -245,6 +259,29 @@ test "NotificationHub delivers to sink and outbox fallback" {
     try std.testing.expectEqual(@as(usize, 1), report.delivered);
     try std.testing.expect(report.all());
     try std.testing.expectEqualStrings("{\"level\":\"warn\"}", seen.items);
+}
+
+test "leftover batch27: notify outbox fallback records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("../test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    var http = HttpClient.init(allocator, std.testing.io, 1, 1000);
+    defer http.deinit();
+    var hub = NotificationHub.init(allocator, &backend, &http);
+    hub.outbox = &outbox;
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    const report = try hub.deliver(allocator, &ctx, "{\"level\":\"warn\"}");
+    try std.testing.expectEqual(@as(usize, 1), report.delivered);
+    var cursor = try client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expect(tenant == .int);
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
 }
 
 test "NotificationHub webhook posts to loopback server" {
@@ -341,7 +378,7 @@ test "notification.send payload escapes quotes and backslashes in the message te
     };
     var hub = NotificationHub.init(allocator, &backend, &http);
     hub.channels = &channels;
-    var nc = NotificationCtx{ .hub = &hub };
+    var nc = NotificationCtx{ .hub = &hub, .allowed = &.{"ops"} };
 
     var registry = SkillRegistry.init(allocator, std.testing.io);
     defer registry.deinit();
@@ -398,7 +435,7 @@ test "notification.send hands back its report at every allocation point (OOM sca
     };
     var hub = NotificationHub.init(allocator, &backend, &http);
     hub.channels = &channels;
-    var nc = NotificationCtx{ .hub = &hub };
+    var nc = NotificationCtx{ .hub = &hub, .allowed = &.{"ops"} };
 
     var registry = SkillRegistry.init(allocator, std.testing.io);
     defer registry.deinit();
@@ -420,6 +457,39 @@ test "notification.send hands back its report at every allocation point (OOM sca
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Scan.run, .{ &registry, &base_ctx });
+}
+
+test "notification.send empty allowed list rejects every channel" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var http = HttpClient.init(allocator, std.testing.io, 1, 1000);
+    defer http.deinit();
+
+    var sink_ud: u8 = 0;
+    const NoopSink = struct {
+        fn sink(_: *anyopaque, _: std.mem.Allocator, _: *SkillContext, _: []const u8, _: []const u8) anyerror!void {}
+    };
+    const channels = [_]NotificationChannel{
+        .{ .name = "ops", .kind = .{ .sink = .{ .userdata = &sink_ud, .call = NoopSink.sink } } },
+    };
+    var hub = NotificationHub.init(allocator, &backend, &http);
+    hub.channels = &channels;
+    var nc = NotificationCtx{ .hub = &hub };
+
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerNotifySkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "channel", .{ .string = "ops" });
+    try skill.putJsonField(allocator, &args, "title", .{ .string = "t" });
+    try skill.putJsonField(allocator, &args, "body", .{ .string = "b" });
+    var sctx = SkillContext{ .allocator = allocator, .userdata = &nc };
+    try std.testing.expectError(error.ChannelNotAllowed, registry.dispatch("notification.send", &sctx, .{ .object = args }));
 }
 
 test "notification.send rejects non-object args and leaves shared hub.channels intact" {
@@ -456,7 +526,7 @@ test "notification.send rejects non-object args and leaves shared hub.channels i
     };
     inspect.expected_ptr = &channels;
     hub.channels = &channels;
-    var nc = NotificationCtx{ .hub = &hub };
+    var nc = NotificationCtx{ .hub = &hub, .allowed = &.{"ops"} };
 
     var registry = SkillRegistry.init(allocator, std.testing.io);
     defer registry.deinit();
@@ -479,4 +549,208 @@ test "notification.send rejects non-object args and leaves shared hub.channels i
     defer skill.freeValue(allocator, res);
     try std.testing.expect(inspect.observed_intact);
     try std.testing.expectEqual(@as(i64, 1), res.object.get("delivered").?.integer);
+}
+
+test "NotificationHub webhook rejects a redirect instead of following it" {
+    const allocator = std.testing.allocator;
+    if (!@import("../../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(std.testing.io, .{ .reuse_address = true });
+    const Hits = struct {
+        var redirect: std.atomic.Value(u32) = .init(0);
+        var target: std.atomic.Value(u32) = .init(0);
+    };
+    Hits.redirect.store(0, .monotonic);
+    Hits.target.store(0, .monotonic);
+    const Runner = struct {
+        server: *std.Io.net.Server,
+        fn run(ctx: *@This()) void {
+            var i: u32 = 0;
+            while (i < 2) : (i += 1) {
+                var lfds = [_]std.posix.pollfd{.{ .fd = ctx.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.posix.poll(&lfds, 1500) catch return;
+                if (lfds[0].revents & std.posix.POLL.IN == 0) return;
+                const accepted = ctx.server.accept(std.testing.io) catch return;
+                defer accepted.close(std.testing.io);
+                var buf: [2048]u8 = undefined;
+                const n = std.posix.read(accepted.socket.handle, &buf) catch 0;
+                const req = buf[0..n];
+                const body = if (std.mem.indexOf(u8, req, "GET /secret") != null or std.mem.indexOf(u8, req, "POST /secret") != null) blk: {
+                    _ = Hits.target.fetchAdd(1, .monotonic);
+                    break :blk "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                } else blk: {
+                    _ = Hits.redirect.fetchAdd(1, .monotonic);
+                    break :blk "HTTP/1.1 302 Found\r\nLocation: /secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                };
+                _ = std.posix.system.write(accepted.socket.handle, body.ptr, body.len);
+            }
+        }
+    };
+    var runner = Runner{ .server = &server };
+    const th = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    defer {
+        server.deinit(std.testing.io);
+        th.join();
+    }
+
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var http = HttpClient.init(allocator, std.testing.io, 1, 2000);
+    defer http.deinit();
+
+    var url_buf: [96]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/hook", .{server.socket.address.getPort()});
+    const channels = [_]NotificationChannel{
+        .{ .name = "ops", .kind = .{ .webhook = .{ .url = url } } },
+    };
+    var hub = NotificationHub.init(allocator, &backend, &http);
+    hub.channels = &channels;
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.WebhookRejected, hub.deliver(allocator, &ctx, "{\"ok\":true}"));
+    try std.testing.expectEqual(@as(u32, 0), Hits.target.load(.monotonic));
+}
+
+test "NotificationHub webhook rejects an HTTPS redirect instead of following it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!@import("../../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const probe = std.process.run(allocator, io, .{ .argv = &.{ "openssl", "version" } }) catch return error.SkipZigTest;
+    allocator.free(probe.stdout);
+    allocator.free(probe.stderr);
+    if (!probe.term.success()) return error.SkipZigTest;
+    const py = std.process.run(allocator, io, .{ .argv = &.{ "python3", "--version" } }) catch return error.SkipZigTest;
+    allocator.free(py.stdout);
+    allocator.free(py.stderr);
+    if (!py.term.success()) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gen = std.process.run(allocator, io, .{
+        .argv = &.{
+            "openssl", "req",     "-x509", "-newkey",  "rsa:2048", "-nodes",        "-days",   "1",
+            "-keyout", "key.pem", "-out",  "cert.pem", "-subj",    "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+        },
+        .cwd = .{ .dir = tmp.dir },
+    }) catch return error.SkipZigTest;
+    allocator.free(gen.stdout);
+    allocator.free(gen.stderr);
+    if (!gen.term.success()) return error.SkipZigTest;
+
+    const server_py =
+        \\import http.server, ssl, sys
+        \\hits = {"target": 0}
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    protocol_version = "HTTP/1.1"
+        \\    def _redirect_or_secret(self):
+        \\        n = int(self.headers.get("Content-Length", "0") or 0)
+        \\        if n: _ = self.rfile.read(n)
+        \\        if self.path == "/secret":
+        \\            hits["target"] += 1
+        \\            open("hits.txt","w").write(str(hits["target"]))
+        \\            b = b"ok"
+        \\            self.send_response(200)
+        \\            self.send_header("Content-Length", str(len(b)))
+        \\            self.end_headers()
+        \\            self.wfile.write(b)
+        \\        else:
+        \\            open("hits.txt","w").write(str(hits["target"]))
+        \\            self.send_response(302)
+        \\            self.send_header("Location", "/secret")
+        \\            self.send_header("Content-Length", "0")
+        \\            self.end_headers()
+        \\    def do_GET(self): self._redirect_or_secret()
+        \\    def do_POST(self): self._redirect_or_secret()
+        \\    def log_message(self, *a): pass
+        \\open("hits.txt","w").write("0")
+        \\ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        \\ctx.load_cert_chain("cert.pem", "key.pem")
+        \\s = http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+        \\s.socket = ctx.wrap_socket(s.socket, server_side=True)
+        \\s.serve_forever()
+        \\
+    ;
+    {
+        const f = try tmp.dir.createFile(io, "server.py", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, server_py);
+    }
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    listener.deinit(io);
+
+    var port_buf: [8]u8 = undefined;
+    const port_arg = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
+    var server = std.process.spawn(io, .{
+        .argv = &.{ "python3", "server.py", port_arg },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    defer server.kill(io);
+
+    const connect_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    var probes: usize = 0;
+    ready: while (probes < 200) : (probes += 1) {
+        const stream = connect_addr.connect(io, .{ .mode = .stream }) catch {
+            std.Io.sleep(io, .{ .nanoseconds = 25 * std.time.ns_per_ms }, .real) catch {};
+            continue;
+        };
+        stream.close(io);
+        break :ready;
+    } else return error.SkipZigTest;
+
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var http = HttpClient.init(allocator, io, 1, 5000);
+    defer http.deinit();
+    http.retry_policy.max_retries = 0;
+
+    var url_buf: [96]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/hook", .{port});
+    {
+        var warmup = HttpClient.HttpRequest.init(allocator, "GET", url);
+        defer warmup.deinit();
+        if (http.request(warmup)) |resp| {
+            var owned = resp;
+            owned.deinit();
+        } else |_| {}
+    }
+    const shared = http.https_client orelse return error.SkipZigTest;
+    {
+        const now = std.Io.Clock.real.now(io);
+        try shared.ca_bundle_lock.lock(io);
+        defer shared.ca_bundle_lock.unlock(io);
+        var dir_abs_buf: [4096]u8 = undefined;
+        const dir_abs = dir_abs_buf[0..try tmp.dir.realPath(io, &dir_abs_buf)];
+        var cert_abs_buf: [4096 + 16]u8 = undefined;
+        const cert_abs = try std.fmt.bufPrint(&cert_abs_buf, "{s}/cert.pem", .{dir_abs});
+        try shared.ca_bundle.addCertsFromFilePathAbsolute(allocator, io, now, cert_abs);
+        shared.now = now;
+    }
+
+    const channels = [_]NotificationChannel{
+        .{ .name = "ops", .kind = .{ .webhook = .{ .url = url } } },
+    };
+    var hub = NotificationHub.init(allocator, &backend, &http);
+    hub.channels = &channels;
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.WebhookRejected, hub.deliver(allocator, &ctx, "{\"ok\":true}"));
+
+    var waits: usize = 0;
+    while (waits < 80) : (waits += 1) {
+        if (tmp.dir.access(io, "hits.txt", .{})) |_| break else |_| {
+            std.Io.sleep(io, .{ .nanoseconds = 25 * std.time.ns_per_ms }, .real) catch {};
+        }
+    }
+    const hits_text = tmp.dir.readFileAlloc(io, "hits.txt", allocator, .limited(32)) catch "missing";
+    defer if (!std.mem.eql(u8, hits_text, "missing")) allocator.free(hits_text);
+    try std.testing.expectEqualStrings("0", std.mem.trim(u8, hits_text, " \t\r\n"));
 }

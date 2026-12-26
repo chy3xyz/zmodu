@@ -382,7 +382,7 @@ pub const MemoryStore = struct {
     ) !?[]u8 {
         const tenant = tenant_id orelse return null;
         const user = user_id orelse return null;
-        if (tenant == 0 or user == 0 or limit == 0) return null;
+        if (tenant <= 0 or user <= 0 or limit == 0) return null;
 
         var recalled = try self.recall(allocator, key_prefix, tenant, user);
         defer {
@@ -818,6 +818,9 @@ test "MemoryStore recallBlockAlloc refuses to widen scope" {
     try std.testing.expectEqual(@as(?[]u8, null), try store.recallBlockAlloc(a, 1, null, "user:", 8));
     try std.testing.expectEqual(@as(?[]u8, null), try store.recallBlockAlloc(a, 0, 42, "user:", 8));
     try std.testing.expectEqual(@as(?[]u8, null), try store.recallBlockAlloc(a, 1, 0, "user:", 8));
+    try store.remember("user:fact:lang", "sentinel", -1, 42);
+    try std.testing.expectEqual(@as(?[]u8, null), try store.recallBlockAlloc(a, -1, 42, "user:", 8));
+    try std.testing.expectEqual(@as(?[]u8, null), try store.recallBlockAlloc(a, 1, -1, "user:", 8));
 
     // No match, and limit 0, are both "nothing to say".
     try std.testing.expectEqual(@as(?[]u8, null), try store.recallBlockAlloc(a, 1, 42, "order:", 8));

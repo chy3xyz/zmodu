@@ -142,6 +142,12 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         return 0;
     }
 
+    var dir_handle = Io.Dir.cwd().openDir(io, cli.dir, .{}) catch |err| {
+        std.debug.print("audit: cannot open '{s}': {s}\n", .{ cli.dir, @errorName(err) });
+        return 2;
+    };
+    dir_handle.close(io);
+
     var violations = std.ArrayList(Violation).empty;
     defer {
         for (violations.items) |*v| v.deinit(allocator);
@@ -208,6 +214,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
 
 fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Cli {
     var cli = Cli{};
+    var saw_dir = false;
     var base = std.ArrayList([]const u8).empty;
     // The list owns its copies, so this guard releases them too — the
     // per-append guard below only covers the copy the failing append refused.
@@ -245,6 +252,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Cli {
         } else if (std.mem.eql(u8, arg, "--base-modules")) {
             if (i + 1 >= args.len) return error.CliUsage;
             i += 1;
+            if (args[i].len == 0 or args[i][0] == '-') return error.CliUsage;
             var it = std.mem.splitScalar(u8, args[i], ',');
             while (it.next()) |part| {
                 const t = std.mem.trim(u8, part, " \t");
@@ -256,6 +264,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Cli {
         } else if (arg.len > 0 and arg[0] == '-') {
             return error.CliUsage;
         } else {
+            if (!std.mem.eql(u8, dir_owned, ".") or saw_dir) return error.CliUsage;
+            saw_dir = true;
             // dupe first: if this fails `dir_owned` still owns the old buffer, so
             // the `errdefer` above frees exactly one live pointer (free-then-try
             // would double-free on OOM and leave `dir_owned` dangling).
@@ -987,7 +997,19 @@ fn lintFile(
                 std.mem.indexOf(u8, trimmed, "queryInt(i64, \"userId\"") != null or
                 std.mem.indexOf(u8, trimmed, "queryStr(\"userId\"") != null or
                 std.mem.indexOf(u8, trimmed, "queryInt(i64, \"user_id\"") != null or
-                std.mem.indexOf(u8, trimmed, "queryStr(\"user_id\"") != null;
+                std.mem.indexOf(u8, trimmed, "queryStr(\"user_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryInt(i64, \"org_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryStr(\"org_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryInt(i64, \"orgId\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryStr(\"orgId\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryInt(i64, \"app_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryStr(\"app_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryInt(i64, \"workspace_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryStr(\"workspace_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryInt(i64, \"company_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryStr(\"company_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryInt(i64, \"shop_id\"") != null or
+                std.mem.indexOf(u8, trimmed, "queryStr(\"shop_id\"") != null;
             if (std.mem.indexOf(u8, trimmed, "tenant_source = .query") != null or query_identity) {
                 try pushViolation(violations, allocator, "b22", rel_path, idx, "租户/用户身份取自 query 参数（客户端可任意篡改，改一个 URL 即可跨租户/冒用用户）— 租户改走 JWT aud → attr（.attr / ctx.tenantId()），用户改走 ctx.userIdInt / requireUserIdInt；仅公开 demo 可用 // audit: ignore b22 豁免", .{});
             }
@@ -3058,6 +3080,8 @@ test "audit business lint flags anti-patterns" {
     try lintFile(allocator, "api.zig", "fn h(ctx: *http.Context, self: *State) !void {\n    const tid = ctx.queryInt(i64, \"tenantId\", 0);\n    _ = self;\n    _ = tid;\n}\n", "src/modules/x/api.zig", &cfg, &violations);
     // b22 — user id chosen by the caller is the same tampering class.
     try lintFile(allocator, "api.zig", "fn h(ctx: *http.Context, self: *State) !void {\n    const uid = ctx.queryStr(\"userId\") orelse \"\";\n    _ = self;\n    _ = uid;\n}\n", "src/modules/x/api.zig", &cfg, &violations);
+    // leftover batch37: saas default tenant column is org_id.
+    try lintFile(allocator, "api.zig", "fn h(ctx: *http.Context, self: *State) !void {\n    const oid = ctx.queryInt(i64, \"org_id\", 0);\n    _ = self;\n    _ = oid;\n}\n", "src/modules/x/api.zig", &cfg, &violations);
     // b22 negative — .attr (JWT-provided tenant) is the sanctioned form.
     try lintFile(allocator, "zent_crud.zig", "const A = CrudApi(infos, Info, .{ .tenant_source = .attr });\n", "src/modules/x/zent_crud.zig", &cfg, &violations);
     // b22 negative — the JWT attrs / helpers must never fire.
@@ -3147,7 +3171,7 @@ test "audit business lint flags anti-patterns" {
     try std.testing.expectEqual(@as(usize, 2), rules.get("b19").?);
     try std.testing.expectEqual(@as(usize, 1), rules.get("b20").?);
     try std.testing.expectEqual(@as(usize, 1), rules.get("b21").?);
-    try std.testing.expectEqual(@as(usize, 3), rules.get("b22").?);
+    try std.testing.expectEqual(@as(usize, 4), rules.get("b22").?);
     try std.testing.expectEqual(@as(usize, 2), rules.get("b23").?);
     try std.testing.expectEqual(@as(usize, 5), rules.get("b24").?);
     try std.testing.expectEqual(@as(usize, 2), rules.get("b26").?);
@@ -3535,12 +3559,9 @@ test "audit b25 flags inline allocations handed to a fallible append/put" {
 }
 
 test "audit parseArgs: OOM replacing the positional dir frees exactly one pointer" {
-    // Two positional args force the free-and-replace branch; failing the second
-    // dupe is the case where a free-then-try sequence double-frees the dir and
-    // leaves the errdefer holding a dangling pointer.
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn check(allocator: std.mem.Allocator) !void {
-            const cli = try parseArgs(allocator, &.{ "src", "lib" });
+            const cli = try parseArgs(allocator, &.{"lib"});
             defer {
                 allocator.free(cli.dir);
                 allocator.free(cli.base_modules);
@@ -3548,6 +3569,10 @@ test "audit parseArgs: OOM replacing the positional dir frees exactly one pointe
             try std.testing.expectEqualStrings("lib", cli.dir);
         }
     }.check, .{});
+}
+
+test "audit parseArgs: extra positional dir is a usage error" {
+    try std.testing.expectError(error.CliUsage, parseArgs(std.testing.allocator, &.{ "src", "lib" }));
 }
 
 test "audit loadRuleConfig: disabled keys survive an injected OOM" {
@@ -3780,4 +3805,10 @@ test "audit scanner handles BOM, unterminated literals, isWriteCall EOL, and b11
     }
     try std.testing.expect(saw_b20);
     try std.testing.expect(saw_b5);
+}
+
+test "leftover batch4: audit rejects option-looking base-modules value" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.CliUsage, parseArgs(allocator, &.{ "--base-modules", "--json" }));
+    try std.testing.expectError(error.CliUsage, parseArgs(allocator, &.{ "--base-modules", "--update" }));
 }

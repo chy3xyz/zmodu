@@ -34,6 +34,9 @@ pub const Verdict = enum {
     /// proposal, with its risk result, to a human or another system. This is the
     /// **normal** verdict for an agent, not a failure.
     execute_not_permitted,
+    /// Risk and approval passed and the policy permits execution, but the guard
+    /// is in `.shadow` mode so the executor was intentionally skipped.
+    shadow_would_execute,
     /// The executor itself returned an error.
     executor_failed,
 };
@@ -71,6 +74,10 @@ pub const Outcome = struct {
 
     pub fn executed(self: Outcome) bool {
         return self.verdict == .executed;
+    }
+
+    pub fn wouldExecute(self: Outcome) bool {
+        return self.verdict == .shadow_would_execute;
     }
 };
 
@@ -134,8 +141,10 @@ pub const Pipeline = struct {
 
     /// The only path to the executor, and it starts at the policy.
     fn executeStage(self: *Pipeline, ctx: *SkillContext, p: Proposal) Verdict {
-        if (self.guard.check(.execute, p.action, p.estimated_tokens) != .allowed) {
-            return .execute_not_permitted;
+        switch (self.guard.check(.execute, p.action, p.estimated_tokens)) {
+            .allowed => {},
+            .shadow_would_execute => return .shadow_would_execute,
+            else => return .execute_not_permitted,
         }
         self.executor(self.executor_userdata, ctx, p.action, p.payload) catch return .executor_failed;
         return .executed;
@@ -377,4 +386,56 @@ test "Pipeline: an approval port with empty approval_steps fails closed to needs
     const out = try p.submit(allocator, &ctx, .{ .action = "order.submit", .payload = "order-empty", .amount = 5000 });
     try std.testing.expectEqual(Verdict.needs_human, out.verdict);
     try std.testing.expectEqual(@as(usize, 0), TestExec.calls);
+}
+
+test "Pipeline shadow mode runs risk and approval but never invokes executor" {
+    const risk_mod = @import("risk.zig");
+    const approval_mod = @import("approval.zig");
+    const allocator = std.testing.allocator;
+    TestExec.reset();
+
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (amount) VALUES (5000)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+
+    const warm_rules = [_]risk_mod.RiskRule{
+        .{ .name = "large", .sql = "SELECT id FROM orders WHERE amount >= 1000", .score = 60 },
+    };
+    var warm = risk_mod.RiskReview.init(allocator, &backend);
+    warm.rules = &warm_rules;
+
+    const steps = [_]approval_mod.ApprovalStep{.{ .name = "finance" }};
+    var approving_chain = approval_mod.ApprovalFlow.init(allocator, &backend, approveAllPolicy);
+
+    var guard = guard_mod.Guard.init(.{
+        .allow = &.{"order.submit"},
+        .allow_execute = true,
+        .mode = .shadow,
+    });
+    guard.budget = budget_mod.Budget.init(100);
+    var ctx = SkillContext{ .allocator = allocator };
+
+    var p = Pipeline.init(&guard, TestExec.run);
+    p.risk = warm.toPort();
+    p.approval = approving_chain.toPort();
+    p.approval_steps = &steps;
+
+    const out = try p.submit(allocator, &ctx, .{
+        .action = "order.submit",
+        .payload = "order-shadow-1",
+        .amount = 5000,
+        .estimated_tokens = 15,
+    });
+    try std.testing.expectEqual(Verdict.shadow_would_execute, out.verdict);
+    try std.testing.expect(out.wouldExecute());
+    try std.testing.expect(!out.executed());
+    try std.testing.expect(out.risk != null);
+    try std.testing.expectEqual(risk_mod.RiskLevel.medium, out.risk.?.level);
+    try std.testing.expectEqual(@as(?ports.ApprovalStatus, .approved), out.approval_status);
+    try std.testing.expectEqual(@as(usize, 0), TestExec.calls);
+    try std.testing.expectEqual(@as(u64, 1), guard.shadowCount());
+    try std.testing.expectEqual(@as(u64, 0), guard.stats().tokens_used);
 }

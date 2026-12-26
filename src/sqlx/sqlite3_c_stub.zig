@@ -54,6 +54,9 @@ pub fn sqlite3_column_double(_: ?*sqlite3_stmt, _: c_int) f64 {
 pub fn sqlite3_column_text(_: ?*sqlite3_stmt, _: c_int) [*c]const u8 {
     return "";
 }
+pub fn sqlite3_column_blob(_: ?*sqlite3_stmt, _: c_int) ?*const anyopaque {
+    return null;
+}
 pub fn sqlite3_column_bytes(_: ?*sqlite3_stmt, _: c_int) c_int {
     return 0;
 }

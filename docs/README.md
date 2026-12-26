@@ -1,6 +1,6 @@
 # zmodu Documentation
 
-zmodu is an MIT-licensed Zig 0.17.1 framework for modular monoliths. It checks module dependencies and HTTP routes before serving traffic, and it offers an optional worker runtime whose mailboxes are bounded.
+zmodu is an MIT-licensed Zig 0.17.1 backend framework for modular monoliths with a fail-closed AI delivery kit. It checks module dependencies and HTTP routes before serving traffic, offers an optional worker runtime whose mailboxes are bounded, and ships `zmodu.ai` for governed agent actions with Shadow runs, offline evals, replayable traces and SSRF-guarded connectors.
 
 - Website: https://chy3xyz.github.io/zmodu/
 - Repository: https://github.com/chy3xyz/zmodu
@@ -21,6 +21,8 @@ zmodu is an MIT-licensed Zig 0.17.1 framework for modular monoliths. It checks m
 | [Observability](./reference/OBSERVABILITY.md) | Logs, metrics, tracing, health checks |
 | [Deployment](./guide/BEST_PRACTICES.md) | Production defaults and operating notes |
 | [CLI](./guide/ZMODU_CLI_INTEGRATION.md) | `zmodu` generator, `doctor`, `harden`, and `ci` |
+| [AI & FDE](./ai/README.md) | Guard, Shadow, EvalSuite, replay, policy, connector and the FDE delivery loop |
+| [Positioning](./POSITIONING.md) | Category, canonical short descriptions and proof points |
 | [Upgrading](./reference/UPGRADING.md) | Breaking changes and migration steps |
 
 ## Guides
@@ -66,7 +68,9 @@ Contracts and internals live in `reference/`:
 
 Coding agents start at [`llms.txt`](../llms.txt), [`AGENTS.md`](../AGENTS.md), and [`.agents/skills/zmodu/SKILL.md`](../.agents/skills/zmodu/SKILL.md). The pages below are product AI modules, not the coding-agent guide.
 
-- [AI overview](./ai/AI.md)
+- [AI & FDE overview](./ai/README.md) — L1 runtime core, L2 delivery kit, L3 domain packs; eval, replay, policy, redaction and connector
+- [FDE delivery playbook](./ai/FDE_PLAYBOOK.md)
+- [AI chat and agent runtime](./ai/AI.md)
 - [AI development guide](./ai/AI_DEV_GUIDE.md)
 - [Orchestration](./ai/AI_ORCHESTRATION.md)
 - [Product skills](./ai/AI_SKILLS.md)

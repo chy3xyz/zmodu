@@ -5,7 +5,7 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1">
 		<meta name="color-scheme" content="dark light">
 		<title :text="$page.title"></title>
-		<meta name="description" content="zmodu: a compile-time modular application framework and a bounded, replayable worker runtime for Zig.">
+		<meta name="description" content="zmodu: a Zig backend framework for modular monoliths and fail-closed AI delivery — compile-time architecture, bounded workers, offline evals and audit-ready traces in one native binary.">
 		<link rel="stylesheet" href="$site.asset('style.css').link()">
 		<super>
 	</head>
@@ -18,6 +18,7 @@
 			<nav class="nav-links">
 				<a href="/zmodu/docs/">Docs</a>
 				<a href="/zmodu/docs/reference/ARCHITECTURE/">Architecture</a>
+				<a href="/zmodu/docs/ai/FDE_PLAYBOOK/">FDE</a>
 				<a href="https://github.com/chy3xyz/zmodu">GitHub</a>
 				<a class="nav-cta" href="#install">Install</a>
 			</nav>

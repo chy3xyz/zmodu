@@ -30,11 +30,15 @@ pub const Guard = guard.Guard;
 pub const Permissions = guard.Permissions;
 /// Guardable actions: read, propose, or execute an effect.
 pub const GuardAction = guard.Action;
+/// Guard enforcement mode: `.enforce` (default) or `.shadow` (dry-run execute).
+pub const GuardMode = guard.Mode;
+/// Guard check decision (including `.shadow_would_execute`).
+pub const GuardDecision = guard.Decision;
 /// Proposal module: propose → risk → execute, in that order and no other.
 pub const proposal = @import("proposal.zig");
 /// A proposed action + payload awaiting risk review and execution.
 pub const Proposal = proposal.Proposal;
-/// Runs proposals through propose → risk → execute, never skipping a stage.
+/// Runs proposals through propose → optional risk/approval → execute.
 pub const ProposalPipeline = proposal.Pipeline;
 /// How a proposal ended: executed / refused / rejected / needs_human.
 pub const ProposalVerdict = proposal.Verdict;
@@ -229,3 +233,35 @@ pub const ops = struct {
 /// enforces tenant scope, and a `Retriever` over it. Embeddings come from the
 /// application (see `rag.EmbedFn`); the index never invents vectors.
 pub const rag = @import("rag.zig");
+
+/// Deterministic offline evaluation & FDE acceptance suite (`EvalSuite`,
+/// `EvalCase`, `EvalExpectation`, `EvalReport` → Markdown / JSON sign-off).
+pub const eval = @import("eval.zig");
+pub const EvalSuite = eval.EvalSuite;
+pub const EvalCase = eval.EvalCase;
+pub const EvalExpectation = eval.EvalExpectation;
+pub const EvalTrace = eval.EvalTrace;
+pub const OwnedEvalTrace = eval.OwnedEvalTrace;
+pub const EvalReport = eval.EvalReport;
+
+/// SSRF-guarded, fail-closed external HTTP tool connector for FDE field
+/// integrations (host allowlist + private/metadata IP block + CircuitBreaker +
+/// Idempotency-Key forwarding).
+pub const connector = @import("connector.zig");
+pub const ExternalConnector = connector.ExternalConnector;
+pub const ConnectorConfig = connector.ConnectorConfig;
+pub const ConnectorResponse = connector.ConnectorResponse;
+
+/// Shadow-trace recording, JSONL replay, EvalSuite conversion, and policy diff.
+pub const replay = @import("replay.zig");
+pub const TraceLog = replay.TraceLog;
+pub const RecordedRun = replay.RecordedRun;
+pub const OwnedTrace = replay.OwnedTrace;
+pub const PolicyDiff = replay.PolicyDiff;
+
+/// Deterministic PII / secret redaction for field traces and tool output.
+pub const redact = @import("redact.zig");
+
+/// Declarative FDE policy packs. A loaded pack may only narrow a compiled ceiling.
+pub const policy = @import("policy.zig");
+pub const PolicyPack = policy.PolicyPack;

@@ -21,7 +21,7 @@ zig build zmodu
 ./zig-out/bin/zmodu scaffold \
   --sql ./schema.sql \
   --name my_shop_app \
-  --out ./my_shop_app \
+  --out . \
   --tenant-column tenant_id \
   --with-auth \
   --with-resilience \
@@ -35,7 +35,7 @@ zig build zmodu
 ./zig-out/bin/zmodu scaffold \
   --from-db postgresql://user:pass@localhost:5432/mydb \
   --name my_app \
-  --out ./my_app
+  --out .
 ```
 
 | Input Source | Generated `.db` in `build.zig` |
@@ -55,9 +55,11 @@ Each generated module follows the `@initialized` model (annotated with `//! @ini
 - `module.zig`: Module metadata (`info`) and lifecycle (`init` / `deinit`).
 - `test.zig`: Single-table modules include an in-memory SQLite round-trip test and an `http.Testkit.dispatch` route test.
 
+Without `--with-auth`, generated CRUD routes are `.auth = .public` so Day-1 apps can start without a JWT catalog. Tables that have the tenant column bind a `{Model}Write` DTO on create/update; the tenant column is not read from JSON. `--with-auth` still emits `system:read` / `system:write`, and owner-scoped handlers stamp `user_id` from the caller unless the caller has `system:admin`.
+
 ## 3. Zero-Boilerplate CRUD (`zmodu saas` & `http.CrudApi`)
 
-`zmodu saas <model.json>` writes `saas-schema.sql` and the module sources. The schema is applied by your application, so tell the generator which server it will run on:
+`zmodu saas <model.json>` writes `saas-schema.sql` and the module sources. The schema is applied by your application, so tell the generator which server it will run on. Duplicate entity or field names, Zig keyword tenant columns, builtin field names (`id` / `created_at` / `updated_at` / the tenant column), and leading-zero or overflow integer defaults fail with `InvalidModel`. `date` fields emit `INTEGER` / `i64`. Reserved SQL identifiers such as `order` and `on` are quoted (`"..."` on SQLite/Postgres, backticks on MySQL). Postgres / MySQL integer tenant and timestamp columns emit `BIGINT`. Optional business fields emit `NOT NULL` because the generated model is non-optional. If an entity has an integer `user_id` that is not the tenant column, generated CRUD is owner-scoped for callers without `system:admin`. Generated `listByUser` takes `?zmodu.data.SortSpec`.
 
 ```bash
 zmodu saas model.json --dialect postgres   # sqlite (default) | postgres | mysql
@@ -100,7 +102,7 @@ pub const OrdersApi = zmodu.http.CrudApi(model.Orders, service.OrdersService, .{
 ./zig-out/bin/zmodu module order --full
 
 # Add a table module from SQL DDL
-./zig-out/bin/zmodu add --name order_item --sql ./schema.sql
+./zig-out/bin/zmodu add --sql ./schema.sql
 ```
 
 ### Generate Schema Diff Migrations
@@ -136,8 +138,8 @@ Static scan of application `src/`. Blocking findings exit 1. Advisory findings p
 | `profile-after-route` | blocking | `productionProfile` runs after `addRoute`, `mount`, `mountAll`, or `scope(...).get` |
 | `timeout-disabled` | blocking | header, body, request, write, or WebSocket timeout is set to `0`, including `@as(u32, 0)` |
 | `weak-entropy` | blocking | Token, salt, or challenge material comes from `std.Io.random` or a seeded non-CSPRNG |
-| `tenant-from-query` | blocking | `tenant_id` or `user_id` is read from query or form helpers, including aliases, constants, nested keys, and default `tenantResolver` |
-| `tenant-from-body` | blocking | The same keys are bound from JSON or multipart body, including a parsed `ctx.body` object |
+| `tenant-from-query` | blocking | Tenant keys (`tenant_id`, `org_id`, `app_id`, `workspace_id`, `company_id`, `shop_id`) or `user_id` are read from query or form helpers, including aliases, constants, nested keys, and default `tenantResolver` |
+| `tenant-from-body` | blocking | The same keys are bound from JSON or multipart body, including a parsed `ctx.body` object. `--with-auth` handlers that call `requireCaller` and stamp `.user_id` from the caller may bind a DTO that only carries `user_id` |
 | `tenant-from-path` | blocking | The same keys are read from the route path and the same file does not also read the verified tenant or user |
 | `x402-allow-all` | blocking | `verifyPaymentAllowAll` is present |
 | `production-profile` / `preflight` / `allocator` / `panic-hook` / `conn-cap` | advisory | The composition root is missing that production wiring |
@@ -202,6 +204,11 @@ The `zmodu ai export-skills` command below exports **product** runtime skills (`
 # Export built-in AI skills catalog and OpenAPI 3.0 specification
 ./zig-out/bin/zmodu ai export-skills --out skills.json
 ./zig-out/bin/zmodu ai openapi --in skills.json --out openapi.json
+# FDE static scan: unbounded agents, private IPs; empty allowlists warn
+./zig-out/bin/zmodu ai audit
+# zent v1.0.0 generators (CLI lives in a zent git checkout, not the published package)
+./zig-out/bin/zmodu zent gen-schema --sql schema.sql -o src/schema.zig
+./zig-out/bin/zmodu zent check-sql --help
 
 # Browse and install curated examples/plugins
 ./zig-out/bin/zmodu market list

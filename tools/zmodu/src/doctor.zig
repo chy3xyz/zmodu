@@ -119,6 +119,12 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         return 2;
     };
 
+    var dir_handle = Dir.cwd().openDir(io, opts.dir, .{}) catch |err| {
+        std.debug.print("doctor: cannot scan modules under '{s}': {s}\n", .{ opts.dir, @errorName(err) });
+        return 2;
+    };
+    dir_handle.close(io);
+
     var boundary = modulith.verify(io, allocator, .{
         .root = opts.dir,
         .allow = opts.allowed.items,
@@ -191,6 +197,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
 }
 
 fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, opts: *Options) !void {
+    var saw_dir = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -209,18 +216,22 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, opts: *Opti
         } else if (std.mem.eql(u8, a, "--allow")) {
             if (i + 1 >= args.len) return Error.CliUsage;
             i += 1;
+            if (args[i].len == 0 or args[i][0] == '-') return Error.CliUsage;
             const copy = try allocator.dupe(u8, args[i]);
             errdefer allocator.free(copy);
             try opts.allowed.append(allocator, copy);
         } else if (std.mem.eql(u8, a, "--allow-domain")) {
             if (i + 1 >= args.len) return Error.CliUsage;
             i += 1;
+            if (args[i].len == 0 or args[i][0] == '-') return Error.CliUsage;
             const copy = try allocator.dupe(u8, args[i]);
             errdefer allocator.free(copy);
             try opts.allowed_domains.append(allocator, copy);
         } else if (a.len > 0 and a[0] == '-') {
             return Error.CliUsage;
         } else {
+            if (!std.mem.eql(u8, opts.dir, ".") or saw_dir) return Error.CliUsage;
+            saw_dir = true;
             opts.dir = a;
         }
     }
@@ -1358,4 +1369,17 @@ test "stringArgAt skips nested call literals and isCommented ignores inline comm
     const second = indexOfUncommented(src, "ctx.service(", first + 1).?;
     try std.testing.expectEqualStrings("cache", stringArgAt(src, second).?);
     try std.testing.expect(indexOfUncommented(src, "ctx.service(", second + 1) == null);
+}
+
+test "leftover batch4: doctor rejects option-looking allow values" {
+    const allocator = std.testing.allocator;
+    var opts = Options{};
+    defer {
+        for (opts.allowed.items) |a| allocator.free(a);
+        opts.allowed.deinit(allocator);
+        for (opts.allowed_domains.items) |a| allocator.free(a);
+        opts.allowed_domains.deinit(allocator);
+    }
+    try std.testing.expectError(Error.CliUsage, parseArgs(allocator, &.{ "--allow", "--json" }, &opts));
+    try std.testing.expectError(Error.CliUsage, parseArgs(allocator, &.{ "--allow-domain", "--skip-imports" }, &opts));
 }

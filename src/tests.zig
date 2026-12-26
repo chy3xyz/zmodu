@@ -209,6 +209,11 @@ test "compile all source files" {
     _ = @import("ai/guard.zig");
     _ = @import("ai/proposal.zig");
     _ = @import("ai/agent_worker.zig");
+    _ = @import("ai/eval.zig");
+    _ = @import("ai/connector.zig");
+    _ = @import("ai/replay.zig");
+    _ = @import("ai/redact.zig");
+    _ = @import("ai/policy.zig");
     _ = @import("cluster/MembershipView.zig");
 
     // Tracing
@@ -450,6 +455,9 @@ test "ai barrel exposes the public AI API surface" {
     _ = ai.run_audit.RunAuditStore;
     _ = ai.freeValue;
     _ = ai.TokenQuota;
+    _ = ai.redact.redact;
+    _ = ai.policy.parseJson;
+    _ = ai.PolicyPack;
 }
 
 test "domain modules stay independent of the optional src/ai domain" {

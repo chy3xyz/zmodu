@@ -138,10 +138,11 @@ fn writeEntity(sctx: *SkillContext, wctx: *WriteCtx, args: std.json.Value, kind:
         return error.TenantScopeUnavailable;
     }
 
-    const scoped_tenant_id: ?i64 = if (spec.tenant_column != null)
-        (sctx.tenant_id orelse return error.TenantRequired)
-    else
-        null;
+    const scoped_tenant_id: ?i64 = if (spec.tenant_column != null) blk: {
+        const tid = sctx.tenant_id orelse return error.TenantRequired;
+        if (tid <= 0) return error.TenantRequired;
+        break :blk tid;
+    } else null;
 
     // Collect write columns/values; enforce the tenant column from context.
     var cols = std.ArrayList([]const u8).empty;
@@ -192,13 +193,14 @@ fn writeEntity(sctx: *SkillContext, wctx: *WriteCtx, args: std.json.Value, kind:
 
     var sql_buf = std.ArrayList(u8).empty;
     defer sql_buf.deinit(sctx.allocator);
+    const driver = wctx.backend.dialect();
     if (kind == .create) {
         try sql_buf.appendSlice(sctx.allocator, "INSERT INTO ");
-        try sql_buf.appendSlice(sctx.allocator, spec.table);
+        try business.appendSqlIdent(sctx.allocator, &sql_buf, spec.table, driver);
         try sql_buf.appendSlice(sctx.allocator, " (");
         for (cols.items, 0..) |c, i| {
             if (i > 0) try sql_buf.append(sctx.allocator, ',');
-            try sql_buf.appendSlice(sctx.allocator, c);
+            try business.appendSqlIdent(sctx.allocator, &sql_buf, c, driver);
         }
         try sql_buf.appendSlice(sctx.allocator, ") VALUES (");
         for (cols.items, 0..) |_, i| {
@@ -213,20 +215,20 @@ fn writeEntity(sctx: *SkillContext, wctx: *WriteCtx, args: std.json.Value, kind:
         // `@intCast` of a negative is a checked panic.
         const id = json_shape.numberToI64(id_v) catch return error.InvalidArguments;
         try sql_buf.appendSlice(sctx.allocator, "UPDATE ");
-        try sql_buf.appendSlice(sctx.allocator, spec.table);
+        try business.appendSqlIdent(sctx.allocator, &sql_buf, spec.table, driver);
         try sql_buf.appendSlice(sctx.allocator, " SET ");
         for (cols.items, 0..) |c, i| {
             if (i > 0) try sql_buf.append(sctx.allocator, ',');
-            try sql_buf.appendSlice(sctx.allocator, c);
+            try business.appendSqlIdent(sctx.allocator, &sql_buf, c, driver);
             try sql_buf.appendSlice(sctx.allocator, " = ?");
         }
         try sql_buf.appendSlice(sctx.allocator, " WHERE ");
-        try sql_buf.appendSlice(sctx.allocator, spec.pk);
+        try business.appendSqlIdent(sctx.allocator, &sql_buf, spec.pk, driver);
         try sql_buf.appendSlice(sctx.allocator, " = ?");
         try vals.append(sctx.allocator, .{ .int = id });
         if (spec.tenant_column) |tc| {
             try sql_buf.appendSlice(sctx.allocator, " AND ");
-            try sql_buf.appendSlice(sctx.allocator, tc);
+            try business.appendSqlIdent(sctx.allocator, &sql_buf, tc, driver);
             try sql_buf.appendSlice(sctx.allocator, " = ?");
             try vals.append(sctx.allocator, .{ .int = scoped_tenant_id.? });
         }
@@ -284,6 +286,45 @@ pub fn registerCommandSkills(registry: *SkillRegistry) !void {
     });
 }
 
+fn cloneJsonValue(allocator: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!std.json.Value {
+    return switch (value) {
+        .null => .null,
+        .bool => |b| .{ .bool = b },
+        .integer => |n| .{ .integer = n },
+        .float => |f| .{ .float = f },
+        .number_string => |s| .{ .number_string = try allocator.dupe(u8, s) },
+        .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .array => |arr| blk: {
+            var out = std.json.Array.init(allocator);
+            errdefer {
+                for (out.items) |item| freeValue(allocator, item);
+                out.deinit();
+            }
+            for (arr.items) |item| {
+                const cloned = try cloneJsonValue(allocator, item);
+                errdefer freeValue(allocator, cloned);
+                try out.append(cloned);
+            }
+            break :blk .{ .array = out };
+        },
+        .object => |obj| .{ .object = try cloneJsonObject(allocator, obj) },
+    };
+}
+
+fn cloneJsonObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) error{OutOfMemory}!std.json.ObjectMap {
+    var out = std.json.ObjectMap{};
+    errdefer freeValue(allocator, .{ .object = out });
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = try allocator.dupe(u8, entry.key_ptr.*);
+        errdefer allocator.free(key);
+        const cloned = try cloneJsonValue(allocator, entry.value_ptr.*);
+        errdefer freeValue(allocator, cloned);
+        try out.put(allocator, key, cloned);
+    }
+    return out;
+}
+
 fn executeCommand(sctx: *SkillContext, cctx: *CommandCtx, args: std.json.Value) anyerror!std.json.Value {
     const obj = try json_shape.object(args);
     const name_v = obj.get("command") orelse return error.InvalidArguments;
@@ -300,24 +341,55 @@ fn executeCommand(sctx: *SkillContext, cctx: *CommandCtx, args: std.json.Value) 
 
     // Idempotency: the run_id (when present) is the exactly-once key.
     const run_id = sctx.run_id orelse return error.RunIdRequired;
+    if (sctx.tenant_id) |tid| {
+        if (tid <= 0) return error.TenantRequired;
+    }
 
     var payload_buf = std.ArrayList(u8).empty;
     defer payload_buf.deinit(sctx.allocator);
     // The two interpolated fields go through the encoder: `run_id` is
     // caller-supplied and one `"` in it used to make the event (and everything
     // downstream of it) unparseable. `payload_buf` only splices the rendered
-    // envelope and the already-valid `data` member.
-    const head = try skill.encodeJsonObject(sctx.allocator, &.{
-        .{ .key = "run_id", .value = .{ .string = run_id } },
-        .{ .key = "command", .value = .{ .string = name_v.string } },
-    });
+    // envelope and the already-valid `data` member. A tenant-scoped caller
+    // also stamps the context tenant on the envelope so consumers do not have
+    // to trust `data.tenant_id`.
+    const head = if (sctx.tenant_id) |tid|
+        try skill.encodeJsonObject(sctx.allocator, &.{
+            .{ .key = "run_id", .value = .{ .string = run_id } },
+            .{ .key = "command", .value = .{ .string = name_v.string } },
+            .{ .key = "tenant_id", .value = .{ .integer = tid } },
+        })
+    else
+        try skill.encodeJsonObject(sctx.allocator, &.{
+            .{ .key = "run_id", .value = .{ .string = run_id } },
+            .{ .key = "command", .value = .{ .string = name_v.string } },
+        });
     defer sctx.allocator.free(head);
     // `head` is exactly `{"run_id":…,"command":…}` — drop its closing brace and
     // re-close with the `data` member.
     try payload_buf.appendSlice(sctx.allocator, head[0 .. head.len - 1]);
     try payload_buf.appendSlice(sctx.allocator, ",\"data\":");
     if (obj.get("payload")) |p| {
-        const data = try std.json.Stringify.valueAlloc(sctx.allocator, p, .{});
+        if (sctx.tenant_id) |tid| {
+            if (p == .object) {
+                var stamped = try cloneJsonObject(sctx.allocator, p.object);
+                defer freeValue(sctx.allocator, .{ .object = stamped });
+                try skill.putJsonField(sctx.allocator, &stamped, "tenant_id", .{ .integer = tid });
+                const data = try std.json.Stringify.valueAlloc(sctx.allocator, std.json.Value{ .object = stamped }, .{});
+                defer sctx.allocator.free(data);
+                try payload_buf.appendSlice(sctx.allocator, data);
+            } else {
+                const data = try std.json.Stringify.valueAlloc(sctx.allocator, p, .{});
+                defer sctx.allocator.free(data);
+                try payload_buf.appendSlice(sctx.allocator, data);
+            }
+        } else {
+            const data = try std.json.Stringify.valueAlloc(sctx.allocator, p, .{});
+            defer sctx.allocator.free(data);
+            try payload_buf.appendSlice(sctx.allocator, data);
+        }
+    } else if (sctx.tenant_id) |tid| {
+        const data = try sctx.allocator.print("{{\"tenant_id\":{d}}}", .{tid});
         defer sctx.allocator.free(data);
         try payload_buf.appendSlice(sctx.allocator, data);
     } else {
@@ -327,15 +399,28 @@ fn executeCommand(sctx: *SkillContext, cctx: *CommandCtx, args: std.json.Value) 
 
     const topic = try sctx.allocator.print("{s}.{s}", .{ cctx.topic_prefix, name_v.string });
     defer sctx.allocator.free(topic);
-    const insert = try cctx.outbox.buildInsert(topic, payload_buf.items);
-    const max_retries_i64 = std.math.cast(i64, insert.params.max_retries) orelse std.math.maxInt(i64);
-    const result = try cctx.backend.exec(insert.sql, &.{
-        .{ .string = insert.params.topic },
-        .{ .string = insert.params.payload },
-        .{ .int = max_retries_i64 },
-        .{ .int = insert.params.created_at },
-        .{ .int = insert.params.updated_at },
-    });
+    const result = if (sctx.tenant_id) |tid| blk: {
+        const insert = try cctx.outbox.buildInsertForTenant(topic, payload_buf.items, tid);
+        const max_retries_i64 = std.math.cast(i64, insert.params.max_retries) orelse std.math.maxInt(i64);
+        break :blk try cctx.backend.exec(insert.sql, &.{
+            .{ .string = insert.params.topic },
+            .{ .string = insert.params.payload },
+            .{ .int = tid },
+            .{ .int = max_retries_i64 },
+            .{ .int = insert.params.created_at },
+            .{ .int = insert.params.updated_at },
+        });
+    } else blk: {
+        const insert = try cctx.outbox.buildInsert(topic, payload_buf.items);
+        const max_retries_i64 = std.math.cast(i64, insert.params.max_retries) orelse std.math.maxInt(i64);
+        break :blk try cctx.backend.exec(insert.sql, &.{
+            .{ .string = insert.params.topic },
+            .{ .string = insert.params.payload },
+            .{ .int = max_retries_i64 },
+            .{ .int = insert.params.created_at },
+            .{ .int = insert.params.updated_at },
+        });
+    };
 
     var out = std.json.ObjectMap{};
     // `out` owns every key and value placed into it; the guard is disarmed by
@@ -355,6 +440,13 @@ fn executeCommand(sctx: *SkillContext, cctx: *CommandCtx, args: std.json.Value) 
 pub const ReportSpec = struct {
     name: []const u8,
     sql: []const u8,
+    /// Tenant-scoped variant of `sql` with a single `?` placeholder bound to
+    /// the caller's tenant id. A dispatch that carries a tenant must run this
+    /// variant; a scoped dispatch on a report without one refuses with
+    /// `error.TenantScopeRequired` instead of answering across tenants.
+    tenant_sql: ?[]const u8 = null,
+    /// Column compared to the bound tenant id in `tenant_sql`. Default `tenant_id`.
+    tenant_column: []const u8 = "tenant_id",
 };
 
 pub const ReportCtx = struct {
@@ -397,6 +489,13 @@ fn appendCsvField(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), field: 
     try buf.append(allocator, '"');
 }
 
+/// App-registered report SQL is still executed as `.read`. Refuse anything
+/// that is not a SELECT (or a WITH … SELECT) and refuse `;` so a registered
+/// statement cannot mutate under the read action.
+fn requireReadOnlyReportSql(sql: []const u8) error{ReadOnlyQueryRequired}!void {
+    try business.requireReadOnlySelect(sql, true);
+}
+
 fn generateReport(sctx: *SkillContext, rctx: *ReportCtx, args: std.json.Value) anyerror!std.json.Value {
     const obj = try json_shape.object(args);
     const name_v = obj.get("report") orelse return error.InvalidArguments;
@@ -412,8 +511,19 @@ fn generateReport(sctx: *SkillContext, rctx: *ReportCtx, args: std.json.Value) a
         }
     }
     const report = spec orelse return error.ReportNotAllowed;
+    try requireReadOnlyReportSql(report.sql);
+    if (report.tenant_sql) |tenant_sql| try requireReadOnlyReportSql(tenant_sql);
 
-    var cursor = try rctx.backend.client.queryCursorEx(report.sql, &.{}, .{});
+    var tenant_arg = [_]sqlx.Value{.{ .int = 0 }};
+    const sql, const sql_args: []const sqlx.Value = if (sctx.tenant_id) |tid| blk: {
+        if (tid <= 0) return error.TenantRequired;
+        const scoped = report.tenant_sql orelse return error.TenantScopeRequired;
+        if (!business.tenantSqlBindsColumn(scoped, report.tenant_column)) return error.TenantScopeRequired;
+        tenant_arg[0] = .{ .int = tid };
+        break :blk .{ scoped, tenant_arg[0..] };
+    } else .{ report.sql, &.{} };
+
+    var cursor = try rctx.backend.client.queryCursorEx(sql, sql_args, .{});
     defer cursor.deinit();
 
     if (std.mem.eql(u8, format, "csv")) {
@@ -965,6 +1075,33 @@ test "entity.create and entity.update fail closed when tenant_column is omitted 
     }
 }
 
+test "entity.create refuses tenant 0" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL, amount INTEGER)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]business.EntitySpec{
+        .{ .name = "order", .table = "orders", .tenant_column = "tenant_id", .writable = &.{"amount"} },
+    };
+    var wctx = WriteCtx{ .backend = &backend, .entities = &entities };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerWriteSkills(&registry);
+    const perms = [_][]const u8{"entity:write"};
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 0, .permissions = &perms, .userdata = &wctx };
+
+    var fields = std.json.ObjectMap{};
+    try skill.putJsonField(allocator, &fields, "amount", .{ .integer = 1 });
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "entity", .{ .string = "order" });
+    // `putJsonField` stores `.object` by alias; `args` owns `fields` after this.
+    try skill.putJsonField(allocator, &args, "fields", .{ .object = fields });
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.create", &sctx, .{ .object = args }));
+}
+
 test "writeEntity and executeCommand reject non-object args" {
     const allocator = std.testing.allocator;
     var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
@@ -1017,4 +1154,230 @@ test "report.generate escapes RFC 4180 special characters in CSV" {
     const csv = try registry.dispatch("report.generate", &sctx, .{ .object = args });
     defer freeValue(allocator, csv);
     try std.testing.expectEqualStrings("id,body\n1,\"a, \"\"b\"\"\nc\"\n", csv.string);
+}
+
+test "report.generate refuses tenant-scoped callers without tenant_sql" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (2, 50)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const reports = [_]ReportSpec{
+        .{ .name = "revenue", .sql = "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id" },
+    };
+    var rctx = ReportCtx{ .backend = &backend, .reports = &reports };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerReportSkills(&registry);
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &rctx };
+
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "report", .{ .string = "revenue" });
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("report.generate", &sctx, .{ .object = args }));
+}
+
+test "report.generate rejects mutating SQL" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (2, 50)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const reports = [_]ReportSpec{
+        .{ .name = "rewrite", .sql = "UPDATE orders SET amount = 1 WHERE tenant_id = 2" },
+    };
+    var rctx = ReportCtx{ .backend = &backend, .reports = &reports };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerReportSkills(&registry);
+    var sctx = SkillContext{ .allocator = allocator, .userdata = &rctx };
+
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "report", .{ .string = "rewrite" });
+    try std.testing.expectError(error.ReadOnlyQueryRequired, registry.dispatch("report.generate", &sctx, .{ .object = args }));
+
+    var cursor = try client.queryCursorEx("SELECT amount FROM orders WHERE tenant_id = 2", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()).?;
+    try std.testing.expectEqual(@as(i64, 50), row.get("amount").?.int);
+}
+
+test "report.generate refuses side-effecting SELECT functions" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const reports = [_]ReportSpec{
+        .{ .name = "leak", .sql = "SELECT lo_import(?)" },
+        .{ .name = "sleep", .sql = "SELECT pg_sleep_until(?)" },
+        .{ .name = "lock", .sql = "SELECT pg_try_advisory_xact_lock(?)" },
+        .{ .name = "cfg", .sql = "SELECT set_config(?, ?, ?)" },
+    };
+    var rctx = ReportCtx{ .backend = &backend, .reports = &reports };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerReportSkills(&registry);
+    var sctx = SkillContext{ .allocator = allocator, .userdata = &rctx };
+
+    for ([_][]const u8{ "leak", "sleep", "lock", "cfg" }) |name| {
+        var args = std.json.ObjectMap{};
+        defer freeValue(allocator, .{ .object = args });
+        try skill.putJsonField(allocator, &args, "report", .{ .string = name });
+        try std.testing.expectError(error.ReadOnlyQueryRequired, registry.dispatch("report.generate", &sctx, .{ .object = args }));
+    }
+}
+
+test "report.generate rejects WITH UPDATE and leaves rows unchanged" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (2, 50)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const reports = [_]ReportSpec{
+        .{ .name = "rewrite", .sql = "WITH x AS (SELECT 1) UPDATE orders SET amount = 1 WHERE tenant_id = 2" },
+    };
+    var rctx = ReportCtx{ .backend = &backend, .reports = &reports };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerReportSkills(&registry);
+    var sctx = SkillContext{ .allocator = allocator, .userdata = &rctx };
+
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "report", .{ .string = "rewrite" });
+    try std.testing.expectError(error.ReadOnlyQueryRequired, registry.dispatch("report.generate", &sctx, .{ .object = args }));
+
+    var cursor = try client.queryCursorEx("SELECT amount FROM orders WHERE tenant_id = 2", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()).?;
+    try std.testing.expectEqual(@as(i64, 50), row.get("amount").?.int);
+}
+
+test "command.execute binds the caller tenant and ignores payload tenant_id" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("../test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    const commands = [_]CommandSpec{.{ .name = "refund", .description = "refund an order" }};
+    var cctx = CommandCtx{ .backend = &backend, .outbox = &outbox, .commands = &commands };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerCommandSkills(&registry);
+    const perms = [_][]const u8{"command:execute"};
+    var sctx = SkillContext{ .allocator = allocator, .run_id = "run-t1", .tenant_id = 1, .permissions = &perms, .userdata = &cctx };
+
+    var payload = std.json.ObjectMap{};
+    try skill.putJsonField(allocator, &payload, "order_id", .{ .integer = 7 });
+    try skill.putJsonField(allocator, &payload, "tenant_id", .{ .integer = 2 });
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "command", .{ .string = "refund" });
+    try skill.putJsonField(allocator, &args, "payload", .{ .object = payload });
+    const res = try registry.dispatch("command.execute", &sctx, .{ .object = args });
+    defer freeValue(allocator, res);
+
+    var cursor = try client.queryCursorEx("SELECT tenant_id, payload FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()).?;
+    try std.testing.expectEqual(@as(i64, 1), row.get("tenant_id").?.int);
+    try std.testing.expect(std.mem.indexOf(u8, row.get("payload").?.string, "\"tenant_id\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.get("payload").?.string, "\"tenant_id\":2") == null);
+
+    var zero = SkillContext{ .allocator = allocator, .run_id = "run-t0", .tenant_id = 0, .permissions = &perms, .userdata = &cctx };
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("command.execute", &zero, .{ .object = args }));
+}
+
+test "report.generate under a tenant runs tenant_sql only" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (2, 50)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const reports = [_]ReportSpec{
+        .{
+            .name = "revenue",
+            .sql = "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id",
+            .tenant_sql = "SELECT tenant_id, SUM(amount) AS total FROM orders WHERE tenant_id = ? GROUP BY tenant_id",
+        },
+    };
+    var rctx = ReportCtx{ .backend = &backend, .reports = &reports };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerReportSkills(&registry);
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &rctx };
+
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "report", .{ .string = "revenue" });
+    const res = try registry.dispatch("report.generate", &sctx, .{ .object = args });
+    defer freeValue(allocator, res);
+    try std.testing.expectEqual(@as(usize, 1), res.array.items.len);
+    try std.testing.expectEqual(@as(i64, 1), res.array.items[0].object.get("tenant_id").?.integer);
+    try std.testing.expectEqual(@as(i64, 100), res.array.items[0].object.get("total").?.integer);
+}
+
+test "report.generate refuses tenant_sql whose placeholder is not the tenant predicate" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (2, 9000)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const reports = [_]ReportSpec{
+        .{
+            .name = "revenue",
+            .sql = "SELECT SUM(amount) AS total FROM orders",
+            .tenant_sql = "SELECT SUM(amount) AS total FROM orders WHERE amount > ?",
+        },
+    };
+    var rctx = ReportCtx{ .backend = &backend, .reports = &reports };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerReportSkills(&registry);
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &rctx };
+
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "report", .{ .string = "revenue" });
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("report.generate", &sctx, .{ .object = args }));
+}
+
+test "entity.create refuses tenant -1" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL, amount INTEGER)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]business.EntitySpec{
+        .{ .name = "order", .table = "orders", .tenant_column = "tenant_id", .writable = &.{"amount"} },
+    };
+    var wctx = WriteCtx{ .backend = &backend, .entities = &entities };
+    var registry = try setupRegistry(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerWriteSkills(&registry);
+    const perms = [_][]const u8{"entity:write"};
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = -1, .permissions = &perms, .userdata = &wctx };
+
+    var fields = std.json.ObjectMap{};
+    try skill.putJsonField(allocator, &fields, "amount", .{ .integer = 1 });
+    var args = std.json.ObjectMap{};
+    defer freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "entity", .{ .string = "order" });
+    try skill.putJsonField(allocator, &args, "fields", .{ .object = fields });
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.create", &sctx, .{ .object = args }));
 }

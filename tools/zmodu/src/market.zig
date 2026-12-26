@@ -360,15 +360,15 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         if (std.mem.eql(u8, args[i], "--json")) {
             cli.json = true;
         } else if (std.mem.eql(u8, args[i], "--catalog")) {
-            if (i + 1 >= args.len) return 2;
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return 2;
             i += 1;
             cli.catalog_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--index")) {
-            if (i + 1 >= args.len) return 2;
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return 2;
             i += 1;
             cli.index_url = args[i];
         } else if (std.mem.eql(u8, args[i], "--dir")) {
-            if (i + 1 >= args.len) return 2;
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return 2;
             i += 1;
             cli.dir = args[i];
         } else if (std.mem.eql(u8, args[i], "--dry-run")) {

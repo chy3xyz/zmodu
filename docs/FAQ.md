@@ -4,7 +4,15 @@ Short answers for people evaluating zmodu, and for tools that quote documentatio
 
 ## What is zmodu?
 
-zmodu is an MIT-licensed framework for Zig 0.17. It builds modular monoliths: compile-time module dependencies, an HTTP server, SQL access, auth, and metrics. An optional runtime adds workers with bounded mailboxes. It is not a hosted platform and not a JavaScript framework.
+zmodu is an MIT-licensed Zig 0.17.1 backend framework for modular monoliths and fail-closed AI delivery. It builds modular monoliths: compile-time module dependencies, an HTTP server, SQL access, auth, multi-tenancy and metrics. An optional runtime adds workers with bounded mailboxes. `zmodu.ai` adds a default-deny Guard, Shadow/dry-run mode, staged approvals, deterministic offline EvalSuite sign-off, replay, redaction and SSRF-guarded connectors. It is not a hosted platform, a model provider, or a JavaScript framework.
+
+## What is the FDE delivery kit?
+
+FDE means Forward Deployed Engineer: the person taking zmodu into a customer environment and turning that customer's schema into a working, reviewable AI backend. The kit is built into `zmodu.ai` rather than a separate service. `zmodu scaffold --sql ... --with-agent` generates layered modules plus read-only, tenant-scoped `EntitySpec` bindings. Shadow mode records what would have executed; TraceLog replay, EvalSuite, policy diff and redaction turn those runs into sign-off evidence; persistent approvals and Outbox writes enforce escalated actions. Start with the [FDE Playbook](./ai/FDE_PLAYBOOK.md); the [positioning page](./POSITIONING.md) gives the short version.
+
+## Is zmodu an AI agent product or a coding tool?
+
+Both exist, but they are different things. `zmodu.ai` is the product runtime: provider clients, agents, skills, Guard, approvals, evals and tracing for your application. [`AGENTS.md`](../AGENTS.md), [`llms.txt`](../llms.txt) and `.agents/skills/zmodu/SKILL.md` are instructions for coding assistants that edit a zmodu codebase.
 
 ## Which Zig version?
 

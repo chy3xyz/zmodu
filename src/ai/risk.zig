@@ -9,6 +9,7 @@ const SkillContext = @import("skill.zig").SkillContext;
 const OutboxPublisher = @import("../messaging/OutboxPublisher.zig").OutboxPublisher;
 const sqlx = @import("../data.zig").sqlx;
 const skill = @import("skill.zig");
+const business = @import("ops/business.zig");
 
 /// A rule whose SQL returns a row when the risk factor applies; each match
 /// adds `score` to the subject's risk score.
@@ -51,6 +52,7 @@ pub const RiskReview = struct {
     pub fn review(self: *RiskReview, allocator: std.mem.Allocator, ctx: *SkillContext, subject: []const u8) !RiskResult {
         var score: i32 = 0;
         for (self.rules) |rule| {
+            try business.requireReadOnlySelect(rule.sql, true);
             var cursor = try self.backend.client.queryCursorEx(rule.sql, rule.args, .{});
             defer cursor.deinit();
             if ((try cursor.next()) != null) score +|= rule.score;
@@ -81,14 +83,27 @@ pub const RiskReview = struct {
                 .{ .key = "decision", .value = .{ .string = @tagName(decision) } },
             });
             defer allocator.free(payload);
-            const insert = try ob.buildInsert(self.outbox_topic, payload);
-            _ = try self.backend.exec(insert.sql, &.{
-                .{ .string = insert.params.topic },
-                .{ .string = insert.params.payload },
-                .{ .int = @intCast(insert.params.max_retries) },
-                .{ .int = insert.params.created_at },
-                .{ .int = insert.params.updated_at },
-            });
+            if (ctx.tenant_id) |tid| {
+                if (tid <= 0) return error.TenantRequired;
+                const insert = try ob.buildInsertForTenant(self.outbox_topic, payload, tid);
+                _ = try self.backend.exec(insert.sql, &.{
+                    .{ .string = insert.params.topic },
+                    .{ .string = insert.params.payload },
+                    .{ .int = tid },
+                    .{ .int = @intCast(insert.params.max_retries) },
+                    .{ .int = insert.params.created_at },
+                    .{ .int = insert.params.updated_at },
+                });
+            } else {
+                const insert = try ob.buildInsert(self.outbox_topic, payload);
+                _ = try self.backend.exec(insert.sql, &.{
+                    .{ .string = insert.params.topic },
+                    .{ .string = insert.params.payload },
+                    .{ .int = @intCast(insert.params.max_retries) },
+                    .{ .int = insert.params.created_at },
+                    .{ .int = insert.params.updated_at },
+                });
+            }
         }
 
         return .{ .subject = subject, .score = score, .level = level, .decision = decision };
@@ -109,6 +124,26 @@ pub const RiskReview = struct {
         }.f };
     }
 };
+
+test "RiskReview refuses mutating rule SQL and leaves rows unchanged" {
+    const allocator = std.testing.allocator;
+    var client = @import("../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (id, amount) VALUES (1, 50)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var review = RiskReview.init(allocator, &backend);
+    review.rules = &.{.{ .name = "wipe", .sql = "UPDATE orders SET amount = 0", .score = 100 }};
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.ReadOnlyQueryRequired, review.review(allocator, &ctx, "order-1"));
+
+    var cursor = try client.queryCursorEx("SELECT amount FROM orders WHERE id = 1", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOrderRow;
+    try std.testing.expectEqual(@as(i64, 50), row.get("amount").?.int);
+}
 
 test "RiskReview scores rules and applies threshold decisions" {
     const allocator = std.testing.allocator;
@@ -175,4 +210,23 @@ test "RiskReview outbox payload escapes a quoted subject" {
     try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("score").?.integer);
     try std.testing.expectEqualStrings("low", parsed.value.object.get("level").?.string);
     try std.testing.expectEqualStrings("approve", parsed.value.object.get("decision").?.string);
+}
+
+test "leftover batch30: risk outbox records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = @import("../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    var review = RiskReview.init(allocator, &backend);
+    review.outbox = &outbox;
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    _ = try review.review(allocator, &ctx, "order-1");
+    var cursor = try client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
 }

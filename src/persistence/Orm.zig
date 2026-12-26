@@ -106,6 +106,43 @@ pub fn snakeToCamel(comptime input: []const u8) []const u8 {
     return out[0..];
 }
 
+fn isReservedSqlIdent(name: []const u8) bool {
+    // Innermost quota wins: a 12-column tenant model quotes every identifier
+    // through this loop, which blows Zig's default 1000-branch budget.
+    @setEvalBranchQuota(20_000);
+    const reserved = [_][]const u8{
+        "order",  "group",   "user",    "table",   "index",      "select",     "from",   "where",
+        "check",  "default", "primary", "foreign", "references", "constraint", "unique", "limit",
+        "offset", "join",    "left",    "right",   "inner",      "outer",      "into",   "values",
+        "set",    "by",      "having",  "union",   "all",        "distinct",   "null",
+    };
+    for (reserved) |word| {
+        if (std.ascii.eqlIgnoreCase(name, word)) return true;
+    }
+    return false;
+}
+
+fn comptimeSqlIdent(comptime name: []const u8) []const u8 {
+    if (name.len >= 2 and ((name[0] == '"' and name[name.len - 1] == '"') or (name[0] == '`' and name[name.len - 1] == '`'))) return name;
+    if (!isReservedSqlIdent(name)) return name;
+    return "\"" ++ name ++ "\"";
+}
+
+fn appendSqlIdent(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8) !void {
+    if (!isReservedSqlIdent(name)) {
+        try buf.appendSlice(allocator, name);
+        return;
+    }
+    try buf.append(allocator, '"');
+    try buf.appendSlice(allocator, name);
+    try buf.append(allocator, '"');
+}
+
+fn runtimeSqlIdent(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    if (!isReservedSqlIdent(name)) return allocator.dupe(u8, name);
+    return allocator.print("\"{s}\"", .{name});
+}
+
 /// Check if the model type has sql_column_style = .camelCase
 fn isCamelCaseModel(comptime T: type) bool {
     return @hasDecl(T, "sql_column_style") and T.sql_column_style == .camelCase;
@@ -228,10 +265,11 @@ fn structToBackendArgsWithId(comptime B: type, comptime T: type, allocator: std.
 
 fn comptimeColumnList(comptime sql_cols: []const []const u8, comptime fields: []const []const u8, comptime camel: bool) []const u8 {
     comptime {
+        @setEvalBranchQuota(20_000 + sql_cols.len * 2_000);
         var result: []const u8 = "";
         for (sql_cols, 0..) |col, i| {
             if (i > 0) result = result ++ ", ";
-            result = result ++ col;
+            result = result ++ comptimeSqlIdent(col);
             if (camel and !std.mem.eql(u8, col, fields[i])) {
                 result = result ++ " AS \"" ++ fields[i] ++ "\"";
             }
@@ -248,7 +286,7 @@ fn comptimeSelectById(
     comptime camel: bool,
     comptime soft_delete: bool,
 ) []const u8 {
-    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ " WHERE " ++ pk ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
+    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ comptimeSqlIdent(table) ++ " WHERE " ++ comptimeSqlIdent(pk) ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
 }
 
 fn comptimeSelectAll(
@@ -258,7 +296,7 @@ fn comptimeSelectAll(
     comptime camel: bool,
     comptime soft_delete: bool,
 ) []const u8 {
-    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ (if (soft_delete) " WHERE deleted = 0" else "");
+    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ comptimeSqlIdent(table) ++ (if (soft_delete) " WHERE deleted = 0" else "");
 }
 
 fn comptimeSelectAllForTenant(
@@ -269,11 +307,11 @@ fn comptimeSelectAllForTenant(
     comptime col: []const u8,
     comptime soft_delete: bool,
 ) []const u8 {
-    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ " WHERE " ++ col ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
+    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ comptimeSqlIdent(table) ++ " WHERE " ++ comptimeSqlIdent(col) ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
 }
 
 fn comptimeCount(comptime table: []const u8, comptime soft_delete: bool) []const u8 {
-    return "SELECT COUNT(*) AS count FROM " ++ table ++ (if (soft_delete) " WHERE deleted = 0" else "");
+    return "SELECT COUNT(*) AS count FROM " ++ comptimeSqlIdent(table) ++ (if (soft_delete) " WHERE deleted = 0" else "");
 }
 
 fn comptimeSelectPage(
@@ -283,7 +321,7 @@ fn comptimeSelectPage(
     comptime camel: bool,
     comptime soft_delete: bool,
 ) []const u8 {
-    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ (if (soft_delete) " WHERE deleted = 0" else "") ++ " LIMIT ? OFFSET ?";
+    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ comptimeSqlIdent(table) ++ (if (soft_delete) " WHERE deleted = 0" else "") ++ " LIMIT ? OFFSET ?";
 }
 
 fn comptimeSelectPageForTenant(
@@ -294,11 +332,11 @@ fn comptimeSelectPageForTenant(
     comptime col: []const u8,
     comptime soft_delete: bool,
 ) []const u8 {
-    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ table ++ " WHERE " ++ col ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "") ++ " LIMIT ? OFFSET ?";
+    return "SELECT " ++ comptimeColumnList(sql_cols, fields, camel) ++ " FROM " ++ comptimeSqlIdent(table) ++ " WHERE " ++ comptimeSqlIdent(col) ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "") ++ " LIMIT ? OFFSET ?";
 }
 
 fn comptimeCountForTenant(comptime table: []const u8, comptime col: []const u8, comptime soft_delete: bool) []const u8 {
-    return "SELECT COUNT(*) AS count FROM " ++ table ++ " WHERE " ++ col ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
+    return "SELECT COUNT(*) AS count FROM " ++ comptimeSqlIdent(table) ++ " WHERE " ++ comptimeSqlIdent(col) ++ " = ?" ++ (if (soft_delete) " AND deleted = 0" else "");
 }
 
 /// Tenant-scoped repository methods filter by `col` (a SQL column name, e.g.
@@ -376,11 +414,12 @@ fn wherePredicate(where_sql: []const u8) []const u8 {
 /// own if it already wrote them, and nesting them again is still valid on every
 /// dialect. Caller owns the returned slice.
 fn tenantClause(allocator: std.mem.Allocator, comptime col: []const u8, where_sql: []const u8) ![]const u8 {
+    const quoted = comptime comptimeSqlIdent(col);
     const predicate = wherePredicate(where_sql);
     if (predicate.len == 0) {
-        return allocator.print("WHERE {s} = ?", .{col});
+        return allocator.print("WHERE {s} = ?", .{quoted});
     }
-    return allocator.print("WHERE ({s}) AND {s} = ?", .{ predicate, col });
+    return allocator.print("WHERE ({s}) AND {s} = ?", .{ predicate, quoted });
 }
 
 /// Runtime WHERE fragment for filtered reads: caller's `where_sql` plus
@@ -437,16 +476,46 @@ fn safePageLimitOffset(page: usize, size: usize) !struct { limit: i64, offset: i
     return .{ .limit = limit, .offset = offset };
 }
 
+fn modelPrimaryKeyField(comptime T: type) []const u8 {
+    const camel = isCamelCaseModel(T);
+    if (@hasDecl(T, "sql_primary_key")) {
+        const declared: []const u8 = T.sql_primary_key;
+        if (camel and !@hasField(T, declared) and @hasField(T, snakeToCamel(declared))) {
+            return snakeToCamel(declared);
+        }
+        return declared;
+    }
+    if (@hasField(T, "id")) return "id";
+    return "id";
+}
+
+fn pgReturningId(comptime pk_column: []const u8) []const u8 {
+    if (std.mem.eql(u8, pk_column, "id")) return " RETURNING id";
+    return " RETURNING " ++ comptimeSqlIdent(pk_column) ++ " AS id";
+}
+
+fn pkFieldIsInt(comptime T: type) bool {
+    const pk = modelPrimaryKeyField(T);
+    if (!@hasField(T, pk)) return false;
+    const F = @TypeOf(@field(@as(T, undefined), pk));
+    return switch (@typeInfo(F)) {
+        .int => true,
+        .optional => @typeInfo(@typeInfo(F).optional.child) == .int,
+        else => false,
+    };
+}
+
 fn assignInsertedId(comptime T: type, e: *T, id: i64) void {
-    if (!@hasField(T, "id")) return;
-    const IdT = @TypeOf(e.id);
+    const pk = comptime modelPrimaryKeyField(T);
+    if (!@hasField(T, pk)) return;
+    const IdT = @TypeOf(@field(e.*, pk));
     if (@typeInfo(IdT) == .optional) {
         const Child = @typeInfo(IdT).optional.child;
         if (@typeInfo(Child) == .int) {
-            if (std.math.cast(Child, id)) |casted| e.id = casted;
+            if (std.math.cast(Child, id)) |casted| @field(e.*, pk) = casted;
         }
     } else if (@typeInfo(IdT) == .int) {
-        if (std.math.cast(IdT, id)) |casted| e.id = casted;
+        if (std.math.cast(IdT, id)) |casted| @field(e.*, pk) = casted;
     }
 }
 
@@ -538,11 +607,11 @@ fn comptimeInsert(
                 placeholders = placeholders ++ ", ";
             }
             first = false;
-            cols = cols ++ sql_cols[i];
+            cols = cols ++ comptimeSqlIdent(sql_cols[i]);
             placeholders = placeholders ++ "?";
         }
-        if (first) return "INSERT INTO " ++ table ++ " DEFAULT VALUES";
-        return "INSERT INTO " ++ table ++ " (" ++ cols ++ ") VALUES (" ++ placeholders ++ ")";
+        if (first) return "INSERT INTO " ++ comptimeSqlIdent(table) ++ " DEFAULT VALUES";
+        return "INSERT INTO " ++ comptimeSqlIdent(table) ++ " (" ++ cols ++ ") VALUES (" ++ placeholders ++ ")";
     }
 }
 
@@ -558,20 +627,20 @@ fn comptimeUpdate(
             if (std.mem.eql(u8, col, pk)) continue;
             if (!first) set_clause = set_clause ++ ", ";
             first = false;
-            set_clause = set_clause ++ col ++ " = ?";
+            set_clause = set_clause ++ comptimeSqlIdent(col) ++ " = ?";
         }
-        return "UPDATE " ++ table ++ " SET " ++ set_clause ++ " WHERE " ++ pk ++ " = ?";
+        return "UPDATE " ++ comptimeSqlIdent(table) ++ " SET " ++ set_clause ++ " WHERE " ++ comptimeSqlIdent(pk) ++ " = ?";
     }
 }
 
 fn comptimeDelete(comptime table: []const u8, comptime pk: []const u8) []const u8 {
-    return "DELETE FROM " ++ table ++ " WHERE " ++ pk ++ " = ?";
+    return "DELETE FROM " ++ comptimeSqlIdent(table) ++ " WHERE " ++ comptimeSqlIdent(pk) ++ " = ?";
 }
 
 fn appendColumnList(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, sql_cols: []const []const u8, fields: []const []const u8, camel: bool) !void {
     for (sql_cols, 0..) |col, i| {
         if (i > 0) try buf.appendSlice(allocator, ", ");
-        try buf.appendSlice(allocator, col);
+        try appendSqlIdent(buf, allocator, col);
         if (camel and !std.mem.eql(u8, col, fields[i])) {
             try buf.appendSlice(allocator, " AS \"");
             try buf.appendSlice(allocator, fields[i]);
@@ -585,7 +654,11 @@ fn buildSelectById(allocator: std.mem.Allocator, table: []const u8, sql_cols: []
     defer buf.deinit(allocator);
     try buf.appendSlice(allocator, "SELECT ");
     try appendColumnList(&buf, allocator, sql_cols, fields, camel);
-    try buf.print(allocator, " FROM {s} WHERE {s} = ?", .{ table, pk });
+    try buf.appendSlice(allocator, " FROM ");
+    try appendSqlIdent(&buf, allocator, table);
+    try buf.appendSlice(allocator, " WHERE ");
+    try appendSqlIdent(&buf, allocator, pk);
+    try buf.appendSlice(allocator, " = ?");
     return allocator.dupe(u8, buf.items);
 }
 
@@ -594,17 +667,20 @@ fn buildSelectAll(allocator: std.mem.Allocator, table: []const u8, sql_cols: []c
     defer buf.deinit(allocator);
     try buf.appendSlice(allocator, "SELECT ");
     try appendColumnList(&buf, allocator, sql_cols, fields, camel);
-    try buf.print(allocator, " FROM {s}", .{table});
+    try buf.appendSlice(allocator, " FROM ");
+    try appendSqlIdent(&buf, allocator, table);
     return allocator.dupe(u8, buf.items);
 }
 
 fn buildInsert(allocator: std.mem.Allocator, table: []const u8, sql_cols: []const []const u8) ![]u8 {
     var buf: std.ArrayList(u8) = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    try buf.print(allocator, "INSERT INTO {s} (", .{table});
+    try buf.appendSlice(allocator, "INSERT INTO ");
+    try appendSqlIdent(&buf, allocator, table);
+    try buf.appendSlice(allocator, " (");
     for (sql_cols, 0..) |col, i| {
         if (i > 0) try buf.appendSlice(allocator, ", ");
-        try buf.appendSlice(allocator, col);
+        try appendSqlIdent(&buf, allocator, col);
     }
     try buf.appendSlice(allocator, ") VALUES (");
     for (0..sql_cols.len) |i| {
@@ -618,15 +694,20 @@ fn buildInsert(allocator: std.mem.Allocator, table: []const u8, sql_cols: []cons
 fn buildUpdate(allocator: std.mem.Allocator, table: []const u8, sql_cols: []const []const u8, pk: []const u8) ![]u8 {
     var buf: std.ArrayList(u8) = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    try buf.print(allocator, "UPDATE {s} SET ", .{table});
+    try buf.appendSlice(allocator, "UPDATE ");
+    try appendSqlIdent(&buf, allocator, table);
+    try buf.appendSlice(allocator, " SET ");
     var first = true;
     for (sql_cols) |col| {
         if (std.mem.eql(u8, col, pk)) continue;
         if (!first) try buf.appendSlice(allocator, ", ");
         first = false;
-        try buf.print(allocator, "{s} = ?", .{col});
+        try appendSqlIdent(&buf, allocator, col);
+        try buf.appendSlice(allocator, " = ?");
     }
-    try buf.print(allocator, " WHERE {s} = ?", .{pk});
+    try buf.appendSlice(allocator, " WHERE ");
+    try appendSqlIdent(&buf, allocator, pk);
+    try buf.appendSlice(allocator, " = ?");
     return allocator.dupe(u8, buf.items);
 }
 
@@ -636,16 +717,24 @@ fn buildSelectPage(allocator: std.mem.Allocator, table: []const u8, sql_cols: []
     try buf.appendSlice(allocator, "SELECT ");
     try appendColumnList(&buf, allocator, sql_cols, fields, camel);
     const offset = if (page > 0) (page - 1) * size else 0;
-    try buf.print(allocator, " FROM {s} LIMIT {d} OFFSET {d}", .{ table, size, offset });
+    try buf.appendSlice(allocator, " FROM ");
+    try appendSqlIdent(&buf, allocator, table);
+    try buf.print(allocator, " LIMIT {d} OFFSET {d}", .{ size, offset });
     return allocator.dupe(u8, buf.items);
 }
 
 fn buildCount(allocator: std.mem.Allocator, table: []const u8) ![]u8 {
-    return allocator.print("SELECT COUNT(*) as count FROM {s}", .{table});
+    const quoted = try runtimeSqlIdent(allocator, table);
+    defer allocator.free(quoted);
+    return allocator.print("SELECT COUNT(*) as count FROM {s}", .{quoted});
 }
 
 fn buildDelete(allocator: std.mem.Allocator, table: []const u8, pk: []const u8) ![]u8 {
-    return allocator.print("DELETE FROM {s} WHERE {s} = ?", .{ table, pk });
+    const quoted_table = try runtimeSqlIdent(allocator, table);
+    defer allocator.free(quoted_table);
+    const quoted_pk = try runtimeSqlIdent(allocator, pk);
+    defer allocator.free(quoted_pk);
+    return allocator.print("DELETE FROM {s} WHERE {s} = ?", .{ quoted_table, quoted_pk });
 }
 
 // ==================== Pagination ====================
@@ -753,7 +842,7 @@ pub fn Tx(comptime B: type) type {
         pub fn deleteForTenant(self: @This(), comptime T: type, comptime col: []const u8, tenant_id: i64, id: anytype) !u64 {
             const meta = Model(T);
             comptime comptimeRequireTenantField(T, col, meta.camel_case);
-            const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
+            const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column) ++ " AND " ++ comptimeSqlIdent(col) ++ " = ?";
             var args = [_]B.Value{ B.fromOrmValue(toOrmValue(id)), B.fromOrmValue(.{ .int = tenant_id }) };
             const res = try self.exec(sql, &args);
             return res.rows_affected;
@@ -766,7 +855,7 @@ pub fn Tx(comptime B: type) type {
             const meta = Model(T);
             comptime comptimeRequireTenantField(T, col, meta.camel_case);
             const auto_ts = comptime @hasDecl(T, "sql_auto_timestamps") and T.sql_auto_timestamps;
-            const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
+            const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column) ++ " AND " ++ comptimeSqlIdent(col) ++ " = ?";
             const n = @typeInfo(T).@"struct".field_names.len;
             var args: [n + 1]B.Value = undefined;
             var idx: usize = 0;
@@ -875,7 +964,7 @@ pub fn Orm(comptime B: type) type {
                 /// model lacks that field.
                 pub fn findByIdForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, id: anytype) !?T {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
-                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key_column, meta.camel_case, @hasField(T, "deleted")) ++ " AND " ++ col ++ " = ?";
+                    const sql = comptime comptimeSelectById(meta.table_name, meta.sql_columns, meta.fields, meta.primary_key_column, meta.camel_case, @hasField(T, "deleted")) ++ " AND " ++ comptimeSqlIdent(col) ++ " = ?";
                     var args = [_]B.Value{ B.fromOrmValue(toOrmValue(id)), B.fromOrmValue(.{ .int = tenant_id }) };
                     return self.orm.backend.queryRow(T, sql, &args);
                 }
@@ -899,9 +988,9 @@ pub fn Orm(comptime B: type) type {
                     try buf.appendSlice(allocator, "SELECT ");
                     try buf.appendSlice(allocator, cols);
                     try buf.appendSlice(allocator, " FROM ");
-                    try buf.appendSlice(allocator, meta.table_name);
+                    try appendSqlIdent(&buf, allocator, meta.table_name);
                     try buf.appendSlice(allocator, " WHERE ");
-                    try buf.appendSlice(allocator, meta.primary_key_column);
+                    try appendSqlIdent(&buf, allocator, meta.primary_key_column);
                     try buf.appendSlice(allocator, " IN (");
                     for (0..ids.len) |i| {
                         if (i > 0) try buf.appendSlice(allocator, ",");
@@ -927,16 +1016,16 @@ pub fn Orm(comptime B: type) type {
                     try buf.appendSlice(allocator, "SELECT ");
                     try buf.appendSlice(allocator, cols);
                     try buf.appendSlice(allocator, " FROM ");
-                    try buf.appendSlice(allocator, meta.table_name);
+                    try appendSqlIdent(&buf, allocator, meta.table_name);
                     try buf.appendSlice(allocator, " WHERE ");
-                    try buf.appendSlice(allocator, meta.primary_key_column);
+                    try appendSqlIdent(&buf, allocator, meta.primary_key_column);
                     try buf.appendSlice(allocator, " IN (");
                     for (0..ids.len) |i| {
                         if (i > 0) try buf.appendSlice(allocator, ",");
                         try buf.appendSlice(allocator, "?");
                     }
                     try buf.appendSlice(allocator, ") AND ");
-                    try buf.appendSlice(allocator, col);
+                    try appendSqlIdent(&buf, allocator, col);
                     try buf.appendSlice(allocator, " = ?");
                     if (@hasField(T, "deleted")) try buf.appendSlice(allocator, " AND deleted = 0");
                     const args = try allocator.alloc(B.Value, ids.len + 1);
@@ -1097,7 +1186,11 @@ pub fn Orm(comptime B: type) type {
 
                     const eff_where = try effectiveWhere(alloc, T, where_sql);
                     defer if (@hasField(T, "deleted")) alloc.free(eff_where);
-                    const count_sql = try alloc.print("SELECT COUNT(*) AS count FROM {s} {s}", .{ meta.table_name, eff_where });
+                    const quoted_table = try runtimeSqlIdent(alloc, meta.table_name);
+                    defer alloc.free(quoted_table);
+                    const quoted_pk = try runtimeSqlIdent(alloc, meta.primary_key_column);
+                    defer alloc.free(quoted_pk);
+                    const count_sql = try alloc.print("SELECT COUNT(*) AS count FROM {s} {s}", .{ quoted_table, eff_where });
                     defer alloc.free(count_sql);
                     const count_row = try self.orm.backend.queryRow(CountRow, count_sql, args);
                     const total = safeCount(count_row);
@@ -1105,7 +1198,7 @@ pub fn Orm(comptime B: type) type {
                     const lo = try safePageLimitOffset(page, size);
                     const data_sql = try alloc.print(
                         "SELECT {s} FROM {s} {s} ORDER BY {s} DESC LIMIT ? OFFSET ?",
-                        .{ col_list, meta.table_name, eff_where, meta.primary_key_column },
+                        .{ col_list, quoted_table, eff_where, quoted_pk },
                     );
                     defer alloc.free(data_sql);
 
@@ -1146,7 +1239,11 @@ pub fn Orm(comptime B: type) type {
                     defer alloc.free(count_clause);
                     const eff_where = try effectiveWhere(alloc, T, count_clause);
                     defer if (@hasField(T, "deleted")) alloc.free(eff_where);
-                    const count_sql = try alloc.print("SELECT COUNT(*) AS count FROM {s} {s}", .{ meta.table_name, eff_where });
+                    const quoted_table = try runtimeSqlIdent(alloc, meta.table_name);
+                    defer alloc.free(quoted_table);
+                    const quoted_pk = try runtimeSqlIdent(alloc, meta.primary_key_column);
+                    defer alloc.free(quoted_pk);
+                    const count_sql = try alloc.print("SELECT COUNT(*) AS count FROM {s} {s}", .{ quoted_table, eff_where });
                     defer alloc.free(count_sql);
                     const count_args = try alloc.alloc(B.Value, args.len + 1);
                     defer alloc.free(count_args);
@@ -1158,7 +1255,7 @@ pub fn Orm(comptime B: type) type {
                     const lo = try safePageLimitOffset(page, size);
                     const data_sql = try alloc.print(
                         "SELECT {s} FROM {s} {s} ORDER BY {s} DESC LIMIT ? OFFSET ?",
-                        .{ col_list, meta.table_name, eff_where, meta.primary_key_column },
+                        .{ col_list, quoted_table, eff_where, quoted_pk },
                     );
                     defer alloc.free(data_sql);
 
@@ -1223,12 +1320,12 @@ pub fn Orm(comptime B: type) type {
                         }
                         idx += 1;
                     }
-                    const is_pg_returning = if (comptime @hasDecl(B, "dialect") and @hasField(T, "id"))
+                    const is_pg_returning = if (comptime @hasDecl(B, "dialect") and pkFieldIsInt(T))
                         self.orm.backend.dialect() == .postgres
                     else
                         false;
                     if (is_pg_returning) {
-                        const pg_sql = comptime sql ++ " RETURNING id";
+                        const pg_sql = comptime sql ++ pgReturningId(meta.primary_key_column);
                         const Wrapper = struct { id: i64 };
                         const row = (try self.orm.backend.queryRow(Wrapper, pg_sql, args[0..idx])) orelse Wrapper{ .id = 0 };
                         if (row.id > 0) assignInsertedId(T, &e, row.id);
@@ -1277,7 +1374,7 @@ pub fn Orm(comptime B: type) type {
                                 try cols.appendSlice(allocator, ", ");
                                 try vals.appendSlice(allocator, ", ");
                             }
-                            try cols.appendSlice(allocator, meta.sql_columns[i]);
+                            try appendSqlIdent(&cols, allocator, meta.sql_columns[i]);
                             try vals.appendSlice(allocator, "?");
                             if (auto_ts and (isCreateTimeField(fname) or isUpdateTimeField(fname))) {
                                 try args.append(allocator, B.fromOrmValue(.{ .int = now }));
@@ -1287,15 +1384,17 @@ pub fn Orm(comptime B: type) type {
                         }
                     }
                     const dialect = if (comptime @hasDecl(B, "dialect")) self.orm.backend.dialect() else sqlx.Driver.sqlite;
-                    const is_pg_returning = comptime (@hasDecl(B, "dialect") and @hasField(T, "id"));
-                    const returning_suffix: []const u8 = if (is_pg_returning and dialect == .postgres) " RETURNING id" else "";
+                    const is_pg_returning = comptime (@hasDecl(B, "dialect") and pkFieldIsInt(T));
+                    const returning_suffix: []const u8 = if (is_pg_returning and dialect == .postgres) comptime pgReturningId(meta.primary_key_column) else "";
+                    const quoted_table = try runtimeSqlIdent(allocator, meta.table_name);
+                    defer allocator.free(quoted_table);
                     const sql = if (cols.items.len == 0)
                         if (dialect == .mysql)
-                            try allocator.print("INSERT INTO {s} () VALUES ()", .{meta.table_name})
+                            try allocator.print("INSERT INTO {s} () VALUES ()", .{quoted_table})
                         else
-                            try allocator.print("INSERT INTO {s} DEFAULT VALUES{s}", .{ meta.table_name, returning_suffix })
+                            try allocator.print("INSERT INTO {s} DEFAULT VALUES{s}", .{ quoted_table, returning_suffix })
                     else
-                        try allocator.print("INSERT INTO {s} ({s}) VALUES ({s}){s}", .{ meta.table_name, cols.items, vals.items, returning_suffix });
+                        try allocator.print("INSERT INTO {s} ({s}) VALUES ({s}){s}", .{ quoted_table, cols.items, vals.items, returning_suffix });
                     defer allocator.free(sql);
 
                     if (is_pg_returning and dialect == .postgres) {
@@ -1532,7 +1631,7 @@ pub fn Orm(comptime B: type) type {
                         const write_it = if (comptime isNullableField(T, fname)) val != null else true;
                         if (write_it) {
                             if (set_clause.items.len > 0) try set_clause.appendSlice(allocator, ", ");
-                            try set_clause.appendSlice(allocator, meta.sql_columns[i]);
+                            try appendSqlIdent(&set_clause, allocator, meta.sql_columns[i]);
                             try set_clause.appendSlice(allocator, " = ?");
                             if (auto_ts and isUpdateTimeField(fname)) {
                                 try args.append(allocator, B.fromOrmValue(.{ .int = now }));
@@ -1543,7 +1642,11 @@ pub fn Orm(comptime B: type) type {
                     }
                     if (set_clause.items.len == 0) return; // nothing to update
                     try args.append(allocator, fieldToBackendValue(B, @field(entity, meta.primary_key)));
-                    const sql = try allocator.print("UPDATE {s} SET {s} WHERE {s} = ?", .{ meta.table_name, set_clause.items, meta.primary_key_column });
+                    const quoted_table = try runtimeSqlIdent(allocator, meta.table_name);
+                    defer allocator.free(quoted_table);
+                    const quoted_pk = try runtimeSqlIdent(allocator, meta.primary_key_column);
+                    defer allocator.free(quoted_pk);
+                    const sql = try allocator.print("UPDATE {s} SET {s} WHERE {s} = ?", .{ quoted_table, set_clause.items, quoted_pk });
                     defer allocator.free(sql);
                     _ = try self.orm.backend.exec(sql, args.items);
                 }
@@ -1555,7 +1658,7 @@ pub fn Orm(comptime B: type) type {
                 pub fn updateForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, entity: T) !u64 {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
                     const auto_ts = comptime @hasDecl(T, "sql_auto_timestamps") and T.sql_auto_timestamps;
-                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
+                    const sql = comptime comptimeUpdate(meta.table_name, meta.sql_columns, meta.primary_key_column) ++ " AND " ++ comptimeSqlIdent(col) ++ " = ?";
                     const n = @typeInfo(T).@"struct".field_names.len;
                     var args: [n + 1]B.Value = undefined;
                     var idx: usize = 0;
@@ -1620,7 +1723,7 @@ pub fn Orm(comptime B: type) type {
                 /// tenant (guarded no-op).
                 pub fn deleteForTenant(self: @This(), comptime col: []const u8, tenant_id: i64, id: anytype) !u64 {
                     comptime comptimeRequireTenantField(T, col, meta.camel_case);
-                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column) ++ " AND " ++ col ++ " = ?";
+                    const sql = comptime comptimeDelete(meta.table_name, meta.primary_key_column) ++ " AND " ++ comptimeSqlIdent(col) ++ " = ?";
                     var args = [_]B.Value{ B.fromOrmValue(toOrmValue(id)), B.fromOrmValue(.{ .int = tenant_id }) };
                     const res = try self.orm.backend.exec(sql, &args);
                     return res.rows_affected;
@@ -1734,6 +1837,118 @@ test "SQL builders" {
     const del = try buildDelete(allocator, "users", "id");
     defer allocator.free(del);
     try std.testing.expectEqualStrings("DELETE FROM users WHERE id = ?", del);
+
+    const order_select = try buildSelectAll(allocator, "order", &.{"id"}, &.{"id"}, false);
+    defer allocator.free(order_select);
+    try std.testing.expectEqualStrings("SELECT id FROM \"order\"", order_select);
+}
+
+test "Repository findByIdForTenant compiles on a 12-column tenant model" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const Wide = struct {
+        pub const sql_table_name: []const u8 = "wide";
+        pub const sql_tenant_column: ?[]const u8 = "tenant_id";
+        id: i64 = 0,
+        tenant_id: i64,
+        c0: []const u8,
+        c1: []const u8,
+        c2: []const u8,
+        c3: []const u8,
+        c4: []const u8,
+        c5: []const u8,
+        c6: []const u8,
+        c7: []const u8,
+        c8: []const u8,
+        c9: []const u8,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        \\CREATE TABLE wide (
+        \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\  tenant_id INTEGER NOT NULL,
+        \\  c0 TEXT NOT NULL, c1 TEXT NOT NULL, c2 TEXT NOT NULL, c3 TEXT NOT NULL, c4 TEXT NOT NULL,
+        \\  c5 TEXT NOT NULL, c6 TEXT NOT NULL, c7 TEXT NOT NULL, c8 TEXT NOT NULL, c9 TEXT NOT NULL
+        \\)
+    , &.{});
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(Wide){ .orm = &orm };
+
+    const inserted = try repo.insertUnscoped(.{
+        .tenant_id = 1,
+        .c0 = "a",
+        .c1 = "b",
+        .c2 = "c",
+        .c3 = "d",
+        .c4 = "e",
+        .c5 = "f",
+        .c6 = "g",
+        .c7 = "h",
+        .c8 = "i",
+        .c9 = "j",
+    });
+    const fetched = (try repo.findByIdForTenant("tenant_id", 1, inserted.id)) orelse return error.RowNotFound;
+    defer data.sqlx.freeScanned(allocator, Wide, fetched);
+    try std.testing.expectEqualStrings("a", fetched.c0);
+}
+
+test "Repository list works on reserved table name order" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const OrderRow = struct {
+        pub const sql_table_name: []const u8 = "order";
+        id: i64 = 0,
+        amount: i64,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE \"order\" (id INTEGER PRIMARY KEY AUTOINCREMENT, amount INTEGER NOT NULL)", &.{});
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(OrderRow){ .orm = &orm };
+
+    const inserted = try repo.insert(.{ .amount = 9 });
+    try std.testing.expect(inserted.id > 0);
+    var rows = try repo.findAll();
+    defer rows.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 9), rows.items[0].amount);
+}
+
+test "Repository insert quotes a reserved column named null" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const Item = struct {
+        pub const sql_table_name: []const u8 = "items";
+        id: i64 = 0,
+        null: []const u8,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, \"null\" TEXT NOT NULL)", &.{});
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(Item){ .orm = &orm };
+
+    const inserted = try repo.insert(.{ .null = "ok" });
+    try std.testing.expect(inserted.id > 0);
+    const fetched = (try repo.findById(inserted.id)) orelse return error.RowNotFound;
+    defer data.sqlx.freeScanned(allocator, Item, fetched);
+    try std.testing.expectEqualStrings("ok", fetched.null);
 }
 
 test "Repository insertMany / upsertMany / findByIds end-to-end (sqlite)" {
@@ -1829,6 +2044,34 @@ test "Repository insertOmitNulls lets DB DEFAULT take over (sqlite)" {
     }
     try std.testing.expectEqualStrings("anon", got2.name.?); // untouched
     try std.testing.expectEqualStrings("updated", got2.note.?);
+}
+
+test "Repository insert writes back a non-id integer primary key (sqlite)" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const Ticket = struct {
+        pub const sql_table_name: []const u8 = "tickets";
+        pub const sql_primary_key: []const u8 = "ticket_id";
+        ticket_id: ?i64 = null,
+        title: []const u8,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)", &.{});
+
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+    var orm: data.orm.Orm(data.SqlxBackend) = undefined;
+    orm.backend = backend;
+    const repo = data.Repository(Ticket){ .orm = &orm };
+
+    const inserted = try repo.insert(.{ .title = "a" });
+    try std.testing.expect(inserted.ticket_id != null);
+    try std.testing.expect(inserted.ticket_id.? > 0);
+    const got = (try repo.findById(inserted.ticket_id.?)).?;
+    defer allocator.free(got.title);
+    try std.testing.expectEqualStrings("a", got.title);
 }
 
 test "Repository insert writes back DB-generated id (sqlite)" {

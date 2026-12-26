@@ -6879,6 +6879,12 @@ test "typed identity getters read canonical attrs" {
     const snap = ctx.identity();
     try std.testing.expectEqualStrings("42", snap.user_id.?);
     try std.testing.expectEqualStrings("shop1", snap.tenant_id.?);
+
+    try ctx.setIdentity(.{ .user_id = "0", .tenant_id = "shop1", .roles = "admin" });
+    try std.testing.expect(ctx.userIdInt(i64) == null);
+    try std.testing.expectError(error.Unauthorized, ctx.requireUserIdInt(i64));
+    try ctx.setIdentity(.{ .user_id = "-3", .tenant_id = "shop1", .roles = "admin" });
+    try std.testing.expect(ctx.userIdInt(i64) == null);
 }
 
 test "state(T) returns the route state and names the missing-state case" {

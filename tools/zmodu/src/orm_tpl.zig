@@ -188,6 +188,23 @@ test "sqlx_model_header contains MODULE_NAME placeholder" {
     try std.testing.expect(std.mem.indexOf(u8, sqlx_model_header, "<<MODULE_NAME>>") != null);
 }
 
+test "generated sampleRow fills a non-integer primary key" {
+    try std.testing.expect(std.mem.indexOf(u8, sqlx_test, "pkName()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sqlx_test, "if (comptime std.mem.eql(u8, name, pkName()) and !isIntPk(FieldType))") != null);
+}
+
+test "tenant isolation rows use distinct non-integer primary keys" {
+    try std.testing.expect(std.mem.indexOf(u8, sqlx_test_tenant, "assignDistinctPk") != null);
+}
+
+test "tenant isolation update sentinel stays valid for email columns" {
+    // Generated `validate` rejects a non-empty email without '@'. The stolen
+    // payload must still reach the tenant-scoped UPDATE so the test can assert
+    // 404 rather than 422.
+    try std.testing.expect(std.mem.indexOf(u8, sqlx_test_tenant, "stolen@example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sqlx_test_tenant, "@field(stolen, name) = \"stolen\"") == null);
+}
+
 test "replaceAll empty needle returns copy without hanging" {
     const allocator = std.testing.allocator;
     const result = try replaceAll(allocator, "hello", "", "X");

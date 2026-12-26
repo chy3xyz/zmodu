@@ -28,8 +28,10 @@ const SkillContext = @import("skill.zig").SkillContext;
 pub fn skillContext(ctx: *http.Context) !SkillContext {
     const tenant_raw = ctx.tenantId() orelse return error.TenantRequired;
     const tenant_id = std.fmt.parseInt(i64, tenant_raw, 10) catch return error.MalformedTenant;
+    if (tenant_id <= 0) return error.TenantRequired;
     const user_raw = ctx.userId() orelse return error.UserRequired;
     const user_id = std.fmt.parseInt(i64, user_raw, 10) catch return error.MalformedUser;
+    if (user_id <= 0) return error.UserRequired;
 
     var perms = std.ArrayList([]const u8).empty;
     errdefer {
@@ -90,6 +92,16 @@ test "skillContext fails closed without a verified identity" {
     // a string subject is refused instead of being silently hashed or zeroed.
     try ctx.setAttr("user_id", "alice");
     try std.testing.expectError(error.MalformedUser, skillContext(&ctx));
+    try ctx.setAttr("user_id", "42");
+    try ctx.setAttr("tenant_id", "-1");
+    try std.testing.expectError(error.TenantRequired, skillContext(&ctx));
+    try ctx.setAttr("tenant_id", "0");
+    try std.testing.expectError(error.TenantRequired, skillContext(&ctx));
+    try ctx.setAttr("tenant_id", "7");
+    try ctx.setAttr("user_id", "0");
+    try std.testing.expectError(error.UserRequired, skillContext(&ctx));
+    try ctx.setAttr("user_id", "-1");
+    try std.testing.expectError(error.UserRequired, skillContext(&ctx));
 }
 
 test "skillContext cleans up partial permissions on OOM" {

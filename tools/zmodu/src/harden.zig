@@ -102,10 +102,14 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
     defer allocator.free(src);
     var identity_types: std.ArrayList([]const u8) = .empty;
     defer freeNames(allocator, &identity_types);
+    var tenant_types: std.ArrayList([]const u8) = .empty;
+    defer freeNames(allocator, &tenant_types);
     if (dirExists(io, src)) {
         try collectIdentityTypes(io, allocator, root, "src", 0, &identity_types);
         try collectTypeAliases(io, allocator, root, "src", &identity_types);
-        try walk(io, allocator, root, "src", 0, &state, &findings, identity_types.items);
+        try collectTenantTypes(io, allocator, root, "src", 0, &tenant_types);
+        try collectTypeAliases(io, allocator, root, "src", &tenant_types);
+        try walk(io, allocator, root, "src", 0, &state, &findings, identity_types.items, tenant_types.items);
     } else {
         try appendOwnedName(allocator, &notes, "n/a: no src/ directory; nothing to scan");
     }
@@ -162,6 +166,7 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
 
 pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var dir: []const u8 = ".";
+    var saw_dir = false;
     var json = false;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
@@ -173,8 +178,16 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
             continue;
         }
         if (arg.len > 0 and arg[0] == '-') return 2;
+        if (saw_dir) return 2;
+        saw_dir = true;
         dir = arg;
     }
+
+    var dir_handle = std.Io.Dir.cwd().openDir(io, dir, .{}) catch |err| {
+        std.debug.print("harden: cannot scan '{s}': {s}\n", .{ dir, @errorName(err) });
+        return 2;
+    };
+    dir_handle.close(io);
 
     var report = scan(io, allocator, dir) catch |err| {
         std.debug.print("harden: cannot scan '{s}': {s}\n", .{ dir, @errorName(err) });
@@ -201,6 +214,7 @@ fn walk(
     state: *ScanState,
     findings: *std.ArrayList(Finding),
     identity_types: []const []const u8,
+    tenant_types: []const []const u8,
 ) !void {
     if (depth >= max_walk_depth) return;
     const abs = try std.fs.path.join(allocator, &.{ root, rel });
@@ -213,7 +227,7 @@ fn walk(
             if (skipDir(entry.name)) continue;
             const child = try std.fs.path.join(allocator, &.{ rel, entry.name });
             defer allocator.free(child);
-            try walk(io, allocator, root, child, depth + 1, state, findings, identity_types);
+            try walk(io, allocator, root, child, depth + 1, state, findings, identity_types, tenant_types);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
@@ -227,7 +241,7 @@ fn walk(
             continue;
         };
         defer allocator.free(content);
-        try scanFile(allocator, file_rel, entry.name, content, state, findings, identity_types);
+        try scanFile(allocator, file_rel, entry.name, content, state, findings, identity_types, tenant_types);
     }
 }
 
@@ -239,6 +253,7 @@ fn scanFile(
     state: *ScanState,
     findings: *std.ArrayList(Finding),
     identity_types: []const []const u8,
+    tenant_types: []const []const u8,
 ) !void {
     const code = try stripComments(allocator, content);
     defer allocator.free(code);
@@ -253,7 +268,7 @@ fn scanFile(
     const reconciled = fileReconcilesIdentity(code);
     try scanExtractQuery(allocator, rel, content, code, identity_types, findings);
     try scanExtractPath(allocator, rel, content, code, identity_types, findings, reconciled);
-    try scanJsonIdentity(allocator, rel, content, code, identity_types, findings);
+    try scanJsonIdentity(allocator, rel, content, code, identity_types, tenant_types, findings);
     try scanBoundIdentity(allocator, rel, content, code, identity_types, findings);
     try scanParsedBody(allocator, rel, content, code, identity_types, findings);
     try scanJsonLookup(allocator, rel, content, code, findings);
@@ -447,6 +462,43 @@ fn collectIdentityTypes(
     }
 }
 
+fn collectTenantTypes(
+    io: Io,
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    rel: []const u8,
+    depth: usize,
+    names: *std.ArrayList([]const u8),
+) !void {
+    if (depth >= max_walk_depth) return;
+    const abs = try std.fs.path.join(allocator, &.{ root, rel });
+    defer allocator.free(abs);
+    var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            if (skipDir(entry.name)) continue;
+            const child = try std.fs.path.join(allocator, &.{ rel, entry.name });
+            defer allocator.free(child);
+            try collectTenantTypes(io, allocator, root, child, depth + 1, names);
+            continue;
+        }
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        if (skipFile(rel, entry.name)) continue;
+        const file_abs = try std.fs.path.join(allocator, &.{ root, rel, entry.name });
+        defer allocator.free(file_abs);
+        const content = std.Io.Dir.cwd().readFileAlloc(io, file_abs, allocator, .limited(4 * 1024 * 1024)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
+        defer allocator.free(content);
+        const code = try stripComments(allocator, content);
+        defer allocator.free(code);
+        try rememberTenantTypes(allocator, code, names);
+    }
+}
+
 fn collectTypeAliases(
     io: Io,
     allocator: std.mem.Allocator,
@@ -574,7 +626,23 @@ fn rememberIdentityTypes(allocator: std.mem.Allocator, code: []const u8, names: 
         if (bodyHasIdentityField(code[open .. close + 1]) and !nameListed(names.items, name)) {
             try appendOwnedName(allocator, names, name);
         }
-        from = close + 1;
+        from = open + 1;
+    }
+}
+
+fn rememberTenantTypes(allocator: std.mem.Allocator, code: []const u8, names: *std.ArrayList([]const u8)) !void {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code, from, "struct")) |at| {
+        const name = structNameBefore(code, at) orelse {
+            from = at + "struct".len;
+            continue;
+        };
+        const open = std.mem.indexOfPos(u8, code, at, "{") orelse break;
+        const close = matchingBrace(code, open) orelse break;
+        if (bodyHasTenantField(code[open .. close + 1]) and !nameListed(names.items, name)) {
+            try appendOwnedName(allocator, names, name);
+        }
+        from = open + 1;
     }
 }
 
@@ -635,8 +703,7 @@ fn matchingBrace(code: []const u8, open: usize) ?usize {
     return null;
 }
 
-fn bodyHasIdentityField(body: []const u8) bool {
-    const fields = [_][]const u8{ "tenant_id", "tenantId", "user_id", "userId" };
+fn bodyHasNamedField(body: []const u8, fields: []const []const u8) bool {
     for (fields) |field| {
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, body, from, field)) |at| {
@@ -648,6 +715,40 @@ fn bodyHasIdentityField(body: []const u8) bool {
         }
     }
     return false;
+}
+
+fn bodyHasIdentityField(body: []const u8) bool {
+    return bodyHasNamedField(body, &.{ "tenant_id", "tenantId", "user_id", "userId", "org_id", "orgId", "app_id", "appId", "workspace_id", "company_id", "shop_id" });
+}
+
+fn bodyHasTenantField(body: []const u8) bool {
+    return bodyHasNamedField(body, &.{ "tenant_id", "tenantId", "org_id", "orgId", "app_id", "appId", "workspace_id", "company_id", "shop_id" });
+}
+
+fn functionStampsCallerUser(code: []const u8, at: usize) bool {
+    // Scope the exemption to the function containing this bindJson call.
+    // A file-level check let one correctly audited handler hide another one.
+    var search: usize = 0;
+    var span_start: ?usize = null;
+    var span_end: usize = 0;
+    while (std.mem.indexOfPos(u8, code, search, "fn ")) |fn_at| {
+        search = fn_at + 3;
+        if (fn_at > at) break;
+        const open = std.mem.indexOfScalarPos(u8, code, search, '{') orelse break;
+        const close = matchingBrace(code, open) orelse continue;
+        if (fn_at < at and at < close) {
+            span_start = fn_at;
+            span_end = close;
+        }
+    }
+    const start = span_start orelse return false;
+    const body = code[start..span_end];
+    const reads_caller = std.mem.indexOf(u8, body, "requireCaller") != null or
+        std.mem.indexOf(u8, body, "requireUserId") != null or
+        std.mem.indexOf(u8, body, "userIdInt") != null;
+    const stamps = std.mem.indexOf(u8, body, ".user_id = caller") != null or
+        std.mem.indexOf(u8, body, ".userId = caller") != null;
+    return reads_caller and stamps;
 }
 
 fn nameListed(names: []const []const u8, name: []const u8) bool {
@@ -747,6 +848,7 @@ fn scanJsonIdentity(
     content: []const u8,
     code: []const u8,
     identity_types: []const []const u8,
+    tenant_types: []const []const u8,
     findings: *std.ArrayList(Finding),
 ) !void {
     const calls = [_]struct { name: []const u8, second: bool }{
@@ -766,6 +868,8 @@ fn scanJsonIdentity(
             if (!call.second and std.mem.startsWith(u8, code[at..], "bindJsonLoose") and std.mem.eql(u8, call.name, "bindJson")) continue;
             if (std.mem.eql(u8, call.name, "extractJson") and longerExtract(code, at)) continue;
             if (!callTypeHasIdentity(code, from, call.second, identity_types)) continue;
+            const type_start = typeArgStart(code, from, call.second) orelse continue;
+            if (!typeHasTenantIdentity(code, type_start, tenant_types) and functionStampsCallerUser(code, at)) continue;
             const line = lineOf(code, at);
             if (lineIgnored(content, line, "tenant-from-body")) continue;
             try addFinding(allocator, findings, "tenant-from-body", true, rel, line, "tenant or user identity is read from the request body");
@@ -831,6 +935,46 @@ fn typeArgStart(code: []const u8, after_name: usize, second: bool) ?usize {
         if (c == ',' and depth == 1 and comma == null) comma = i;
     }
     return (comma orelse return null) + 1;
+}
+
+fn typeHasTenantIdentity(code: []const u8, start: usize, names: []const []const u8) bool {
+    var i = start;
+    while (i < code.len) {
+        while (i < code.len and (code[i] == ' ' or code[i] == '\t' or code[i] == '\n' or code[i] == '\r')) : (i += 1) {}
+        if (i >= code.len) return false;
+        if (code[i] == '?' or code[i] == '*') {
+            i += 1;
+            continue;
+        }
+        if (code[i] == '[') {
+            const close = std.mem.indexOfScalarPos(u8, code, i, ']') orelse return false;
+            i = close + 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, code[i..], "const ")) {
+            i += "const ".len;
+            continue;
+        }
+        break;
+    }
+    if (std.mem.startsWith(u8, code[i..], "struct")) {
+        const open = std.mem.indexOfPos(u8, code, i, "{") orelse return false;
+        const close = matchingBrace(code, open) orelse return false;
+        return bodyHasTenantField(code[open .. close + 1]);
+    }
+    const begin = i;
+    while (i < code.len and (identChar(code[i]) or code[i] == '.')) : (i += 1) {}
+    if (i == begin) return false;
+    const raw = code[begin..i];
+    const name = if (std.mem.lastIndexOfScalar(u8, raw, '.')) |dot| raw[dot + 1 ..] else raw;
+    var needle_buf: [96]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "const {s} = struct", .{name}) catch return false;
+    if (std.mem.indexOf(u8, code, needle)) |at| {
+        const open = std.mem.indexOfPos(u8, code, at, "{") orelse return false;
+        const close = matchingBrace(code, open) orelse return false;
+        return bodyHasTenantField(code[open .. close + 1]);
+    }
+    return nameListed(names, name);
 }
 
 fn typeHasIdentity(code: []const u8, start: usize, names: []const []const u8) bool {
@@ -1453,7 +1597,7 @@ fn tenantFromQuery(line: []const u8) bool {
 }
 
 fn identityKeyIn(text: []const u8) bool {
-    const keys = [_][]const u8{ "tenant_id", "tenantId", "user_id", "userId" };
+    const keys = [_][]const u8{ "tenant_id", "tenantId", "user_id", "userId", "org_id", "orgId", "app_id", "appId", "workspace_id", "company_id", "shop_id" };
     for (keys) |key| {
         var exact_buf: [32]u8 = undefined;
         const exact = std.fmt.bufPrint(&exact_buf, "\"{s}\"", .{key}) catch continue;
@@ -2119,6 +2263,87 @@ test "harden flags tenant id read from the query string" {
     var report = try scanTmp(io, allocator, &tmp);
     defer report.deinit(allocator);
     try std.testing.expect(report.hasRule("tenant-from-query"));
+}
+
+test "leftover batch37: harden flags org_id read from the query string" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/orders/api.zig", .data = "const s = ctx.queryParam(\"org_id\") orelse return;\n" },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("tenant-from-query"));
+}
+
+test "leftover batch38: harden allows body user_id when the handler stamps the caller" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/notes/api.zig", .data =
+        \\const NotesWrite = struct { id: ?i64 = null, user_id: i64, title: []const u8 };
+        \\fn create(ctx: *http.Context) !void {
+        \\    const caller_id = (try requireCaller(ctx)) orelse return;
+        \\    const admin = http.permissionMatchesWith(ctx, "system:admin", .{ .mode = .rbac });
+        \\    var entity = ctx.bindJson(NotesWrite) catch return;
+        \\    if (!admin) entity.user_id = caller_id;
+        \\    _ = entity;
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.hasRule("tenant-from-body"));
+}
+
+test "leftover batch38: harden flags nested write DTO user_id when the handler does not stamp the caller" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/notes/api.zig", .data =
+        \\pub const NotesApi = struct {
+        \\    const NotesWrite = struct { id: ?i64 = null, user_id: i64, title: []const u8 };
+        \\    fn create(ctx: *http.Context) !void {
+        \\        const incoming = ctx.bindJson(NotesWrite) catch return;
+        \\        _ = incoming;
+        \\    }
+        \\};
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("tenant-from-body"));
+}
+
+test "leftover batch38: harden still flags tenant model bind even when the handler stamps the caller" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/notes/model.zig", .data =
+        \\pub const Notes = struct { id: ?i64 = null, tenant_id: i64 = 0, user_id: i64, title: []const u8 };
+        \\
+        },
+        .{ .path = "src/modules/notes/api.zig", .data =
+        \\const caller_id = (try requireCaller(ctx)) orelse return;
+        \\var entity = ctx.bindJson(model.Notes) catch return;
+        \\entity.user_id = caller_id;
+        \\_ = entity;
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("tenant-from-body"));
 }
 
 test "harden treats a missing production profile as advisory" {
@@ -3313,4 +3538,30 @@ test "harden rememberTypeAliases survives injected OOM without leaking" {
             try std.testing.expectEqual(@as(usize, 2), aliases.items.len);
         }
     }.check, .{});
+}
+
+test "harden scopes caller stamping exemption to the same handler" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/notes/api.zig", .data =
+        \\const NotesWrite = struct { id: ?i64 = null, user_id: i64, title: []const u8 };
+        \\fn good(ctx: *http.Context) !void {
+        \\    const caller_id = (try requireCaller(ctx)) orelse return;
+        \\    var entity = ctx.bindJson(NotesWrite) catch return;
+        \\    entity.user_id = caller_id;
+        \\    _ = entity;
+        \\}
+        \\fn bad(ctx: *http.Context) !void {
+        \\    var entity = ctx.bindJson(NotesWrite) catch return;
+        \\    _ = entity;
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("tenant-from-body"));
 }

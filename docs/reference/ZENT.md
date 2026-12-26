@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v0.99.7** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
+- zent **v1.0.0** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -63,7 +63,7 @@ Reads and writes carry allow/deny/filter policies; a configured policy without `
 
 | Value | Meaning | When |
 |-------|---------|------|
-| `.attr` (recommended) | Tenant from request context, injected by JWT middleware from the `aud` claim | production only |
+| `.attr` (recommended) | Tenant from request context, injected by JWT middleware from the `aud` claim. Missing, non-numeric, or `<= 0` is `Unauthorized`. | production only |
 | `.query` | Tenant from a URL query parameter | public demos only |
 
 `.query` lets the client declare its own tenant: changing `?tenant_id=` reads another tenant. `zmodu audit` rule b22 rejects it. Reference: `examples/zent-modulith/src/main.zig` (`.attr` + `jwtAuthFromCatalog`; the dev token route exists only with `ZENT_DEV_TOKEN=1`).
@@ -322,8 +322,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.7#3d57d38260dd524681a085fec080f029c4031326",
-    .hash = "zent-0.99.7-oiur-7QQOwCm_dEupCCqsMPAIuJjvlVbSJP7VPbRzm6_",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v1.0.0#7efb6c60e8fcca282fd85afe4984e2eca5e7285b",
+    .hash = "zent-1.0.0-oiur-7t4RQDdksAuxV-44P9imVyifXc5cXqjUmdrFQc1",
 },
 ```
 
@@ -341,7 +341,7 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.99.1 → v0.99.7 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
+Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.99.7 → v1.0.0 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
 
 ## Adapter (`zmodu_zent`)
 
@@ -349,7 +349,7 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 
 ```zon
 .zmodu = .{ .path = "…" },
-.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v0.99.7#…", .hash = "zent-0.99.7-…" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.0.0#…", .hash = "zent-1.0.0-…" },
 .zmodu_zent = .{ .path = "…/adapters/zent" },
 ```
 
@@ -369,6 +369,23 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 | `sqlxClient` / `sqlxClientFromPool` / `sqlxClientFromEnv` | Wrap a zent `Driver` / `ConnPool` / `StoreEnv` / `PooledEnv` into `zmodu.data.sqlx.Client` (via `Client.openExternal`), so zmodu's SQL-backed components (`DistributedLock.SqlLock`, `Outbox`, `CatalogPermDb`, `TransactionJournal`, `X402Store`, AI `RunAuditStore` / `PersistentApprovalQueue` / `BusinessAlert` / `kpi`) reuse zent's connection/pool with **zero native sqlx drivers** (`.db = "none"`). Uses zent's `Row.columnType` hook for exact cell typing and translates `?` → `$N` on PostgreSQL. |
 
 Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`installStdLog`, `installZentErrorMapExtra`, `CrudApi` masked list/get, `products/counts` via Aggregate+`ScanStrict`, `setMoneyFields`). Business entity transactions and framework-component calls remain separate transactions even when sharing a zent `ConnPool` via `sqlxClientFromEnv`.
+
+### zent CLI via `zmodu zent`
+
+zent v1.0.0 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
+
+```bash
+# After `zig build` in a zent v1.0.0 checkout:
+export ZENT_HOME=/path/to/zent
+# or point at the binaries directly:
+# export ZENT_GEN_SCHEMA=/path/to/zent/zig-out/bin/gen_schema
+# export ZENT_CHECK_SQL=/path/to/zent/zig-out/bin/check_sql
+
+zmodu zent gen-schema --sql schema.sql -o src/schema.zig
+zmodu zent check-sql --help
+```
+
+Lookup order: `ZENT_GEN_SCHEMA` / `ZENT_CHECK_SQL`, then `$ZENT_HOME/zig-out/bin/<name>`, then `PATH`. `zmodu orm --backend zent` remains the zmodu-owned template path; `zmodu zent gen-schema` is the compatibility bridge when you want zent's own generator.
 
 ## 12. Anti-patterns
 
@@ -408,6 +425,7 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v1.0.0 | **1.0.0 GA — Round-4 bug sweep (57 verified fixes)** across PG/MySQL/SQLite drivers (`PQprepare` eviction, savepoint release, `BIGINT UNSIGNED` guard, SQLite expired context), graph/DDL (one-sided M2M `Through`, keyless views, soft-delete column everywhere), query (`QueryIterator` UAF fix, `CursorKeyset` UUID/String PK, `First`/`Exist` `Limit(0)`), mutations & CRUD services (UUID/String PK edges, `insertMany`/`upsertMany` mixed `TimeMixin`). | Non-breaking from v0.99.7. Repin, delete `.zig-cache`, rebuild. |
 | v0.99.7 | **Fail-closed multi-tenant scoping + pool/driver hardening (v0.99.2–v0.99.7)** — `driver.classify` splits `.constraint`/`.statement` out of `.client`; `ConnPool` defaults `statement_cache = true`, `reset_session_on_release = true` (PG evicts prepared statements on release), adds `pool.lease()`, `ensureMinConnections()`, `ReadWritePool.lsn_wait_ms`, and `driverInTransaction` no longer blocks on `borrow()` (nested savepoint `beginTx` must pass `tx.client`, not the pool client); `DataScopePolicy` / `scope` / `Restore` / `OrderByEdgeCount` / `EntQL` fail-closed; soft-delete enforced on `Update`/`BulkUpdate`. | Nested `beginTx` on a pooled client must pass `tx.client` so it reuses the outer connection as a `SAVEPOINT`; exhaustive switches on `driver.Class` need `.constraint`/`.statement`. Repin, delete `.zig-cache`, rebuild. |
 | v0.99.1 | **Consumer pool env interop + `Options.with` (#8)** — documents `ZENT_POOL_*` / `DB_REPLICA_URL`·`PG_REPLICA_DSN` as app-side keys; `ConnPool.Options.with(.{…})` overlays onto `productionRecommended()` without reading env. Pool size / `connect` restart-only. | Optional: adopt `.with` overlays from `loadZentPool`; align health key to `ZENT_POOL_HEALTH_CHECK_ON_BORROW`. Repin. |
 | v0.99.0 | **`ReadWritePool` replica circuit + `PoolSet` shard circuit** — `Options.on_replica_error` (`.fallback_primary` / `.fail` / `.retry_other_replica`) with per-replica streak/cooldown; `noteReplicaFailure` / `noteReplicaSuccess` / `probeReplicas`. **`read()` / `readIndex()` are now fallible** (`error.ReplicaUnavailable`). `PoolSet` has matching shard circuit (`error.ShardUnavailable`, `poolForTenantChecked` / `driverForTenant`) without cross-shard fallback. `Bridge.writePrometheusLabeled` + `Labels{ pool, role, replica, shard }`. | If you call `ReadWritePool.read()` / `readIndex()` from 0.98, add `try` / handle `ReplicaUnavailable`. Optional: wire replica/shard circuits + labeled metrics. Fluent CRUD unchanged. Repin and rebuild. |

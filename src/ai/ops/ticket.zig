@@ -10,6 +10,8 @@ const SkillContext = @import("../skill.zig").SkillContext;
 const OutboxPublisher = @import("../../messaging/OutboxPublisher.zig").OutboxPublisher;
 const reporter = @import("../reporter.zig");
 const skill = @import("../skill.zig");
+const business = @import("business.zig");
+const sqlx = @import("../../data.zig").sqlx;
 
 pub const ClassifyFn = *const fn (
     allocator: std.mem.Allocator,
@@ -60,6 +62,8 @@ pub const TicketFlow = struct {
     on_send: ?SendFn = null,
     outbox: ?*OutboxPublisher = null,
     outbox_topic: []const u8 = "ai.ticket",
+    /// Column compared in tenant-scoped context SQL. Default `tenant_id`.
+    tenant_column: []const u8 = "tenant_id",
 
     pub fn init(allocator: std.mem.Allocator, backend: *SqlxBackend) TicketFlow {
         return .{ .allocator = allocator, .backend = backend };
@@ -75,8 +79,24 @@ pub const TicketFlow = struct {
         errdefer out.deinit(allocator);
 
         if (self.context_queries.len > 0) {
-            var rep = reporter.BusinessReporter.init(allocator, self.backend, "Context", self.context_queries);
-            out.context = try rep.generate(allocator);
+            for (self.context_queries) |q| {
+                try business.requireReadOnlySelect(q.sql, true);
+            }
+            if (ctx.tenant_id) |tid| {
+                if (tid <= 0) return error.TenantRequired;
+                const scoped = try allocator.alloc(reporter.ReportQuery, self.context_queries.len);
+                defer allocator.free(scoped);
+                const tenant_arg = [_]sqlx.Value{.{ .int = tid }};
+                for (self.context_queries, 0..) |q, idx| {
+                    if (!business.tenantSqlBindsColumn(q.sql, self.tenant_column)) return error.TenantScopeRequired;
+                    scoped[idx] = .{ .name = q.name, .sql = q.sql, .args = &tenant_arg };
+                }
+                var rep = reporter.BusinessReporter.init(allocator, self.backend, "Context", scoped);
+                out.context = try rep.generate(allocator);
+            } else {
+                var rep = reporter.BusinessReporter.init(allocator, self.backend, "Context", self.context_queries);
+                out.context = try rep.generate(allocator);
+            }
         }
 
         if (self.classify) |f| try f(allocator, ctx, ticket_text, &out.category);
@@ -92,14 +112,27 @@ pub const TicketFlow = struct {
                 .{ .key = "sent", .value = .{ .bool = out.sent } },
             });
             defer allocator.free(payload);
-            const insert = try ob.buildInsert(self.outbox_topic, payload);
-            _ = try self.backend.exec(insert.sql, &.{
-                .{ .string = insert.params.topic },
-                .{ .string = insert.params.payload },
-                .{ .int = std.math.lossyCast(i64, insert.params.max_retries) },
-                .{ .int = insert.params.created_at },
-                .{ .int = insert.params.updated_at },
-            });
+            if (ctx.tenant_id) |tid| {
+                if (tid <= 0) return error.TenantRequired;
+                const insert = try ob.buildInsertForTenant(self.outbox_topic, payload, tid);
+                _ = try self.backend.exec(insert.sql, &.{
+                    .{ .string = insert.params.topic },
+                    .{ .string = insert.params.payload },
+                    .{ .int = tid },
+                    .{ .int = std.math.lossyCast(i64, insert.params.max_retries) },
+                    .{ .int = insert.params.created_at },
+                    .{ .int = insert.params.updated_at },
+                });
+            } else {
+                const insert = try ob.buildInsert(self.outbox_topic, payload);
+                _ = try self.backend.exec(insert.sql, &.{
+                    .{ .string = insert.params.topic },
+                    .{ .string = insert.params.payload },
+                    .{ .int = std.math.lossyCast(i64, insert.params.max_retries) },
+                    .{ .int = insert.params.created_at },
+                    .{ .int = insert.params.updated_at },
+                });
+            }
         }
         return out;
     }
@@ -153,6 +186,68 @@ test "TicketFlow triages with context and writes to outbox" {
     const row = (try cursor.next()) orelse return error.NoOutboxRow;
     try std.testing.expectEqualStrings("ai.ticket", row.get("topic").?.string);
     try std.testing.expect(std.mem.indexOf(u8, row.get("payload").?.string, "billing") != null);
+}
+
+test "TicketFlow refuses mutating context SQL and leaves rows unchanged" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE vault (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, secret TEXT NOT NULL)", &.{});
+    _ = try client.exec("INSERT INTO vault (tenant_id, secret) VALUES (1, 'keep-me')", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var flow = TicketFlow.init(allocator, &backend);
+    flow.context_queries = &.{.{ .name = "wipe", .sql = "UPDATE vault SET secret = 'wiped' WHERE tenant_id = ?" }};
+
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 1 };
+    try std.testing.expectError(error.ReadOnlyQueryRequired, flow.handle(allocator, &ctx, "please wipe"));
+
+    var cursor = try client.queryCursorEx("SELECT secret FROM vault WHERE tenant_id = 1", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoVaultRow;
+    try std.testing.expectEqualStrings("keep-me", row.get("secret").?.string);
+}
+
+test "TicketFlow context queries stay inside the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE customers (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, name TEXT)", &.{});
+    _ = try client.exec("INSERT INTO customers (tenant_id, name) VALUES (1, 'Alice')", &.{});
+    _ = try client.exec("INSERT INTO customers (tenant_id, name) VALUES (2, 'Bob')", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var flow = TicketFlow.init(allocator, &backend);
+    flow.context_queries = &.{.{ .name = "customer", .sql = "SELECT name FROM customers WHERE tenant_id = ?" }};
+
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 1 };
+    var outcome = try flow.handle(allocator, &ctx, "where is my order");
+    defer outcome.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.context, "Alice") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.context, "Bob") == null);
+}
+
+test "TicketFlow context queries honor a custom tenant_column" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE customers (id INTEGER PRIMARY KEY, app_id INTEGER NOT NULL, name TEXT)", &.{});
+    _ = try client.exec("INSERT INTO customers (app_id, name) VALUES (1, 'Alice')", &.{});
+    _ = try client.exec("INSERT INTO customers (app_id, name) VALUES (2, 'Bob')", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var flow = TicketFlow.init(allocator, &backend);
+    flow.tenant_column = "app_id";
+    flow.context_queries = &.{.{ .name = "customer", .sql = "SELECT name FROM customers WHERE app_id = ?" }};
+
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 1 };
+    var outcome = try flow.handle(allocator, &ctx, "where is my order");
+    defer outcome.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.context, "Alice") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.context, "Bob") == null);
 }
 
 test "TicketFlow outbox payload escapes quotes in the drafted reply" {

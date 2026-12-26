@@ -27,19 +27,33 @@ pub fn privacyFromCtx(ctx: *http.Context, opts: PrivacyFromCtxOpts) !zent.runtim
     var out: zent.runtime.privacy.PrivacyContext = .{};
 
     if (ctx.getAttr(opts.tenant_attr)) |s| {
-        out.tenant_id = std.fmt.parseInt(i64, s, 10) catch blk: {
+        if (std.fmt.parseInt(i64, s, 10)) |parsed| {
+            if (parsed <= 0) {
+                if (opts.require_tenant) return error.Unauthorized;
+                out.tenant_id = null;
+            } else {
+                out.tenant_id = parsed;
+            }
+        } else |_| {
             if (opts.require_tenant) return error.Unauthorized;
-            break :blk null;
-        };
+            out.tenant_id = null;
+        }
     } else if (opts.require_tenant) {
         return error.Unauthorized;
     }
 
     if (ctx.getAttr(opts.user_attr)) |s| {
-        out.user_id = std.fmt.parseInt(i64, s, 10) catch blk: {
+        if (std.fmt.parseInt(i64, s, 10)) |parsed| {
+            if (parsed <= 0) {
+                if (opts.require_user) return error.Unauthorized;
+                out.user_id = null;
+            } else {
+                out.user_id = parsed;
+            }
+        } else |_| {
             if (opts.require_user) return error.Unauthorized;
-            break :blk null;
-        };
+            out.user_id = null;
+        }
     } else if (opts.require_user) {
         return error.Unauthorized;
     }
@@ -83,6 +97,19 @@ test "privacyFromCtx require_tenant" {
     var ctx = try http.Context.init(allocator, .GET, "/");
     defer ctx.deinit();
     try std.testing.expectError(error.Unauthorized, privacyFromCtx(&ctx, .{}));
+}
+
+test "leftover batch35: privacyFromCtx refuses non-positive tenant and user" {
+    const allocator = std.testing.allocator;
+    var ctx = try http.Context.init(allocator, .GET, "/");
+    defer ctx.deinit();
+    try ctx.setAttr("tenant_id", "0");
+    try std.testing.expectError(error.Unauthorized, privacyFromCtx(&ctx, .{}));
+    try ctx.setAttr("tenant_id", "-2");
+    try std.testing.expectError(error.Unauthorized, privacyFromCtx(&ctx, .{}));
+    try ctx.setAttr("tenant_id", "1");
+    try ctx.setAttr("user_id", "0");
+    try std.testing.expectError(error.Unauthorized, privacyFromCtx(&ctx, .{ .require_user = true }));
 }
 
 test "privacyFromCtx unparseable optional tenant still enforces require_user and reads role" {

@@ -223,10 +223,16 @@ while IFS= read -r bin; do
   if [[ "$summary" == All\ * ]]; then
     p="$(printf '%s' "$summary" | sed -n 's/All \([0-9][0-9]*\) tests passed.*/\1 0 0/p')"
   else
-    # Strip any leading non-digits first: bare summaries start at column 0
-    # ("2254 passed; ..."), server-mode rows carry a prefix — one pattern
-    # must parse both.
-    p="$(printf '%s' "$summary" | sed 's/^[^0-9]*//' | sed -n 's/\([0-9][0-9]*\) passed; \([0-9][0-9]*\) skipped; \([0-9][0-9]*\) failed.*/\1 \2 \3/p')"
+    # Custom runner rows look like
+    #   zm-test-runner: selected 5 of 5 tests (no filter) — 5 passed; ...
+    # Taking the first digits after stripping leading non-digits bound `of`
+    # to `skipped`, and sed's greedy `.*` ate digits from a bare
+    # `2254 passed; ...` summary. Match the complete count group instead.
+    if [[ "$summary" =~ ([0-9]+)\ passed\;\ ([0-9]+)\ skipped\;\ ([0-9]+)\ failed ]]; then
+      p="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+    else
+      p=""
+    fi
   fi
   read -r passed skipped failed <<<"${p:-0 0 0}"
   PASS_TOTAL=$((PASS_TOTAL + ${passed:-0}))

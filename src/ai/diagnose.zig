@@ -112,7 +112,7 @@ pub const DiagnosisFlow = struct {
             allocator.free(actions_slice);
         }
 
-        if (self.outbox != null) try self.writeOutbox(allocator, case, summary, causes_slice, actions_slice);
+        if (self.outbox != null) try self.writeOutbox(allocator, ctx, case, summary, causes_slice, actions_slice);
 
         return .{
             .case = case,
@@ -125,6 +125,7 @@ pub const DiagnosisFlow = struct {
     fn writeOutbox(
         self: *DiagnosisFlow,
         allocator: std.mem.Allocator,
+        ctx: *SkillContext,
         case: AnomalyCase,
         summary: []const u8,
         causes: []const []const u8,
@@ -134,14 +135,27 @@ pub const DiagnosisFlow = struct {
         const payload = try buildOutboxPayload(allocator, case, summary, causes, actions);
         defer allocator.free(payload);
 
-        const insert = try ob.buildInsert(self.outbox_topic, payload);
-        _ = try self.backend.exec(insert.sql, &.{
-            .{ .string = insert.params.topic },
-            .{ .string = insert.params.payload },
-            .{ .int = @intCast(insert.params.max_retries) },
-            .{ .int = insert.params.created_at },
-            .{ .int = insert.params.updated_at },
-        });
+        if (ctx.tenant_id) |tid| {
+            if (tid <= 0) return error.TenantRequired;
+            const insert = try ob.buildInsertForTenant(self.outbox_topic, payload, tid);
+            _ = try self.backend.exec(insert.sql, &.{
+                .{ .string = insert.params.topic },
+                .{ .string = insert.params.payload },
+                .{ .int = tid },
+                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = insert.params.created_at },
+                .{ .int = insert.params.updated_at },
+            });
+        } else {
+            const insert = try ob.buildInsert(self.outbox_topic, payload);
+            _ = try self.backend.exec(insert.sql, &.{
+                .{ .string = insert.params.topic },
+                .{ .string = insert.params.payload },
+                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = insert.params.created_at },
+                .{ .int = insert.params.updated_at },
+            });
+        }
     }
 };
 
@@ -437,4 +451,44 @@ test "DiagnosisFlow frees summary when diagnose fails after populating it" {
         .severity = .warning,
         .description = "spike",
     }));
+}
+
+test "leftover batch30: diagnose outbox records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = @import("../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(OutboxPublisher.migrationSqlWithDialect(.sqlite), &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    const Diagnoser = struct {
+        fn run(
+            a: std.mem.Allocator,
+            _: *SkillContext,
+            _: AnomalyCase,
+            _: []const EvidenceBlock,
+            out_causes: *std.ArrayList([]const u8),
+            out_actions: *std.ArrayList([]const u8),
+            out_summary: *[]const u8,
+        ) anyerror!void {
+            try out_causes.append(a, try a.dupe(u8, "timeout"));
+            try out_actions.append(a, try a.dupe(u8, "retry"));
+            out_summary.* = try a.dupe(u8, "failed");
+        }
+    };
+    var flow = DiagnosisFlow.init(allocator, &backend, Diagnoser.run);
+    flow.outbox = &outbox;
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    var res = try flow.run(allocator, &ctx, .{
+        .source = "alert",
+        .subject = "orders",
+        .severity = .warning,
+        .description = "failed orders",
+    });
+    defer res.deinit(allocator);
+    var cursor = try client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
 }

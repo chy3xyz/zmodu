@@ -698,7 +698,11 @@ pub const Context = struct {
     /// Authenticated user id parsed as integer, or null when absent/invalid.
     pub fn userIdInt(self: *const Context, comptime T: type) ?T {
         const v = self.userId() orelse return null;
-        return std.fmt.parseInt(T, v, 10) catch null;
+        const n = std.fmt.parseInt(T, v, 10) catch return null;
+        // User id 0 is not a real identity: JWT `sub` "0" must not open
+        // authenticated routes or WS sessions.
+        if (n <= 0) return null;
+        return n;
     }
 
     /// Authenticated user id or `error.Unauthorized` — replaces the

@@ -51,13 +51,17 @@ fn requestTenant(
 
     if (ctx.tenantId()) |attr| {
         const verified = std.fmt.parseInt(i64, attr, 10) catch return error.MalformedTenant;
+        if (verified <= 0) return error.TenantRequired;
         if (claimed) |c| {
             if (c != verified) return error.TenantMismatch;
         }
         return verified;
     }
     if (config.allow_tenant_header) {
-        if (claimed) |c| return c;
+        if (claimed) |c| {
+            if (c <= 0) return error.TenantRequired;
+            return c;
+        }
     }
     return error.TenantRequired;
 }
@@ -186,6 +190,15 @@ pub fn appendPending(allocator: std.mem.Allocator, out: *std.ArrayList(PendingAp
     });
 }
 
+/// Server-minted approval id. 128 random bits make two escalated runs with
+/// the same subject distinct, so resolving one cannot consume the other.
+pub fn newApprovalId(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    var raw: [16]u8 = undefined;
+    try std.Io.randomSecure(io, &raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    return allocator.print("ap-{s}", .{hex[0..]});
+}
+
 /// Hook for `ApprovalFlow.on_escalated` that copies the escalated run into
 /// the queue (userdata must be `*ApprovalQueue`).
 pub fn queuedEscalation(
@@ -206,7 +219,7 @@ pub fn queuedEscalation(
     // UAF and cross-allocator frees.
     // Every copy is guarded as it is made, and `push` — the hand-over to the
     // queue — is the last statement so the guards are disarmed on normal return.
-    const run_id = try qa.dupe(u8, subject);
+    const run_id = try newApprovalId(qa, queue.io);
     errdefer qa.free(run_id);
     const subject_copy = try qa.dupe(u8, subject);
     errdefer qa.free(subject_copy);
@@ -621,7 +634,8 @@ test "queuedEscalation pushes escalated runs into the queue" {
     defer res.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), queue.count());
-    try std.testing.expectEqualStrings("order-1", queue.items.items[0].run_id);
+    try std.testing.expectEqualStrings("order-1", queue.items.items[0].subject);
+    try std.testing.expect(std.mem.startsWith(u8, queue.items.items[0].run_id, "ap-"));
     try std.testing.expectEqualStrings("finance", queue.items.items[0].step_name);
 }
 
@@ -756,7 +770,8 @@ test "approval.request skill submits and reports the chain status" {
     defer freeValue(allocator, .{ .object = args_map });
     try std.testing.expectEqualStrings("pending_human", res.object.get("status").?.string);
     try std.testing.expectEqual(@as(usize, 1), queue.count());
-    try std.testing.expectEqualStrings("order-7", queue.items.items[0].run_id);
+    try std.testing.expectEqualStrings("order-7", queue.items.items[0].subject);
+    try std.testing.expect(std.mem.startsWith(u8, queue.items.items[0].run_id, "ap-"));
 }
 
 /// Park `read` on `mutex` with a cancel request already placed on its thread, then
@@ -1005,6 +1020,28 @@ test "approval API refuses a request that claims another tenant in the header" {
     try std.testing.expect(std.mem.indexOf(u8, ctx.response_body.items, "ap-") == null);
 }
 
+test "approval API refuses tenant id 0 and negative tenants" {
+    var queue = ApprovalQueue.init(testing_alloc, std.testing.io);
+    defer queue.deinit();
+    try pushPending(&queue, "ap-0", 0);
+
+    const Api = ApprovalApi(ApprovalQueue);
+    var state = Api{ .queue = &queue };
+
+    var ctx0 = try http.Context.init(testing_alloc, .GET, "/approvals/pending");
+    defer ctx0.deinit();
+    try ctx0.setAttr("tenant_id", "0");
+    try Api.listPending(&ctx0, &state);
+    try std.testing.expectEqual(@as(u16, 403), ctx0.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ctx0.response_body.items, "ap-0") == null);
+
+    var ctxn = try http.Context.init(testing_alloc, .GET, "/approvals/pending");
+    defer ctxn.deinit();
+    try ctxn.setAttr("tenant_id", "-3");
+    try Api.listPending(&ctxn, &state);
+    try std.testing.expectEqual(@as(u16, 403), ctxn.status_code);
+}
+
 test "approval API refuses an unscoped request instead of listing every tenant" {
     var queue = ApprovalQueue.init(testing_alloc, std.testing.io);
     defer queue.deinit();
@@ -1075,9 +1112,30 @@ test "queuedEscalation owns copies under queue allocator (no cross-allocator fre
     }
 
     try std.testing.expectEqual(@as(usize, 1), queue.count());
-    try std.testing.expectEqualStrings("order-9", queue.items.items[0].run_id);
+    try std.testing.expectEqualStrings("order-9", queue.items.items[0].subject);
+    try std.testing.expect(std.mem.startsWith(u8, queue.items.items[0].run_id, "ap-"));
     try std.testing.expectEqualStrings("finance", queue.items.items[0].step_name);
     try std.testing.expectEqualStrings("needs CFO", queue.items.items[0].note);
-    try std.testing.expect(try queue.resolve("order-9", 7));
+    const approval_id = try allocator.dupe(u8, queue.items.items[0].run_id);
+    defer allocator.free(approval_id);
+    try std.testing.expect(try queue.resolve(approval_id, 7));
     try std.testing.expectEqual(@as(usize, 0), queue.count());
+}
+
+test "two escalations for the same subject get distinct approval ids" {
+    const allocator = std.testing.allocator;
+    var queue = ApprovalQueue.init(allocator, std.testing.io);
+    defer queue.deinit();
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 7 };
+    try queuedEscalation(&queue, allocator, &sctx, "order-1", 100, "finance", "first");
+    try queuedEscalation(&queue, allocator, &sctx, "order-1", 200, "finance", "second");
+    try std.testing.expectEqual(@as(usize, 2), queue.count());
+    const first = try allocator.dupe(u8, queue.items.items[0].run_id);
+    defer allocator.free(first);
+    const second = try allocator.dupe(u8, queue.items.items[1].run_id);
+    defer allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expect(try queue.resolve(first, 7));
+    try std.testing.expectEqual(@as(usize, 1), queue.count());
+    try std.testing.expectEqualStrings("second", queue.items.items[0].note);
 }

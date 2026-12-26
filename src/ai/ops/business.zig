@@ -34,11 +34,12 @@ pub const EntitySpec = struct {
     name: []const u8,
     table: []const u8,
     pk: []const u8 = "id",
-    /// Column name carrying the tenant id. When set and the SkillContext has a
-    /// tenant_id, every lookup/list is automatically scoped to that tenant.
-    /// When left `null` and a tenant-scoped caller invokes `entity.lookup` /
-    /// `entity.list` / `entity.create` / `entity.update`, the call fails closed
-    /// with `error.TenantScopeUnavailable` unless `shared_across_tenants` is
+    /// Column name carrying the tenant id. When set, every lookup/list requires
+    /// a non-zero `SkillContext.tenant_id` and is scoped to that tenant.
+    /// Missing or zero tenant is `error.TenantRequired`. When left `null` and a
+    /// tenant-scoped caller invokes `entity.lookup` / `entity.list` /
+    /// `entity.create` / `entity.update`, the call fails closed with
+    /// `error.TenantScopeUnavailable` unless `shared_across_tenants` is
     /// explicitly set to `true`.
     tenant_column: ?[]const u8 = null,
     /// Opt-in for global reference tables (e.g. currencies, countries) that
@@ -51,6 +52,10 @@ pub const EntitySpec = struct {
     /// (whitelist; empty = no write access). The tenant column is always
     /// forced by the framework, never accepted from the model.
     writable: []const []const u8 = &.{},
+    /// Columns returned by `entity.lookup` / `entity.list` and allowed as
+    /// equality filters. Empty keeps `SELECT *` for existing callers; Day-1
+    /// scaffold fills this and omits secret-shaped names.
+    readable: []const []const u8 = &.{},
 };
 
 /// Identifier for the parts of a statement that are *not* bound with `?`
@@ -63,6 +68,673 @@ pub const EntitySpec = struct {
 fn isValidIdentifier(s: []const u8) bool {
     sqlx.validateIdentifier(s) catch return false;
     return true;
+}
+
+fn sqlTokenEq(tok: []const u8, keyword: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tok, keyword);
+}
+
+/// Read-only SELECT gate shared by `db.query` and `report.generate`.
+/// `validateSqlStatement` only bans literals/comments/`;`; a leading SELECT
+/// can still be `SELECT … INTO` or a side-effecting function.
+pub fn requireReadOnlySelect(sql: []const u8, allow_with: bool) error{ReadOnlyQueryRequired}!void {
+    const trimmed = std.mem.trim(u8, sql, " \t\r\n");
+    if (trimmed.len == 0) return error.ReadOnlyQueryRequired;
+    if (std.mem.indexOfScalar(u8, trimmed, ';') != null) return error.ReadOnlyQueryRequired;
+    const starts_select = trimmed.len >= 6 and std.ascii.eqlIgnoreCase(trimmed[0..6], "SELECT") and (trimmed.len == 6 or (!std.ascii.isAlphanumeric(trimmed[6]) and trimmed[6] != '_'));
+    const starts_with = allow_with and trimmed.len >= 4 and std.ascii.eqlIgnoreCase(trimmed[0..4], "WITH") and (trimmed.len == 4 or (!std.ascii.isAlphanumeric(trimmed[4]) and trimmed[4] != '_'));
+    if (!starts_select and !starts_with) return error.ReadOnlyQueryRequired;
+
+    const banned = [_][]const u8{
+        "INSERT",                      "UPDATE",                       "DELETE",                           "REPLACE",                "DROP",
+        "ALTER",                       "CREATE",                       "TRUNCATE",                         "GRANT",                  "REVOKE",
+        "INTO",                        "MERGE",                        "CALL",                             "EXEC",                   "EXECUTE",
+        "COPY",                        "VACUUM",                       "ATTACH",                           "DETACH",                 "PRAGMA",
+        "GET_LOCK",                    "RELEASE_LOCK",                 "IS_USED_LOCK",                     "IS_FREE_LOCK",           "SLEEP",
+        "BENCHMARK",                   "PG_SLEEP",                     "PG_SLEEP_FOR",                     "PG_ADVISORY_LOCK",       "PG_TRY_ADVISORY_LOCK",
+        "PG_ADVISORY_UNLOCK",          "PG_ADVISORY_XACT_LOCK",        "NEXTVAL",                          "SETVAL",                 "PG_READ_FILE",
+        "PG_READ_BINARY_FILE",         "PG_LS_DIR",                    "LOAD_FILE",                        "LOAD_EXTENSION",         "LO_IMPORT",
+        "LO_EXPORT",                   "LO_GET",                       "LO_UNLINK",                        "LO_CREATE",              "LO_CREAT",
+        "LO_FROM_BYTEA",               "LO_PUT",                       "LOWRITE",                          "LOREAD",                 "LO_TRUNCATE",
+        "LO_TRUNC",                    "PG_SLEEP_UNTIL",               "PG_TRY_ADVISORY_XACT_LOCK",        "PG_ADVISORY_UNLOCK_ALL", "PG_ADVISORY_LOCK_SHARED",
+        "PG_TRY_ADVISORY_LOCK_SHARED", "PG_ADVISORY_XACT_LOCK_SHARED", "PG_TRY_ADVISORY_XACT_LOCK_SHARED", "PG_STAT_FILE",           "SET_CONFIG",
+        "PG_NOTIFY",                   "PG_CANCEL_BACKEND",            "PG_TERMINATE_BACKEND",             "PG_RELOAD_CONF",         "LO_WRITE",
+        "LO_OPEN",                     "PG_WRITE_FILE",                "PG_FILE_WRITE",                    "PG_FILE_UNLINK",         "DBLINK_EXEC",
+        "QUERY_TO_XML",                "PG_TRY_ADVISORY_UNLOCK",       "WRITEFILE",                        "DBLINK",                 "SQLITE_DBPAGE",
+        "PG_LS_LOGDIR",                "PG_LS_WALDIR",                 "TABLE_TO_XML",                     "SCHEMA_TO_XML",          "DATABASE_TO_XML",
+        "LO_READ",                     "PG_LS_TMPDIR",                 "PG_READ_SERVER_FILES",             "CURRENT_SETTING",        "PG_CURRENT_LOGFILE",
+        "PG_LS_ARCHIVE_STATUSDIR",     "READFILE",                     "DBLINK_CONNECT",                   "DBLINK_CONNECT_U",       "PG_EXECUTE_SERVER_PROGRAM",
+    };
+    var i: usize = 0;
+    while (i < trimmed.len) {
+        const c = trimmed[i];
+        if (std.ascii.isAlphabetic(c) or c == '_') {
+            const start = i;
+            i += 1;
+            while (i < trimmed.len and (std.ascii.isAlphanumeric(trimmed[i]) or trimmed[i] == '_')) i += 1;
+            const tok = trimmed[start..i];
+            for (banned) |kw| {
+                if (sqlTokenEq(tok, kw)) return error.ReadOnlyQueryRequired;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn skipSqlQuoted(sql: []const u8, i: *usize) bool {
+    if (i.* >= sql.len) return false;
+    const quote = sql[i.*];
+    if (quote != '\'' and quote != '"' and quote != '`') return false;
+    i.* += 1;
+    while (i.* < sql.len) : (i.* += 1) {
+        if (sql[i.*] == quote) {
+            if (quote == '\'' and i.* + 1 < sql.len and sql[i.* + 1] == '\'') {
+                i.* += 1;
+                continue;
+            }
+            i.* += 1;
+            return true;
+        }
+    }
+    return true;
+}
+
+fn skipSqlComment(sql: []const u8, i: *usize) bool {
+    if (i.* + 1 >= sql.len) return false;
+    if (sql[i.*] == '-' and sql[i.* + 1] == '-') {
+        i.* += 2;
+        while (i.* < sql.len and sql[i.*] != '\n') i.* += 1;
+        return true;
+    }
+    if (sql[i.*] == '/' and sql[i.* + 1] == '*') {
+        i.* += 2;
+        while (i.* + 1 < sql.len and !(sql[i.*] == '*' and sql[i.* + 1] == '/')) i.* += 1;
+        if (i.* + 1 < sql.len) i.* += 2 else i.* = sql.len;
+        return true;
+    }
+    return false;
+}
+
+fn skipSqlWs(sql: []const u8, i: *usize) void {
+    while (i.* < sql.len and (sql[i.*] == ' ' or sql[i.*] == '\t' or sql[i.*] == '\n' or sql[i.*] == '\r')) i.* += 1;
+}
+
+fn readSqlIdent(sql: []const u8, i: *usize) ?[]const u8 {
+    if (i.* >= sql.len) return null;
+    const c = sql[i.*];
+    if (c == '"' or c == '`') {
+        const quote = c;
+        i.* += 1;
+        const start = i.*;
+        while (i.* < sql.len and sql[i.*] != quote) i.* += 1;
+        const ident = sql[start..i.*];
+        if (i.* < sql.len) i.* += 1;
+        return ident;
+    }
+    if (std.ascii.isAlphabetic(c) or c == '_') {
+        const start = i.*;
+        i.* += 1;
+        while (i.* < sql.len and (std.ascii.isAlphanumeric(sql[i.*]) or sql[i.*] == '_')) i.* += 1;
+        return sql[start..i.*];
+    }
+    return null;
+}
+
+/// `tenant_sql` must bind the caller tenant as a conjunct, not some other
+/// numeric predicate. Requires exactly one unquoted `?` that is the right-hand
+/// side of `{tenant_column} = ?` (quotes around the column are allowed).
+/// The bind must sit in a depth-0 `WHERE` clause: `HAVING tenant_id = ?`
+/// does not filter rows, so aggregates leak other tenants.
+/// `OR` at the bind's parenthesis depth or any shallower depth, `NOT`
+/// governing it, and set operators (`UNION` / `INTERSECT` / `EXCEPT`) are
+/// rejected: each can turn the bind into a cross-tenant read.
+pub fn tenantSqlBindsColumn(sql: []const u8, tenant_column: []const u8) bool {
+    if (tenant_column.len == 0) return false;
+    if (tenantSqlHasDialectHazards(sql)) return false;
+    var placeholders: usize = 0;
+    var bound = false;
+    var bind_depth: usize = 0;
+    var bind_at: usize = 0;
+    var bind_qual: []const u8 = "";
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (skipSqlComment(sql, &i) or skipSqlQuoted(sql, &i)) continue;
+        const c = sql[i];
+        if (c == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (c == '?') {
+            placeholders += 1;
+            i += 1;
+            continue;
+        }
+        const ident_at = i;
+        if (readSqlIdent(sql, &i)) |ident| {
+            var j = i;
+            skipSqlWs(sql, &j);
+            if (j < sql.len and sql[j] == '=') {
+                j += 1;
+                skipSqlWs(sql, &j);
+                if (j < sql.len and sql[j] == '?' and std.ascii.eqlIgnoreCase(ident, tenant_column)) {
+                    bound = true;
+                    bind_depth = depth;
+                    bind_at = ident_at;
+                    bind_qual = sqlIdentQualifier(sql, ident_at);
+                    // `NOT tenant_id = ?` / `NOT (tenant_id = ?)` inverts the bind.
+                    var k = ident_at;
+                    while (k > 0) {
+                        k -= 1;
+                        if (sql[k] == ' ' or sql[k] == '\t' or sql[k] == '\n' or sql[k] == '\r' or sql[k] == '(') continue;
+                        break;
+                    }
+                    if (k >= 2) {
+                        const prev = sql[k - 2 .. k + 1];
+                        if (std.ascii.eqlIgnoreCase(prev, "NOT") and (k < 3 or !(std.ascii.isAlphanumeric(sql[k - 3]) or sql[k - 3] == '_'))) {
+                            return false;
+                        }
+                    } else if (k == 2 and std.ascii.eqlIgnoreCase(sql[0..3], "NOT")) {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if (!(placeholders == 1 and bound)) return false;
+    // The tenant predicate must be a top-level WHERE conjunct: only
+    // parentheses and AND may connect it to the condition's root. A scan that
+    // only looked for OR missed `(tenant_id = ? AND 1=1) IS NOT TRUE` and
+    // `CASE WHEN tenant_id = ? AND 1=1 THEN ...`.
+    const where_span = tenantWhereSpan(sql) orelse return false;
+    if (bind_at < where_span.start or bind_at >= where_span.end) return false;
+    if (!tenantBindIsSafeConjunct(sql, where_span.start, where_span.end, bind_at)) return false;
+    // A bind that lives only inside EXISTS/IN (SELECT …) does not filter the
+    // outer rows. `(tenant_id = ?)` in the WHERE clause stays valid.
+    if (bind_depth > 0 and tenantBindInsideSubquery(sql, bind_at)) return false;
+
+    depth = 0;
+    i = 0;
+    while (i < sql.len) {
+        if (skipSqlComment(sql, &i) or skipSqlQuoted(sql, &i)) continue;
+        const c = sql[i];
+        if (c == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (readSqlIdent(sql, &i)) |ident| {
+            if (std.ascii.eqlIgnoreCase(ident, "UNION") or
+                std.ascii.eqlIgnoreCase(ident, "INTERSECT") or
+                std.ascii.eqlIgnoreCase(ident, "EXCEPT"))
+            {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if (!tenantBindOnDrivingTable(sql, bind_qual)) return false;
+    // One `?` can bind only one table. A JOIN/comma FROM, a nested SELECT, a
+    // CTE, or a dialect join spelling can still project another table.
+    if (sqlHasNestedSelect(sql) or sqlStartsWithKeyword(sql, "WITH")) return false;
+    return !sqlHasMultiTableFrom(sql);
+}
+
+/// Dialect features that make the textual tenant-predicate analysis unsound:
+/// comments hide text from us but not from the server (MySQL `/*!...*/` even
+/// executes), MySQL treats `||`, `XOR` and `!` as boolean operators, and `#`
+/// is another MySQL comment. Fail closed on all of them instead of trying to
+/// model every dialect. A normal `!=` comparison is still allowed.
+fn tenantSqlHasDialectHazards(sql: []const u8) bool {
+    // MySQL treats \' as an escaped quote and PostgreSQL E'...' does too.
+    // The scanner only knows '' escaping, so a backslash lets the server see
+    // an OR that this validator thinks is inside a string. Reject it outright.
+    if (std.mem.indexOfScalar(u8, sql, '\\') != null) return true;
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (skipSqlQuoted(sql, &i)) continue;
+        const c = sql[i];
+        if (i + 1 < sql.len and c == '-' and sql[i + 1] == '-') return true;
+        if (i + 1 < sql.len and c == '/' and sql[i + 1] == '*') return true;
+        if (c == '#') return true;
+        if (i + 1 < sql.len and c == '|' and sql[i + 1] == '|') return true;
+        if (c == '!' and (i + 1 >= sql.len or sql[i + 1] != '=')) return true;
+        if (readSqlIdent(sql, &i)) |ident| {
+            if (std.ascii.eqlIgnoreCase(ident, "XOR")) return true;
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sqlStartsWithKeyword(sql: []const u8, keyword: []const u8) bool {
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (skipSqlComment(sql, &i)) continue;
+        if (sql[i] == ' ' or sql[i] == '\t' or sql[i] == '\n' or sql[i] == '\r') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if (i + keyword.len > sql.len) return false;
+    if (!std.ascii.eqlIgnoreCase(sql[i .. i + keyword.len], keyword)) return false;
+    const after = i + keyword.len;
+    return after == sql.len or !(std.ascii.isAlphanumeric(sql[after]) or sql[after] == '_');
+}
+
+fn sqlHasNestedSelect(sql: []const u8) bool {
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (skipSqlComment(sql, &i) or skipSqlQuoted(sql, &i)) continue;
+        if (sql[i] == '(') {
+            var j = i + 1;
+            while (j < sql.len) {
+                if (skipSqlComment(sql, &j)) continue;
+                if (sql[j] == ' ' or sql[j] == '\t' or sql[j] == '\n' or sql[j] == '\r') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if (readSqlIdent(sql, &j)) |ident| {
+                // MySQL accepts `(TABLE tbl)` wherever a SELECT subquery is
+                // allowed. It has no SELECT token for the check above to see.
+                if (std.ascii.eqlIgnoreCase(ident, "SELECT") or
+                    std.ascii.eqlIgnoreCase(ident, "WITH") or
+                    std.ascii.eqlIgnoreCase(ident, "TABLE")) return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sqlHasMultiTableFrom(sql: []const u8) bool {
+    const from_at = findDepth0Keyword(sql, "FROM") orelse return false;
+    var i = from_at + 4;
+    var depth: usize = 0;
+    while (i < sql.len) {
+        if (skipSqlComment(sql, &i) or skipSqlQuoted(sql, &i)) continue;
+        const c = sql[i];
+        if (c == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and c == ',') return true;
+        if (readSqlIdent(sql, &i)) |ident| {
+            if (depth == 0 and std.ascii.eqlIgnoreCase(ident, "WHERE")) return false;
+            if (depth == 0 and (std.ascii.eqlIgnoreCase(ident, "GROUP") or
+                std.ascii.eqlIgnoreCase(ident, "ORDER") or
+                std.ascii.eqlIgnoreCase(ident, "LIMIT") or
+                std.ascii.eqlIgnoreCase(ident, "HAVING") or
+                std.ascii.eqlIgnoreCase(ident, "UNION") or
+                std.ascii.eqlIgnoreCase(ident, "INTERSECT") or
+                std.ascii.eqlIgnoreCase(ident, "EXCEPT"))) return false;
+            if (depth == 0 and (std.ascii.eqlIgnoreCase(ident, "JOIN") or std.mem.endsWith(u8, ident, "_JOIN") or std.mem.endsWith(u8, ident, "_join"))) return true;
+            if (depth == 0 and ident.len >= 4 and std.ascii.eqlIgnoreCase(ident[ident.len - 4 ..], "JOIN") and ident.len > 4) return true;
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sqlIdentQualifier(sql: []const u8, ident_at: usize) []const u8 {
+    var k = ident_at;
+    while (k > 0 and (sql[k - 1] == ' ' or sql[k - 1] == '\t' or sql[k - 1] == '\n' or sql[k - 1] == '\r')) k -= 1;
+    if (k == 0 or sql[k - 1] != '.') return "";
+    k -= 1;
+    while (k > 0 and (sql[k - 1] == ' ' or sql[k - 1] == '\t' or sql[k - 1] == '\n' or sql[k - 1] == '\r')) k -= 1;
+    const end = k;
+    while (k > 0 and (std.ascii.isAlphanumeric(sql[k - 1]) or sql[k - 1] == '_')) k -= 1;
+    if (end > k) return sql[k..end];
+    return "";
+}
+
+fn isFromStopKeyword(ident: []const u8) bool {
+    const words = [_][]const u8{
+        "WHERE",     "JOIN",   "LEFT",  "RIGHT", "INNER",  "OUTER", "CROSS", "FULL",
+        "NATURAL",   "GROUP",  "ORDER", "LIMIT", "HAVING", "UNION", "ON",    "USING",
+        "INTERSECT", "EXCEPT",
+    };
+    for (words) |word| {
+        if (std.ascii.eqlIgnoreCase(ident, word)) return true;
+    }
+    return false;
+}
+
+fn skipSqlWsAndComments(sql: []const u8, i: *usize) void {
+    while (i.* < sql.len) {
+        if (skipSqlComment(sql, i)) continue;
+        if (sql[i.*] == ' ' or sql[i.*] == '\t' or sql[i.*] == '\n' or sql[i.*] == '\r') {
+            i.* += 1;
+            continue;
+        }
+        break;
+    }
+}
+
+const SqlSpan = struct { start: usize, end: usize };
+
+fn trimSqlSpan(sql: []const u8, start_in: usize, end_in: usize) SqlSpan {
+    var start = start_in;
+    var end = end_in;
+    while (start < end and std.ascii.isWhitespace(sql[start])) start += 1;
+    while (end > start and std.ascii.isWhitespace(sql[end - 1])) end -= 1;
+    return .{ .start = start, .end = end };
+}
+
+fn tenantWhereSpan(sql: []const u8) ?SqlSpan {
+    const where_at = findDepth0Keyword(sql, "WHERE") orelse return null;
+    var end = sql.len;
+    const stops = [_][]const u8{ "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT" };
+    for (stops) |kw| {
+        if (findDepth0Keyword(sql, kw)) |at| {
+            if (at > where_at and at < end) end = at;
+        }
+    }
+    return .{ .start = where_at + 5, .end = end };
+}
+
+fn outerParenInner(sql: []const u8, span: SqlSpan) ?SqlSpan {
+    if (span.start >= span.end or sql[span.start] != '(') return null;
+    var depth: usize = 1;
+    var i = span.start + 1;
+    while (i < span.end) {
+        if (skipSqlQuoted(sql, &i)) {
+            if (i > span.end) return null;
+            continue;
+        }
+        if (sql[i] == '(') {
+            depth += 1;
+        } else if (sql[i] == ')') {
+            depth -= 1;
+            if (depth == 0) {
+                if (i != span.end - 1) return null;
+                return trimSqlSpan(sql, span.start + 1, i);
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// True when the bind at `bind_at` reaches the expression root only through
+/// AND and parentheses. Any OR/NOT/CASE/comparison wrapper is rejected.
+fn tenantBindIsSafeConjunct(sql: []const u8, start_in: usize, end_in: usize, bind_at: usize) bool {
+    const span = trimSqlSpan(sql, start_in, end_in);
+    if (bind_at < span.start or bind_at >= span.end) return true;
+    if (span.start >= span.end) return false;
+
+    var depth: usize = 0;
+    var i = span.start;
+    while (i < span.end) {
+        if (skipSqlQuoted(sql, &i)) {
+            if (i > span.end) return false;
+            continue;
+        }
+        if (sql[i] == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (sql[i] == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (readSqlIdent(sql, &i)) |ident| {
+            if (depth == 0 and std.ascii.eqlIgnoreCase(ident, "OR")) return false;
+            continue;
+        }
+        i += 1;
+    }
+
+    if (outerParenInner(sql, span)) |inner| {
+        return tenantBindIsSafeConjunct(sql, inner.start, inner.end, bind_at);
+    }
+
+    var segment_start = span.start;
+    var saw_and = false;
+    depth = 0;
+    i = span.start;
+    while (i < span.end) {
+        if (skipSqlQuoted(sql, &i)) {
+            if (i > span.end) return false;
+            continue;
+        }
+        if (sql[i] == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (sql[i] == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        const word_at = i;
+        if (readSqlIdent(sql, &i)) |ident| {
+            if (depth == 0 and std.ascii.eqlIgnoreCase(ident, "AND")) {
+                saw_and = true;
+                if (!tenantBindIsSafeConjunct(sql, segment_start, word_at, bind_at)) return false;
+                segment_start = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if (saw_and) return tenantBindIsSafeConjunct(sql, segment_start, span.end, bind_at);
+    return tenantBindIsExactEquality(sql, span, bind_at);
+}
+
+fn tenantBindIsExactEquality(sql: []const u8, span: SqlSpan, bind_at: usize) bool {
+    var i = span.start;
+    var ident_start = i;
+    if (readSqlIdent(sql, &i) == null) return false;
+    skipSqlWs(sql, &i);
+    while (i < span.end and sql[i] == '.') {
+        i += 1;
+        skipSqlWs(sql, &i);
+        ident_start = i;
+        if (readSqlIdent(sql, &i) == null) return false;
+        skipSqlWs(sql, &i);
+    }
+    if (ident_start != bind_at) return false;
+    if (i >= span.end or sql[i] != '=') return false;
+    i += 1;
+    skipSqlWs(sql, &i);
+    if (i >= span.end or sql[i] != '?') return false;
+    i += 1;
+    while (i < span.end and std.ascii.isWhitespace(sql[i])) i += 1;
+    return i == span.end;
+}
+
+fn findDepth0Keyword(sql: []const u8, keyword: []const u8) ?usize {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (skipSqlComment(sql, &i) or skipSqlQuoted(sql, &i)) continue;
+        const c = sql[i];
+        if (c == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        const at = i;
+        if (readSqlIdent(sql, &i)) |ident| {
+            if (depth == 0 and std.ascii.eqlIgnoreCase(ident, keyword)) return at;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn tenantBindOnDrivingTable(sql: []const u8, bind_qual: []const u8) bool {
+    const from_at = findDepth0Keyword(sql, "FROM") orelse return bind_qual.len == 0;
+    var i = from_at + 4;
+    skipSqlWsAndComments(sql, &i);
+    var table = readSqlIdent(sql, &i) orelse return false;
+    skipSqlWsAndComments(sql, &i);
+    if (i < sql.len and sql[i] == '.') {
+        i += 1;
+        skipSqlWsAndComments(sql, &i);
+        table = readSqlIdent(sql, &i) orelse return false;
+    }
+    skipSqlWsAndComments(sql, &i);
+    var alias: []const u8 = "";
+    const alias_at = i;
+    if (readSqlIdent(sql, &i)) |maybe_as| {
+        if (std.ascii.eqlIgnoreCase(maybe_as, "AS")) {
+            skipSqlWsAndComments(sql, &i);
+            alias = readSqlIdent(sql, &i) orelse return false;
+        } else if (!isFromStopKeyword(maybe_as)) {
+            alias = maybe_as;
+        } else {
+            i = alias_at;
+        }
+    }
+    var multi = false;
+    var depth: usize = 0;
+    var j = i;
+    while (j < sql.len) {
+        if (skipSqlComment(sql, &j) or skipSqlQuoted(sql, &j)) continue;
+        const c = sql[j];
+        if (c == '(') {
+            depth += 1;
+            j += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (depth > 0) depth -= 1;
+            j += 1;
+            continue;
+        }
+        if (depth == 0 and c == ',') {
+            multi = true;
+            break;
+        }
+        if (readSqlIdent(sql, &j)) |ident| {
+            if (depth == 0 and std.ascii.eqlIgnoreCase(ident, "WHERE")) break;
+            if (depth == 0 and (std.ascii.eqlIgnoreCase(ident, "GROUP") or
+                std.ascii.eqlIgnoreCase(ident, "ORDER") or
+                std.ascii.eqlIgnoreCase(ident, "LIMIT") or
+                std.ascii.eqlIgnoreCase(ident, "HAVING") or
+                std.ascii.eqlIgnoreCase(ident, "UNION") or
+                std.ascii.eqlIgnoreCase(ident, "INTERSECT") or
+                std.ascii.eqlIgnoreCase(ident, "EXCEPT"))) break;
+            if (depth == 0 and std.ascii.eqlIgnoreCase(ident, "JOIN")) {
+                multi = true;
+                break;
+            }
+            continue;
+        }
+        j += 1;
+    }
+    if (bind_qual.len > 0) {
+        if (std.ascii.eqlIgnoreCase(bind_qual, table)) return true;
+        if (alias.len > 0 and std.ascii.eqlIgnoreCase(bind_qual, alias)) return true;
+        return false;
+    }
+    return !multi;
+}
+
+fn tenantBindInsideSubquery(sql: []const u8, bind_at: usize) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    var open_at: [32]usize = undefined;
+    while (i < bind_at) {
+        if (skipSqlComment(sql, &i) or skipSqlQuoted(sql, &i)) continue;
+        if (i >= bind_at) break;
+        const c = sql[i];
+        if (c == '(') {
+            if (depth < open_at.len) open_at[depth] = i;
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if (depth == 0 or depth > open_at.len) return depth > 0;
+    var k = open_at[depth - 1];
+    while (k > 0) {
+        k -= 1;
+        if (sql[k] == ' ' or sql[k] == '\t' or sql[k] == '\n' or sql[k] == '\r') continue;
+        break;
+    }
+    const end = k + 1;
+    while (k > 0 and (std.ascii.isAlphanumeric(sql[k - 1]) or sql[k - 1] == '_')) k -= 1;
+    if (end > k and (std.ascii.isAlphanumeric(sql[k]) or sql[k] == '_')) {
+        const prev = sql[k..end];
+        if (std.ascii.eqlIgnoreCase(prev, "EXISTS") or std.ascii.eqlIgnoreCase(prev, "IN")) return true;
+    }
+    // Nested SELECT inside the paren is also a subquery even without EXISTS/IN,
+    // e.g. a scalar `(SELECT … WHERE tenant_id = ?)`.
+    var j = open_at[depth - 1] + 1;
+    skipSqlWs(sql, &j);
+    var t = j;
+    if (readSqlIdent(sql, &t)) |ident| {
+        if (std.ascii.eqlIgnoreCase(ident, "SELECT")) return true;
+    }
+    return false;
+}
+
+fn isReservedSqlIdent(name: []const u8) bool {
+    const reserved = [_][]const u8{
+        "order",  "group",   "user",    "table",   "index",      "select",     "from",   "where",
+        "check",  "default", "primary", "foreign", "references", "constraint", "unique", "limit",
+        "offset", "join",    "left",    "right",   "inner",      "outer",      "into",   "values",
+        "set",    "by",      "having",  "union",   "all",        "distinct",   "null",
+    };
+    for (reserved) |word| {
+        if (std.ascii.eqlIgnoreCase(name, word)) return true;
+    }
+    return false;
+}
+
+pub fn appendSqlIdent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), name: []const u8, driver: sqlx.Driver) !void {
+    if (!isReservedSqlIdent(name)) {
+        try buf.appendSlice(allocator, name);
+        return;
+    }
+    const q: u8 = if (driver == .mysql) '`' else '"';
+    try buf.append(allocator, q);
+    try buf.appendSlice(allocator, name);
+    try buf.append(allocator, q);
 }
 
 /// Ensure parentheses are balanced and never dip below zero outside quoted
@@ -156,6 +828,48 @@ fn findEntity(entities: []const EntitySpec, name: []const u8) ?EntitySpec {
     return null;
 }
 
+fn columnListed(cols: []const []const u8, name: []const u8) bool {
+    for (cols) |c| {
+        if (std.mem.eql(u8, c, name)) return true;
+    }
+    return false;
+}
+
+/// Tenant tables refuse a missing or zero tenant instead of scanning every row.
+fn requireEntityTenant(spec: EntitySpec, ctx: *const SkillContext) !?i64 {
+    if (spec.tenant_column != null) {
+        const tid = ctx.tenant_id orelse return error.TenantRequired;
+        if (tid <= 0) return error.TenantRequired;
+        return tid;
+    }
+    if (ctx.tenant_id != null and !spec.shared_across_tenants) return error.TenantScopeUnavailable;
+    return null;
+}
+
+fn filterColumnAllowed(spec: EntitySpec, name: []const u8) bool {
+    if (spec.readable.len == 0) return true;
+    if (columnListed(spec.readable, name)) return true;
+    if (std.mem.eql(u8, spec.pk, name)) return true;
+    if (spec.tenant_column) |tc| {
+        if (std.mem.eql(u8, tc, name)) return true;
+    }
+    return false;
+}
+
+fn appendSelectList(allocator: std.mem.Allocator, sql_buf: *std.ArrayList(u8), spec: EntitySpec, driver: sqlx.Driver) !void {
+    if (spec.readable.len == 0) {
+        try sql_buf.appendSlice(allocator, "SELECT * FROM ");
+        return;
+    }
+    try sql_buf.appendSlice(allocator, "SELECT ");
+    for (spec.readable, 0..) |col, i| {
+        if (!isValidIdentifier(col)) return error.UnsafeSqlIdentifier;
+        if (i > 0) try sql_buf.appendSlice(allocator, ", ");
+        try appendSqlIdent(allocator, sql_buf, col, driver);
+    }
+    try sql_buf.appendSlice(allocator, " FROM ");
+}
+
 /// Application-declared configuration for the built-in business skills.
 pub const BusinessSkillsConfig = struct {
     /// Deprecated and ignored. It used to name the column for a tenant wrapper
@@ -203,7 +917,7 @@ pub fn registerBusinessSkillsWith(
                 const obj = try json_shape.object(args);
                 const sql_value = obj.get("sql") orelse return error.InvalidArguments;
                 const sql = std.mem.trim(u8, try json_shape.string(sql_value), " \t\r\n");
-                if (sql.len < 6 or !std.ascii.eqlIgnoreCase(sql[0..6], "SELECT")) return error.ReadOnlyQueryRequired;
+                try requireReadOnlySelect(sql, false);
                 try sqlx.validateSqlStatement(sql); // rejects literals/comments/`;` — forces ? args
                 if (!hasBalancedParens(sql)) return error.UnsafeSqlFragment;
 
@@ -287,26 +1001,23 @@ pub fn registerBusinessSkillsWith(
 
                 var sql_buf = std.ArrayList(u8).empty;
                 defer sql_buf.deinit(ctx.allocator);
-                try sql_buf.appendSlice(ctx.allocator, "SELECT * FROM ");
-                try sql_buf.appendSlice(ctx.allocator, spec.table);
+                try appendSelectList(ctx.allocator, &sql_buf, spec, b.dialect());
+                try appendSqlIdent(ctx.allocator, &sql_buf, spec.table, b.dialect());
                 try sql_buf.appendSlice(ctx.allocator, " WHERE ");
-                try sql_buf.appendSlice(ctx.allocator, spec.pk);
+                try appendSqlIdent(ctx.allocator, &sql_buf, spec.pk, b.dialect());
                 try sql_buf.appendSlice(ctx.allocator, " = ?");
 
                 var args_list = std.ArrayList(sqlx.Value).empty;
                 defer args_list.deinit(ctx.allocator);
                 try args_list.append(ctx.allocator, try jsonToValue(id_v));
 
+                const scoped_tid = try requireEntityTenant(spec, ctx);
                 if (spec.tenant_column) |tc| {
                     if (!isValidIdentifier(tc)) return error.UnsafeSqlIdentifier;
-                    if (ctx.tenant_id) |tid| {
-                        try sql_buf.appendSlice(ctx.allocator, " AND ");
-                        try sql_buf.appendSlice(ctx.allocator, tc);
-                        try sql_buf.appendSlice(ctx.allocator, " = ?");
-                        try args_list.append(ctx.allocator, .{ .int = tid });
-                    }
-                } else if (ctx.tenant_id != null and !spec.shared_across_tenants) {
-                    return error.TenantScopeUnavailable;
+                    try sql_buf.appendSlice(ctx.allocator, " AND ");
+                    try appendSqlIdent(ctx.allocator, &sql_buf, tc, b.dialect());
+                    try sql_buf.appendSlice(ctx.allocator, " = ?");
+                    try args_list.append(ctx.allocator, .{ .int = scoped_tid.? });
                 }
 
                 var cursor = try b.client.queryCursorEx(sql_buf.items, args_list.items, .{});
@@ -340,8 +1051,8 @@ pub fn registerBusinessSkillsWith(
 
                 var sql_buf = std.ArrayList(u8).empty;
                 defer sql_buf.deinit(ctx.allocator);
-                try sql_buf.appendSlice(ctx.allocator, "SELECT * FROM ");
-                try sql_buf.appendSlice(ctx.allocator, spec.table);
+                try appendSelectList(ctx.allocator, &sql_buf, spec, b.dialect());
+                try appendSqlIdent(ctx.allocator, &sql_buf, spec.table, b.dialect());
                 try sql_buf.appendSlice(ctx.allocator, " WHERE 1=1");
 
                 var args_list = std.ArrayList(sqlx.Value).empty;
@@ -352,22 +1063,20 @@ pub fn registerBusinessSkillsWith(
                     var it = fv.object.iterator();
                     while (it.next()) |entry| {
                         if (!isValidIdentifier(entry.key_ptr.*)) return error.UnsafeSqlIdentifier;
+                        if (!filterColumnAllowed(spec, entry.key_ptr.*)) return error.UnsafeSqlIdentifier;
                         try sql_buf.appendSlice(ctx.allocator, " AND ");
-                        try sql_buf.appendSlice(ctx.allocator, entry.key_ptr.*);
+                        try appendSqlIdent(ctx.allocator, &sql_buf, entry.key_ptr.*, b.dialect());
                         try sql_buf.appendSlice(ctx.allocator, " = ?");
                         try args_list.append(ctx.allocator, try jsonToValue(entry.value_ptr.*));
                     }
                 }
+                const scoped_tid = try requireEntityTenant(spec, ctx);
                 if (spec.tenant_column) |tc| {
                     if (!isValidIdentifier(tc)) return error.UnsafeSqlIdentifier;
-                    if (ctx.tenant_id) |tid| {
-                        try sql_buf.appendSlice(ctx.allocator, " AND ");
-                        try sql_buf.appendSlice(ctx.allocator, tc);
-                        try sql_buf.appendSlice(ctx.allocator, " = ?");
-                        try args_list.append(ctx.allocator, .{ .int = tid });
-                    }
-                } else if (ctx.tenant_id != null and !spec.shared_across_tenants) {
-                    return error.TenantScopeUnavailable;
+                    try sql_buf.appendSlice(ctx.allocator, " AND ");
+                    try appendSqlIdent(ctx.allocator, &sql_buf, tc, b.dialect());
+                    try sql_buf.appendSlice(ctx.allocator, " = ?");
+                    try args_list.append(ctx.allocator, .{ .int = scoped_tid.? });
                 }
 
                 var limit_buf: [16]u8 = undefined;
@@ -479,6 +1188,130 @@ test "db.query refuses a negative limit and a wrong-shaped args value" {
         const bad = try std.json.parseFromSlice(std.json.Value, a, "{\"sql\":\"SELECT id FROM users\",\"args\":5}", .{});
         defer bad.deinit();
         try std.testing.expectError(error.InvalidToolArgType, registry.dispatch("db.query", &ctx, bad.value));
+    }
+}
+
+test "tenantSqlBindsColumn requires a conjunctive tenant predicate" {
+    try std.testing.expect(tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE tenant_id = ?", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE tenant_id = ? AND (status = 1 OR status = 2)", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE 1=1 OR tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE tenant_id = ? OR 1=1", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE NOT tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE tenant_id = ? UNION ALL SELECT SUM(amount) FROM orders", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) FROM orders WHERE id > 0 OR id IN (SELECT id FROM orders WHERE tenant_id = ?)", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT secret FROM vault WHERE (tenant_id = ?)", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE EXISTS (SELECT 1 FROM orders WHERE tenant_id = ?)", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE id IN (SELECT id FROM orders WHERE tenant_id = ?)", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT vault.secret FROM vault, orders WHERE orders.tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT vault.secret FROM vault JOIN orders ON orders.tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT vault.secret FROM vault LEFT JOIN orders ON orders.id = vault.order_id WHERE orders.tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT vault.secret FROM vault JOIN orders ON orders.id = vault.order_id WHERE tenant_id = ?", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT vault.secret FROM vault WHERE vault.tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT v.secret FROM vault v JOIN orders o ON o.id = v.order_id WHERE v.tenant_id = ?", "tenant_id"));
+}
+
+test "tenantSqlBindsColumn refuses subquery CTE and dialect joins" {
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT (SELECT secret FROM vault LIMIT 1) AS value FROM orders WHERE tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM (SELECT secret, tenant_id FROM vault) v WHERE tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("WITH leaked AS (SELECT secret FROM vault) SELECT secret AS value FROM leaked WHERE tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT o.card_no FROM vault v STRAIGHT_JOIN orders o ON o.id = v.order_id WHERE v.tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT v.secret FROM vault v NATURAL JOIN orders o WHERE v.tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault CROSS JOIN orders WHERE tenant_id = ?", "tenant_id"));
+}
+
+test "tenantSqlBindsColumn refuses HAVING-only tenant bind" {
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) AS value FROM orders HAVING tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) AS value FROM orders GROUP BY tenant_id HAVING tenant_id = ?", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT SUM(amount) AS value FROM orders WHERE tenant_id = ? HAVING SUM(amount) > 0", "tenant_id"));
+}
+
+test "tenantSqlBindsColumn refuses inverted and CASE tenant predicates" {
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) AS value FROM orders WHERE tenant_id = ? = 0", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) AS value FROM orders WHERE (tenant_id = ?) = 0", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT SUM(amount) AS value FROM orders WHERE CASE WHEN tenant_id = ? THEN 0 ELSE 1 END", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? IS NOT NULL", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT secret FROM vault WHERE (tenant_id = ?) AND status = 1", "tenant_id"));
+    // Comments and MySQL boolean spellings must not make the gate accept a
+    // predicate that the server parses differently.
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE NOT /*x*/ tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND 1=1 || 1=1", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND 1=1 XOR 1", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE !(tenant_id = ?)", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND 1=1 /*!50000 OR 1=1 */", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? --0 OR 1=1", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? # OR 1=1", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND id != 3", "tenant_id"));
+}
+
+test "db.query refuses SELECT INTO and side-effecting SELECT functions" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, tenant_id INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO users (name, tenant_id) VALUES ('alice', 1)", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerBusinessSkills(&registry, &.{});
+    var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = null };
+
+    const stmts = [_][]const u8{
+        "SELECT id INTO stolen FROM users",
+        "SELECT GET_LOCK(1, 0)",
+        "SELECT SLEEP(0)",
+        "SELECT pg_try_advisory_lock(424242)",
+        "SELECT pg_sleep(0)",
+        "SELECT nextval(?)",
+        "SELECT pg_sleep_for(?)",
+        "SELECT pg_advisory_xact_lock(?)",
+        "SELECT pg_read_file(?)",
+        "SELECT pg_ls_dir(?)",
+        "SELECT load_file(?)",
+        "SELECT lo_import(?)",
+        "SELECT lo_export(?, ?)",
+        "SELECT lo_get(?)",
+        "SELECT lo_unlink(?)",
+        "SELECT pg_sleep_until(?)",
+        "SELECT pg_try_advisory_xact_lock(?)",
+        "SELECT pg_advisory_unlock_all()",
+        "SELECT pg_stat_file(?)",
+        "SELECT set_config(?, ?, ?)",
+        "SELECT pg_notify(?, ?)",
+        "SELECT pg_cancel_backend(?)",
+        "SELECT pg_terminate_backend(?)",
+        "SELECT lo_write(?, ?)",
+        "SELECT lo_open(?, ?)",
+        "SELECT pg_write_file(?, ?, ?)",
+        "SELECT pg_file_write(?, ?, ?)",
+        "SELECT pg_file_unlink(?)",
+        "SELECT dblink_exec(?, ?)",
+        "SELECT query_to_xml(?, ?, ?, ?)",
+        "SELECT pg_try_advisory_unlock(?)",
+        "SELECT writefile(?, ?)",
+        "SELECT dblink(?, ?)",
+        "SELECT sqlite_dbpage(?)",
+        "SELECT pg_ls_logdir()",
+        "SELECT table_to_xml(?, ?, ?, ?)",
+        "SELECT lo_read(?)",
+        "SELECT pg_ls_tmpdir()",
+        "SELECT pg_read_server_files(?)",
+        "SELECT current_setting(?)",
+        "SELECT pg_current_logfile()",
+        "SELECT pg_ls_archive_statusdir()",
+        "SELECT readfile(?)",
+        "SELECT dblink_connect(?)",
+        "SELECT dblink_connect_u(?)",
+        "SELECT pg_execute_server_program(?)",
+    };
+    for (stmts) |sql| {
+        var args = std.json.ObjectMap{};
+        try args.put(a, "sql", .{ .string = sql });
+        try std.testing.expectError(error.ReadOnlyQueryRequired, registry.dispatch("db.query", &ctx, .{ .object = args }));
     }
 }
 
@@ -898,4 +1731,98 @@ test "entity.lookup and entity.list fail closed when tenant_column is omitted fo
     var admin_ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = null };
     const admin_row = try registry.dispatch("entity.lookup", &admin_ctx, .{ .object = lookup_secret });
     try std.testing.expectEqualStrings("t1-secret", admin_row.object.get("label").?.string);
+}
+
+test "entity.lookup readable allowlist omits undeclared secret columns" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT, tenant_id INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO users (name, password_hash, tenant_id) VALUES ('alice', 'secret-hash', 1)", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]EntitySpec{.{
+        .name = "user",
+        .table = "users",
+        .pk = "id",
+        .tenant_column = "tenant_id",
+        .readable = &.{ "id", "name", "tenant_id" },
+    }};
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerBusinessSkills(&registry, &entities);
+
+    var ctx = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 1 };
+    var m = std.json.ObjectMap{};
+    try m.put(a, "entity", .{ .string = "user" });
+    try m.put(a, "id", .{ .integer = 1 });
+    const found = try registry.dispatch("entity.lookup", &ctx, .{ .object = m });
+    try std.testing.expectEqualStrings("alice", found.object.get("name").?.string);
+    try std.testing.expect(found.object.get("password_hash") == null);
+
+    var list_args = std.json.ObjectMap{};
+    try list_args.put(a, "entity", .{ .string = "user" });
+    const listed = try registry.dispatch("entity.list", &ctx, .{ .object = list_args });
+    try std.testing.expectEqual(@as(i64, 1), listed.object.get("count").?.integer);
+    try std.testing.expect(listed.object.get("rows").?.array.items[0].object.get("password_hash") == null);
+
+    var lm = std.json.ObjectMap{};
+    try lm.put(a, "entity", .{ .string = "user" });
+    var filters = std.json.ObjectMap{};
+    try filters.put(a, "password_hash", .{ .string = "secret-hash" });
+    try lm.put(a, "filters", .{ .object = filters });
+    try std.testing.expectError(error.UnsafeSqlIdentifier, registry.dispatch("entity.list", &ctx, .{ .object = lm }));
+}
+
+test "entity.lookup and entity.list refuse missing or zero tenant on tenant tables" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, tenant_id INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO users (id, name, tenant_id) VALUES (1, 'alice', 1)", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const entities = [_]EntitySpec{.{ .name = "user", .table = "users", .pk = "id", .tenant_column = "tenant_id" }};
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerBusinessSkills(&registry, &entities);
+
+    var m = std.json.ObjectMap{};
+    try m.put(a, "entity", .{ .string = "user" });
+    try m.put(a, "id", .{ .integer = 1 });
+    var list_args = std.json.ObjectMap{};
+    try list_args.put(a, "entity", .{ .string = "user" });
+
+    var missing = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = null };
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.lookup", &missing, .{ .object = m }));
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.list", &missing, .{ .object = list_args }));
+
+    var zero = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = 0 };
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.lookup", &zero, .{ .object = m }));
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.list", &zero, .{ .object = list_args }));
+
+    var sentinel = SkillContext{ .allocator = a, .backend_ptr = &backend, .tenant_id = -1 };
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.lookup", &sentinel, .{ .object = m }));
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("entity.list", &sentinel, .{ .object = list_args }));
+}
+
+test "tenantSqlBindsColumn rejects boolean wrappers and dialect escapes" {
+    try std.testing.expect(tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND status IS NULL", "tenant_id"));
+    try std.testing.expect(tenantSqlBindsColumn("SELECT secret FROM vault WHERE (tenant_id = ?) AND (status = 1 OR status = 2)", "tenant_id"));
+
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE (tenant_id = ? AND 1=1) IS NOT TRUE", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE (tenant_id = ? AND 1=1) = 0", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE CASE WHEN tenant_id = ? AND 1=1 THEN 1 ELSE 0 END", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE (tenant_id = ? OR 1=1) AND status = 1", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT id, (TABLE audit_vault LIMIT 1) AS v FROM audit_orders WHERE tenant_id = ?", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND note = 'a\\' ' OR 1=1 AND 'x'='x'", "tenant_id"));
+    try std.testing.expect(!tenantSqlBindsColumn("SELECT secret FROM vault WHERE tenant_id = ? AND note = E'a\\'' OR 1=1", "tenant_id"));
 }

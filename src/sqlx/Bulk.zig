@@ -63,11 +63,11 @@ pub fn buildInsertMany(
     errdefer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "INSERT INTO ");
-    try buf.appendSlice(allocator, table);
+    try sqlx.appendSqlIdent(&buf, allocator, table, dialect);
     try buf.appendSlice(allocator, " (");
     for (columns, 0..) |c, i| {
         if (i > 0) try buf.appendSlice(allocator, ", ");
-        try buf.appendSlice(allocator, c);
+        try sqlx.appendSqlIdent(&buf, allocator, c, dialect);
     }
     try buf.appendSlice(allocator, ") VALUES ");
     for (0..row_count) |r| {
@@ -102,9 +102,9 @@ fn appendUpsertSuffix(
             try buf.appendSlice(allocator, " ON DUPLICATE KEY UPDATE ");
             for (update_cols, 0..) |c, i| {
                 if (i > 0) try buf.appendSlice(allocator, ", ");
-                try buf.appendSlice(allocator, c);
+                try sqlx.appendSqlIdent(buf, allocator, c, dialect);
                 try buf.appendSlice(allocator, "=VALUES(");
-                try buf.appendSlice(allocator, c);
+                try sqlx.appendSqlIdent(buf, allocator, c, dialect);
                 try buf.appendSlice(allocator, ")");
             }
         },
@@ -288,6 +288,10 @@ test "buildInsertMany rejects non-identifier table and column names" {
     const sql = try buildInsertMany(testing.allocator, "public.orders", &.{ "order_id", "sku" }, 1, .sqlite, null);
     defer testing.allocator.free(sql);
     try testing.expectEqualStrings("INSERT INTO public.orders (order_id, sku) VALUES (?,?)", sql);
+
+    const reserved = try buildInsertMany(testing.allocator, "order", &.{ "id", "amount" }, 1, .sqlite, null);
+    defer testing.allocator.free(reserved);
+    try testing.expectEqualStrings("INSERT INTO \"order\" (id, amount) VALUES (?,?)", reserved);
 }
 
 /// `buildInsertMany` must reject `raw`; a builder that emitted injected SQL

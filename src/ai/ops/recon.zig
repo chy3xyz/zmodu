@@ -9,6 +9,7 @@ const SqlxBackend = @import("../../data.zig").SqlxBackend;
 const SkillContext = @import("../skill.zig").SkillContext;
 const OutboxPublisher = @import("../../messaging/OutboxPublisher.zig").OutboxPublisher;
 const sqlx = @import("../../data.zig").sqlx;
+const business = @import("business.zig");
 
 pub const ReconDiffKind = enum { missing_in_target, extra_in_source, mismatch };
 
@@ -47,6 +48,11 @@ pub const ReconCheck = struct {
     target_sql: []const u8,
     source_args: []const sqlx.Value = &.{},
     target_args: []const sqlx.Value = &.{},
+    /// Column compared to the caller tenant in tenant-scoped checks. When
+    /// `ctx.tenant_id` is set, both SQL statements must bind this column to a
+    /// single `?` placeholder; otherwise the check fails closed instead of
+    /// letting an unscoped diff be tagged with the caller's tenant.
+    tenant_column: []const u8 = "tenant_id",
     /// Name of the key column. Defaults to the first column of both queries.
     key_column: ?[]const u8 = null,
     /// Optional extra columns compared. Defaults to every non-key column.
@@ -76,19 +82,32 @@ pub const ReconCheck = struct {
         result: ReconResult,
         diffs: []ReconDiff,
     } {
+        try business.requireReadOnlySelect(self.source_sql, true);
+        try business.requireReadOnlySelect(self.target_sql, true);
+        var tenant_arg = [_]sqlx.Value{.{ .int = 0 }};
+        var source_args: []const sqlx.Value = self.source_args;
+        var target_args: []const sqlx.Value = self.target_args;
+        if (ctx.tenant_id) |tid| {
+            if (tid <= 0) return error.TenantRequired;
+            if (!business.tenantSqlBindsColumn(self.source_sql, self.tenant_column) or
+                !business.tenantSqlBindsColumn(self.target_sql, self.tenant_column)) return error.TenantScopeRequired;
+            tenant_arg[0] = .{ .int = tid };
+            source_args = tenant_arg[0..];
+            target_args = tenant_arg[0..];
+        }
         var source_map = std.StringHashMap([]const u8).init(allocator);
         defer {
             freeMap(allocator, &source_map);
             source_map.deinit();
         }
-        try self.load(allocator, self.source_sql, self.source_args, &source_map);
+        try self.load(allocator, self.source_sql, source_args, &source_map);
 
         var target_map = std.StringHashMap([]const u8).init(allocator);
         defer {
             freeMap(allocator, &target_map);
             target_map.deinit();
         }
-        try self.load(allocator, self.target_sql, self.target_args, &target_map);
+        try self.load(allocator, self.target_sql, target_args, &target_map);
 
         var diffs = std.ArrayList(ReconDiff).empty;
         errdefer {
@@ -182,7 +201,7 @@ pub const ReconCheck = struct {
         for (diffs.items) |d| {
             if (self.on_diff) |cb| try cb(allocator, ctx, d);
         }
-        if (self.outbox != null) try self.writeSummary(allocator, result);
+        if (self.outbox != null) try self.writeSummary(allocator, ctx, result);
 
         return .{ .result = result, .diffs = try diffs.toOwnedSlice(allocator) };
     }
@@ -270,7 +289,7 @@ pub const ReconCheck = struct {
         return buf.toOwnedSlice(allocator);
     }
 
-    fn writeSummary(self: *ReconCheck, allocator: std.mem.Allocator, result: ReconResult) !void {
+    fn writeSummary(self: *ReconCheck, allocator: std.mem.Allocator, ctx: *SkillContext, result: ReconResult) !void {
         const payload = try allocator.print(
             "RECON compared={d} missing={d} extra={d} mismatch={d} {s}",
             .{
@@ -282,14 +301,27 @@ pub const ReconCheck = struct {
             },
         );
         defer allocator.free(payload);
-        const insert = try self.outbox.?.buildInsert(self.outbox_topic, payload);
-        _ = try self.backend.exec(insert.sql, &.{
-            .{ .string = insert.params.topic },
-            .{ .string = insert.params.payload },
-            .{ .int = @intCast(insert.params.max_retries) },
-            .{ .int = insert.params.created_at },
-            .{ .int = insert.params.updated_at },
-        });
+        if (ctx.tenant_id) |tid| {
+            if (tid <= 0) return error.TenantRequired;
+            const insert = try self.outbox.?.buildInsertForTenant(self.outbox_topic, payload, tid);
+            _ = try self.backend.exec(insert.sql, &.{
+                .{ .string = insert.params.topic },
+                .{ .string = insert.params.payload },
+                .{ .int = tid },
+                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = insert.params.created_at },
+                .{ .int = insert.params.updated_at },
+            });
+        } else {
+            const insert = try self.outbox.?.buildInsert(self.outbox_topic, payload);
+            _ = try self.backend.exec(insert.sql, &.{
+                .{ .string = insert.params.topic },
+                .{ .string = insert.params.payload },
+                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = insert.params.created_at },
+                .{ .int = insert.params.updated_at },
+            });
+        }
     }
 };
 
@@ -343,6 +375,27 @@ fn appendValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), v: sqlx.Va
         .float => |f| try buf.print(allocator, "{d}", .{f}),
         .string => |s| try buf.appendSlice(allocator, s),
     }
+}
+
+test "ReconCheck refuses mutating SQL and leaves rows unchanged" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE src_orders (id INTEGER PRIMARY KEY, amount INTEGER)", &.{});
+    _ = try client.exec("CREATE TABLE tgt_orders (id INTEGER PRIMARY KEY, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO src_orders VALUES (1, 100)", &.{});
+    _ = try client.exec("INSERT INTO tgt_orders VALUES (1, 100)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var check = ReconCheck.init(allocator, &backend, "UPDATE src_orders SET amount = 0", "SELECT id, amount FROM tgt_orders");
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.ReadOnlyQueryRequired, check.check(allocator, &ctx));
+
+    var cursor = try client.queryCursorEx("SELECT amount FROM src_orders WHERE id = 1", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoSourceRow;
+    try std.testing.expectEqual(@as(i64, 100), row.get("amount").?.int);
 }
 
 test "ReconCheck detects missing, extra and mismatched rows" {
@@ -432,4 +485,32 @@ test "ReconCheck distinguishes large float keys without collapsing them" {
     try std.testing.expectEqual(@as(usize, 2), out.result.compared);
     try std.testing.expectEqual(@as(usize, 1), out.result.missing_in_target);
     try std.testing.expect(!out.result.clean());
+}
+
+test "leftover batch30: recon outbox records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("../test_fixtures.zig").outbox_table_sql, &.{});
+    _ = try client.exec("CREATE TABLE src_orders (id INTEGER PRIMARY KEY, amount INTEGER, tenant_id INTEGER)", &.{});
+    _ = try client.exec("CREATE TABLE tgt_orders (id INTEGER PRIMARY KEY, amount INTEGER, tenant_id INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO src_orders VALUES (1, 10, 7), (2, 20, 8)", &.{});
+    _ = try client.exec("INSERT INTO tgt_orders VALUES (1, 10, 7), (2, 20, 8)", &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    var recon = ReconCheck.init(allocator, &backend, "SELECT id, amount FROM src_orders WHERE tenant_id = ?", "SELECT id, amount FROM tgt_orders WHERE tenant_id = ?");
+    recon.outbox = &outbox;
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    const out = try recon.check(allocator, &ctx);
+    defer freeDiffs(allocator, out.diffs);
+    // Only tenant 7 rows are compared; tenant 8 is a sentinel.
+    try std.testing.expectEqual(@as(usize, 1), out.result.compared);
+    var unscoped = ReconCheck.init(allocator, &backend, "SELECT id, amount FROM src_orders", "SELECT id, amount FROM tgt_orders");
+    try std.testing.expectError(error.TenantScopeRequired, unscoped.check(allocator, &ctx));
+    var cursor = try client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
 }

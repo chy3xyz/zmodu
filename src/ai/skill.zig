@@ -99,7 +99,9 @@ pub const SkillContext = struct {
     /// built without a tenant (the `null` default) is refused here instead of
     /// turning into "tenant 0" somewhere downstream.
     pub fn requireTenant(self: *const SkillContext) !void {
-        if ((self.tenant_id orelse 0) == 0) return error.TenantRequired;
+        // `0` is the missing-tenant sentinel; negatives (including
+        // `ai.audit.unscoped_identity = -1`) are not a real tenant either.
+        if ((self.tenant_id orelse 0) <= 0) return error.TenantRequired;
     }
 
     /// Both halves of the identity — what memory injection, audit rows and
@@ -108,7 +110,7 @@ pub const SkillContext = struct {
     /// tenants).
     pub fn requireIdentity(self: *const SkillContext) !void {
         try self.requireTenant();
-        if ((self.user_id orelse 0) == 0) return error.UserRequired;
+        if ((self.user_id orelse 0) <= 0) return error.UserRequired;
     }
 };
 
@@ -419,7 +421,7 @@ pub const SkillRegistry = struct {
             const tool = entry.value_ptr.*;
             health.total += 1;
             switch (permissions.permits(tool.action, tool.name)) {
-                .allowed => health.allowed += 1,
+                .allowed, .shadow_would_execute => health.allowed += 1,
                 .denied_execute_class => {
                     health.class_denied += 1;
                     try denied.append(allocator, tool.name);
@@ -1262,6 +1264,13 @@ test "SkillContext.requireTenant and requireIdentity refuse the zero default" {
     // `0` is not "the default tenant" — it is the absence of one.
     sctx.tenant_id = 0;
     try std.testing.expectError(error.TenantRequired, sctx.requireIdentity());
+    sctx.tenant_id = -1;
+    try std.testing.expectError(error.TenantRequired, sctx.requireTenant());
+    sctx.tenant_id = 7;
+    sctx.user_id = -1;
+    try std.testing.expectError(error.UserRequired, sctx.requireIdentity());
+    sctx.user_id = 0;
+    try std.testing.expectError(error.UserRequired, sctx.requireIdentity());
 }
 
 test "SkillContext.fail records a structured failure for one dispatch" {

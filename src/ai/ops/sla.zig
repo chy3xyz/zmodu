@@ -22,6 +22,9 @@ pub const SlaItem = struct {
     /// Monotonic deadline in seconds (`Time.monotonicNowSeconds()` + budget).
     deadline_s: i64,
     priority: u8 = 3,
+    /// Owning tenant. A tenant-scoped check only fires items with this exact
+    /// tenant; items without one are not visible to that context.
+    tenant_id: ?i64 = null,
 };
 
 /// Fired for each violated item (warn or breach).
@@ -53,9 +56,15 @@ pub const SlaTracker = struct {
     /// events (warn + breach). Items are never modified; the app updates its
     /// own store and re-supplies the list next tick.
     pub fn check(self: *SlaTracker, allocator: std.mem.Allocator, ctx: *SkillContext) !usize {
+        if (ctx.tenant_id) |tid| {
+            if (tid <= 0) return error.TenantRequired;
+        }
         const now = Time.monotonicNowSeconds();
         var fired: usize = 0;
         for (self.items) |item| {
+            if (ctx.tenant_id) |tid| {
+                if (item.tenant_id == null or item.tenant_id.? != tid) continue;
+            }
             const remaining_s = item.deadline_s -| now;
             const level: SlaLevel = if (remaining_s < 0) .breach else if (remaining_s <= self.warn_before_s) .warn else continue;
             fired += 1;
@@ -73,14 +82,27 @@ pub const SlaTracker = struct {
                     .{ .key = "priority", .value = .{ .integer = item.priority } },
                 });
                 defer allocator.free(payload);
-                const insert = try ob.buildInsert(self.outbox_topic, payload);
-                _ = try self.backend.exec(insert.sql, &.{
-                    .{ .string = insert.params.topic },
-                    .{ .string = insert.params.payload },
-                    .{ .int = @intCast(insert.params.max_retries) },
-                    .{ .int = insert.params.created_at },
-                    .{ .int = insert.params.updated_at },
-                });
+                if (ctx.tenant_id) |tid| {
+                    if (tid <= 0) return error.TenantRequired;
+                    const insert = try ob.buildInsertForTenant(self.outbox_topic, payload, tid);
+                    _ = try self.backend.exec(insert.sql, &.{
+                        .{ .string = insert.params.topic },
+                        .{ .string = insert.params.payload },
+                        .{ .int = tid },
+                        .{ .int = @intCast(insert.params.max_retries) },
+                        .{ .int = insert.params.created_at },
+                        .{ .int = insert.params.updated_at },
+                    });
+                } else {
+                    const insert = try ob.buildInsert(self.outbox_topic, payload);
+                    _ = try self.backend.exec(insert.sql, &.{
+                        .{ .string = insert.params.topic },
+                        .{ .string = insert.params.payload },
+                        .{ .int = @intCast(insert.params.max_retries) },
+                        .{ .int = insert.params.created_at },
+                        .{ .int = insert.params.updated_at },
+                    });
+                }
             }
         }
         return fired;
@@ -195,4 +217,30 @@ test "SlaTracker handles extreme minInt deadline without signed overflow" {
     tracker.items = &items;
     var ctx = SkillContext{ .allocator = allocator };
     try std.testing.expectEqual(@as(usize, 1), try tracker.check(allocator, &ctx));
+}
+
+test "leftover batch30: sla outbox records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("../test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    const now = Time.monotonicNowSeconds();
+    const items = [_]SlaItem{
+        .{ .id = "t-1", .kind = "ticket", .subject = "urgent", .deadline_s = now - 1, .tenant_id = 7 },
+        .{ .id = "t-2", .kind = "ticket", .subject = "other tenant", .deadline_s = now - 1, .tenant_id = 8 },
+        .{ .id = "t-3", .kind = "ticket", .subject = "unowned", .deadline_s = now - 1 },
+    };
+    var tracker = SlaTracker.init(allocator, &backend);
+    tracker.items = &items;
+    tracker.outbox = &outbox;
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    try std.testing.expectEqual(@as(usize, 1), try tracker.check(allocator, &ctx));
+    var cursor = try client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
 }

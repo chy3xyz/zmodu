@@ -4,15 +4,15 @@ title: zmodu documentation
 
 hero:
   name: zmodu
-  text: Modular monoliths for Zig 0.17.1
-  tagline: One binary for HTTP modules, auth, and SQL. Workers stay optional, and a full mailbox returns an error instead of growing.
+  text: Modular monoliths and fail-closed AI for Zig 0.17.1
+  tagline: Compile-time architecture, bounded workers, and an AI delivery loop that earns each permission before it executes — in one native binary.
   actions:
     - theme: brand
       text: Quick start
       link: ./guide/QUICK-START
     - theme: alt
-      text: Runtime
-      link: ./reference/RUNTIME
+      text: FDE Playbook
+      link: ./ai/FDE_PLAYBOOK
 
 features:
   - title: Compile-time routing
@@ -35,16 +35,22 @@ features:
     details: Structured logs, Prometheus metrics and OTLP tracing are part of the framework, not an add-on.
     link: ./reference/OBSERVABILITY
     linkText: Observability
-  - title: Data and AI
-    details: SQLx, Redis, Kafka and the zent ORM stay at the application layer. Agents, RAG and approvals compose as modules.
-    link: ./ai/AI
-    linkText: AI
+  - title: Data and storage
+    details: Selective SQLx drivers, repositories and migrations, Redis, and the optional zent ORM stay inside the same module graph.
+    link: ./guide/SQLX_DRIVERS
+    linkText: SQLx drivers
+  - title: Fail-closed AI delivery
+    details: Default-deny Guard, Shadow/dry-run, staged approvals, tenant-scoped EntitySpec tools, SSRF-guarded connectors, redaction, TraceLog replay and offline EvalSuite sign-off.
+    link: ./ai/README
+    linkText: AI & FDE
 ---
 
 # Start
 
 - [FAQ](./FAQ.md) — Zig version, TLS, sessions, and what is stable before 1.0.
 - [Quick start](./guide/QUICK-START.md) — install and run the first route.
+- [FDE Playbook](./ai/FDE_PLAYBOOK.md) — customer SQL → Shadow → offline evaluation → audited handoff.
+- [Positioning](./POSITIONING.md) — canonical category, short descriptions and proof points.
 - [Modules](./guide/MODULITH.md) — write a module, public files, and subdomains.
 - [CLI](./guide/ZMODU_CLI_INTEGRATION.md) — scaffold, `doctor`, `harden`, and `ci`.
 - [Runtime](./reference/RUNTIME.md) — workers, mailboxes, scheduler and replay.

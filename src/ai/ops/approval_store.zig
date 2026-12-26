@@ -110,20 +110,31 @@ pub const PersistentApprovalQueue = struct {
     }
 
     /// Mark the first pending row with `run_id` resolved. Returns true when
-    /// a row was updated.
+    /// exactly that row was updated (never every duplicate pending row).
     pub fn resolve(self: *Self, run_id: []const u8, tenant_id: ?i64) !bool {
         try sqlx.validateIdentifier(self.table);
         const now = Time.wallClockSeconds(self.backend.client.io);
-        const sql = if (tenant_id) |tid| try self.allocator.print(
-            "UPDATE {s} SET status = 1, updated_at = ? WHERE run_id = ? AND tenant_id = {d} AND status = 0",
+        const select_sql = if (tenant_id) |tid| try self.allocator.print(
+            "SELECT id FROM {s} WHERE run_id = ? AND tenant_id = {d} AND status = 0 ORDER BY id ASC LIMIT 1",
             .{ self.table, tid },
         ) else try self.allocator.print(
-            "UPDATE {s} SET status = 1, updated_at = ? WHERE run_id = ? AND status = 0",
+            "SELECT id FROM {s} WHERE run_id = ? AND status = 0 ORDER BY id ASC LIMIT 1",
             .{self.table},
         );
-        defer self.allocator.free(sql);
-        const result = try self.backend.exec(sql, &.{ .{ .int = now }, .{ .string = run_id } });
-        return result.rows_affected > 0;
+        defer self.allocator.free(select_sql);
+        const row_id: i64 = blk: {
+            var cursor = try self.backend.client.queryCursorEx(select_sql, &.{.{ .string = run_id }}, .{});
+            defer cursor.deinit();
+            const row = (try cursor.next()) orelse return false;
+            break :blk row.get("id").?.int;
+        };
+        const update_sql = try self.allocator.print(
+            "UPDATE {s} SET status = 1, updated_at = ? WHERE id = ? AND status = 0",
+            .{self.table},
+        );
+        defer self.allocator.free(update_sql);
+        const result = try self.backend.exec(update_sql, &.{ .{ .int = now }, .{ .int = row_id } });
+        return result.rows_affected == 1;
     }
 
     pub fn count(self: *Self, tenant_id: ?i64) !usize {
@@ -178,8 +189,10 @@ pub fn queuedEscalationPersistent(
     note: []const u8,
 ) anyerror!void {
     const queue: *PersistentApprovalQueue = @ptrCast(@alignCast(userdata));
+    const run_id = try approval_api.newApprovalId(queue.allocator, queue.backend.client.io);
+    defer queue.allocator.free(run_id);
     try queue.push(.{
-        .run_id = subject,
+        .run_id = run_id,
         .subject = subject,
         .amount = amount,
         .note = note,
@@ -319,4 +332,54 @@ test "PersistentApprovalQueue rejects a table name that is not a plain identifie
     try std.testing.expectError(error.InvalidSqlIdentifier, queue.listPending(allocator, &items, null));
     try std.testing.expectError(error.InvalidSqlIdentifier, queue.count(null));
     try std.testing.expectError(error.InvalidSqlIdentifier, queue.resolve("ap-x", null));
+}
+
+test "PersistentApprovalQueue.resolve updates only one duplicate run_id row" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var queue = PersistentApprovalQueue.init(allocator, &backend);
+    try queue.migrate();
+    try queue.push(.{ .run_id = "dup", .subject = "order-1", .amount = 1, .note = "first", .step_name = "finance", .tenant_id = 7 });
+    try queue.push(.{ .run_id = "dup", .subject = "order-1", .amount = 2, .note = "second", .step_name = "finance", .tenant_id = 7 });
+    try std.testing.expectEqual(@as(usize, 2), try queue.count(7));
+    try std.testing.expect(try queue.resolve("dup", 7));
+    try std.testing.expectEqual(@as(usize, 1), try queue.count(7));
+    var cursor = try client.queryCursorEx("SELECT note FROM approval_queue WHERE status = 0", &.{}, .{});
+    defer cursor.deinit();
+    try std.testing.expectEqualStrings("second", (try cursor.next()).?.get("note").?.string);
+    try std.testing.expect(try queue.resolve("dup", 7));
+    try std.testing.expectEqual(@as(usize, 0), try queue.count(7));
+}
+
+test "queuedEscalationPersistent mints a fresh id per escalation" {
+    const allocator = std.testing.allocator;
+    var client = @import("../../data.zig").sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var queue = PersistentApprovalQueue.init(allocator, &backend);
+    try queue.migrate();
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7 };
+    try queuedEscalationPersistent(&queue, allocator, &ctx, "order-1", 100, "finance", "first");
+    try queuedEscalationPersistent(&queue, allocator, &ctx, "order-1", 200, "finance", "second");
+    try std.testing.expectEqual(@as(usize, 2), try queue.count(7));
+    var items = std.ArrayList(PendingApproval).empty;
+    defer {
+        for (items.items) |item| {
+            allocator.free(item.run_id);
+            allocator.free(item.subject);
+            allocator.free(item.note);
+            allocator.free(item.step_name);
+        }
+        items.deinit(allocator);
+    }
+    try queue.listPending(allocator, &items, 7);
+    try std.testing.expectEqual(@as(usize, 2), items.items.len);
+    try std.testing.expectEqualStrings("order-1", items.items[0].subject);
+    try std.testing.expect(!std.mem.eql(u8, items.items[0].run_id, items.items[1].run_id));
+    try std.testing.expect(try queue.resolve(items.items[0].run_id, 7));
+    try std.testing.expectEqual(@as(usize, 1), try queue.count(7));
 }

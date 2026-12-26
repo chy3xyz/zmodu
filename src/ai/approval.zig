@@ -111,6 +111,9 @@ pub const ApprovalFlow = struct {
         amount: i64,
         steps: []const ApprovalStep,
     ) !ApprovalResult {
+        // An empty chain used to skip the policy loop and return the initial
+        // `.approved` status: a missing config became an authorization.
+        if (steps.len == 0) return error.ApprovalStepsRequired;
         const run_id = try allocator.print("ap-{x}", .{@intFromPtr(subject.ptr)});
         errdefer allocator.free(run_id);
 
@@ -136,7 +139,7 @@ pub const ApprovalFlow = struct {
             var note: []const u8 = "";
             const decision = try self.policy(allocator, ctx, subject, amount, idx, step.name, context_block, &note);
             try appendEntry(allocator, &entries, step.name, decision, note);
-            try self.writeOutbox(allocator, run_id, subject, amount, step.name, decision, note);
+            try self.writeOutbox(allocator, ctx, run_id, subject, amount, step.name, decision, note);
             if (decision == .rejected) {
                 status = .rejected;
                 break;
@@ -149,7 +152,7 @@ pub const ApprovalFlow = struct {
         }
 
         // Final event summarizes the chain outcome.
-        try self.writeFinal(allocator, run_id, subject, amount, status, entries.items.len);
+        try self.writeFinal(allocator, ctx, run_id, subject, amount, status, entries.items.len);
 
         // Each piece of the result is guarded on its own until the `return`
         // hands it over: built inside the struct literal, the subject copy was
@@ -188,6 +191,7 @@ pub const ApprovalFlow = struct {
     fn writeOutbox(
         self: *ApprovalFlow,
         allocator: std.mem.Allocator,
+        ctx: *SkillContext,
         run_id: []const u8,
         subject: []const u8,
         amount: i64,
@@ -207,19 +211,13 @@ pub const ApprovalFlow = struct {
             .{ .key = "note", .value = .{ .string = note } },
         });
         defer allocator.free(payload);
-        const insert = try ob.buildInsert(self.outbox_topic, payload);
-        _ = try self.backend.exec(insert.sql, &.{
-            .{ .string = insert.params.topic },
-            .{ .string = insert.params.payload },
-            .{ .int = @intCast(insert.params.max_retries) },
-            .{ .int = insert.params.created_at },
-            .{ .int = insert.params.updated_at },
-        });
+        try self.execOutbox(ctx, ob, payload);
     }
 
     fn writeFinal(
         self: *ApprovalFlow,
         allocator: std.mem.Allocator,
+        ctx: *SkillContext,
         run_id: []const u8,
         subject: []const u8,
         amount: i64,
@@ -235,14 +233,31 @@ pub const ApprovalFlow = struct {
             .{ .key = "steps_done", .value = .{ .integer = @intCast(steps_done) } },
         });
         defer allocator.free(payload);
-        const insert = try ob.buildInsert(self.outbox_topic, payload);
-        _ = try self.backend.exec(insert.sql, &.{
-            .{ .string = insert.params.topic },
-            .{ .string = insert.params.payload },
-            .{ .int = @intCast(insert.params.max_retries) },
-            .{ .int = insert.params.created_at },
-            .{ .int = insert.params.updated_at },
-        });
+        try self.execOutbox(ctx, ob, payload);
+    }
+
+    fn execOutbox(self: *ApprovalFlow, ctx: *SkillContext, ob: *OutboxPublisher, payload: []const u8) !void {
+        if (ctx.tenant_id) |tid| {
+            if (tid <= 0) return error.TenantRequired;
+            const insert = try ob.buildInsertForTenant(self.outbox_topic, payload, tid);
+            _ = try self.backend.exec(insert.sql, &.{
+                .{ .string = insert.params.topic },
+                .{ .string = insert.params.payload },
+                .{ .int = tid },
+                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = insert.params.created_at },
+                .{ .int = insert.params.updated_at },
+            });
+        } else {
+            const insert = try ob.buildInsert(self.outbox_topic, payload);
+            _ = try self.backend.exec(insert.sql, &.{
+                .{ .string = insert.params.topic },
+                .{ .string = insert.params.payload },
+                .{ .int = @intCast(insert.params.max_retries) },
+                .{ .int = insert.params.created_at },
+                .{ .int = insert.params.updated_at },
+            });
+        }
     }
 };
 
@@ -601,4 +616,54 @@ test "ApprovalFlow outbox payload escapes quotes in the subject and note" {
         rows += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), rows);
+}
+
+test "leftover batch30: approval outbox records the caller tenant" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    const T = struct {
+        fn policy(_: std.mem.Allocator, _: *SkillContext, _: []const u8, _: i64, _: usize, _: []const u8, _: []const u8, _: *[]const u8) anyerror!ApprovalDecision {
+            return .approved;
+        }
+    };
+    var flow = ApprovalFlow.init(allocator, &backend, T.policy);
+    flow.outbox = &outbox;
+    const steps = [_]ApprovalStep{.{ .name = "finance" }};
+    var ctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    var res = try flow.submit(allocator, &ctx, "order-1", 100, &steps);
+    defer res.deinit(allocator);
+    var cursor = try client.queryCursorEx("SELECT tenant_id FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    const tenant = row.get("tenant_id") orelse return error.MissingTenant;
+    try std.testing.expectEqual(@as(i64, 7), tenant.int);
+}
+
+test "ApprovalFlow refuses an empty approval chain" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec(@import("test_fixtures.zig").outbox_table_sql, &.{});
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    var outbox = OutboxPublisher.init(allocator, .{ .max_retries = 3 });
+    const T = struct {
+        fn policy(_: std.mem.Allocator, _: *SkillContext, _: []const u8, _: i64, _: usize, _: []const u8, _: []const u8, _: *[]const u8) anyerror!ApprovalDecision {
+            return .approved;
+        }
+    };
+    var flow = ApprovalFlow.init(allocator, &backend, T.policy);
+    flow.outbox = &outbox;
+    const no_steps = [_]ApprovalStep{};
+    var ctx = SkillContext{ .allocator = allocator };
+    try std.testing.expectError(error.ApprovalStepsRequired, flow.submit(allocator, &ctx, "order-1", 100, &no_steps));
+    var cursor = try client.queryCursorEx("SELECT COUNT(*) AS n FROM event_outbox", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()) orelse return error.NoOutboxRow;
+    try std.testing.expectEqual(@as(i64, 0), row.get("n").?.int);
 }

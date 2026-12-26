@@ -1,7 +1,8 @@
 //! `zmodu saas` — turn a SaaS business model (JSON) into a zmodu backend
-//! module. Emits an org-scoped schema (`org_id` tenant column) that is fed to
-//! the canonical `zmodu orm` pipeline: model/persistence/service/api with
-//! ComptimeRouter routes, layered per MODULE_LAYERS.md.
+//! module. Emits a tenant-scoped schema (`org_id` by default, or
+//! `--tenant-column`) that is fed to the canonical `zmodu orm` pipeline:
+//! model/persistence/service/api with ComptimeRouter routes, layered per
+//! MODULE_LAYERS.md.
 //!
 //! Model shape (shared with the SolidStart frontend generator):
 //!   { "entities": [ {
@@ -50,9 +51,160 @@ fn typeMapFor(dialect: Dialect) TypeMap {
 }
 
 fn sqlTypeFor(field_type: []const u8) !SqlType {
-    if (std.mem.eql(u8, field_type, "string") or std.mem.eql(u8, field_type, "text") or std.mem.eql(u8, field_type, "date")) return .text;
-    if (std.mem.eql(u8, field_type, "number") or std.mem.eql(u8, field_type, "boolean")) return .integer;
+    if (std.mem.eql(u8, field_type, "string") or std.mem.eql(u8, field_type, "text")) return .text;
+    // date is an i64 epoch in the generated model, so the column is INTEGER.
+    if (std.mem.eql(u8, field_type, "number") or std.mem.eql(u8, field_type, "boolean") or std.mem.eql(u8, field_type, "date")) return .integer;
     return error.UnsupportedFieldType;
+}
+
+fn isIntField(field_type: []const u8) bool {
+    return std.mem.eql(u8, field_type, "number") or std.mem.eql(u8, field_type, "date");
+}
+
+fn isIntegerLiteral(s: []const u8) bool {
+    if (s.len == 0) return false;
+    const digits = if (s[0] == '-') s[1..] else s;
+    if (digits.len == 0) return false;
+    if (digits.len > 1 and digits[0] == '0') return false;
+    _ = std.fmt.parseInt(i64, s, 10) catch return false;
+    return true;
+}
+
+fn validateFieldDefault(field_type: []const u8, default_value: []const u8) !void {
+    if (isIntField(field_type)) {
+        if (!isIntegerLiteral(default_value)) return error.InvalidModel;
+        return;
+    }
+    if (std.mem.eql(u8, field_type, "boolean")) {
+        if (!std.mem.eql(u8, default_value, "true") and !std.mem.eql(u8, default_value, "false")) return error.InvalidModel;
+        return;
+    }
+    for (default_value) |c| {
+        if (c == '"' or c == '\\' or c == '\n' or c == '\r') return error.InvalidModel;
+    }
+}
+
+fn isSafeIdent(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    const c0 = name[0];
+    if (!((c0 >= 'A' and c0 <= 'Z') or (c0 >= 'a' and c0 <= 'z') or c0 == '_')) return false;
+    for (name[1..]) |c| {
+        if (!((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_')) return false;
+    }
+    return true;
+}
+
+pub fn isZigReserved(name: []const u8) bool {
+    const keywords = [_][]const u8{ "addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "async", "await", "break", "callconv", "catch", "comptime", "const", "continue", "defer", "else", "enum", "errdefer", "error", "export", "extern", "fn", "for", "if", "inline", "linksection", "noalias", "nosuspend", "opaque", "or", "orelse", "packed", "pub", "resume", "return", "struct", "suspend", "switch", "test", "threadlocal", "try", "union", "unreachable", "usingnamespace", "var", "volatile", "while" };
+    for (keywords) |kw| {
+        if (std.mem.eql(u8, name, kw)) return true;
+    }
+    return false;
+}
+
+fn isBuiltinField(name: []const u8, tenant_column: []const u8) bool {
+    return std.mem.eql(u8, name, "id") or
+        std.mem.eql(u8, name, tenant_column) or
+        std.mem.eql(u8, name, "created_at") or
+        std.mem.eql(u8, name, "updated_at");
+}
+
+fn isReservedSqlIdent(name: []const u8) bool {
+    const reserved = [_][]const u8{
+        "order",  "group",   "user",    "table",   "index",      "select",     "from",   "where",
+        "check",  "default", "primary", "foreign", "references", "constraint", "unique", "limit",
+        "offset", "join",    "left",    "right",   "inner",      "outer",      "into",   "values",
+        "set",    "by",      "having",  "union",   "all",        "distinct",   "null",   "on",
+        "as",     "and",     "or",      "not",     "in",         "is",
+    };
+    for (reserved) |word| {
+        if (std.ascii.eqlIgnoreCase(name, word)) return true;
+    }
+    return false;
+}
+
+fn identQuoteChar(dialect: Dialect) u8 {
+    return if (dialect == .mysql) '`' else '"';
+}
+
+fn appendSqlIdent(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, dialect: Dialect, name: []const u8) !void {
+    if (!isReservedSqlIdent(name)) {
+        try buf.appendSlice(allocator, name);
+        return;
+    }
+    const q = identQuoteChar(dialect);
+    try buf.append(allocator, q);
+    try buf.appendSlice(allocator, name);
+    try buf.append(allocator, q);
+}
+
+fn appendSqlIdentZig(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, dialect: Dialect, name: []const u8) !void {
+    if (!isReservedSqlIdent(name)) {
+        try buf.appendSlice(allocator, name);
+        return;
+    }
+    if (dialect == .mysql) {
+        try buf.append(allocator, '`');
+        try buf.appendSlice(allocator, name);
+        try buf.append(allocator, '`');
+        return;
+    }
+    try buf.appendSlice(allocator, "\\\"");
+    try buf.appendSlice(allocator, name);
+    try buf.appendSlice(allocator, "\\\"");
+}
+
+fn entityHasOwnerUserId(e: *const Entity, tenant_column: []const u8) bool {
+    if (std.mem.eql(u8, tenant_column, "user_id")) return false;
+    for (e.fields) |f| {
+        if (std.mem.eql(u8, f.name, "user_id") and std.mem.eql(u8, f.field_type, "number")) return true;
+    }
+    return false;
+}
+
+/// Credential-like columns must not enter the default CRUD projection. This
+/// generator has no DTO split, so reject the model instead of returning it.
+fn isSensitiveSaasColumn(name: []const u8) bool {
+    var buf: [128]u8 = undefined;
+    if (name.len == 0 or name.len > buf.len) return true;
+    for (name, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    const n = buf[0..name.len];
+    if (std.mem.indexOf(u8, n, "password") != null) return true;
+    if (std.mem.eql(u8, n, "passwd") or std.mem.endsWith(u8, n, "_passwd")) return true;
+    if (std.mem.eql(u8, n, "pwd") or std.mem.endsWith(u8, n, "_pwd")) return true;
+    if (std.mem.eql(u8, n, "ssn") or std.mem.endsWith(u8, n, "_ssn")) return true;
+    if (std.mem.eql(u8, n, "secret") or std.mem.startsWith(u8, n, "secret_") or std.mem.endsWith(u8, n, "_secret")) return true;
+    if (std.mem.indexOf(u8, n, "_secret_") != null) return true;
+    if (std.mem.eql(u8, n, "token") or std.mem.eql(u8, n, "salt") or std.mem.eql(u8, n, "otp")) return true;
+    if (std.mem.eql(u8, n, "api_key") or std.mem.eql(u8, n, "private_key")) return true;
+    if (std.mem.eql(u8, n, "access_token") or std.mem.eql(u8, n, "refresh_token")) return true;
+    if (std.mem.endsWith(u8, n, "_token") or std.mem.endsWith(u8, n, "_salt")) return true;
+    var compact_buf: [128]u8 = undefined;
+    var compact_len: usize = 0;
+    for (n) |c| {
+        if (c == '_') continue;
+        compact_buf[compact_len] = c;
+        compact_len += 1;
+    }
+    const compact = compact_buf[0..compact_len];
+    if (std.mem.indexOf(u8, compact, "secret") != null) return true;
+    if (std.mem.indexOf(u8, compact, "password") != null or std.mem.indexOf(u8, compact, "passwd") != null) return true;
+    if (std.mem.eql(u8, compact, "pwd") or std.mem.endsWith(u8, compact, "pwd")) return true;
+    if (std.mem.indexOf(u8, compact, "pwdhash") != null or std.mem.indexOf(u8, compact, "tokenhash") != null) return true;
+    if (std.mem.eql(u8, compact, "ssn") or std.mem.endsWith(u8, compact, "ssn")) return true;
+    if (std.mem.indexOf(u8, compact, "apikey") != null or std.mem.indexOf(u8, compact, "privatekey") != null) return true;
+    if (std.mem.indexOf(u8, compact, "accesstoken") != null or std.mem.indexOf(u8, compact, "refreshtoken") != null) return true;
+    if (std.mem.eql(u8, n, "pin") or std.mem.startsWith(u8, n, "pin_") or std.mem.endsWith(u8, n, "_pin")) return true;
+    if (std.mem.eql(u8, compact, "pincode") or std.mem.startsWith(u8, compact, "pincode")) return true;
+    if (std.mem.eql(u8, n, "cvv") or std.mem.startsWith(u8, n, "cvv") or std.mem.endsWith(u8, n, "_cvv")) return true;
+    if (std.mem.eql(u8, n, "cvc") or std.mem.startsWith(u8, n, "cvc") or std.mem.endsWith(u8, n, "_cvc")) return true;
+    if (std.mem.eql(u8, n, "jwt") or std.mem.endsWith(u8, n, "_jwt")) return true;
+    if (std.mem.indexOf(u8, n, "passphrase") != null) return true;
+    return false;
+}
+fn validateFieldName(name: []const u8, tenant_column: []const u8) !void {
+    if (!isSafeIdent(name)) return error.InvalidModel;
+    if (isZigReserved(name) or isBuiltinField(name, tenant_column)) return error.InvalidModel;
 }
 
 /// Convert a business model JSON document into CREATE TABLE SQL for the
@@ -63,11 +215,18 @@ pub fn emitSchemaSql(allocator: std.mem.Allocator, model_json: []const u8) ![]co
 
 /// Convert a business model JSON document into CREATE TABLE SQL for `dialect`.
 /// Each entity gets `org_id` as the tenant column.
+pub fn emitSchemaSqlFor(allocator: std.mem.Allocator, model_json: []const u8, dialect: Dialect) ![]const u8 {
+    return emitSchemaSqlForColumn(allocator, model_json, dialect, "org_id");
+}
+
+/// Convert a business model JSON document into CREATE TABLE SQL for `dialect`.
+/// Each entity gets `tenant_column` as the tenant column.
 ///
 /// The schema is applied by the application, not by the generator, so it has to
 /// speak the server's dialect: `INTEGER PRIMARY KEY AUTOINCREMENT` is SQLite's
 /// spelling and PostgreSQL / MySQL reject it (`zmodu saas --dialect postgres`).
-pub fn emitSchemaSqlFor(allocator: std.mem.Allocator, model_json: []const u8, dialect: Dialect) ![]const u8 {
+pub fn emitSchemaSqlForColumn(allocator: std.mem.Allocator, model_json: []const u8, dialect: Dialect, tenant_column: []const u8) ![]const u8 {
+    if (!isSafeIdent(tenant_column) or isZigReserved(tenant_column)) return error.InvalidModel;
     const types = typeMapFor(dialect);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, model_json, .{});
     defer parsed.deinit();
@@ -78,38 +237,64 @@ pub fn emitSchemaSqlFor(allocator: std.mem.Allocator, model_json: []const u8, di
 
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
-    for (entities.array.items) |ent| {
+    for (entities.array.items, 0..) |ent, ei| {
         if (ent != .object) return error.InvalidModel;
         const name_v = ent.object.get("name") orelse return error.InvalidModel;
         if (name_v != .string) return error.InvalidModel;
+        if (!isSafeIdent(name_v.string)) return error.InvalidModel;
         const fields_v = ent.object.get("fields") orelse return error.InvalidModel;
         if (fields_v != .array) return error.InvalidModel;
+        for (entities.array.items[0..ei]) |prev| {
+            if (prev != .object) continue;
+            const prev_name = prev.object.get("name") orelse continue;
+            if (prev_name == .string and std.mem.eql(u8, prev_name.string, name_v.string)) return error.InvalidModel;
+        }
 
         try buf.appendSlice(allocator, "CREATE TABLE ");
-        try buf.appendSlice(allocator, name_v.string);
+        try appendSqlIdent(&buf, allocator, dialect, name_v.string);
         try buf.appendSlice(allocator, " (\n  id ");
         try buf.appendSlice(allocator, types.auto_id);
-        try buf.appendSlice(allocator, ",\n  org_id INTEGER NOT NULL,\n");
-        for (fields_v.array.items) |f| {
+        try buf.appendSlice(allocator, ",\n  ");
+        try appendSqlIdent(&buf, allocator, dialect, tenant_column);
+        try buf.appendSlice(allocator, " ");
+        try buf.appendSlice(allocator, types.integer);
+        try buf.appendSlice(allocator, " NOT NULL,\n");
+        for (fields_v.array.items, 0..) |f, fi| {
             if (f != .object) return error.InvalidModel;
             const fname = f.object.get("name") orelse return error.InvalidModel;
             const ftype = f.object.get("type") orelse return error.InvalidModel;
             if (fname != .string or ftype != .string) return error.InvalidModel;
+            try validateFieldName(fname.string, tenant_column);
+            for (fields_v.array.items[0..fi]) |prev_f| {
+                if (prev_f != .object) continue;
+                const prev_name = prev_f.object.get("name") orelse continue;
+                if (prev_name == .string and std.mem.eql(u8, prev_name.string, fname.string)) return error.InvalidModel;
+            }
+            _ = try zigFieldType(ftype.string);
+            if (f.object.get("default")) |d| {
+                if (d != .string) return error.InvalidModel;
+                try validateFieldDefault(ftype.string, d.string);
+            }
             const sql_type = try sqlTypeFor(ftype.string);
             try buf.appendSlice(allocator, "  ");
-            try buf.appendSlice(allocator, fname.string);
+            try appendSqlIdent(&buf, allocator, dialect, fname.string);
             try buf.appendSlice(allocator, " ");
             try buf.appendSlice(allocator, switch (sql_type) {
                 .text => types.text,
                 .integer => types.integer,
                 .real => types.real,
             });
-            if (f.object.get("required")) |req| {
-                if (req == .bool and req.bool) try buf.appendSlice(allocator, " NOT NULL");
-            }
+            // Generated models use non-optional fields with Zig defaults, so
+            // every business column is NOT NULL. Optional SQL columns would
+            // scan as NULL and fail the non-optional field type.
+            try buf.appendSlice(allocator, " NOT NULL");
             try buf.appendSlice(allocator, ",\n");
         }
-        try buf.appendSlice(allocator, "  created_at INTEGER NOT NULL,\n  updated_at INTEGER NOT NULL\n);\n\n");
+        try buf.appendSlice(allocator, "  created_at ");
+        try buf.appendSlice(allocator, types.integer);
+        try buf.appendSlice(allocator, " NOT NULL,\n  updated_at ");
+        try buf.appendSlice(allocator, types.integer);
+        try buf.appendSlice(allocator, " NOT NULL\n);\n\n");
     }
     return buf.toOwnedSlice(allocator);
 }
@@ -163,8 +348,12 @@ fn parseModel(allocator: std.mem.Allocator, model_json: []const u8) ![]Entity {
         if (ent != .object) return error.InvalidModel;
         const name_v = ent.object.get("name") orelse return error.InvalidModel;
         if (name_v != .string) return error.InvalidModel;
+        if (!isSafeIdent(name_v.string)) return error.InvalidModel;
         const farr_v = ent.object.get("fields") orelse return error.InvalidModel;
         if (farr_v != .array) return error.InvalidModel;
+        for (out.items) |prev| {
+            if (std.mem.eql(u8, prev.name, name_v.string)) return error.InvalidModel;
+        }
         const name = try allocator.dupe(u8, name_v.string);
         errdefer allocator.free(name);
         const farr = farr_v.array;
@@ -181,13 +370,22 @@ fn parseModel(allocator: std.mem.Allocator, model_json: []const u8) ![]Entity {
             const fname_v = f.object.get("name") orelse return error.InvalidModel;
             const ftype_v = f.object.get("type") orelse return error.InvalidModel;
             if (fname_v != .string or ftype_v != .string) return error.InvalidModel;
+            if (!isSafeIdent(fname_v.string) or isZigReserved(fname_v.string)) return error.InvalidModel;
+            if (isSensitiveSaasColumn(fname_v.string)) return error.SensitiveColumnUnsupported;
+            if (std.mem.eql(u8, fname_v.string, "id") or std.mem.eql(u8, fname_v.string, "created_at") or std.mem.eql(u8, fname_v.string, "updated_at")) return error.InvalidModel;
+            for (fields[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, fname_v.string)) return error.InvalidModel;
+            }
+            _ = try zigFieldType(ftype_v.string);
             const fname = try allocator.dupe(u8, fname_v.string);
             errdefer allocator.free(fname);
             const ftype = try allocator.dupe(u8, ftype_v.string);
             errdefer allocator.free(ftype);
             var def: ?[]const u8 = null;
             if (f.object.get("default")) |d| {
-                if (d == .string) def = try allocator.dupe(u8, d.string);
+                if (d != .string) return error.InvalidModel;
+                try validateFieldDefault(ftype, d.string);
+                def = try allocator.dupe(u8, d.string);
             }
             fields[i] = .{
                 .name = fname,
@@ -217,14 +415,18 @@ fn pascal(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     return buf.toOwnedSlice(allocator);
 }
 
-fn emitModel(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]const u8 {
+fn emitModel(allocator: std.mem.Allocator, e: *const Entity, P: []const u8, tenant_column: []const u8) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, "//! Generated by zmodu saas — ");
     try buf.appendSlice(allocator, e.name);
     try buf.appendSlice(allocator, " model\nconst std = @import(\"std\");\n\npub const ");
     try buf.appendSlice(allocator, P);
-    try buf.appendSlice(allocator, " = struct {\n    id: i64 = 0,\n    org_id: i64 = 0,\n");
+    try buf.appendSlice(allocator, " = struct {\n    pub const sql_tenant_column: ?[]const u8 = \"");
+    try buf.appendSlice(allocator, tenant_column);
+    try buf.appendSlice(allocator, "\";\n    id: i64 = 0,\n    ");
+    try buf.appendSlice(allocator, tenant_column);
+    try buf.appendSlice(allocator, ": i64 = 0,\n");
     for (e.fields) |f| {
         try buf.appendSlice(allocator, "    ");
         try buf.appendSlice(allocator, f.name);
@@ -234,7 +436,7 @@ fn emitModel(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]c
             if (std.mem.eql(u8, f.field_type, "boolean")) {
                 try buf.appendSlice(allocator, " = ");
                 try buf.appendSlice(allocator, if (std.mem.eql(u8, d, "true")) "true" else "false");
-            } else if (std.mem.eql(u8, f.field_type, "number")) {
+            } else if (isIntField(f.field_type)) {
                 try buf.appendSlice(allocator, " = ");
                 try buf.appendSlice(allocator, d);
             } else {
@@ -257,7 +459,7 @@ fn emitModel(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]c
 
 /// Generate a scan expression for one field at `row.values[idx]`:
 /// returns the Zig expression producing the field value (owned via allocator).
-fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]const u8 {
+fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8, tenant_column: []const u8, dialect: Dialect) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     const col_list = blk: {
@@ -265,13 +467,27 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
         errdefer cb.deinit(allocator);
         for (e.fields, 0..) |f, i| {
             if (i > 0) try cb.appendSlice(allocator, ", ");
-            try cb.appendSlice(allocator, f.name);
+            try appendSqlIdentZig(&cb, allocator, dialect, f.name);
         }
         break :blk try cb.toOwnedSlice(allocator);
     };
+    const table_sql = blk: {
+        var tb = std.ArrayList(u8).empty;
+        errdefer tb.deinit(allocator);
+        try appendSqlIdentZig(&tb, allocator, dialect, e.name);
+        break :blk try tb.toOwnedSlice(allocator);
+    };
+    defer allocator.free(table_sql);
+    const tenant_sql = blk: {
+        var tb = std.ArrayList(u8).empty;
+        errdefer tb.deinit(allocator);
+        try appendSqlIdentZig(&tb, allocator, dialect, tenant_column);
+        break :blk try tb.toOwnedSlice(allocator);
+    };
+    defer allocator.free(tenant_sql);
     defer allocator.free(col_list);
 
-    try appendPrint(allocator, &buf, "//! Generated by zmodu saas — {s} persistence (org-scoped, parameterized)\n", .{e.name});
+    try appendPrint(allocator, &buf, "//! Generated by zmodu saas — {s} persistence (tenant-scoped, parameterized)\n", .{e.name});
     try buf.appendSlice(allocator,
         \\const std = @import("std");
         \\const data = @import("zmodu").data;
@@ -291,17 +507,27 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
     // list
     try appendPrint(allocator, &buf, "    pub fn list(self: *@This(), org_id: i64, page: usize, size: usize, sort: ?data.SortSpec) !data.ResultSet(model.{s}) {{\n", .{P});
     try buf.appendSlice(allocator, "        const total = (try self.backend.client.queryRow(struct { total: i64 }, \"SELECT COUNT(*) AS total FROM ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " WHERE org_id = ?\", &.{ .{ .int = org_id } })).total;\n");
-    try buf.appendSlice(allocator, "        var sql_buf: [512]u8 = undefined;\n        const sql = if (sort) |s| blk: {\n            break :blk std.fmt.bufPrint(&sql_buf, \"SELECT id, org_id, ");
+    try buf.appendSlice(allocator, table_sql);
+    try buf.appendSlice(allocator, " WHERE ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, " = ?\", &.{ .{ .int = org_id } })).total;\n");
+    try buf.appendSlice(allocator, "        var sql_buf: [512]u8 = undefined;\n        const sql = if (sort) |s| blk: {\n            break :blk std.fmt.bufPrint(&sql_buf, \"SELECT id, ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, ", ");
     try buf.appendSlice(allocator, col_list);
     try buf.appendSlice(allocator, ", created_at, updated_at FROM ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " WHERE org_id = ? ORDER BY {s} {s} LIMIT ? OFFSET ?\", .{ s.column, if (s.desc) \"DESC\" else \"ASC\" }) catch return error.InvalidInput;\n        } else \"SELECT id, org_id, ");
+    try buf.appendSlice(allocator, table_sql);
+    try buf.appendSlice(allocator, " WHERE ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, " = ? ORDER BY {s} {s} LIMIT ? OFFSET ?\", .{ s.column, if (s.desc) \"DESC\" else \"ASC\" }) catch return error.InvalidInput;\n        } else \"SELECT id, ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, ", ");
     try buf.appendSlice(allocator, col_list);
     try buf.appendSlice(allocator, ", created_at, updated_at FROM ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " WHERE org_id = ? ORDER BY id DESC LIMIT ? OFFSET ?\";\n");
+    try buf.appendSlice(allocator, table_sql);
+    try buf.appendSlice(allocator, " WHERE ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, " = ? ORDER BY id DESC LIMIT ? OFFSET ?\";\n");
     try buf.appendSlice(allocator, "        var result = try self.backend.client.queryRows(model.");
     try buf.appendSlice(allocator, P);
     try buf.appendSlice(allocator, ", sql, &.{ .{ .int = org_id }, .{ .int = @intCast(size) }, .{ .int = @intCast((page -| 1) * size) } });\n");
@@ -312,17 +538,56 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
         \\
     );
 
+    if (entityHasOwnerUserId(e, tenant_column)) {
+        try appendPrint(allocator, &buf, "    pub fn listByUser(self: *@This(), org_id: i64, page: usize, size: usize, sort: ?data.SortSpec, user_id: i64) !data.ResultSet(model.{s}) {{\n", .{P});
+        try buf.appendSlice(allocator, "        const total = (try self.backend.client.queryRow(struct { total: i64 }, \"SELECT COUNT(*) AS total FROM ");
+        try buf.appendSlice(allocator, table_sql);
+        try buf.appendSlice(allocator, " WHERE ");
+        try buf.appendSlice(allocator, tenant_sql);
+        try buf.appendSlice(allocator, " = ? AND user_id = ?\", &.{ .{ .int = org_id }, .{ .int = user_id } })).total;\n");
+        try buf.appendSlice(allocator, "        var sql_buf: [768]u8 = undefined;\n        const sql = if (sort) |s| blk: {\n            break :blk std.fmt.bufPrint(&sql_buf, \"SELECT id, ");
+        try buf.appendSlice(allocator, tenant_sql);
+        try buf.appendSlice(allocator, ", ");
+        try buf.appendSlice(allocator, col_list);
+        try buf.appendSlice(allocator, ", created_at, updated_at FROM ");
+        try buf.appendSlice(allocator, table_sql);
+        try buf.appendSlice(allocator, " WHERE ");
+        try buf.appendSlice(allocator, tenant_sql);
+        try buf.appendSlice(allocator, " = ? AND user_id = ? ORDER BY {s} {s} LIMIT ? OFFSET ?\", .{ s.column, if (s.desc) \"DESC\" else \"ASC\" }) catch return error.InvalidInput;\n        } else \"SELECT id, ");
+        try buf.appendSlice(allocator, tenant_sql);
+        try buf.appendSlice(allocator, ", ");
+        try buf.appendSlice(allocator, col_list);
+        try buf.appendSlice(allocator, ", created_at, updated_at FROM ");
+        try buf.appendSlice(allocator, table_sql);
+        try buf.appendSlice(allocator, " WHERE ");
+        try buf.appendSlice(allocator, tenant_sql);
+        try buf.appendSlice(allocator, " = ? AND user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?\";\n");
+        try buf.appendSlice(allocator, "        var result = try self.backend.client.queryRows(model.");
+        try buf.appendSlice(allocator, P);
+        try buf.appendSlice(allocator, ", sql, &.{ .{ .int = org_id }, .{ .int = user_id }, .{ .int = @intCast(size) }, .{ .int = @intCast((page -| 1) * size) } });\n");
+        try buf.appendSlice(allocator,
+            \\        const take = result.take();
+            \\        return .{ .items = take.items, .total = @intCast(total), .arena = take.arena };
+            \\    }
+            \\
+        );
+    }
+
     // get
     try appendPrint(allocator, &buf, "    pub fn get(self: *@This(), allocator: std.mem.Allocator, org_id: i64, id: i64) !?model.{s} {{\n", .{P});
     try buf.appendSlice(allocator,
         \\        const rows = try self.backend.client.queryRowsSlice(allocator, model.
     );
     try buf.appendSlice(allocator, P);
-    try buf.appendSlice(allocator, ", \"SELECT id, org_id, ");
+    try buf.appendSlice(allocator, ", \"SELECT id, ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, ", ");
     try buf.appendSlice(allocator, col_list);
     try buf.appendSlice(allocator, ", created_at, updated_at FROM ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " WHERE org_id = ? AND id = ? LIMIT 1\", &.{ .{ .int = org_id }, .{ .int = id } });\n");
+    try buf.appendSlice(allocator, table_sql);
+    try buf.appendSlice(allocator, " WHERE ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, " = ? AND id = ? LIMIT 1\", &.{ .{ .int = org_id }, .{ .int = id } });\n");
     try buf.appendSlice(allocator,
         \\        if (rows.len == 0) {
         \\            allocator.free(rows);
@@ -336,15 +601,19 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
 
     // create
     try appendPrint(allocator, &buf, "    pub fn create(self: *@This(), e: model.{s}) !i64 {{\n", .{P});
-    try buf.appendSlice(allocator, "        const now = Time.monotonicNowSeconds();\n        const result = try self.backend.client.exec(\"INSERT INTO ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " (org_id, ");
+    try buf.appendSlice(allocator, "        const now = Time.wallClockSeconds(self.backend.client.io);\n        const result = try self.backend.client.exec(\"INSERT INTO ");
+    try buf.appendSlice(allocator, table_sql);
+    try buf.appendSlice(allocator, " (");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, ", ");
     try buf.appendSlice(allocator, col_list);
     try buf.appendSlice(allocator, ", created_at, updated_at) VALUES (?, ");
     for (e.fields) |_| try buf.appendSlice(allocator, "?, ");
-    try buf.appendSlice(allocator, "?, ?)\", &.{ .{ .int = e.org_id }");
+    try buf.appendSlice(allocator, "?, ?)\", &.{ .{ .int = e.");
+    try buf.appendSlice(allocator, tenant_column);
+    try buf.appendSlice(allocator, " }");
     for (e.fields) |f| {
-        if (std.mem.eql(u8, f.field_type, "number")) {
+        if (isIntField(f.field_type)) {
             try buf.appendSlice(allocator, ", .{ .int = e.");
             try buf.appendSlice(allocator, f.name);
             try buf.appendSlice(allocator, " }");
@@ -362,17 +631,19 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
 
     // update
     try appendPrint(allocator, &buf, "    pub fn update(self: *@This(), e: model.{s}, org_id: i64) !void {{\n", .{P});
-    try buf.appendSlice(allocator, "        const now = Time.monotonicNowSeconds();\n        _ = try self.backend.client.exec(\"UPDATE ");
-    try buf.appendSlice(allocator, e.name);
+    try buf.appendSlice(allocator, "        const now = Time.wallClockSeconds(self.backend.client.io);\n        _ = try self.backend.client.exec(\"UPDATE ");
+    try buf.appendSlice(allocator, table_sql);
     try buf.appendSlice(allocator, " SET ");
     for (e.fields, 0..) |f, i| {
         if (i > 0) try buf.appendSlice(allocator, ", ");
-        try buf.appendSlice(allocator, f.name);
+        try appendSqlIdentZig(&buf, allocator, dialect, f.name);
         try buf.appendSlice(allocator, " = ?");
     }
-    try buf.appendSlice(allocator, ", updated_at = ? WHERE id = ? AND org_id = ?\", &.{");
+    try buf.appendSlice(allocator, ", updated_at = ? WHERE id = ? AND ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, " = ?\", &.{");
     for (e.fields) |f| {
-        if (std.mem.eql(u8, f.field_type, "number")) {
+        if (isIntField(f.field_type)) {
             try buf.appendSlice(allocator, " .{ .int = e.");
             try buf.appendSlice(allocator, f.name);
             try buf.appendSlice(allocator, " },");
@@ -391,14 +662,16 @@ fn emitPersistence(allocator: std.mem.Allocator, e: *const Entity, P: []const u8
     // delete
     try appendPrint(allocator, &buf, "    pub fn delete(self: *@This(), org_id: i64, id: i64) !void {{\n", .{});
     try buf.appendSlice(allocator, "        _ = try self.backend.client.exec(\"DELETE FROM ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " WHERE id = ? AND org_id = ?\", &.{ .{ .int = id }, .{ .int = org_id } });\n    }\n\n");
+    try buf.appendSlice(allocator, table_sql);
+    try buf.appendSlice(allocator, " WHERE id = ? AND ");
+    try buf.appendSlice(allocator, tenant_sql);
+    try buf.appendSlice(allocator, " = ?\", &.{ .{ .int = id }, .{ .int = org_id } });\n    }\n\n");
 
     try buf.appendSlice(allocator, "};\n");
     return buf.toOwnedSlice(allocator);
 }
 
-fn emitService(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]const u8 {
+fn emitService(allocator: std.mem.Allocator, e: *const Entity, P: []const u8, tenant_column: []const u8) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try appendPrint(allocator, &buf, "//! Generated by zmodu saas — {s} service (CrudService event-source composition)\n", .{e.name});
@@ -422,14 +695,22 @@ fn emitService(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![
     try buf.appendSlice(allocator, "    pub fn init(p: *persistence.");
     try buf.appendSlice(allocator, P);
     try buf.appendSlice(allocator, "Persistence) @This() {\n        var self: @This() = .{ .crud = impl.init(p), .persistence = p };\n        self.crud.validate = &validate;\n        return self;\n    }\n\n");
+    if (entityHasOwnerUserId(e, tenant_column)) {
+        try appendPrint(allocator, &buf, "    pub fn listByUser(self: *@This(), org_id: i64, page: usize, size: usize, sort: ?zmodu.data.SortSpec, user_id: i64) !zmodu.data.ResultSet(model.{s}) {{\n", .{P});
+        try buf.appendSlice(allocator, "        return self.persistence.listByUser(org_id, page, size, sort, user_id);\n    }\n\n");
+    }
+
     try appendPrint(allocator, &buf, "    pub fn validate(e: model.{s}) anyerror!void {{\n", .{P});
+    var uses_entity = false;
     for (e.fields) |f| {
         if (f.required and (std.mem.eql(u8, f.field_type, "string") or std.mem.eql(u8, f.field_type, "text"))) {
+            uses_entity = true;
             try buf.appendSlice(allocator, "        if (e.");
             try buf.appendSlice(allocator, f.name);
             try buf.appendSlice(allocator, ".len == 0) return error.ValidationFailed;\n");
         }
     }
+    if (!uses_entity) try buf.appendSlice(allocator, "        _ = e;\n");
     try buf.appendSlice(allocator,
         \\    }
         \\
@@ -448,7 +729,7 @@ fn emitService(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![
     return buf.toOwnedSlice(allocator);
 }
 
-fn emitApi(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]const u8 {
+fn emitApi(allocator: std.mem.Allocator, e: *const Entity, P: []const u8, tenant_column: []const u8) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try appendPrint(allocator, &buf, "//! Generated by zmodu saas — {s} API (autoCrud: tenant-scoped CRUD, JWT, paged)\n", .{e.name});
@@ -465,11 +746,17 @@ fn emitApi(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]con
     try buf.appendSlice(allocator, P);
     try buf.appendSlice(allocator, ", service.");
     try buf.appendSlice(allocator, P);
-    try buf.appendSlice(allocator, "Service, .{});\n");
+    try buf.appendSlice(allocator, "Service, ");
+    if (entityHasOwnerUserId(e, tenant_column)) {
+        try buf.appendSlice(allocator, ".{ .owner_user = true }");
+    } else {
+        try buf.appendSlice(allocator, ".{}");
+    }
+    try buf.appendSlice(allocator, ");\n");
     return buf.toOwnedSlice(allocator);
 }
 
-fn emitTests(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]const u8 {
+fn emitTests(allocator: std.mem.Allocator, e: *const Entity, P: []const u8, tenant_column: []const u8) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try appendPrint(allocator, &buf, "//! Generated by zmodu saas — {s} smoke test (in-memory sqlite)\n", .{e.name});
@@ -490,12 +777,14 @@ fn emitTests(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]c
         \\    _ = try client.exec("CREATE TABLE
     );
     try buf.appendSlice(allocator, " ");
-    try buf.appendSlice(allocator, e.name);
-    try buf.appendSlice(allocator, " (id INTEGER PRIMARY KEY AUTOINCREMENT, org_id INTEGER NOT NULL, ");
+    try appendSqlIdentZig(&buf, allocator, .sqlite, e.name);
+    try buf.appendSlice(allocator, " (id INTEGER PRIMARY KEY AUTOINCREMENT, ");
+    try appendSqlIdentZig(&buf, allocator, .sqlite, tenant_column);
+    try buf.appendSlice(allocator, " INTEGER NOT NULL, ");
     for (e.fields) |f| {
-        try buf.appendSlice(allocator, f.name);
+        try appendSqlIdentZig(&buf, allocator, .sqlite, f.name);
         try buf.appendSlice(allocator, " ");
-        if (std.mem.eql(u8, f.field_type, "number") or std.mem.eql(u8, f.field_type, "boolean")) {
+        if (isIntField(f.field_type) or std.mem.eql(u8, f.field_type, "boolean")) {
             try buf.appendSlice(allocator, "INTEGER");
         } else {
             try buf.appendSlice(allocator, "TEXT");
@@ -522,12 +811,14 @@ fn emitTests(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]c
         \\
     );
     // create with sample values (validate hook runs for required strings)
-    try buf.appendSlice(allocator, "    const id = try svc.crud.create(.{ .org_id = 1, ");
+    try buf.appendSlice(allocator, "    const id = try svc.crud.create(.{ .");
+    try buf.appendSlice(allocator, tenant_column);
+    try buf.appendSlice(allocator, " = 1, ");
     for (e.fields) |f| {
         try buf.appendSlice(allocator, ".");
         try buf.appendSlice(allocator, f.name);
         try buf.appendSlice(allocator, " = ");
-        if (std.mem.eql(u8, f.field_type, "number")) {
+        if (isIntField(f.field_type)) {
             try buf.appendSlice(allocator, "100");
         } else if (std.mem.eql(u8, f.field_type, "boolean")) {
             try buf.appendSlice(allocator, "true");
@@ -554,7 +845,11 @@ fn emitTests(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]c
         \\    try std.testing.expectEqual(id, got.id);
         \\
         \\    var updated = got;
-        \\    updated.org_id = 1;
+        \\    updated.
+    );
+    try buf.appendSlice(allocator, tenant_column);
+    try buf.appendSlice(allocator,
+        \\ = 1;
         \\    try svc.crud.update(updated, 1);
         \\    try std.testing.expectEqual(@as(u64, 2), bus.publishedCount());
         \\
@@ -601,7 +896,11 @@ fn emitTests(allocator: std.mem.Allocator, e: *const Entity, P: []const u8) ![]c
         try buf.appendSlice(allocator, P);
         try buf.appendSlice(allocator,
             \\Service.init(&persist);
-            \\    try std.testing.expectError(error.ValidationFailed, svc.crud.create(.{ .org_id = 1, .
+            \\    try std.testing.expectError(error.ValidationFailed, svc.crud.create(.{ .
+        );
+        try buf.appendSlice(allocator, tenant_column);
+        try buf.appendSlice(allocator,
+            \\ = 1, .
         );
         try buf.appendSlice(allocator, required_field);
         try buf.appendSlice(allocator,
@@ -640,7 +939,11 @@ pub fn generateModule(
     allocator: std.mem.Allocator,
     model_json: []const u8,
     out_dir: []const u8,
+    tenant_column: []const u8,
+    dialect: Dialect,
+    force: bool,
 ) !void {
+    if (!isSafeIdent(tenant_column) or isZigReserved(tenant_column)) return error.InvalidModel;
     const entities = try parseModel(allocator, model_json);
     defer {
         for (entities) |*e| {
@@ -654,6 +957,9 @@ pub fn generateModule(
         }
         allocator.free(entities);
     }
+    for (entities) |e| {
+        for (e.fields) |f| try validateFieldName(f.name, tenant_column);
+    }
 
     for (entities) |*e| {
         const P = try pascal(allocator, e.name);
@@ -666,11 +972,11 @@ pub fn generateModule(
             std.log.debug("zmodu saas: createDirPath({s}) failed ({s})", .{ mod_dir, @errorName(err) });
         };
 
-        try writeModFile(io, allocator, mod_dir, "model.zig", try emitModel(allocator, e, P));
-        try writeModFile(io, allocator, mod_dir, "persistence.zig", try emitPersistence(allocator, e, P));
-        try writeModFile(io, allocator, mod_dir, "service.zig", try emitService(allocator, e, P));
-        try writeModFile(io, allocator, mod_dir, "api.zig", try emitApi(allocator, e, P));
-        try writeModFile(io, allocator, mod_dir, "tests.zig", try emitTests(allocator, e, P));
+        try writeModFile(io, allocator, mod_dir, "model.zig", try emitModel(allocator, e, P, tenant_column), force);
+        try writeModFile(io, allocator, mod_dir, "persistence.zig", try emitPersistence(allocator, e, P, tenant_column, dialect), force);
+        try writeModFile(io, allocator, mod_dir, "service.zig", try emitService(allocator, e, P, tenant_column), force);
+        try writeModFile(io, allocator, mod_dir, "api.zig", try emitApi(allocator, e, P, tenant_column), force);
+        try writeModFile(io, allocator, mod_dir, "tests.zig", try emitTests(allocator, e, P, tenant_column), force);
 
         const mr = try emitModuleAndRoot(allocator, e);
         errdefer {
@@ -680,6 +986,15 @@ pub fn generateModule(
         {
             const mp = try std.fs.path.join(allocator, &.{ mod_dir, "module.zig" });
             defer allocator.free(mp);
+            if (!force) {
+                const existing = std.Io.Dir.cwd().openFile(io, mp, .{}) catch null;
+                if (existing) |f| {
+                    f.close(io);
+                    allocator.free(mr.module);
+                    allocator.free(mr.root);
+                    return error.RefuseOverwrite;
+                }
+            }
             const mf = try std.Io.Dir.cwd().createFile(io, mp, .{});
             defer mf.close(io);
             try mf.writeStreamingAll(io, mr.module);
@@ -687,6 +1002,14 @@ pub fn generateModule(
         {
             const rp = try std.fs.path.join(allocator, &.{ mod_dir, "root.zig" });
             defer allocator.free(rp);
+            if (!force) {
+                const existing = std.Io.Dir.cwd().openFile(io, rp, .{}) catch null;
+                if (existing) |f| {
+                    f.close(io);
+                    allocator.free(mr.root);
+                    return error.RefuseOverwrite;
+                }
+            }
             const rf = try std.Io.Dir.cwd().createFile(io, rp, .{});
             defer rf.close(io);
             try rf.writeStreamingAll(io, mr.root);
@@ -697,10 +1020,17 @@ pub fn generateModule(
     }
 }
 
-fn writeModFile(io: std.Io, allocator: std.mem.Allocator, mod_dir: []const u8, name: []const u8, content: []const u8) !void {
+fn writeModFile(io: std.Io, allocator: std.mem.Allocator, mod_dir: []const u8, name: []const u8, content: []const u8, force: bool) !void {
     defer allocator.free(content);
     const file_path = try std.fs.path.join(allocator, &.{ mod_dir, name });
     defer allocator.free(file_path);
+    if (!force) {
+        const existing = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch null;
+        if (existing) |f| {
+            f.close(io);
+            return error.RefuseOverwrite;
+        }
+    }
     const file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, content);
@@ -770,4 +1100,15 @@ test "parseModel rejects malformed JSON without panicking or leaking" {
     try std.testing.expectError(error.InvalidModel, parseModel(allocator, "[]"));
     try std.testing.expectError(error.InvalidModel, parseModel(allocator, "{\"entities\":1}"));
     try std.testing.expectError(error.InvalidModel, parseModel(allocator, "{\"entities\":[{\"name\":\"orders\",\"fields\":[{\"name\":\"a\",\"type\":\"string\"},{\"name\":123}]}]}"));
+}
+
+test "parseModel rejects credential-like columns instead of exposing them via CRUD" {
+    const allocator = std.testing.allocator;
+    const models = [_][]const u8{
+        "{\"entities\":[{\"name\":\"accounts\",\"fields\":[{\"name\":\"email\",\"type\":\"string\"},{\"name\":\"password_hash\",\"type\":\"string\"}]}]}",
+        "{\"entities\":[{\"name\":\"accounts\",\"fields\":[{\"name\":\"api_key\",\"type\":\"string\"}]}]}",
+        "{\"entities\":[{\"name\":\"accounts\",\"fields\":[{\"name\":\"apiKey\",\"type\":\"string\"}]}]}",
+        "{\"entities\":[{\"name\":\"accounts\",\"fields\":[{\"name\":\"ssn\",\"type\":\"string\"}]}]}",
+    };
+    for (models) |model| try std.testing.expectError(error.SensitiveColumnUnsupported, parseModel(allocator, model));
 }

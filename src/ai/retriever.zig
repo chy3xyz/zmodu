@@ -20,7 +20,7 @@ pub const Scope = struct {
     user_id: ?i64 = null,
 
     pub fn scoped(self: Scope) bool {
-        return (self.tenant_id orelse 0) != 0;
+        return (self.tenant_id orelse 0) > 0;
     }
 };
 
@@ -30,10 +30,9 @@ pub const Retriever = struct {
     retrieveFn: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator, query: []const u8, top_k: usize) anyerror![]RetrievedChunk,
     freeFn: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator, chunks: []RetrievedChunk) void = defaultFree,
     /// Scope-aware form. Set this when the index is shared between tenants;
-    /// `Agent` prefers it and passes the run's identity. Without it, a run that
-    /// **has** an identity falls back to `retrieveFn` and logs one warning per
-    /// process — the framework cannot filter an index it does not own, and
-    /// silently trusting the unscoped form is how cross-tenant context leaks.
+    /// `Agent.run` requires it whenever the run has a positive tenant id.
+    /// Without it, a tenant-scoped run returns `error.UnscopedRetriever`
+    /// instead of injecting unfiltered chunks into the prompt.
     retrieveScopedFn: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, scope: Scope, query: []const u8, top_k: usize) anyerror![]RetrievedChunk = null,
 
     pub fn retrieve(self: Retriever, allocator: std.mem.Allocator, query: []const u8, top_k: usize) ![]RetrievedChunk {
@@ -41,7 +40,8 @@ pub const Retriever = struct {
     }
 
     /// Scoped retrieval: uses the scope-aware callback when present, otherwise
-    /// falls back to the unscoped one (see `retrieveScopedFn`).
+    /// falls back to the unscoped one. `Agent.run` does not use that fallback
+    /// for a positive tenant id.
     pub fn retrieveScoped(self: Retriever, allocator: std.mem.Allocator, scope: Scope, query: []const u8, top_k: usize) ![]RetrievedChunk {
         if (self.retrieveScopedFn) |f| return f(self.ptr, allocator, scope, query, top_k);
         return self.retrieveFn(self.ptr, allocator, query, top_k);
@@ -264,6 +264,7 @@ test "Retriever.retrieveScoped falls back to the unscoped form when no scoped ca
 test "Scope.scoped treats the zero default as unscoped" {
     try std.testing.expect(!(Scope{}).scoped());
     try std.testing.expect(!(Scope{ .tenant_id = 0 }).scoped());
+    try std.testing.expect(!(Scope{ .tenant_id = -1 }).scoped());
     try std.testing.expect((Scope{ .tenant_id = 1 }).scoped());
 }
 

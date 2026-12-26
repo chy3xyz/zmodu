@@ -63,9 +63,9 @@ Scheduling skills (`zmodu.ai.registerScheduleSkills` with `*ScheduleCtx` in `use
 
 | Skill | Behaviour | Registration |
 |-------|-----------|--------------|
-| `kpi.query` | Query an application-registered metric by name (`KpiCtx`). A dispatch carrying `tenant_id` runs only `KpiMetric.tenant_sql` (single `?` tenant bind); without a declared tenant query it refuses rather than returning an unfiltered value | `ai.kpi.registerKpiSkills` |
+| `kpi.query` | Query an application-registered metric by name (`KpiCtx`). A dispatch carrying `tenant_id` runs only `KpiMetric.tenant_sql` (single-table `SELECT` with `{tenant_column} = ?` in `WHERE`); JOIN / comma-join, nested `SELECT`, `WITH`, and `HAVING`-only tenant binds are refused. Without a declared tenant query it refuses rather than returning an unfiltered value | `ai.kpi.registerKpiSkills` |
 | `approval.request` | Submit an approval through the application-registered chain (`subject` + `amount`); escalations enter the human queue. Requires `approval:decide` | `ai.approval_api.registerApprovalRequestSkills` |
-| `notification.send` | Deliver to a named channel (webhook, sink or outbox), channel allowlist enforced | `ai.notify.registerNotifySkills` |
+| `notification.send` | Deliver to a named channel (webhook, sink or outbox). `NotificationCtx.allowed` must list the channel; an empty list rejects every send | `ai.notify.registerNotifySkills` |
 
 Export the catalog with `zmodu.ai.skill_export.toSkillsJson` / `toOpenApi` (an application can expose them as HTTP endpoints), or from the CLI with `zmodu ai export-skills` / `zmodu ai openapi`.
 
@@ -76,8 +76,8 @@ Export the catalog with `zmodu.ai.skill_export.toSkillsJson` / `toOpenApi` (an a
 | Skill | Behaviour | Permission |
 |-------|-----------|------------|
 | `entity.create` / `entity.update` | Writes to an allowlisted entity and allowlisted columns (`EntitySpec.writable`); the tenant column is forced from context and the model cannot supply it; primary keys are rejected | `entity:write` |
-| `command.execute` | Submits an application-registered command through the transactional outbox; the idempotency key is `SkillContext.run_id` (missing run id is rejected); returns the event id | `command:execute` |
-| `report.generate` | Runs an application-registered aggregation report as CSV or JSON, capped at 100 rows, read-only | none |
+| `command.execute` | Submits an application-registered command through the transactional outbox; the idempotency key is `SkillContext.run_id` (missing run id is rejected); a tenant-scoped caller writes `event_outbox.tenant_id` from context and stamps that tenant on the envelope; tenant `<= 0` is refused; returns the event id | `command:execute` |
+| `report.generate` | Runs an application-registered aggregation report as CSV or JSON, capped at 100 rows. SQL must be `SELECT` / `WITH` with no `;`. A dispatch carrying `tenant_id` runs only `ReportSpec.tenant_sql` (single-table `SELECT` with `{tenant_column} = ?` in `WHERE`); JOIN / comma-join, nested `SELECT`, `WITH`, and `HAVING`-only tenant binds are refused. Without a declared tenant query it refuses rather than returning an unfiltered report | none |
 
 ## Admin and ops skills
 

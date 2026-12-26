@@ -143,6 +143,8 @@ pub fn verify(io: Io, allocator: std.mem.Allocator, options: Options) !Report {
         findings.deinit(allocator);
     }
 
+    try flagModuleSymlinks(io, allocator, options.root, "src/modules", &findings);
+    try flagModuleSymlinks(io, allocator, options.root, "src/apps", &findings);
     try checkDeclarations(allocator, modules.items, &findings);
     try scanImports(io, allocator, options, modules.items, &findings);
     try scanLayerImports(io, allocator, options.root, modules.items, &findings);
@@ -189,6 +191,41 @@ fn discover(
         var module = try parseModule(allocator, src, dir_rel, file);
         errdefer module.deinit(allocator);
         try out.append(allocator, module);
+    }
+}
+
+fn flagModuleSymlinks(
+    io: Io,
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    rel_root: []const u8,
+    out: *std.ArrayList(Finding),
+) !void {
+    const abs = try std.fs.path.join(allocator, &.{ root, rel_root });
+    defer allocator.free(abs);
+    var dir = Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .sym_link) continue;
+        const rel = try joinSlash(allocator, &.{ rel_root, entry.path });
+        defer allocator.free(rel);
+        try appendFinding(
+            allocator,
+            out,
+            "module-symlink",
+            std.fs.path.basename(entry.path),
+            "",
+            "",
+            rel,
+            rel,
+            "module path contains a symlink; doctor refuses to skip architecture checks",
+            true,
+        );
     }
 }
 
@@ -2020,6 +2057,53 @@ test "verify rejects an undeclared event and a duplicate schema owner" {
     try std.testing.expect(!flagged_created);
 }
 
+test "leftover batch31: directory symlink modules are a blocking finding" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "hidden/secret_mod");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hidden/secret_mod/persistence.zig",
+        .data = "pub const x = 1;\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hidden/secret_mod/api.zig",
+        .data =
+        \\const persistence = @import("persistence.zig");
+        \\pub const y = persistence.x;
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hidden/secret_mod/service.zig",
+        .data = "pub const z = 1;\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hidden/secret_mod/model.zig",
+        .data = "pub const M = struct {};\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hidden/secret_mod/module.zig",
+        .data =
+        \\pub const info = .{ .name = "secret_mod", .description = "x", .dependencies = &.{} };
+        \\pub fn init() !void {}
+        \\pub fn deinit() void {}
+        \\
+        ,
+    });
+    try tmp.dir.createDirPath(io, "src/modules");
+    try tmp.dir.symLink(io, "../../hidden/secret_mod", "src/modules/secret_mod", .{ .is_directory = true });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.ok());
+    try std.testing.expect(hasKind(report.findings, "module-symlink"));
+}
+
 test "verify accepts a nested aggregate directory and keeps its imports on the public surface" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2176,4 +2260,26 @@ test "domainFilePublic checks all allowed interfaces and domain+interface combin
     defer bad_report.deinit(allocator);
     try std.testing.expect(!bad_report.ok());
     try std.testing.expect(hasKind(bad_report.findings, "domain-import-not-allowed") or hasKind(bad_report.findings, "domain-private-file"));
+}
+
+test "doctor flags a symlinked module nested below a group directory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "hidden/secret_mod");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hidden/secret_mod/module.zig",
+        .data = "pub const info = .{ .name = \"secret_mod\", .description = \"x\", .dependencies = &.{} };\n",
+    });
+    try tmp.dir.createDirPath(io, "src/modules/group");
+    try tmp.dir.symLink(io, "../../../hidden/secret_mod", "src/modules/group/secret_mod", .{ .is_directory = true });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.ok());
+    try std.testing.expect(hasKind(report.findings, "module-symlink"));
 }

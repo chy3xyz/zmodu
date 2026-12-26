@@ -24,6 +24,6 @@ inline `col TYPE [NOT NULL] REFERENCES t(...)` both become an explicit
 must exist in the same module; drop the edge if you intentionally want it out
 of the graph.
 
-**Relations:** generated `schema.zig` does not import `zent.core.edge` by default (avoids unused-import warnings). When you add `.edges` to a schema, add `const edge = zent.core.edge;` next to the other imports in `schema.zig` (or extend `schema_imports.zig.tpl` in this repo if you want it always-on).
+**Relations:** when a table has a foreign key, generated `schema.zig` emits `const edge = zent.core.edge;` next to the other imports. Schemas without edges omit that alias so unused-import warnings stay quiet. If you add `.edges` by hand, add the same alias.
 
 Edit files here, then `zig build` the zigmodu repo to rebuild the `zmodu` CLI.

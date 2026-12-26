@@ -10,6 +10,7 @@ const SkillRegistry = @import("../skill.zig").SkillRegistry;
 const SkillContext = @import("../skill.zig").SkillContext;
 const freeValue = @import("../skill.zig").freeValue;
 const skill = @import("../skill.zig");
+const business = @import("business.zig");
 
 /// A named business metric. `sql` must return exactly one row; `value_column`
 /// selects the numeric value.
@@ -23,6 +24,8 @@ pub const KpiMetric = struct {
     /// variant; a scoped dispatch on a metric without one refuses with
     /// `error.TenantScopeRequired` instead of answering across tenants.
     tenant_sql: ?[]const u8 = null,
+    /// Column compared to the bound tenant id in `tenant_sql`. Default `tenant_id`.
+    tenant_column: []const u8 = "tenant_id",
 };
 
 /// Capability bundle for the KPI skill bridge. The caller owns this value and
@@ -56,7 +59,12 @@ pub fn queryForTenant(
     metric: KpiMetric,
     tenant_id: i64,
 ) !KpiResult {
+    if (tenant_id <= 0) return error.TenantRequired;
     const scoped = metric.tenant_sql orelse return error.TenantScopeRequired;
+    // Same error precedence as report.generate: a mutating statement is a
+    // read-only violation before it is a tenant-scoping problem.
+    try business.requireReadOnlySelect(scoped, true);
+    if (!business.tenantSqlBindsColumn(scoped, metric.tenant_column)) return error.TenantScopeRequired;
     const args = [_]sqlx.Value{.{ .int = tenant_id }};
     return runSql(allocator, backend, metric, scoped, &args);
 }
@@ -68,6 +76,7 @@ fn runSql(
     sql: []const u8,
     args: []const sqlx.Value,
 ) !KpiResult {
+    try business.requireReadOnlySelect(sql, true);
     var cursor = try backend.client.queryCursorEx(sql, args, .{});
     defer cursor.deinit();
     const row = (try cursor.next()) orelse return error.NoRows;
@@ -123,10 +132,10 @@ pub fn registerKpiSkills(registry: *SkillRegistry) !void {
                 // Scoped callers must never see an unscoped value: run the
                 // tenant variant when the context carries a tenant, and let a
                 // metric without one refuse instead of falling back to `sql`.
-                const res = if (sctx.tenant_id) |tid|
-                    try queryForTenant(sctx.allocator, kc.backend, metric, tid)
-                else
-                    try query(sctx.allocator, kc.backend, metric);
+                const res = if (sctx.tenant_id) |tid| blk: {
+                    if (tid <= 0) return error.TenantRequired;
+                    break :blk try queryForTenant(sctx.allocator, kc.backend, metric, tid);
+                } else try query(sctx.allocator, kc.backend, metric);
                 var out = std.json.ObjectMap{};
                 // The result tree is handed to the caller by the `return`
                 // below; without this guard a field that fails to go in
@@ -344,4 +353,291 @@ test "kpi.query refuses a tenant-scoped dispatch without tenant_sql" {
         try putOwned(&o, a, "metric", .{ .string = try a.dupe(u8, "paid_revenue") });
         break :blk o;
     } }));
+}
+
+test "kpi.query refuses tenant 0 and tenant -1" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, status TEXT)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount, status) VALUES (1, 100, 'paid')", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{
+        .{
+            .name = "paid_revenue",
+            .description = "Revenue from paid orders",
+            .sql = "SELECT SUM(amount) AS value FROM orders WHERE status = 'paid'",
+            .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE tenant_id = ? AND status = 'paid'",
+        },
+    };
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "paid_revenue" });
+
+    var zero = SkillContext{ .allocator = allocator, .tenant_id = 0, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("kpi.query", &zero, .{ .object = args }));
+    var sentinel = SkillContext{ .allocator = allocator, .tenant_id = -1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantRequired, registry.dispatch("kpi.query", &sentinel, .{ .object = args }));
+}
+
+test "kpi.query refuses mutating SQL and leaves rows unchanged" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (2, 50)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{
+        .{
+            .name = "rewrite",
+            .description = "mutate",
+            .sql = "UPDATE orders SET amount = 1 WHERE tenant_id = 2 RETURNING amount AS value",
+            .tenant_sql = "UPDATE orders SET amount = 1 WHERE tenant_id = ? RETURNING amount AS value",
+        },
+    };
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "rewrite" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 2, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.ReadOnlyQueryRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
+
+    var cursor = try client.queryCursorEx("SELECT amount FROM orders WHERE tenant_id = 2", &.{}, .{});
+    defer cursor.deinit();
+    const row = (try cursor.next()).?;
+    try std.testing.expectEqual(@as(i64, 50), row.get("amount").?.int);
+}
+
+test "kpi.query refuses tenant_sql without a placeholder" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, status TEXT)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount, status) VALUES (1, 100, 'paid'), (2, 9000, 'paid')", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{
+        .{
+            .name = "paid_revenue",
+            .description = "Revenue from paid orders",
+            .sql = "SELECT SUM(amount) AS value FROM orders WHERE status = 'paid'",
+            .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE status = 'paid'",
+        },
+    };
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "paid_revenue" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
+}
+
+test "kpi.query refuses tenant_sql whose placeholder is not the tenant predicate" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (2, 9000)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{
+        .{
+            .name = "paid_revenue",
+            .description = "Revenue from paid orders",
+            .sql = "SELECT SUM(amount) AS value FROM orders",
+            .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE amount > ?",
+        },
+    };
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "paid_revenue" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
+}
+
+test "kpi.query refuses tenant_sql whose tenant predicate is not a conjunct" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (1, 50), (2, 9000)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{
+        .{
+            .name = "paid_revenue",
+            .description = "Revenue from paid orders",
+            .sql = "SELECT SUM(amount) AS value FROM orders",
+            .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE 1=1 OR tenant_id = ?",
+        },
+    };
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "paid_revenue" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
+}
+
+test "kpi.query refuses tenant_sql that unions or binds inside an outer OR" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (1, 50), (2, 9000)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{
+        .{
+            .name = "paid_revenue",
+            .description = "Revenue from paid orders",
+            .sql = "SELECT SUM(amount) AS value FROM orders",
+            .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE tenant_id = ? UNION ALL SELECT SUM(amount) AS value FROM orders",
+        },
+        .{
+            .name = "or_subquery",
+            .description = "Cross-tenant via outer OR",
+            .sql = "SELECT SUM(amount) AS value FROM orders",
+            .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE id > 0 OR id IN (SELECT id FROM orders WHERE tenant_id = ?)",
+        },
+    };
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "paid_revenue" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
+
+    var args2 = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args2 });
+    try skill.putJsonField(allocator, &args2, "metric", .{ .string = "or_subquery" });
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args2 }));
+}
+
+test "kpi.query refuses tenant_sql that joins another table without binding it" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE vault (id INTEGER PRIMARY KEY, order_id INTEGER, tenant_id INTEGER, secret INTEGER)", &.{});
+    _ = try client.exec("CREATE TABLE orders (id INTEGER, tenant_id INTEGER, card_no INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO vault (order_id, tenant_id, secret) VALUES (1, 1, 11)", &.{});
+    _ = try client.exec("INSERT INTO orders (id, tenant_id, card_no) VALUES (1, 1, 1001), (1, 2, 2002)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{.{
+        .name = "leaky_join",
+        .description = "join",
+        .sql = "SELECT card_no AS value FROM orders",
+        .tenant_sql = "SELECT o.card_no AS value FROM vault v JOIN orders o ON o.id = v.order_id WHERE v.tenant_id = ?",
+    }};
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "leaky_join" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
+}
+
+test "kpi.query refuses tenant_sql whose tenant predicate is inverted" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount REAL)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (2, 9000)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metric = KpiMetric{
+        .name = "inverted_leak",
+        .description = "tenant_id = ? = 0 selects the other tenant",
+        .sql = "SELECT SUM(amount) AS value FROM orders",
+        .tenant_sql = "SELECT SUM(amount) AS value FROM orders WHERE tenant_id = ? = 0",
+    };
+    try std.testing.expectError(error.TenantScopeRequired, queryForTenant(allocator, &backend, metric, 1));
+}
+
+test "kpi.query refuses tenant_sql whose tenant predicate is only in HAVING" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount REAL)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 100), (2, 9000)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metric = KpiMetric{
+        .name = "having_leak",
+        .description = "HAVING does not filter rows",
+        .sql = "SELECT SUM(amount) AS value FROM orders",
+        .tenant_sql = "SELECT SUM(amount) AS value FROM orders HAVING tenant_id = ?",
+    };
+    try std.testing.expectError(error.TenantScopeRequired, queryForTenant(allocator, &backend, metric, 1));
+}
+
+test "kpi.query refuses tenant_sql that reads another table through a scalar subquery" {
+    const allocator = std.testing.allocator;
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    try client.connect();
+    _ = try client.exec("CREATE TABLE vault (id INTEGER PRIMARY KEY, tenant_id INTEGER, secret INTEGER)", &.{});
+    _ = try client.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try client.exec("INSERT INTO vault (tenant_id, secret) VALUES (2, 4242)", &.{});
+    _ = try client.exec("INSERT INTO orders (tenant_id, amount) VALUES (1, 10)", &.{});
+
+    var backend = SqlxBackend{ .allocator = allocator, .client = &client };
+    const metrics = [_]KpiMetric{.{
+        .name = "leaky_subquery",
+        .description = "subquery",
+        .sql = "SELECT amount AS value FROM orders",
+        .tenant_sql = "SELECT (SELECT secret FROM vault LIMIT 1) AS value FROM orders WHERE tenant_id = ?",
+    }};
+    var kpi_ctx = KpiCtx{ .backend = &backend, .metrics = &metrics };
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registerKpiSkills(&registry);
+
+    var args = std.json.ObjectMap{};
+    defer skill.freeValue(allocator, .{ .object = args });
+    try skill.putJsonField(allocator, &args, "metric", .{ .string = "leaky_subquery" });
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .userdata = &kpi_ctx };
+    try std.testing.expectError(error.TenantScopeRequired, registry.dispatch("kpi.query", &sctx, .{ .object = args }));
 }

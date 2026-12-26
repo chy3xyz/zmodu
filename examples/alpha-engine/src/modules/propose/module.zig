@@ -44,7 +44,8 @@ pub fn Module(comptime Exec: type) type {
         /// `agent_worker` test does the same). Building a real `AiProvider` here
         /// would be the network dependency the spec refuses; the seam is the
         /// executor, not the provider.
-        var agent = ai.Agent{ .provider = undefined, .registry = undefined, .name = "day-end-propose" };
+        var agent_guard = ai.Guard.init(.{});
+        var agent = ai.Agent{ .provider = undefined, .registry = undefined, .name = "day-end-propose", .guard = &agent_guard };
         var run: Run = undefined;
         var agent_worker: ?*AgentHandle = null;
 

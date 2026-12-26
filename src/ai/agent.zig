@@ -12,6 +12,7 @@ const retriever_mod = @import("retriever.zig");
 const quota_mod = @import("quota.zig");
 const tokenizer = @import("tokenizer.zig");
 const guard_mod = @import("guard.zig");
+const replay_mod = @import("replay.zig");
 const memory_mod = @import("memory.zig");
 const Sequencer = @import("../runtime.zig").Sequencer;
 const Time = @import("../core/Time.zig");
@@ -52,12 +53,14 @@ pub const AgentResult = struct {
     budget_exhausted: bool = false,
     /// Set when the run stopped early because the handle was canceled.
     canceled: bool = false,
+    /// Set when the run stopped because `max_steps` was exhausted.
+    max_steps_exceeded: bool = false,
 
     pub fn deinit(self: *AgentResult, allocator: std.mem.Allocator) void {
         if (self.owned_answer and self.answer.len > 0) allocator.free(self.answer);
         if (self.owned_reasoning and self.reasoning.len > 0) allocator.free(self.reasoning);
         if (self.owned_model and self.model.len > 0) allocator.free(self.model);
-        self.* = .{ .answer = "", .steps = 0, .budget_exhausted = false, .canceled = false };
+        self.* = .{ .answer = "", .steps = 0, .budget_exhausted = false, .canceled = false, .max_steps_exceeded = false };
     }
 };
 
@@ -68,16 +71,6 @@ pub const ToolApproval = enum {
 };
 
 /// Optional observation hooks (metrics / tracing / logs / approval).
-/// One warning per process: a scoped run on a retriever without the scoped
-/// callback means the index cannot be filtered by the framework, and a shared
-/// index answering across tenants is how RAG context leaks into another
-/// tenant's prompt.
-var warned_unscoped_retriever = std.atomic.Value(bool).init(false);
-fn warnUnscopedRetriever(agent_name: []const u8) void {
-    if (warned_unscoped_retriever.swap(true, .monotonic)) return;
-    std.log.warn("[Agent:{s}] a tenant-scoped run uses a retriever without retrieveScopedFn; the framework cannot filter a shared index — set Retriever.retrieveScopedFn", .{agent_name});
-}
-
 pub const AgentHooks = struct {
     ctx: ?*anyopaque = null,
     on_step: ?*const fn (ctx: ?*anyopaque, step: usize, tool_calls: usize) void = null,
@@ -109,6 +102,7 @@ pub const AgentMetrics = struct {
     tool_calls: std.atomic.Value(usize) = .init(0),
     tool_errors: std.atomic.Value(usize) = .init(0),
     tool_denied: std.atomic.Value(usize) = .init(0),
+    shadow_intercepted: std.atomic.Value(usize) = .init(0),
     max_steps_hits: std.atomic.Value(usize) = .init(0),
     budget_exhausted: std.atomic.Value(usize) = .init(0),
     canceled: std.atomic.Value(usize) = .init(0),
@@ -122,6 +116,7 @@ pub const AgentMetrics = struct {
             .tool_calls = self.tool_calls.load(.monotonic),
             .tool_errors = self.tool_errors.load(.monotonic),
             .tool_denied = self.tool_denied.load(.monotonic),
+            .shadow_intercepted = self.shadow_intercepted.load(.monotonic),
             .max_steps_hits = self.max_steps_hits.load(.monotonic),
             .budget_exhausted = self.budget_exhausted.load(.monotonic),
             .canceled = self.canceled.load(.monotonic),
@@ -135,6 +130,7 @@ pub const AgentMetrics = struct {
         tool_calls: usize = 0,
         tool_errors: usize = 0,
         tool_denied: usize = 0,
+        shadow_intercepted: usize = 0,
         max_steps_hits: usize = 0,
         budget_exhausted: usize = 0,
         canceled: usize = 0,
@@ -170,6 +166,9 @@ pub const AgentMetrics = struct {
         try buf.print(allocator, "# HELP zigmodu_ai_agent_tool_denied_total Tools denied by approval gate.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_tool_denied_total counter\n", .{});
         try buf.print(allocator, "zigmodu_ai_agent_tool_denied_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.tool_denied.load(.monotonic) });
+        try buf.print(allocator, "# HELP zigmodu_ai_agent_shadow_intercepted_total Execute tools intercepted by shadow mode.\n", .{});
+        try buf.print(allocator, "# TYPE zigmodu_ai_agent_shadow_intercepted_total counter\n", .{});
+        try buf.print(allocator, "zigmodu_ai_agent_shadow_intercepted_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.shadow_intercepted.load(.monotonic) });
         try buf.print(allocator, "# HELP zigmodu_ai_agent_max_steps_hits_total Runs stopped by max_steps.\n", .{});
         try buf.print(allocator, "# TYPE zigmodu_ai_agent_max_steps_hits_total counter\n", .{});
         try buf.print(allocator, "zigmodu_ai_agent_max_steps_hits_total{{agent=\"{s}\"}} {d}\n", .{ safe_name, self.max_steps_hits.load(.monotonic) });
@@ -218,6 +217,17 @@ fn formatToolResult(allocator: std.mem.Allocator, limit: usize, result: std.json
 /// is mapped to a stable code so the model can branch without parsing Zig
 /// error names. Anything else keeps the legacy `{"error":"Name"}` shape — an
 /// unknown error is still reported, never swallowed.
+/// Deterministic structured JSON result fed back to the LLM when `.shadow`
+/// mode intercepts a permitted `execute` tool call, so the model can conclude
+/// gracefully and report what it would have done.
+fn formatShadowResult(allocator: std.mem.Allocator, tool_name: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .shadow = true,
+        .would_execute = true,
+        .tool = tool_name,
+    }, .{});
+}
+
 fn formatToolError(allocator: std.mem.Allocator, err: anyerror, failure: ?skill_mod.ToolFailure) ![]const u8 {
     const Payload = struct {
         @"error": struct { code: []const u8, message: []const u8, retryable: bool },
@@ -291,6 +301,9 @@ pub const Spec = struct {
     retriever: ?Retriever = null,
     context: ?*ContextManager = null,
     audit: ?*AgentAuditLog = null,
+    /// Optional shadow/enforce trace recorder. When set, `run` writes a
+    /// replayable JSONL event stream (`ai.replay`) for the run.
+    trace: ?*replay_mod.TraceLog = null,
     hooks: AgentHooks = .{},
 
     pub fn build(self: Spec) Agent {
@@ -313,6 +326,7 @@ pub const Spec = struct {
             .retriever = self.retriever,
             .context = self.context,
             .audit = self.audit,
+            .trace = self.trace,
             .hooks = self.hooks,
         };
     }
@@ -385,6 +399,8 @@ pub const Agent = struct {
     hooks: AgentHooks = .{},
     metrics: AgentMetrics = .{},
     audit: ?*AgentAuditLog = null,
+    /// Optional replay trace. Null (default) records nothing.
+    trace: ?*replay_mod.TraceLog = null,
     /// Optional durable run-audit store; every run writes one row (kind=agent).
     audit_store: ?*run_audit_mod.RunAuditStore = null,
     /// Optional RAG: retrieve(goal) and prepend formatted context to the system message.
@@ -411,10 +427,60 @@ pub const Agent = struct {
         max_steps: usize,
     ) !AgentResult {
         if (max_steps == 0) return error.InvalidMaxSteps;
+        if (skill_ctx.tenant_id) |tid| {
+            if (tid <= 0) return error.TenantRequired;
+            if (self.retriever) |r| {
+                if (r.retrieveScopedFn == null) return error.UnscopedRetriever;
+            }
+        }
+        if (skill_ctx.user_id) |uid| {
+            if (uid <= 0) return error.UserRequired;
+        }
         _ = self.metrics.runs.fetchAdd(1, .monotonic);
         if (self.audit) |log| {
             log.record(.run_start, "", goal, skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
         }
+        var trace_run_id: []const u8 = "";
+        defer if (trace_run_id.len > 0) allocator.free(trace_run_id);
+        const previous_run_id = skill_ctx.run_id;
+        defer skill_ctx.run_id = previous_run_id;
+        var owned_skill_run_id: []const u8 = "";
+        defer if (owned_skill_run_id.len > 0) allocator.free(owned_skill_run_id);
+        if (self.trace != null) {
+            const seq = run_id_seq.next();
+            trace_run_id = try allocator.print("agent-{d}-{d}", .{ Time.monotonicNowMilliseconds(), seq });
+            self.trace.?.beginRun(
+                trace_run_id,
+                goal,
+                skill_ctx.tenant_id orelse audit_mod.unscoped_identity,
+                skill_ctx.user_id orelse audit_mod.unscoped_identity,
+            );
+        }
+        if (skill_ctx.run_id == null or skill_ctx.run_id.?.len == 0) {
+            if (trace_run_id.len > 0) {
+                skill_ctx.run_id = trace_run_id;
+            } else {
+                owned_skill_run_id = try allocator.print("agent-{d}-{d}", .{ Time.monotonicNowMilliseconds(), run_id_seq.next() });
+                skill_ctx.run_id = owned_skill_run_id;
+            }
+        }
+        var steps: usize = 0;
+        var prompt_tokens_total: u64 = 0;
+        var completion_tokens_total: u64 = 0;
+        var trace_closed = false;
+        errdefer if (!trace_closed and trace_run_id.len > 0) {
+            if (self.trace) |trace| {
+                trace.finishRun(
+                    trace_run_id,
+                    "Agent stopped: error",
+                    steps,
+                    prompt_tokens_total + completion_tokens_total,
+                    "error",
+                    skill_ctx.tenant_id orelse audit_mod.unscoped_identity,
+                    skill_ctx.user_id orelse audit_mod.unscoped_identity,
+                );
+            }
+        };
         const started_ms = Time.monotonicNowMilliseconds();
 
         const tools_json = try self.registry.toOpenAiFunctionsAlloc(allocator);
@@ -437,24 +503,21 @@ pub const Agent = struct {
                 .tenant_id = skill_ctx.tenant_id,
                 .user_id = skill_ctx.user_id,
             };
-            if (retrieval_scope.scoped() and r.retrieveScopedFn == null) warnUnscopedRetriever(self.name);
-            const retrieved = if (retrieval_scope.scoped())
-                r.retrieveScoped(allocator, retrieval_scope, goal, self.retrieve_top_k)
+            const chunks = if (retrieval_scope.scoped())
+                try r.retrieveScoped(allocator, retrieval_scope, goal, self.retrieve_top_k)
             else
-                r.retrieve(allocator, goal, self.retrieve_top_k);
-            if (retrieved) |chunks| {
-                defer r.free(allocator, chunks);
-                if (chunks.len > 0) {
-                    const ctx_block = try retriever_mod.KeywordRetriever.formatContext(allocator, chunks);
-                    defer allocator.free(ctx_block);
-                    const merged = try appendTakenString(
-                        allocator,
-                        &owned_strs,
-                        try allocator.print("{s}\n\n{s}", .{ self.system_prompt, ctx_block }),
-                    );
-                    system_content = merged;
-                }
-            } else |_| {}
+                try r.retrieve(allocator, goal, self.retrieve_top_k);
+            defer r.free(allocator, chunks);
+            if (chunks.len > 0) {
+                const ctx_block = try retriever_mod.KeywordRetriever.formatContext(allocator, chunks);
+                defer allocator.free(ctx_block);
+                const merged = try appendTakenString(
+                    allocator,
+                    &owned_strs,
+                    try allocator.print("{s}\n\n{s}", .{ self.system_prompt, ctx_block }),
+                );
+                system_content = merged;
+            }
         }
         // Memory is recalled *after* the retriever and merged the same way, so
         // long-term facts about this identity ride along with the retrieved
@@ -486,12 +549,9 @@ pub const Agent = struct {
             owned_tool_call_slices.deinit(allocator);
         }
 
-        var steps: usize = 0;
         // Provider-reported usage, accumulated per LLM step for the durable
         // run-audit row (the in-memory `TokenQuota` cannot answer a bill after
         // a restart).
-        var prompt_tokens_total: u64 = 0;
-        var completion_tokens_total: u64 = 0;
         var budget_stopped = false;
         var canceled_stopped = false;
         var span: ?*DistributedTracer.Span = null;
@@ -555,6 +615,19 @@ pub const Agent = struct {
                 if (self.audit) |log| {
                     log.record(.run_finish, "", resp.content, skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                 }
+                if (self.trace) |trace| {
+                    const stop_reason: []const u8 = if (canceled_stopped) "canceled" else if (budget_stopped) "budget_exhausted" else "done";
+                    trace.finishRun(
+                        trace_run_id,
+                        resp.content,
+                        steps + 1,
+                        prompt_tokens_total + completion_tokens_total,
+                        stop_reason,
+                        skill_ctx.tenant_id orelse audit_mod.unscoped_identity,
+                        skill_ctx.user_id orelse audit_mod.unscoped_identity,
+                    );
+                    trace_closed = true;
+                }
                 try self.recordRunAudit(allocator, skill_ctx, steps + 1, started_ms, if (budget_stopped) "budget_exhausted" else if (canceled_stopped) "canceled" else "completed", if (resp.model.len > 0) resp.model else null, prompt_tokens_total, completion_tokens_total);
                 // Each of these three is owned until the `return` hands them
                 // over; the `errdefer`s fire only if a later dupe fails, so a
@@ -600,7 +673,7 @@ pub const Agent = struct {
             });
 
             if (self.parallelEligible(tc_copy)) {
-                try self.runToolCallsParallel(allocator, skill_ctx, tc_copy, &messages, &owned_strs);
+                try self.runToolCallsParallel(allocator, skill_ctx, tc_copy, &messages, &owned_strs, trace_run_id);
             } else for (tc_copy) |tc| {
                 _ = self.metrics.tool_calls.fetchAdd(1, .monotonic);
 
@@ -615,12 +688,33 @@ pub const Agent = struct {
                         // this gate is about authority, and double-charging the
                         // same tokens twice would only make both limits lie.
                         const decision = g.check(tool.action, tc.name, 0);
+                        if (decision == .shadow_would_execute) {
+                            _ = self.metrics.shadow_intercepted.fetchAdd(1, .monotonic);
+                            if (self.hooks.on_tool) |tcb| tcb(self.hooks.ctx, tc.name, false);
+                            if (self.audit) |log| {
+                                log.record(.tool_denied, tc.name, @tagName(decision), skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
+                            }
+                            self.traceTool(trace_run_id, tc.name, tool.action, true, decision, .shadow_intercepted, skill_ctx);
+                            const shadow_s = try appendTakenString(
+                                allocator,
+                                &owned_strs,
+                                try formatShadowResult(allocator, tc.name),
+                            );
+                            const tid = try appendOwnedString(allocator, &owned_strs, tc.id);
+                            try messages.append(allocator, .{
+                                .role = "tool",
+                                .tool_call_id = tid,
+                                .content = shadow_s,
+                            });
+                            continue;
+                        }
                         if (decision != .allowed) {
                             _ = self.metrics.tool_denied.fetchAdd(1, .monotonic);
                             if (self.hooks.on_tool) |tcb| tcb(self.hooks.ctx, tc.name, false);
                             if (self.audit) |log| {
                                 log.record(.tool_denied, tc.name, @tagName(decision), skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                             }
+                            self.traceTool(trace_run_id, tc.name, tool.action, true, decision, .denied, skill_ctx);
                             // Machine-readable reason so the model can pivot
                             // (a denied `execute` is a cue to propose).
                             const err_s = try appendTakenString(
@@ -649,6 +743,8 @@ pub const Agent = struct {
                         if (self.audit) |log| {
                             log.record(.tool_denied, tc.name, "denied", skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                         }
+                        const hooked = self.toolClass(tc.name);
+                        self.traceTool(trace_run_id, tc.name, hooked.action, hooked.known, .allowed, .hook_denied, skill_ctx);
                         const err_s = try appendOwnedString(allocator, &owned_strs, "{\"error\":\"ToolDenied\"}");
                         const tid = try appendOwnedString(allocator, &owned_strs, tc.id);
                         try messages.append(allocator, .{
@@ -693,6 +789,8 @@ pub const Agent = struct {
                     if (self.audit) |log| {
                         log.record(.tool_err, tc.name, @errorName(err), skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                     }
+                    const failed = self.toolClass(tc.name);
+                    self.traceTool(trace_run_id, tc.name, failed.action, failed.known, .allowed, .failed, skill_ctx);
                     const err_s = try appendTakenString(
                         allocator,
                         &owned_strs,
@@ -711,6 +809,8 @@ pub const Agent = struct {
                 if (self.audit) |log| {
                     log.record(.tool_ok, tc.name, "", skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                 }
+                const ran = self.toolClass(tc.name);
+                self.traceTool(trace_run_id, tc.name, ran.action, ran.known, .allowed, .executed, skill_ctx);
                 // `result` (and everything under it) is owned by `call_arena`;
                 // only the serialized copy is kept. No per-value free — the
                 // arena releases the whole tree, which is also why the old
@@ -735,9 +835,21 @@ pub const Agent = struct {
         if (self.audit) |log| {
             log.record(if (max_steps_hit) .run_max_steps else .run_finish, "", stop_detail, skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
         }
+        if (self.trace) |trace| {
+            trace.finishRun(
+                trace_run_id,
+                stop_detail,
+                steps,
+                prompt_tokens_total + completion_tokens_total,
+                stop_status,
+                skill_ctx.tenant_id orelse audit_mod.unscoped_identity,
+                skill_ctx.user_id orelse audit_mod.unscoped_identity,
+            );
+            trace_closed = true;
+        }
         try self.recordRunAudit(allocator, skill_ctx, steps, started_ms, stop_status, null, prompt_tokens_total, completion_tokens_total);
         const stop_msg = try allocator.dupe(u8, stop_detail);
-        return .{ .answer = stop_msg, .steps = steps, .owned_answer = true, .budget_exhausted = budget_stopped, .canceled = canceled_stopped };
+        return .{ .answer = stop_msg, .steps = steps, .owned_answer = true, .budget_exhausted = budget_stopped, .canceled = canceled_stopped, .max_steps_exceeded = max_steps_hit };
     }
 
     /// All-or-nothing: a step runs concurrently only when every call targets a
@@ -767,13 +879,15 @@ pub const Agent = struct {
         calls: []const AiProvider.ToolCall,
         messages: *std.ArrayList(AiProvider.ChatMsg),
         owned_strs: *std.ArrayList([]const u8),
+        trace_run_id: []const u8,
     ) !void {
         const io = self.io.?;
         const State = struct {
             call: ?*ParallelCall = null,
-            /// Set when the call was refused before dispatch: `guard` carries
-            /// the decision tag, `hook` is the per-run approval saying no.
-            denial: ?union(enum) { guard: []const u8, hook } = null,
+            /// Set when the call was refused or intercepted before dispatch:
+            /// `guard` carries the decision tag, `shadow` marks a shadow-mode
+            /// `execute` interception, `hook` is the per-run approval saying no.
+            denial: ?union(enum) { guard: []const u8, shadow, hook } = null,
         };
         const states = try allocator.alloc(State, calls.len);
         defer {
@@ -792,6 +906,10 @@ pub const Agent = struct {
             if (self.guard) |g| {
                 if (self.registry.get(tc.name)) |tool| {
                     const decision = g.check(tool.action, tc.name, 0);
+                    if (decision == .shadow_would_execute) {
+                        states[i].denial = .shadow;
+                        continue;
+                    }
                     if (decision != .allowed) {
                         states[i].denial = .{ .guard = @tagName(decision) };
                         continue;
@@ -840,16 +958,35 @@ pub const Agent = struct {
 
         for (calls, 0..) |tc, i| {
             if (states[i].denial) |d| {
-                _ = self.metrics.tool_denied.fetchAdd(1, .monotonic);
+                switch (d) {
+                    .shadow => _ = self.metrics.shadow_intercepted.fetchAdd(1, .monotonic),
+                    .guard, .hook => _ = self.metrics.tool_denied.fetchAdd(1, .monotonic),
+                }
                 if (self.hooks.on_tool) |cb| cb(self.hooks.ctx, tc.name, false);
                 if (self.audit) |log| {
                     log.record(.tool_denied, tc.name, switch (d) {
                         .guard => |tag| tag,
+                        .shadow => @tagName(guard_mod.Decision.shadow_would_execute),
                         .hook => "denied",
                     }, skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                 }
+                const klass = self.toolClass(tc.name);
+                switch (d) {
+                    .shadow => self.traceTool(trace_run_id, tc.name, klass.action, klass.known, .shadow_would_execute, .shadow_intercepted, skill_ctx),
+                    .guard => |tag| self.traceTool(
+                        trace_run_id,
+                        tc.name,
+                        klass.action,
+                        klass.known,
+                        std.meta.stringToEnum(guard_mod.Decision, tag) orelse .denied_not_listed,
+                        .denied,
+                        skill_ctx,
+                    ),
+                    .hook => self.traceTool(trace_run_id, tc.name, klass.action, klass.known, .allowed, .hook_denied, skill_ctx),
+                }
                 const content = switch (d) {
                     .guard => |tag| try appendTakenString(allocator, owned_strs, try allocator.print("{{\"error\":\"ToolDenied\",\"reason\":\"{s}\"}}", .{tag})),
+                    .shadow => try appendTakenString(allocator, owned_strs, try formatShadowResult(allocator, tc.name)),
                     .hook => try appendOwnedString(allocator, owned_strs, "{\"error\":\"ToolDenied\"}"),
                 };
                 const tid = try appendOwnedString(allocator, owned_strs, tc.id);
@@ -864,6 +1001,8 @@ pub const Agent = struct {
                 if (self.audit) |log| {
                     log.record(.tool_err, tc.name, @errorName(err), skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
                 }
+                const failed = self.toolClass(tc.name);
+                self.traceTool(trace_run_id, tc.name, failed.action, failed.known, .allowed, .failed, skill_ctx);
                 const content = try appendTakenString(allocator, owned_strs, try formatToolError(allocator, err, call.ctx.failure));
                 const tid = try appendOwnedString(allocator, owned_strs, tc.id);
                 try messages.append(allocator, .{ .role = "tool", .tool_call_id = tid, .content = content });
@@ -874,6 +1013,8 @@ pub const Agent = struct {
             if (self.audit) |log| {
                 log.record(.tool_ok, tc.name, "", skill_ctx.tenant_id orelse audit_mod.unscoped_identity, skill_ctx.user_id orelse audit_mod.unscoped_identity);
             }
+            const ran = self.toolClass(tc.name);
+            self.traceTool(trace_run_id, tc.name, ran.action, ran.known, .allowed, .executed, skill_ctx);
             const content = try appendTakenString(allocator, owned_strs, try formatToolResult(allocator, self.tool_result_limit_bytes, call.result.?));
             const tid = try appendOwnedString(allocator, owned_strs, tc.id);
             try messages.append(allocator, .{ .role = "tool", .tool_call_id = tid, .content = content });
@@ -901,6 +1042,37 @@ pub const Agent = struct {
             std.log.warn("[Agent:{s}] memory recall failed: {}", .{ self.name, err });
             break :blk null;
         };
+    }
+
+    const ToolClass = struct { action: guard_mod.Action, known: bool };
+
+    fn toolClass(self: *Agent, name: []const u8) ToolClass {
+        if (self.registry.get(name)) |tool| return .{ .action = tool.action, .known = true };
+        return .{ .action = .execute, .known = false };
+    }
+
+    fn traceTool(
+        self: *Agent,
+        run_id: []const u8,
+        name: []const u8,
+        action: guard_mod.Action,
+        action_known: bool,
+        decision: guard_mod.Decision,
+        outcome: replay_mod.ToolOutcome,
+        skill_ctx: *SkillContext,
+    ) void {
+        const log = self.trace orelse return;
+        if (run_id.len == 0) return;
+        log.recordTool(
+            run_id,
+            name,
+            action,
+            action_known,
+            decision,
+            outcome,
+            skill_ctx.tenant_id orelse audit_mod.unscoped_identity,
+            skill_ctx.user_id orelse audit_mod.unscoped_identity,
+        );
     }
 
     fn recordRunAudit(
@@ -1274,7 +1446,10 @@ const MockAgentServer = struct {
                     if (n == 0) break;
                     const body = body_for(ctx.calls.fetchAdd(1, .monotonic));
                     var hbuf: [2048]u8 = undefined;
-                    const resp = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch break;
+                    const resp = if (body.len == 0)
+                        std.fmt.bufPrint(&hbuf, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail", .{}) catch break
+                    else
+                        std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch break;
                     _ = std.posix.system.write(accepted.socket.handle, resp.ptr, resp.len);
                 }
             }
@@ -1288,8 +1463,11 @@ const MockAgentServer = struct {
     }
 
     fn deinit(self: *MockAgentServer) void {
-        self.thread.join();
+        // Close the listener first. `accept` otherwise blocks forever when the
+        // test returns before any client connects (`Agent.run` refusing a
+        // negative tenant is one such path), and `join` never returns.
         self.server.deinit(std.testing.io);
+        self.thread.join();
         self.allocator.destroy(self.calls);
         self.allocator.destroy(self.state);
     }
@@ -1303,6 +1481,12 @@ const mock_tool_call_body =
 ;
 const mock_final_body =
     \\data: {"choices":[{"delta":{"content":"done"}}]}
+    \\
+    \\data: [DONE]
+    \\
+;
+const mock_tool_with_usage =
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ping","arguments":"{}"}}]}}],"usage":{"prompt_tokens":11,"completion_tokens":3}}
     \\
     \\data: [DONE]
     \\
@@ -1705,7 +1889,7 @@ test "parallel batch overlaps sleeps and keeps call order" {
     var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .user_id = 2 };
 
     const started = @import("../core/Time.zig").monotonicNowMilliseconds();
-    try agent.runToolCallsParallel(allocator, &sctx, &calls, &messages, &owned);
+    try agent.runToolCallsParallel(allocator, &sctx, &calls, &messages, &owned, "");
     const elapsed = @import("../core/Time.zig").monotonicNowMilliseconds() - started;
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
@@ -1742,7 +1926,7 @@ test "parallel batch appends denials in call order and still runs the allowed ca
         owned.deinit(allocator);
     }
     var sctx = SkillContext{ .allocator = allocator };
-    try agent.runToolCallsParallel(allocator, &sctx, &calls, &messages, &owned);
+    try agent.runToolCallsParallel(allocator, &sctx, &calls, &messages, &owned, "");
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqualStrings("id-1", messages.items[0].tool_call_id.?);
@@ -1794,7 +1978,7 @@ test "parallel batch honours max_parallel_tools (cap 1 serialises)" {
     }
     var sctx = SkillContext{ .allocator = allocator };
 
-    try agent.runToolCallsParallel(allocator, &sctx, &calls, &messages, &owned);
+    try agent.runToolCallsParallel(allocator, &sctx, &calls, &messages, &owned, "");
     try std.testing.expectEqual(@as(usize, 4), messages.items.len);
     // A cap of one means the handlers never overlap, however they are
     // scheduled — the assertion is independent of runner speed.
@@ -1845,4 +2029,349 @@ test "AgentMetrics.toPrometheusFormat escapes special characters in agent label"
     const out = try m.toPrometheusFormat(allocator, "bad\"name\\line\n");
     defer allocator.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "agent=\"bad\\\"name\\\\line\\n\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zigmodu_ai_agent_shadow_intercepted_total") != null);
+}
+
+test "formatShadowResult produces valid JSON and escapes tool name" {
+    const allocator = std.testing.allocator;
+    const out = try formatShadowResult(allocator, "order.\"submit\"");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("{\"shadow\":true,\"would_execute\":true,\"tool\":\"order.\\\"submit\\\"\"}", out);
+}
+
+test "Agent.run shadow mode runs read tools and intercepts execute tools" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    const State = struct {
+        var read_calls: usize = 0;
+        var exec_calls: usize = 0;
+    };
+    State.read_calls = 0;
+    State.exec_calls = 0;
+
+    const mock_read_call =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const mock_exec_call =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"order.submit","arguments":"{}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+
+    var server = try MockAgentServer.start(allocator, std.testing.io, struct {
+        fn f(call: u32) []const u8 {
+            return switch (call) {
+                0 => mock_read_call,
+                1 => mock_exec_call,
+                else => mock_final_body,
+            };
+        }
+    }.f);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/chat/completions", .{server.port()});
+    var http = @import("../http/HttpClient.zig").HttpClient.init(allocator, std.testing.io, 1, 5000);
+    defer http.deinit();
+    var provider = provider_mod.AiProvider.init(allocator, &http, url, "Bearer sk", "mock");
+
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registry.register(.{
+        .name = "lookup",
+        .description = "read production data",
+        .parameters = &.{},
+        .action = .read,
+        .handler = struct {
+            fn h(c: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+                State.read_calls += 1;
+                var obj = std.json.ObjectMap{};
+                try obj.put(c.allocator, try c.allocator.dupe(u8, "price"), .{ .integer = 42 });
+                return .{ .object = obj };
+            }
+        }.h,
+    });
+    try registry.register(.{
+        .name = "order.submit",
+        .description = "submit live order",
+        .parameters = &.{},
+        .action = .execute,
+        .handler = struct {
+            fn h(c: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+                State.exec_calls += 1;
+                var obj = std.json.ObjectMap{};
+                try obj.put(c.allocator, try c.allocator.dupe(u8, "submitted"), .{ .bool = true });
+                return .{ .object = obj };
+            }
+        }.h,
+    });
+
+    var guard = guard_mod.Guard.init(.{
+        .allow = &.{ "lookup", "order.submit" },
+        .allow_execute = true,
+        .mode = .shadow,
+    });
+    var audit_log = try AgentAuditLog.init(allocator, std.testing.io, 16);
+    defer audit_log.deinit();
+    var trace_log = try replay_mod.TraceLog.init(allocator, std.testing.io, 32);
+    defer trace_log.deinit();
+
+    var agent = Agent{
+        .provider = &provider,
+        .registry = &registry,
+        .guard = &guard,
+        .audit = &audit_log,
+        .trace = &trace_log,
+    };
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    var result = try agent.run(allocator, "dry-run order", &sctx, 5);
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqualStrings("done", result.answer);
+    try std.testing.expectEqual(@as(usize, 1), State.read_calls);
+    try std.testing.expectEqual(@as(usize, 0), State.exec_calls);
+    try std.testing.expectEqual(@as(usize, 1), agent.metrics.shadow_intercepted.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), agent.metrics.toStats().shadow_intercepted);
+    try std.testing.expectEqual(@as(usize, 0), agent.metrics.tool_denied.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), guard.shadowCount());
+    try std.testing.expectEqual(@as(u64, 1), guard.stats().allowed);
+
+    const snap = try audit_log.snapshot(allocator);
+    defer AgentAuditLog.freeSnapshot(allocator, snap);
+    var saw_shadow_audit = false;
+    for (snap) |ev| {
+        if (ev.kind == .tool_denied and std.mem.eql(u8, ev.tool_name, "order.submit") and std.mem.eql(u8, ev.detail, "shadow_would_execute")) {
+            saw_shadow_audit = true;
+        }
+    }
+    try std.testing.expect(saw_shadow_audit);
+
+    var recorded = try trace_log.snapshotRuns(allocator);
+    defer recorded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), recorded.runs.len);
+    try std.testing.expect(recorded.runs[0].complete);
+    try std.testing.expectEqual(@as(u64, 1), recorded.runs[0].shadow_intercepts);
+    try std.testing.expectEqual(@as(usize, 1), recorded.runs[0].executed_tools.len);
+    try std.testing.expectEqualStrings("lookup", recorded.runs[0].executed_tools[0]);
+}
+
+test "Agent.run refuses a negative tenant instead of unscoped retrieval" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    var server = try MockAgentServer.start(allocator, std.testing.io, struct {
+        fn f(_: u32) []const u8 {
+            return mock_final_body;
+        }
+    }.f);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/chat/completions", .{server.port()});
+    var http = @import("../http/HttpClient.zig").HttpClient.init(allocator, std.testing.io, 1, 5000);
+    defer http.deinit();
+    var provider = provider_mod.AiProvider.init(allocator, &http, url, "Bearer sk-mock", "mock-model");
+
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+
+    const Probe = struct {
+        var unscoped_calls: usize = 0;
+        var scoped_calls: usize = 0;
+        fn retrieve(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: usize) anyerror![]retriever_mod.RetrievedChunk {
+            unscoped_calls += 1;
+            const chunks = try a.alloc(retriever_mod.RetrievedChunk, 1);
+            chunks[0] = .{ .text = "CROSS_TENANT_DOC" };
+            return chunks;
+        }
+        fn retrieveScoped(_: *anyopaque, a: std.mem.Allocator, _: retriever_mod.Scope, _: []const u8, _: usize) anyerror![]retriever_mod.RetrievedChunk {
+            scoped_calls += 1;
+            const chunks = try a.alloc(retriever_mod.RetrievedChunk, 1);
+            chunks[0] = .{ .text = "TENANT_SCOPED_DOC" };
+            return chunks;
+        }
+        fn free(ptr: *anyopaque, a: std.mem.Allocator, chunks: []retriever_mod.RetrievedChunk) void {
+            _ = ptr;
+            a.free(chunks);
+        }
+    };
+    Probe.unscoped_calls = 0;
+    Probe.scoped_calls = 0;
+    var tag: u8 = 0;
+    var agent = Agent{
+        .provider = &provider,
+        .registry = &registry,
+        .retriever = .{
+            .ptr = &tag,
+            .retrieveFn = Probe.retrieve,
+            .retrieveScopedFn = Probe.retrieveScoped,
+            .freeFn = Probe.free,
+        },
+    };
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = -1, .user_id = 9 };
+    try std.testing.expectError(error.TenantRequired, agent.run(allocator, "lookup tenant docs", &sctx, 2));
+    try std.testing.expectEqual(@as(usize, 0), Probe.unscoped_calls);
+    try std.testing.expectEqual(@as(usize, 0), Probe.scoped_calls);
+}
+
+test "Agent.run refuses a tenant-scoped retriever without retrieveScopedFn" {
+    const allocator = std.testing.allocator;
+    const Probe = struct {
+        fn retrieve(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: usize) anyerror![]retriever_mod.RetrievedChunk {
+            const chunks = try a.alloc(retriever_mod.RetrievedChunk, 1);
+            chunks[0] = .{ .text = try a.dupe(u8, "other-tenant") };
+            return chunks;
+        }
+        fn free(_: *anyopaque, a: std.mem.Allocator, chunks: []retriever_mod.RetrievedChunk) void {
+            for (chunks) |c| {
+                if (c.text.len > 0) a.free(c.text);
+            }
+            a.free(chunks);
+        }
+    };
+    var tag: u8 = 0;
+    var agent = Agent{
+        .provider = undefined,
+        .registry = undefined,
+        .retriever = .{
+            .ptr = &tag,
+            .retrieveFn = Probe.retrieve,
+            .freeFn = Probe.free,
+        },
+    };
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    try std.testing.expectError(error.UnscopedRetriever, agent.run(allocator, "lookup tenant docs", &sctx, 2));
+}
+
+test "leftover batch27: Agent.run surfaces retriever errors" {
+    const allocator = std.testing.allocator;
+    const Probe = struct {
+        fn retrieve(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: usize) anyerror![]retriever_mod.RetrievedChunk {
+            return error.RetrieverUnavailable;
+        }
+        fn retrieveScoped(_: *anyopaque, _: std.mem.Allocator, _: retriever_mod.Scope, _: []const u8, _: usize) anyerror![]retriever_mod.RetrievedChunk {
+            return error.RetrieverUnavailable;
+        }
+        fn free(_: *anyopaque, _: std.mem.Allocator, _: []retriever_mod.RetrievedChunk) void {}
+    };
+    var tag: u8 = 0;
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    var agent = Agent{
+        .provider = undefined,
+        .registry = &registry,
+        .retriever = .{
+            .ptr = &tag,
+            .retrieveFn = Probe.retrieve,
+            .retrieveScopedFn = Probe.retrieveScoped,
+            .freeFn = Probe.free,
+        },
+    };
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 7, .user_id = 9 };
+    try std.testing.expectError(error.RetrieverUnavailable, agent.run(allocator, "lookup tenant docs", &sctx, 2));
+}
+
+test "Agent.run refuses a non-positive user id" {
+    const allocator = std.testing.allocator;
+    var agent = Agent{ .provider = undefined, .registry = undefined };
+    var zero = SkillContext{ .allocator = allocator, .tenant_id = 1, .user_id = 0 };
+    try std.testing.expectError(error.UserRequired, agent.run(allocator, "lookup", &zero, 1));
+    var sentinel = SkillContext{ .allocator = allocator, .tenant_id = 1, .user_id = -1 };
+    try std.testing.expectError(error.UserRequired, agent.run(allocator, "lookup", &sentinel, 1));
+}
+
+test "Agent.run writes SkillContext.run_id before dispatching tools" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    var server = try MockAgentServer.start(allocator, std.testing.io, struct {
+        fn f(call: u32) []const u8 {
+            return if (call == 0) mock_tool_call_body else mock_final_body;
+        }
+    }.f);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/chat/completions", .{server.port()});
+    var http = @import("../http/HttpClient.zig").HttpClient.init(allocator, std.testing.io, 1, 5000);
+    defer http.deinit();
+    var provider = provider_mod.AiProvider.init(allocator, &http, url, "Bearer sk", "mock");
+
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    const State = struct {
+        var saw_run_id: bool = false;
+    };
+    State.saw_run_id = false;
+    try registry.register(.{
+        .name = "ping",
+        .description = "pong",
+        .parameters = &.{},
+        .handler = struct {
+            fn h(ctx: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+                State.saw_run_id = ctx.run_id != null and ctx.run_id.?.len > 0;
+                return .{ .bool = true };
+            }
+        }.h,
+    });
+
+    var agent = Agent{ .provider = &provider, .registry = &registry };
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1 };
+    var result = try agent.run(allocator, "answer the question", &sctx, 5);
+    defer result.deinit(allocator);
+    try std.testing.expect(State.saw_run_id);
+}
+
+test "Agent.run error finish keeps recorded steps and tokens" {
+    const allocator = std.testing.allocator;
+    if (!@import("../test/NetworkProbe.zig").available()) return error.SkipZigTest;
+
+    var server = try MockAgentServer.start(allocator, std.testing.io, struct {
+        fn f(n: u32) []const u8 {
+            return if (n == 0) mock_tool_with_usage else "";
+        }
+    }.f);
+    defer server.deinit();
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/chat/completions", .{server.port()});
+    var http = @import("../http/HttpClient.zig").HttpClient.init(allocator, std.testing.io, 1, 5000);
+    defer http.deinit();
+    var provider = provider_mod.AiProvider.init(allocator, &http, url, "Bearer sk", "mock");
+    var registry = SkillRegistry.init(allocator, std.testing.io);
+    defer registry.deinit();
+    try registry.register(.{
+        .name = "ping",
+        .description = "pong",
+        .parameters = &.{},
+        .handler = struct {
+            fn h(_: *SkillContext, _: std.json.Value) anyerror!std.json.Value {
+                return .{ .bool = true };
+            }
+        }.h,
+    });
+
+    var trace_log = try replay_mod.TraceLog.init(allocator, std.testing.io, 32);
+    defer trace_log.deinit();
+    var agent = Agent{ .provider = &provider, .registry = &registry, .trace = &trace_log };
+    var sctx = SkillContext{ .allocator = allocator, .tenant_id = 1, .user_id = 2 };
+    if (agent.run(allocator, "q", &sctx, 4)) |ok| {
+        var result = ok;
+        result.deinit(allocator);
+        return error.TestExpectedError;
+    } else |_| {}
+
+    var recorded = try trace_log.snapshotRuns(allocator);
+    defer recorded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), recorded.runs.len);
+    try std.testing.expect(recorded.runs[0].complete);
+    try std.testing.expectEqualStrings("error", recorded.runs[0].stop_reason);
+    try std.testing.expect(recorded.runs[0].steps >= 1);
+    try std.testing.expect(recorded.runs[0].tokens >= 14);
+    try std.testing.expectEqual(@as(usize, 1), recorded.runs[0].executed_tools.len);
 }

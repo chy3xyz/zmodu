@@ -40,6 +40,10 @@ pub const CrudOpts = struct {
     /// (`Middleware.zig`); override for multi-portal setups where a different
     /// attribute name is injected.
     tenant_attr: []const u8 = "tenant_id",
+    /// When true, non-admin callers only see and mutate rows whose `user_id`
+    /// matches the JWT `sub`. Requires `Entity.user_id` and `Service.listByUser`.
+    /// `system:admin` stays tenant-wide and may assign `user_id`.
+    owner_user: bool = false,
 };
 
 pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: CrudOpts) type {
@@ -81,7 +85,60 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
 
         fn tenantId(ctx: *http.Context) !i64 {
             const s = ctx.getAttr(opts.tenant_attr) orelse return error.Unauthorized;
-            return std.fmt.parseInt(i64, s, 10) catch return error.Unauthorized;
+            const n = std.fmt.parseInt(i64, s, 10) catch return error.Unauthorized;
+            if (n <= 0) return error.Unauthorized;
+            return n;
+        }
+
+        fn callerId(ctx: *http.Context) !i64 {
+            return ctx.userIdInt(i64) orelse {
+                try ctx.jsonStruct(401, .{ .code = 401, .msg = "user required" });
+                return error.Unauthorized;
+            };
+        }
+
+        fn isAdmin(ctx: *http.Context) bool {
+            return http.permissionMatchesWith(ctx, "system:admin", .{ .mode = .rbac });
+        }
+
+        fn ownsRow(entity: Entity, uid: i64) bool {
+            if (comptime !@hasField(Entity, "user_id")) return false;
+            const F = @TypeOf(entity.user_id);
+            if (F == i64) return entity.user_id == uid;
+            if (F == ?i64) return entity.user_id != null and entity.user_id.? == uid;
+            return false;
+        }
+
+        fn pinTenantField(entity: *Entity, comptime field_name: []const u8, org_id: i64) void {
+            const F = @TypeOf(@field(entity.*, field_name));
+            if (F == i64) {
+                @field(entity.*, field_name) = org_id;
+            } else if (F == ?i64) {
+                @field(entity.*, field_name) = org_id;
+            }
+        }
+
+        fn pinTenant(entity: *Entity, org_id: i64) void {
+            if (comptime @hasDecl(Entity, "sql_tenant_column")) {
+                const col_opt: ?[]const u8 = Entity.sql_tenant_column;
+                if (col_opt) |col| {
+                    if (comptime @hasField(Entity, col)) {
+                        pinTenantField(entity, col, org_id);
+                        return;
+                    }
+                }
+            }
+            if (comptime @hasField(Entity, "org_id")) {
+                pinTenantField(entity, "org_id", org_id);
+                return;
+            }
+            if (comptime @hasField(Entity, "tenant_id")) {
+                pinTenantField(entity, "tenant_id", org_id);
+                return;
+            }
+            if (comptime @hasField(Entity, "app_id")) {
+                pinTenantField(entity, "app_id", org_id);
+            }
         }
 
         fn svc(self: *State) *Svc {
@@ -124,10 +181,16 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
         }
 
         fn list(ctx: *http.Context, self: *State) !void {
-            const org_id = try tenantId(ctx);
+            const org_id = tenantId(ctx) catch |err| return http.respondErr(ctx, err);
             const params = page_mod.PageParams.parse(ctx, .{});
             const sort = if (opts.sortable.len > 0) page_mod.parseSort(ctx, opts.sortable) else null;
-            var result = listImpl(self, org_id, params.page, params.page_size, sort) catch |err| return http.respondErr(ctx, err);
+            var result = if (comptime opts.owner_user) blk: {
+                const uid = callerId(ctx) catch return;
+                if (!isAdmin(ctx)) {
+                    break :blk self.service.listByUser(org_id, params.page, params.page_size, sort, uid) catch |err| return http.respondErr(ctx, err);
+                }
+                break :blk listImpl(self, org_id, params.page, params.page_size, sort) catch |err| return http.respondErr(ctx, err);
+            } else listImpl(self, org_id, params.page, params.page_size, sort) catch |err| return http.respondErr(ctx, err);
             defer result.deinit(ctx.allocator);
             if (comptime opts.dto) |DtoT| {
                 const dtos = try ctx.allocator.alloc(DtoT, result.items.len);
@@ -140,10 +203,18 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
         }
 
         fn get(ctx: *http.Context, self: *State) !void {
-            const org_id = try tenantId(ctx);
-            const id = try ctx.paramInt(i64, "id");
+            const org_id = tenantId(ctx) catch |err| return http.respondErr(ctx, err);
+            const id = ctx.paramInt(i64, "id") catch |err| return http.respondErr(ctx, err);
             const entity = getImpl(self, ctx.allocator, org_id, id) catch |err| return http.respondErr(ctx, err);
             if (entity) |e| {
+                defer types.freeDeepCopy(e, ctx.allocator);
+                if (comptime opts.owner_user) {
+                    const uid = callerId(ctx) catch return;
+                    if (!isAdmin(ctx) and !ownsRow(e, uid)) {
+                        try ctx.jsonStruct(404, .{ .code = 404, .msg = "not found" });
+                        return;
+                    }
+                }
                 if (comptime opts.dto) |DtoT| {
                     try ctx.jsonStruct(200, .{ .code = 0, .data = http.toDto(DtoT, e) });
                 } else {
@@ -155,23 +226,34 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
         }
 
         fn create(ctx: *http.Context, self: *State) !void {
-            const org_id = try tenantId(ctx);
+            const org_id = tenantId(ctx) catch |err| return http.respondErr(ctx, err);
             var entity = ctx.bindJson(Entity) catch return ctx.jsonStruct(400, .{ .code = 400, .msg = "invalid body" });
             defer types.freeDeepCopy(entity, ctx.allocator);
-            entity.org_id = org_id;
+            pinTenant(&entity, org_id);
+            if (comptime opts.owner_user) {
+                const uid = callerId(ctx) catch return;
+                if (!isAdmin(ctx)) pinOwner(&entity, uid);
+            }
             const id = createImpl(self, entity) catch |err| return http.respondErr(ctx, err);
             try ctx.jsonStruct(200, .{ .code = 0, .id = id });
         }
 
         fn bulkCreate(ctx: *http.Context, self: *State) !void {
-            const org_id = try tenantId(ctx);
+            const org_id = tenantId(ctx) catch |err| return http.respondErr(ctx, err);
             const entities = ctx.bindJson([]Entity) catch return ctx.jsonStruct(400, .{ .code = 400, .msg = "invalid body" });
             defer types.freeDeepCopy(entities, ctx.allocator);
             var ids = std.ArrayList(i64).empty;
             defer ids.deinit(ctx.allocator);
+            var owner_uid: i64 = 0;
+            var stamp_owner = false;
+            if (comptime opts.owner_user) {
+                owner_uid = callerId(ctx) catch return;
+                stamp_owner = !isAdmin(ctx);
+            }
             for (entities) |raw| {
                 var e = raw;
-                e.org_id = org_id;
+                pinTenant(&e, org_id);
+                if (stamp_owner) pinOwner(&e, owner_uid);
                 const id = createImpl(self, e) catch |err| return http.respondErr(ctx, err);
                 try ids.append(ctx.allocator, id);
             }
@@ -179,21 +261,60 @@ pub fn CrudApi(comptime Entity: type, comptime Service: type, comptime opts: Cru
         }
 
         fn update(ctx: *http.Context, self: *State) !void {
-            const org_id = try tenantId(ctx);
-            const id = try ctx.paramInt(i64, "id");
+            const org_id = tenantId(ctx) catch |err| return http.respondErr(ctx, err);
+            const id = ctx.paramInt(i64, "id") catch |err| return http.respondErr(ctx, err);
             var entity = ctx.bindJson(Entity) catch return ctx.jsonStruct(400, .{ .code = 400, .msg = "invalid body" });
             defer types.freeDeepCopy(entity, ctx.allocator);
             entity.id = id;
-            entity.org_id = org_id;
+            pinTenant(&entity, org_id);
+            if (comptime opts.owner_user) {
+                const uid = callerId(ctx) catch return;
+                const row = getImpl(self, ctx.allocator, org_id, id) catch |err| return http.respondErr(ctx, err);
+                if (row) |existing| {
+                    defer types.freeDeepCopy(existing, ctx.allocator);
+                    if (!isAdmin(ctx) and !ownsRow(existing, uid)) {
+                        try ctx.jsonStruct(404, .{ .code = 404, .msg = "not found" });
+                        return;
+                    }
+                    if (!isAdmin(ctx)) pinOwner(&entity, uid);
+                } else {
+                    try ctx.jsonStruct(404, .{ .code = 404, .msg = "not found" });
+                    return;
+                }
+            }
             updateImpl(self, entity, org_id) catch |err| return http.respondErr(ctx, err);
             try ctx.jsonStruct(200, .{ .code = 0 });
         }
 
         fn remove(ctx: *http.Context, self: *State) !void {
-            const org_id = try tenantId(ctx);
-            const id = try ctx.paramInt(i64, "id");
+            const org_id = tenantId(ctx) catch |err| return http.respondErr(ctx, err);
+            const id = ctx.paramInt(i64, "id") catch |err| return http.respondErr(ctx, err);
+            if (comptime opts.owner_user) {
+                const uid = callerId(ctx) catch return;
+                const row = getImpl(self, ctx.allocator, org_id, id) catch |err| return http.respondErr(ctx, err);
+                if (row) |existing| {
+                    defer types.freeDeepCopy(existing, ctx.allocator);
+                    if (!isAdmin(ctx) and !ownsRow(existing, uid)) {
+                        try ctx.jsonStruct(404, .{ .code = 404, .msg = "not found" });
+                        return;
+                    }
+                } else {
+                    try ctx.jsonStruct(404, .{ .code = 404, .msg = "not found" });
+                    return;
+                }
+            }
             deleteImpl(self, org_id, id) catch |err| return http.respondErr(ctx, err);
             try ctx.jsonStruct(200, .{ .code = 0 });
+        }
+
+        fn pinOwner(entity: *Entity, uid: i64) void {
+            if (comptime !@hasField(Entity, "user_id")) return;
+            const F = @TypeOf(@field(entity.*, "user_id"));
+            if (F == i64) {
+                @field(entity.*, "user_id") = uid;
+            } else if (F == ?i64) {
+                @field(entity.*, "user_id") = uid;
+            }
         }
     };
 }
@@ -342,6 +463,11 @@ test "CrudApi tenantId reads configurable tenant_attr" {
     defer ctx3.deinit();
     try ctx3.setAttr("org_id", "not-a-number");
     try std.testing.expectError(error.Unauthorized, Api.tenantId(&ctx3));
+
+    var ctx4 = try http.Context.init(allocator, .GET, "/widgets");
+    defer ctx4.deinit();
+    try ctx4.setAttr("org_id", "0");
+    try std.testing.expectError(error.Unauthorized, Api.tenantId(&ctx4));
 }
 
 test "CrudApi list with dto and create with string fields do not leak" {
@@ -364,8 +490,8 @@ test "CrudApi list with dto and create with string fields do not leak" {
             items[0] = .{ .id = 1, .org_id = 7, .name = "w1" };
             return data.ResultSet(NamedEntity).fromOwned(items, null);
         }
-        pub fn get(_: *@This(), _: std.mem.Allocator, _: i64, id: i64) !?NamedEntity {
-            return .{ .id = id, .org_id = 7, .name = "w1" };
+        pub fn get(_: *@This(), alloc: std.mem.Allocator, _: i64, id: i64) !?NamedEntity {
+            return .{ .id = id, .org_id = 7, .name = try alloc.dupe(u8, "w1") };
         }
         pub fn create(_: *@This(), _: NamedEntity) !i64 {
             return 1;
@@ -395,5 +521,210 @@ test "CrudApi list with dto and create with string fields do not leak" {
         ctx.body = "{\"name\":\"widget-a\"}";
         try Api.routes[1].handler(&ctx, &api_state);
         try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+    }
+}
+
+test "CrudApi pins the app_id tenant field on create" {
+    const allocator = std.testing.allocator;
+    const AppEntity = struct {
+        id: i64 = 0,
+        app_id: i64 = 0,
+        name: []const u8 = "",
+        pub const sql_tenant_column: ?[]const u8 = "app_id";
+    };
+    const AppSvc = struct {
+        last: AppEntity = .{},
+        pub const module_name = "apps";
+        pub const nest = .{"apps"};
+        pub fn list(_: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec) !data.ResultSet(AppEntity) {
+            return data.ResultSet(AppEntity).fromOwned(&.{}, null);
+        }
+        pub fn get(_: *@This(), _: std.mem.Allocator, _: i64, _: i64) !?AppEntity {
+            return null;
+        }
+        pub fn create(self: *@This(), e: AppEntity) !i64 {
+            self.last = e;
+            return 1;
+        }
+        pub fn update(self: *@This(), e: AppEntity, _: i64) !void {
+            self.last = e;
+        }
+        pub fn delete(_: *@This(), _: i64, _: i64) !void {}
+    };
+    const Api = CrudApi(AppEntity, AppSvc, .{});
+    var svc = AppSvc{};
+    var api_state = Api.init(&svc);
+
+    {
+        var ctx = try http.Context.init(allocator, .POST, "/apps");
+        defer ctx.deinit();
+        try ctx.setAttr("tenant_id", "7");
+        ctx.body = "{\"name\":\"widget-a\",\"app_id\":99}";
+        try Api.routes[1].handler(&ctx, &api_state);
+        try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+        try std.testing.expectEqual(@as(i64, 7), svc.last.app_id);
+    }
+}
+
+test "leftover batch34: CrudApi get frees owned string fields" {
+    const allocator = std.testing.allocator;
+    const NamedEntity = struct {
+        id: i64 = 0,
+        org_id: i64 = 0,
+        name: []const u8 = "",
+    };
+    const NamedSvc = struct {
+        pub const module_name = "named";
+        pub const nest = .{"named"};
+        pub fn list(_: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec) !data.ResultSet(NamedEntity) {
+            return data.ResultSet(NamedEntity).fromOwned(&.{}, null);
+        }
+        pub fn get(_: *@This(), alloc: std.mem.Allocator, _: i64, id: i64) !?NamedEntity {
+            return .{ .id = id, .org_id = 7, .name = try alloc.dupe(u8, "owned-name") };
+        }
+        pub fn create(_: *@This(), _: NamedEntity) !i64 {
+            return 1;
+        }
+        pub fn update(_: *@This(), _: NamedEntity, _: i64) !void {}
+        pub fn delete(_: *@This(), _: i64, _: i64) !void {}
+    };
+    const Api = CrudApi(NamedEntity, NamedSvc, .{});
+    var svc = NamedSvc{};
+    var api_state = Api.init(&svc);
+    var ctx = try http.Context.init(allocator, .GET, "/named/1");
+    defer ctx.deinit();
+    try ctx.setAttr("tenant_id", "7");
+    try ctx.params.put(try allocator.dupe(u8, "id"), try allocator.dupe(u8, "1"));
+    try Api.routes[2].handler(&ctx, &api_state);
+    try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.response_body.items, "owned-name") != null);
+}
+
+test "leftover batch34: CrudApi tenantId refuses non-positive tenant" {
+    const Api = CrudApi(TestEntity, TestService, .{});
+    const allocator = std.testing.allocator;
+    var ctx = try http.Context.init(allocator, .GET, "/widgets");
+    defer ctx.deinit();
+    try ctx.setAttr("tenant_id", "0");
+    try std.testing.expectError(error.Unauthorized, Api.tenantId(&ctx));
+    try ctx.setAttr("tenant_id", "-3");
+    try std.testing.expectError(error.Unauthorized, Api.tenantId(&ctx));
+}
+
+test "leftover batch34: CrudApi owner_user ignores portal role named system:admin" {
+    const allocator = std.testing.allocator;
+    const OwnerEntity = struct {
+        id: i64 = 0,
+        org_id: i64 = 0,
+        user_id: i64 = 0,
+        name: []const u8 = "",
+    };
+    const OwnerSvc = struct {
+        pub const module_name = "notes";
+        pub const nest = .{"notes"};
+        pub fn list(_: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec) !data.ResultSet(OwnerEntity) {
+            return data.ResultSet(OwnerEntity).fromOwned(&.{}, null);
+        }
+        pub fn listByUser(_: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec, _: i64) !data.ResultSet(OwnerEntity) {
+            return data.ResultSet(OwnerEntity).fromOwned(&.{}, null);
+        }
+        pub fn get(_: *@This(), alloc: std.mem.Allocator, _: i64, id: i64) !?OwnerEntity {
+            return .{ .id = id, .org_id = 7, .user_id = 2, .name = try alloc.dupe(u8, "peer") };
+        }
+        pub fn create(_: *@This(), _: OwnerEntity) !i64 {
+            return 1;
+        }
+        pub fn update(_: *@This(), _: OwnerEntity, _: i64) !void {}
+        pub fn delete(_: *@This(), _: i64, _: i64) !void {}
+    };
+    const Api = CrudApi(OwnerEntity, OwnerSvc, .{ .owner_user = true });
+    var svc = OwnerSvc{};
+    var api_state = Api.init(&svc);
+    var ctx = try http.Context.init(allocator, .GET, "/notes/9");
+    defer ctx.deinit();
+    try ctx.setAttr("tenant_id", "7");
+    try ctx.setAttr("user_id", "1");
+    try ctx.setAttr("roles", "system:admin");
+    try ctx.setAttr("permissions", "notes:read");
+    try ctx.params.put(try allocator.dupe(u8, "id"), try allocator.dupe(u8, "9"));
+    try Api.routes[2].handler(&ctx, &api_state);
+    try std.testing.expectEqual(@as(u16, 404), ctx.status_code);
+}
+
+test "leftover batch34: CrudApi owner_user stamps caller user_id on create" {
+    const allocator = std.testing.allocator;
+    const OwnerEntity = struct {
+        id: i64 = 0,
+        org_id: i64 = 0,
+        user_id: i64 = 0,
+    };
+    const OwnerSvc = struct {
+        last: OwnerEntity = .{},
+        pub const module_name = "notes";
+        pub const nest = .{"notes"};
+        pub fn list(_: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec) !data.ResultSet(OwnerEntity) {
+            return data.ResultSet(OwnerEntity).fromOwned(&.{}, null);
+        }
+        pub fn listByUser(_: *@This(), _: i64, _: usize, _: usize, _: ?data.SortSpec, _: i64) !data.ResultSet(OwnerEntity) {
+            return data.ResultSet(OwnerEntity).fromOwned(&.{}, null);
+        }
+        pub fn get(_: *@This(), _: std.mem.Allocator, _: i64, _: i64) !?OwnerEntity {
+            return null;
+        }
+        pub fn create(self: *@This(), e: OwnerEntity) !i64 {
+            self.last = e;
+            return 1;
+        }
+        pub fn update(_: *@This(), _: OwnerEntity, _: i64) !void {}
+        pub fn delete(_: *@This(), _: i64, _: i64) !void {}
+    };
+    const Api = CrudApi(OwnerEntity, OwnerSvc, .{ .owner_user = true });
+    var svc = OwnerSvc{};
+    var api_state = Api.init(&svc);
+    var ctx = try http.Context.init(allocator, .POST, "/notes");
+    defer ctx.deinit();
+    try ctx.setAttr("tenant_id", "7");
+    try ctx.setAttr("user_id", "1");
+    try ctx.setAttr("permissions", "notes:write");
+    ctx.body = "{\"user_id\":99,\"org_id\":3}";
+    try Api.routes[1].handler(&ctx, &api_state);
+    try std.testing.expectEqual(@as(u16, 200), ctx.status_code);
+    try std.testing.expectEqual(@as(i64, 1), svc.last.user_id);
+    try std.testing.expectEqual(@as(i64, 7), svc.last.org_id);
+}
+
+test "leftover batch36: CrudApi missing or non-positive tenant is 401 not 500" {
+    const allocator = std.testing.allocator;
+    const Api = CrudApi(TestEntity, TestService, .{ .public = true });
+    var svc = TestService{};
+    var api_state = Api.init(&svc);
+
+    var server = http.Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+    const AppState = struct {};
+    var app_state: AppState = .{};
+    var router = http.Router(AppState).init(std.testing.io, allocator, &server, &app_state);
+    defer router.deinit();
+    var root = router.scope("");
+    try root.mount(Api, &api_state);
+
+    {
+        var resp = try http.Testkit.dispatch(&server, .GET, "/widgets", null);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status_code);
+    }
+    {
+        var resp = try http.Testkit.dispatchOpts(&server, .GET, "/widgets", .{
+            .attrs = &.{.{ "tenant_id", "0" }},
+        });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status_code);
+    }
+    {
+        var resp = try http.Testkit.dispatchOpts(&server, .GET, "/widgets/abc", .{
+            .attrs = &.{.{ "tenant_id", "7" }},
+        });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status_code);
     }
 }

@@ -2,11 +2,11 @@
 
 Applies to: zmodu v0.21+
 
-By default, **AI agents in zmodu cannot execute state-mutating actions**. Every tool invocation passes through a fail-closed authority gate (`ai.Guard`), and high-risk actions follow the `Proposal -> Risk -> Execution` pipeline (`ai.ProposalPipeline`).
+By default, **AI agents in zmodu cannot execute state-mutating actions** when they are wired through `ai.AgentSpec` with a `Guard`. A bare `Agent{}` leaves `guard = null` and is unbounded. `Guard.mode = .shadow` intercepts mutating `.execute` tools (`shadow_would_execute`) while `.read` and `.propose` still run. High-risk actions may follow the `Proposal -> Risk -> Execution` pipeline (`ai.ProposalPipeline`); `risk` and `approval` are optional ports.
 
 | Layer | Type | Role |
 |-------|------|------|
-| **Authority Gate** | `ai.Guard` (`src/ai/guard.zig`) | Enforces two independent fail-closed axes: action class and tool allow/deny lists |
+| **Authority Gate** | `ai.Guard` (`src/ai/guard.zig`) | Enforces two independent fail-closed axes: action class and tool allow/deny lists. `.mode = .shadow` intercepts permitted `.execute` tools |
 | **Tool Action Class** | `skill.Tool.action` | Declares whether a skill is `.read`, `.propose`, or `.execute` (defaults to `.execute`) |
 | **Staged Pipeline** | `ai.ProposalPipeline` (`src/ai/proposal.zig`) | Enforces the `Propose -> RiskReview -> ApprovalFlow -> Execute` sequence |
 | **Worker Execution** | `ai.AgentWorker` (`src/ai/agent_worker.zig`) | Runs `Agent.run` inside a bounded-mailbox runtime worker off the HTTP request thread |
@@ -56,16 +56,16 @@ When a tool call is denied during `agent.run`, `Agent` returns `{"error":"ToolDe
 
 ## 3. Staged Execution (`ai.ProposalPipeline`)
 
-`ai.ProposalPipeline` enforces the `Proposal -> Risk -> Approval -> Execution` sequence:
+`ai.ProposalPipeline` runs propose, then optional risk/approval, then execute. `.mode = .shadow` on the guard skips the executor and returns `.shadow_would_execute`.
 
 ```text
 guard.check(.propose, action)  --refuse-->  .propose_refused
         |
-risk.RiskReview.review         --reject-->  .risk_rejected
+risk.RiskReview.review         --reject-->  .risk_rejected     (skipped if risk is null)
         |                      --escalate-> approval.ApprovalFlow --pending--> .needs_human
         |                                            | approved
 guard.check(.execute, action)  --refuse-->  .execute_not_permitted
-        |
+        |                      --shadow-->  .shadow_would_execute
 executor(...)                  --error--->  .executor_failed
         |
     .executed
@@ -117,6 +117,8 @@ const worker = try rt.spawn(ai.AgentWorker, .{
 
 // Inside HTTP handler or webhook:
 try ai.agent_worker.post(ctx.allocator, 32, worker, goal_text, tenant_id, user_id);
+// Permission-gated skills (`command.execute`, `entity.create`, …) need the JWT codes:
+// try ai.agent_worker.postWithPermissions(ctx.allocator, 32, worker, goal_text, tenant_id, user_id, permissions);
 ```
 
 Provider or tool failures are reported via `on_result(d.err)` rather than counting against the supervisor's crash budget (`stats().handler_errors` stays `0`).

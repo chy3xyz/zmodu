@@ -471,6 +471,7 @@ fn attachIdentityBestEffortWithResult(sec: *SecurityModule, ctx: *api.Context) !
         return false;
     };
     defer sec.freePayload(payload);
+    if (jwtSubIsNonPositiveNumeric(payload.sub)) return false;
 
     var roles_csv: []const u8 = "";
     var roles_owned = false;
@@ -522,6 +523,13 @@ fn loadCatalogPermissionsForCtx(
     return true;
 }
 
+/// Numeric JWT `sub` values `<= 0` are not identities. Non-numeric subs
+/// (`u1`, `user-42`) stay valid for catalog JWT.
+fn jwtSubIsNonPositiveNumeric(sub: []const u8) bool {
+    const n = std.fmt.parseInt(i64, sub, 10) catch return false;
+    return n <= 0;
+}
+
 fn verifyJwtLoadPermsAndNext(
     sec: *SecurityModule,
     ctx: *api.Context,
@@ -547,6 +555,10 @@ fn verifyJwtLoadPermsAndNext(
         return;
     };
     defer sec.freePayload(payload);
+    if (jwtSubIsNonPositiveNumeric(payload.sub)) {
+        try reject(ctx, 401, "Unauthorized");
+        return;
+    }
 
     try ctx.setAttr("user_id", payload.sub);
     // Only set tenant attr when aud is present — an empty-string attr would
@@ -995,6 +1007,7 @@ pub fn jwtBackend(security: *SecurityModule) AuthBackend {
                     else => return false,
                 };
                 defer sec.freePayload(payload);
+                if (jwtSubIsNonPositiveNumeric(payload.sub)) return false;
                 const roles_csv = try joinCsv(ctx.allocator, payload.roles);
                 defer ctx.allocator.free(roles_csv);
                 try ctx.setIdentity(.{
@@ -3726,4 +3739,43 @@ test "moduleGate fails closed 503 when catalog slot is not yet populated" {
     try mw.func(&ctx, Next.n, mw.user_data);
     try std.testing.expect(!called);
     try std.testing.expectEqual(@as(u16, 503), ctx.status_code);
+}
+
+test "jwtAuthFromCatalogWithPermissions refuses numeric sub 0" {
+    const alloc = std.testing.allocator;
+    var entries = try alloc.alloc(comptime_router.CatalogEntry, 1);
+    entries[0] = .{
+        .method = .GET,
+        .path = try alloc.dupe(u8, "api/v1/notes"),
+        .auth = .jwt,
+        .module = "notes",
+    };
+    var slot: comptime_router.CatalogSlot = .{};
+    defer slot.deinit();
+    slot.set(.{ .allocator = alloc, .entries = entries });
+
+    var sec = SecurityModule.init(alloc, "test-secret", 3600);
+    const token = try sec.generateTokenWithTenant("0", &.{"admin"}, "1");
+    defer alloc.free(token);
+
+    const table = Rbac.RolePermissionTable{ .rows = &.{
+        .{ .role = "admin", .permissions = &.{"system:read"} },
+    } };
+    const mw = try jwtAuthFromCatalogWithPermissions(&sec, &slot, try catalogLoaderFromTable(&table), .{});
+    const next = struct {
+        var called: bool = false;
+        fn n(_: *api.Context) anyerror!void {
+            called = true;
+        }
+    };
+    next.called = false;
+
+    var ctx = try api.Context.init(alloc, .GET, "/api/v1/notes");
+    defer ctx.deinit();
+    const auth_hdr = try alloc.print("Bearer {s}", .{token});
+    defer alloc.free(auth_hdr);
+    try ctx.headers.put(try alloc.dupe(u8, "authorization"), try alloc.dupe(u8, auth_hdr));
+    try mw.func(&ctx, next.n, mw.user_data);
+    try std.testing.expect(!next.called);
+    try std.testing.expectEqual(@as(u16, 401), ctx.status_code);
 }

@@ -80,14 +80,10 @@ pub fn handleMessage(io: Io, allocator: std.mem.Allocator, line: []const u8) ![]
         return mcp_types.errorResponse(allocator, null, -32600, "Invalid Request");
     }
     const root = parsed.value.object;
-    const id_val = root.get("id");
-    const id: ?i64 = if (id_val) |v| switch (v) {
-        .integer => |i| i,
-        else => null,
-    } else null;
+    const id: std.json.Value = root.get("id") orelse .null;
 
-    const method = root.get("method") orelse return mcp_types.errorResponse(allocator, id, -32600, "Missing method");
-    if (method != .string) return mcp_types.errorResponse(allocator, id, -32600, "Invalid method");
+    const method = root.get("method") orelse return rpcError(allocator, id, -32600, "Missing method");
+    if (method != .string) return rpcError(allocator, id, -32600, "Invalid method");
     const method_str = method.string;
 
     // Use arena for building JSON response, then copy result to caller's allocator
@@ -102,19 +98,22 @@ pub fn handleMessage(io: Io, allocator: std.mem.Allocator, line: []const u8) ![]
     else if (std.mem.eql(u8, method_str, "tools/call"))
         try buildToolsCallResponse(io, aa, id, root.get("params"))
     else if (std.mem.eql(u8, method_str, "notifications/initialized"))
-        return if (id == null) allocator.dupe(u8, "") else mcp_types.errorResponse(allocator, id, -32601, "Method not found")
+        return if (root.get("id") == null) allocator.dupe(u8, "") else rpcError(allocator, id, -32601, "Method not found")
     else
-        return mcp_types.errorResponse(allocator, id, -32601, "Method not found");
+        return rpcError(allocator, id, -32601, "Method not found");
 
     // Serialize under arena, then copy to caller's allocator
     const json_str = try std.json.Stringify.valueAlloc(aa, response_value, .{});
     return try allocator.dupe(u8, json_str);
 }
 
-fn buildInitialize(allocator: std.mem.Allocator, id: ?i64) !std.json.Value {
+fn buildInitialize(allocator: std.mem.Allocator, id: std.json.Value) !std.json.Value {
     var result: std.json.ObjectMap = .{};
     try result.put(allocator, "protocolVersion", .{ .string = "2024-11-05" });
-    try result.put(allocator, "capabilities", .{ .object = .{} });
+    const tools_cap: std.json.ObjectMap = .{};
+    var caps: std.json.ObjectMap = .{};
+    try caps.put(allocator, "tools", .{ .object = tools_cap });
+    try result.put(allocator, "capabilities", .{ .object = caps });
     var server_info: std.json.ObjectMap = .{};
     try server_info.put(allocator, "name", .{ .string = "zmodu" });
     try server_info.put(allocator, "version", .{ .string = main_mod.ZMODU_VERSION });
@@ -122,7 +121,7 @@ fn buildInitialize(allocator: std.mem.Allocator, id: ?i64) !std.json.Value {
     return buildResponseValue(allocator, id, .{ .object = result });
 }
 
-fn buildToolsList(allocator: std.mem.Allocator, id: ?i64) !std.json.Value {
+fn buildToolsList(allocator: std.mem.Allocator, id: std.json.Value) !std.json.Value {
     var tools = std.json.Array.init(allocator);
 
     try tools.append(try makeToolSchema(allocator, "zmodu_scaffold", "Generate a full zmodu project from SQL DDL", &.{
@@ -161,7 +160,7 @@ fn buildToolsList(allocator: std.mem.Allocator, id: ?i64) !std.json.Value {
     return buildResponseValue(allocator, id, .{ .object = result });
 }
 
-fn buildToolsCallResponse(io: Io, allocator: std.mem.Allocator, id: ?i64, params: ?std.json.Value) !std.json.Value {
+fn buildToolsCallResponse(io: Io, allocator: std.mem.Allocator, id: std.json.Value, params: ?std.json.Value) !std.json.Value {
     const params_val = params orelse return buildErrorResponseValue(allocator, id, -32602, "Missing params");
     if (params_val != .object) {
         return buildErrorResponseValue(allocator, id, -32602, "Invalid params");
@@ -263,8 +262,25 @@ fn validateSafePath(io: Io, path: []const u8) !void {
             if (std.fs.path.isAbsolute(path) and !isWithinBase(path, cwd_real)) {
                 return error.PathOutsideWorkspace;
             }
+            if (try existingAncestorEscapes(io, path, cwd_real)) return error.PathOutsideWorkspace;
         },
         else => return error.PathResolutionFailed,
+    }
+}
+
+fn existingAncestorEscapes(io: Io, path: []const u8, cwd_real: []const u8) !bool {
+    var current = path;
+    while (true) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (Io.Dir.cwd().realPathFile(io, current, &buf)) |len| {
+            return !isWithinBase(buf[0..len], cwd_real);
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.PathResolutionFailed,
+        }
+        const parent = std.fs.path.dirname(current) orelse return false;
+        if (parent.len == 0 or std.mem.eql(u8, parent, current)) return false;
+        current = parent;
     }
 }
 
@@ -280,6 +296,9 @@ fn isWithinBase(target: []const u8, base: []const u8) bool {
 fn extractProjectDir(io: Io, arguments: ?std.json.Value) ![]const u8 {
     const dir = (try getStringArg(arguments, "project_dir")) orelse ".";
     try validateSafePath(io, dir);
+    // A missing relative dir used to look like an empty project, so doctor
+    // returned ok:true. CLI `zmodu doctor no-such-dir` already exits 2.
+    Io.Dir.cwd().access(io, dir, .{}) catch return error.FileNotFound;
     return dir;
 }
 
@@ -294,14 +313,23 @@ fn callScaffold(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value
     // Build CLI args for cmdScaffold
     var args = std.ArrayList([]const u8).empty;
     defer args.deinit(allocator);
-    try args.appendSlice(allocator, &.{ "--sql", sql_path, "--out", output_dir, "--name", "app" });
+    const project_name = blk: {
+        const base = std.fs.path.basename(output_dir);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) break :blk "app";
+        break :blk base;
+    };
+    const out_parent = std.fs.path.dirname(output_dir) orelse ".";
+    try args.appendSlice(allocator, &.{ "--sql", sql_path, "--out", out_parent, "--name", project_name });
     if (getStringArg(arguments, "diff_old_sql") catch return callStub(allocator, "Invalid diff_old_sql")) |diff_old| {
         validateSafePath(io, diff_old) catch return callStub(allocator, "Invalid diff_old_sql: outside workspace");
         try args.appendSlice(allocator, &.{ "--diff", diff_old });
     }
     if (getStringArg(arguments, "orm_backend") catch return callStub(allocator, "Invalid orm_backend")) |backend| {
         if (std.mem.eql(u8, backend, "zent")) {
-            // Zent not supported via this path yet
+            return callStub(allocator, "orm_backend=zent is not supported via MCP scaffold; use sqlx or `zmodu orm --backend zent`");
+        }
+        if (!std.mem.eql(u8, backend, "sqlx")) {
+            return callStub(allocator, "Unknown orm_backend");
         }
     }
 
@@ -314,6 +342,20 @@ fn callScaffold(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value
 fn callModuleCmd(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
     const name = (getStringArg(arguments, "name") catch return callStub(allocator, "Invalid name")) orelse
         return callStub(allocator, "Missing name");
+
+    var dest_dir: ?Io.Dir = null;
+    defer if (dest_dir) |dir| dir.close(io);
+    var orig_dir: ?Io.Dir = null;
+    defer if (orig_dir) |dir| {
+        std.process.setCurrentDir(io, dir) catch {};
+        dir.close(io);
+    };
+    if (getStringArg(arguments, "output_dir") catch return callStub(allocator, "Invalid output_dir")) |output_dir| {
+        validateSafePath(io, output_dir) catch return callStub(allocator, "Invalid output_dir: outside workspace");
+        orig_dir = Io.Dir.cwd().openDir(io, ".", .{}) catch return callStub(allocator, "Invalid output_dir");
+        dest_dir = Io.Dir.cwd().openDir(io, output_dir, .{}) catch return callStub(allocator, "Invalid output_dir");
+        std.process.setCurrentDir(io, dest_dir.?) catch return callStub(allocator, "Invalid output_dir");
+    }
 
     var args = std.ArrayList([]const u8).empty;
     defer args.deinit(allocator);
@@ -504,6 +546,8 @@ fn callDiff(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![
                     .type_changed => "type_changed",
                     .nullable_changed => "nullable_changed",
                     .default_changed => "default_changed",
+                    .primary_key_changed => "primary_key_changed",
+                    .unique_changed => "unique_changed",
                 };
                 const esc_col = try jsonEscape(allocator, cc.column_name);
                 defer allocator.free(esc_col);
@@ -532,26 +576,26 @@ fn callDiff(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![
 
 // ── Helpers ──
 
-fn buildResponseValue(allocator: std.mem.Allocator, id: ?i64, result: std.json.Value) !std.json.Value {
+fn rpcError(allocator: std.mem.Allocator, id: std.json.Value, code: i64, message: []const u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const value = try buildErrorResponseValue(arena.allocator(), id, code, message);
+    const json_str = try std.json.Stringify.valueAlloc(arena.allocator(), value, .{});
+    return try allocator.dupe(u8, json_str);
+}
+
+fn buildResponseValue(allocator: std.mem.Allocator, id: std.json.Value, result: std.json.Value) !std.json.Value {
     var resp: std.json.ObjectMap = .{};
     try resp.put(allocator, "jsonrpc", .{ .string = "2.0" });
-    if (id) |i| {
-        try resp.put(allocator, "id", .{ .integer = i });
-    } else {
-        try resp.put(allocator, "id", .null);
-    }
+    try resp.put(allocator, "id", id);
     try resp.put(allocator, "result", result);
     return .{ .object = resp };
 }
 
-fn buildErrorResponseValue(allocator: std.mem.Allocator, id: ?i64, code: i64, message: []const u8) !std.json.Value {
+fn buildErrorResponseValue(allocator: std.mem.Allocator, id: std.json.Value, code: i64, message: []const u8) !std.json.Value {
     var resp: std.json.ObjectMap = .{};
     try resp.put(allocator, "jsonrpc", .{ .string = "2.0" });
-    if (id) |i| {
-        try resp.put(allocator, "id", .{ .integer = i });
-    } else {
-        try resp.put(allocator, "id", .null);
-    }
+    try resp.put(allocator, "id", id);
     var err_obj: std.json.ObjectMap = .{};
     try err_obj.put(allocator, "code", .{ .integer = code });
     try err_obj.put(allocator, "message", .{ .string = message });
@@ -744,4 +788,125 @@ test "handleMessage rejects path traversal and paths outside workspace" {
     const r2 = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_harden\",\"arguments\":{\"project_dir\":\"/etc\"}}}");
     defer allocator.free(r2);
     try std.testing.expect(std.mem.indexOf(u8, r2, "Invalid project_dir") != null);
+}
+
+test "leftover batch3: mcp module honors output_dir" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer orig.close(io);
+    defer std.process.setCurrentDir(io, orig) catch {};
+    try std.process.setCurrentDir(io, tmp.dir);
+    try tmp.dir.createDirPath(io, "elsewhere");
+    const resp = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_module\",\"arguments\":{\"name\":\"notes\",\"output_dir\":\"elsewhere\"}}}");
+    defer allocator.free(resp);
+    tmp.dir.access(io, "elsewhere/src/modules/notes/module.zig", .{}) catch {
+        return error.ModuleNotWrittenUnderOutputDir;
+    };
+    tmp.dir.access(io, "src/modules/notes/module.zig", .{}) catch |err| {
+        try std.testing.expectEqual(error.FileNotFound, err);
+        return;
+    };
+    return error.ModuleWrittenToProcessCwd;
+}
+
+test "leftover batch3: mcp scaffold rejects zent backend" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer orig.close(io);
+    defer std.process.setCurrentDir(io, orig) catch {};
+    try std.process.setCurrentDir(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "notes.sql",
+        .data = "CREATE TABLE notes (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, title TEXT NOT NULL);\n",
+    });
+    const resp = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_scaffold\",\"arguments\":{\"sql_path\":\"notes.sql\",\"output_dir\":\"zentout\",\"orm_backend\":\"zent\"}}}");
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"success\":true") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "zent") != null);
+}
+
+test "leftover batch20: initialize echoes string ids and advertises tools" {
+    const allocator = std.testing.allocator;
+    const resp = try handleMessage(std.testing.io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"initialize\",\"params\":{}}");
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"id\":\"abc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"tools\"") != null);
+}
+
+test "leftover batch20: mcp scaffold uses the output directory name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer orig.close(io);
+    defer std.process.setCurrentDir(io, orig) catch {};
+    try std.process.setCurrentDir(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "notes.sql",
+        .data = "CREATE TABLE notes (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, title TEXT NOT NULL);\n",
+    });
+    const resp = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_scaffold\",\"arguments\":{\"sql_path\":\"notes.sql\",\"output_dir\":\"shopfront\"}}}");
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "Scaffold completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":false") != null);
+    tmp.dir.access(io, "shopfront/build.zig.zon", .{}) catch return error.ScaffoldNameWasApp;
+    tmp.dir.access(io, "shopfront/shopfront/build.zig.zon", .{}) catch |err| {
+        try std.testing.expectEqual(error.FileNotFound, err);
+        tmp.dir.access(io, "shopfront/app/build.zig.zon", .{}) catch |err2| {
+            try std.testing.expectEqual(error.FileNotFound, err2);
+            return;
+        };
+        return error.ScaffoldNestedApp;
+    };
+    return error.ScaffoldNestedTwice;
+}
+
+test "leftover batch23: mcp scaffold refuses a symlink parent that escapes cwd" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    var orig = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer orig.close(io);
+    defer std.process.setCurrentDir(io, orig) catch {};
+    try std.process.setCurrentDir(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "notes.sql",
+        .data = "CREATE TABLE notes (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, title TEXT NOT NULL);\n",
+    });
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out_len = try outside.dir.realPath(io, &out_buf);
+    try tmp.dir.symLink(io, out_buf[0..out_len], "escape", .{});
+    const resp = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_scaffold\",\"arguments\":{\"sql_path\":\"notes.sql\",\"output_dir\":\"escape/pwned\",\"name\":\"app\"}}}");
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "Scaffold completed") == null);
+    outside.dir.access(io, "pwned/build.zig.zon", .{}) catch |err| {
+        try std.testing.expectEqual(error.FileNotFound, err);
+        return;
+    };
+    return error.ScaffoldEscapedWorkspace;
+}
+
+test "leftover batch26: mcp doctor refuses a missing project directory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer orig.close(io);
+    defer std.process.setCurrentDir(io, orig) catch {};
+    try std.process.setCurrentDir(io, tmp.dir);
+    const resp = try handleMessage(io, allocator, "{\"jsonrpc\":\"2.0\",\"id\":94,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_doctor\",\"arguments\":{\"project_dir\":\"no-such-dir\"}}}");
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\\\"ok\\\":true") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":true") != null or std.mem.indexOf(u8, resp, "error") != null);
 }

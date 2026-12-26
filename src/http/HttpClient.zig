@@ -41,6 +41,9 @@ pub const HttpClient = struct {
     /// it chooses them, so "trust the header" and "allocate for the header"
     /// must not be the same decision.
     max_response_bytes: usize = 0,
+    /// When false, HTTPS requests return redirect responses instead of following
+    /// `Location`. Default true keeps existing OTLP/Vault/AI client behaviour.
+    follow_redirects: bool = true,
     /// Shared `std.http.Client` for the HTTPS path, created on first use and
     /// kept until `deinit`. One instance is what lets outbound TLS connections
     /// be reused (`keep_alive`) and keeps the system CA bundle from being
@@ -135,6 +138,17 @@ pub const HttpClient = struct {
         }
 
         pub fn acquire(self: *ConnectionPool, host: []const u8, port: u16) !Connection {
+            return self.acquireMaybePinned(host, port, null);
+        }
+
+        /// Dial `pinned` instead of resolving `host` again. An SSRF guard that
+        /// validated a DNS answer must pin that exact address: otherwise the
+        /// second lookup inside the transport can be rebound to a private IP.
+        pub fn acquireAt(self: *ConnectionPool, host: []const u8, port: u16, pinned: std.Io.net.IpAddress) !Connection {
+            return self.acquireMaybePinned(host, port, pinned);
+        }
+
+        fn acquireMaybePinned(self: *ConnectionPool, host: []const u8, port: u16, pinned: ?std.Io.net.IpAddress) !Connection {
             if (try self.acquireIdleOrReserve(host, port)) |conn| return conn;
 
             // Dial phase — the lock is released. It used to run while holding
@@ -146,10 +160,19 @@ pub const HttpClient = struct {
             // it over. The slot reservation (`pending_dials`) is what keeps
             // concurrent acquirers from jointly overshooting `max_connections`
             // while none of them is on the active list yet.
-            const addr = std.Io.net.IpAddress.resolve(self.io, host, port) catch |err| {
-                self.abandonDialSlot();
-                return err;
-            };
+            var addr: std.Io.net.IpAddress = undefined;
+            if (pinned) |p| {
+                addr = p;
+            } else {
+                var dial_host = host;
+                if (dial_host.len >= 2 and dial_host[0] == '[' and dial_host[dial_host.len - 1] == ']') {
+                    dial_host = dial_host[1 .. dial_host.len - 1];
+                }
+                addr = netdial.resolveHost(self.io, dial_host, port) catch |err| {
+                    self.abandonDialSlot();
+                    return err;
+                };
+            }
             // netdial, not std: a signal inside std's blocking connect panics
             // on the EINTR retry's EISCONN (`errnoBug`) — core/netdial.zig.
             const stream = netdial.connectBlocking(self.io, addr) catch |err| {
@@ -360,6 +383,9 @@ pub const HttpClient = struct {
         headers: std.StringHashMap([]const u8),
         body: ?[]const u8,
         allocator: std.mem.Allocator,
+        /// Optional address already validated by an SSRF guard. When set, the
+        /// transport dials this address instead of resolving `url` again.
+        pinned_addr: ?std.Io.net.IpAddress = null,
 
         pub fn init(allocator: std.mem.Allocator, method: []const u8, url: []const u8) HttpRequest {
             return .{
@@ -386,7 +412,9 @@ pub const HttpClient = struct {
 
         pub fn setHeader(self: *HttpRequest, key: []const u8, value: []const u8) !void {
             const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
             const value_copy = try self.allocator.dupe(u8, value);
+            errdefer self.allocator.free(value_copy);
             try self.headers.put(key_copy, value_copy);
         }
 
@@ -550,13 +578,7 @@ pub const HttpClient = struct {
             return self.executeRequest(req) catch |err| {
                 last_error = err;
 
-                // A cancelation is not a failed attempt to retry: it is the
-                // caller saying stop, and it is consumed by the point that
-                // reports it (`error.Canceled` comes back once; later
-                // cancelation points run). Retrying here would therefore not
-                // retry a canceled attempt — it would complete the request
-                // after the caller walked away. Hand it straight back.
-                if (err == error.Canceled) return error.Canceled;
+                if (err == error.UnsupportedMethod) return error.UnsupportedMethod;
 
                 // The failed attempt has already released its connection by
                 // now. A reused TLS connection that the peer closed while it
@@ -570,7 +592,15 @@ pub const HttpClient = struct {
                 // The plain-HTTP pool needs no equivalent here: `executeRequest`
                 // closes its failing connection on the way out (the `errdefer`),
                 // so it is already gone from `idle_connections` by this point.
+                //
+                // Canceled attempts go through this cleanup too: a cancellation
+                // during a body write can leave a half-sent TLS connection in
+                // the idle pool, and a later request would corrupt or reuse it.
                 self.discardIdleHttpsConnectionsFor(req.url);
+
+                // A cancelation is not a failed attempt to retry: it is the
+                // caller saying stop. Hand it straight back *after* cleanup.
+                if (err == error.Canceled) return error.Canceled;
 
                 if (attempt < self.retry_policy.max_retries) {
                     const delay = self.retry_policy.calculateDelay(attempt);
@@ -614,14 +644,14 @@ pub const HttpClient = struct {
         return .{ .host = host, .port = port, .path = path_buf[0..path_base.len], .is_tls = is_https };
     }
 
-    fn parseMethod(method: []const u8) std.http.Method {
+    fn parseMethod(method: []const u8) !std.http.Method {
         if (std.ascii.eqlIgnoreCase(method, "GET")) return .GET;
         if (std.ascii.eqlIgnoreCase(method, "POST")) return .POST;
         if (std.ascii.eqlIgnoreCase(method, "PUT")) return .PUT;
         if (std.ascii.eqlIgnoreCase(method, "DELETE")) return .DELETE;
         if (std.ascii.eqlIgnoreCase(method, "PATCH")) return .PATCH;
         if (std.ascii.eqlIgnoreCase(method, "HEAD")) return .HEAD;
-        return .GET;
+        return error.UnsupportedMethod;
     }
 
     /// HTTPS via the shared `std.http.Client` (system CA bundle + TLS 1.3).
@@ -695,6 +725,30 @@ pub const HttpClient = struct {
         }
     };
 
+    /// Mirror the CA-bundle/clock setup that std.http.Client.request performs
+    /// before it connects when the caller supplies an already-acquired
+    /// connection (connectTcpOptions otherwise sees client.now == null and
+    /// passes it to TLS creation).
+    fn ensureHttpsTrust(client: *std.http.Client) !void {
+        const io = client.io;
+        {
+            try client.ca_bundle_lock.lockShared(io);
+            defer client.ca_bundle_lock.unlockShared(io);
+            if (client.now != null) return;
+        }
+        var bundle: std.crypto.Certificate.Bundle = .empty;
+        defer bundle.deinit(client.allocator);
+        const now = std.Io.Clock.real.now(io);
+        bundle.rescan(client.allocator, io, now) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => return error.CertificateBundleLoadFailure,
+        };
+        try client.ca_bundle_lock.lock(io);
+        defer client.ca_bundle_lock.unlock(io);
+        client.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+    }
+
     /// TLS connection in the client's pool for the next request to the same
     /// host. Failures are handled by the caller's retry loop, which discards
     /// this target's idle connections first.
@@ -717,12 +771,90 @@ pub const HttpClient = struct {
         var bw = BoundedBodyWriter.init(self.allocator, self.max_response_bytes);
         defer bw.deinit();
 
+        if (req.pinned_addr) |pinned| {
+            // Pin the exact address we validated. connectTcpOptions uses `host`
+            // for the TCP dial but `proxied_host` for SNI and the pool key, so
+            // the certificate still checks the configured hostname.
+            const uri = try std.Uri.parse(req.url);
+            var host_name_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const host_name = std.Io.net.HostName.fromUri(uri, &host_name_buf) catch return error.InvalidUrl;
+            var ip_buf: [64]u8 = undefined;
+            const ip_host_name: std.Io.net.HostName = switch (pinned) {
+                .ip4 => |v4| std.Io.net.HostName.init(try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{
+                    v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3],
+                })) catch return error.InvalidUrl,
+                .ip6 => return error.PinnedIpv6Unsupported,
+            };
+            try ensureHttpsTrust(client);
+            // Parse before acquiring the connection: an invalid method must not
+            // leak a connected socket via a `try` evaluated inside the call.
+            const pinned_method = try parseMethod(req.method);
+            const conn = client.connectTcpOptions(.{
+                .host = ip_host_name,
+                .port = target.port,
+                .protocol = .tls,
+                .proxied_host = host_name,
+            }) catch |err| return mapHttpsError(err);
+
+            var pinned_req = client.request(pinned_method, uri, .{
+                .connection = conn,
+                .extra_headers = header_list.items,
+                // pinned requests are used for SSRF-guarded callers (no redirects);
+                // RequestOptions takes the enum, not FetchOptions' nullable form.
+                .redirect_behavior = .unhandled,
+            }) catch |err| {
+                conn.closing = true;
+                client.connection_pool.release(conn, client.io);
+                return mapHttpsError(err);
+            };
+            defer pinned_req.deinit();
+            // Request.deinit only drains and re-pools when the reader is not
+            // `.ready`. A send that failed in the middle is still `.ready`, so
+            // mark it closing before deinit would hand it to the next request.
+            errdefer {
+                if (pinned_req.connection) |connection| connection.closing = true;
+            }
+
+            if (req.body) |payload| {
+                pinned_req.transfer_encoding = .{ .content_length = payload.len };
+                var body = try pinned_req.sendBodyUnflushed(&.{});
+                try body.writer.writeAll(payload);
+                try body.end();
+                try pinned_req.connection.?.flush();
+            } else {
+                try pinned_req.sendBodiless();
+            }
+
+            var response = try pinned_req.receiveHead(&.{});
+            const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+                .identity => &.{},
+                .zstd => try self.allocator.alloc(u8, std.compress.zstd.default_window_len),
+                .deflate, .gzip => try self.allocator.alloc(u8, std.compress.flate.max_window_len),
+                .compress => return error.UnsupportedCompressionMethod,
+            };
+            defer if (decompress_buffer.len > 0) self.allocator.free(decompress_buffer);
+
+            var transfer_buffer: [64]u8 = undefined;
+            var decompress: std.http.Decompress = undefined;
+            const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+            _ = reader.streamRemaining(&bw.writer) catch |err| switch (err) {
+                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+                else => |e| return e,
+            };
+            var pinned_resp = HttpResponse.init(self.allocator);
+            errdefer pinned_resp.deinit();
+            pinned_resp.status_code = @backingInt(response.head.status);
+            pinned_resp.body = try bw.buf.toOwnedSlice(self.allocator);
+            return pinned_resp;
+        }
+
         const result = client.fetch(.{
             .location = .{ .url = req.url },
-            .method = parseMethod(req.method),
+            .method = try parseMethod(req.method),
             .payload = req.body,
             .extra_headers = header_list.items,
             .response_writer = &bw.writer,
+            .redirect_behavior = if (self.follow_redirects) null else .unhandled,
         }) catch |err| {
             if (bw.exceeded) return error.ResponseTooLarge;
             if (bw.oom) return error.OutOfMemory;
@@ -763,8 +895,12 @@ pub const HttpClient = struct {
         }
 
         const uri = std.Uri.parse(req.url) catch return error.InvalidUrl;
-        var https_req = client.request(parseMethod(req.method), uri, .{
+        var https_req = client.request(try parseMethod(req.method), uri, .{
             .extra_headers = header_list.items,
+            .redirect_behavior = if (self.follow_redirects)
+                @fromBackingInt(@intCast(3))
+            else
+                .unhandled,
         }) catch |err| return mapHttpsError(err);
         defer https_req.deinit();
         // Registration order is load-bearing: defers run newest-first, so this
@@ -916,7 +1052,10 @@ pub const HttpClient = struct {
         const target = try parseTarget(req.url, &host_buf, &path_buf);
         if (target.is_tls) return self.executeHttps(req);
 
-        var conn = try self.connection_pool.acquire(target.host, target.port);
+        var conn = if (req.pinned_addr) |pinned|
+            try self.connection_pool.acquireAt(target.host, target.port, pinned)
+        else
+            try self.connection_pool.acquire(target.host, target.port);
         // Whether this connection goes back to `idle` is a fact about the
         // request, not about the socket: `release` leaves a failed request's
         // socket in the pool, and the retry loop above then re-acquires it on
@@ -1241,13 +1380,18 @@ pub const HttpClient = struct {
         const status_str = parts.next() orelse return error.InvalidResponse;
         resp.status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidResponse;
 
-        var content_length: usize = 0;
-        var chunked = false;
+        var framing: ResponseFraming = .{};
         while (line_it.next()) |line| {
             if (line.len == 0) break;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const key_trim = std.mem.trim(u8, line[0..colon], " \t");
             const val_trim = std.mem.trim(u8, line[colon + 1 ..], " \t");
+
+            if (std.ascii.eqlIgnoreCase(key_trim, "content-length")) {
+                try framing.addContentLength(val_trim);
+            } else if (std.ascii.eqlIgnoreCase(key_trim, "transfer-encoding")) {
+                try framing.addTransferEncoding(val_trim);
+            }
 
             const val = try self.allocator.dupe(u8, val_trim);
             errdefer self.allocator.free(val);
@@ -1263,29 +1407,24 @@ pub const HttpClient = struct {
                 gop.key_ptr.* = key;
                 gop.value_ptr.* = val;
             }
-
-            if (std.ascii.eqlIgnoreCase(key_trim, "content-length")) {
-                content_length = std.fmt.parseInt(usize, val_trim, 10) catch 0;
-            } else if (std.ascii.eqlIgnoreCase(key_trim, "transfer-encoding")) {
-                if (containsIgnoreCaseAscii(val_trim, "chunked")) chunked = true;
-            }
         }
+        try framing.validate();
 
         const initial_body = raw[body_start..];
         // A chunked body has no `Content-Length` to read against; without this
         // branch the caller got the raw framing back as the body. (The streaming
         // path has decoded it all along.)
-        if (chunked) {
+        if (framing.chunked) {
             resp.body = try self.readChunkedBody(stream, &buf, initial_body, deadline);
             return resp;
         }
+        const content_length = framing.content_length orelse return error.InvalidResponse;
+        // Bytes past the declared body were previously dropped silently before
+        // the connection went back to the idle pool; the next response would
+        // start with them. Reject instead.
+        if (initial_body.len > content_length) return error.InvalidResponse;
         if (content_length == 0) {
-            // `catch 0` above means a malformed or overflow length reads as 0,
-            // so this path is reachable with peer-chosen sizes too.
-            if (self.max_response_bytes > 0 and initial_body.len > self.max_response_bytes) {
-                return error.ResponseTooLarge;
-            }
-            resp.body = try self.allocator.dupe(u8, initial_body);
+            resp.body = try self.allocator.dupe(u8, "");
             return resp;
         }
 
@@ -1311,7 +1450,9 @@ pub const HttpClient = struct {
             try waitForReadable(stream.socket.handle, try deadline.remaining());
             const more = std.posix.read(stream.socket.handle, &buf) catch return error.ConnectionError;
             if (more == 0) break;
-            const to_copy = @min(@as(usize, more), content_length - body_list.items.len);
+            const remaining = content_length - body_list.items.len;
+            if (more > remaining) return error.InvalidResponse;
+            const to_copy = @as(usize, more);
             if (body_list.items.len + to_copy > body_list.capacity) {
                 const next_cap = @min(
                     content_length,
@@ -1394,36 +1535,44 @@ pub const HttpClient = struct {
         const status_str = parts.next() orelse return error.InvalidResponse;
         resp.status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidResponse;
 
-        var content_length: ?usize = null;
-        var chunked = false;
+        var framing: ResponseFraming = .{};
         while (line_it.next()) |line| {
             if (line.len == 0) break;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const key_trim = std.mem.trim(u8, line[0..colon], " \t");
             const val_trim = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
-            const key = try self.allocator.dupe(u8, key_trim);
-            errdefer self.allocator.free(key);
+            if (std.ascii.eqlIgnoreCase(key_trim, "content-length")) {
+                try framing.addContentLength(val_trim);
+            } else if (std.ascii.eqlIgnoreCase(key_trim, "transfer-encoding")) {
+                try framing.addTransferEncoding(val_trim);
+            }
+
             const val = try self.allocator.dupe(u8, val_trim);
             errdefer self.allocator.free(val);
-            try resp.headers.put(key, val);
-
-            if (std.ascii.eqlIgnoreCase(key_trim, "content-length")) {
-                content_length = std.fmt.parseInt(usize, val_trim, 10) catch null;
-            } else if (std.ascii.eqlIgnoreCase(key_trim, "transfer-encoding")) {
-                if (containsIgnoreCaseAscii(val_trim, "chunked")) chunked = true;
+            const gop = try resp.headers.getOrPut(key_trim);
+            if (gop.found_existing) {
+                self.allocator.free(gop.value_ptr.*);
+                gop.value_ptr.* = val;
+            } else {
+                const key = self.allocator.dupe(u8, key_trim) catch |err| {
+                    _ = resp.headers.remove(key_trim);
+                    return err;
+                };
+                gop.key_ptr.* = key;
+                gop.value_ptr.* = val;
             }
         }
+        try framing.validate();
 
         resp.body = try self.allocator.dupe(u8, "");
         const initial = raw[body_start..];
 
-        if (chunked) {
+        if (framing.chunked) {
             try streamChunkedBody(stream, &buf, initial, deadline, cb_ctx, on_chunk);
-        } else if (content_length) |cl| {
-            try streamContentLengthBody(stream, &buf, initial, cl, deadline, cb_ctx, on_chunk);
         } else {
-            try streamUntilEofBody(stream, &buf, initial, deadline, cb_ctx, on_chunk);
+            const cl = framing.content_length orelse return error.InvalidResponse;
+            try streamContentLengthBody(stream, &buf, initial, cl, deadline, cb_ctx, on_chunk);
         }
         return resp;
     }
@@ -1509,6 +1658,53 @@ pub const HttpClient = struct {
     }
 };
 
+/// Strict response framing for plain HTTP. Accepts one unambiguous length:
+/// either a valid Content-Length (all repeated values equal) or exactly
+/// `Transfer-Encoding: chunked`. TE+CL, malformed or conflicting lengths, and
+/// responses with no framing are rejected rather than guessed.
+const ResponseFraming = struct {
+    content_length: ?usize = null,
+    chunked: bool = false,
+    saw_transfer_encoding: bool = false,
+
+    fn addContentLength(self: *ResponseFraming, value: []const u8) !void {
+        const parsed = parseContentLength(value) orelse return error.InvalidResponse;
+        if (self.content_length) |prev| {
+            if (prev != parsed) return error.InvalidResponse;
+        } else {
+            self.content_length = parsed;
+        }
+    }
+
+    fn addTransferEncoding(self: *ResponseFraming, value: []const u8) !void {
+        if (self.saw_transfer_encoding) return error.InvalidResponse;
+        self.saw_transfer_encoding = true;
+        if (!std.ascii.eqlIgnoreCase(value, "chunked")) return error.InvalidResponse;
+        self.chunked = true;
+    }
+
+    fn validate(self: ResponseFraming) !void {
+        if (self.chunked and self.content_length != null) return error.InvalidResponse;
+        if (!self.chunked and self.content_length == null) return error.InvalidResponse;
+    }
+};
+
+fn parseContentLength(value: []const u8) ?usize {
+    var it = std.mem.splitScalar(u8, value, ',');
+    var found: ?usize = null;
+    while (it.next()) |raw| {
+        const part = std.mem.trim(u8, raw, " \t");
+        if (part.len == 0) return null;
+        for (part) |c| if (!std.ascii.isDigit(c)) return null;
+        const n = std.fmt.parseInt(usize, part, 10) catch return null;
+        if (found) |prev| {
+            if (prev != n) return null;
+        } else {
+            found = n;
+        }
+    }
+    return found;
+}
 fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (haystack.len < needle.len) return false;
@@ -1624,6 +1820,9 @@ fn streamChunkedBody(
             var trailer_end: [2]u8 = undefined;
             try fillFrom(stream, buf, &pending, &trailer_end, deadline);
             if (!std.mem.eql(u8, &trailer_end, "\r\n")) return error.InvalidChunked;
+            // A well-formed chunked body ends here. Bytes after it would become
+            // the next response on a reused connection.
+            if (pending.len != 0) return error.InvalidChunked;
             return;
         }
 
@@ -2261,6 +2460,17 @@ test "HttpClient ConnectionPool release closes a live connection when pooling it
     // when this test ends.
     try std.testing.expectEqual(@as(usize, 0), pool.active_connections.items.len);
     try std.testing.expectEqual(pooled, pool.idle_connections.items.len);
+}
+
+test "HttpClient HTTPS rejects an unknown method instead of sending GET" {
+    const allocator = std.testing.allocator;
+    var client = HttpClient.init(allocator, std.testing.io, 1, 1000);
+    defer client.deinit();
+    client.retry_policy.max_retries = 0;
+
+    var req = HttpClient.HttpRequest.init(allocator, "FOO", "https://example.invalid/");
+    defer req.deinit();
+    try std.testing.expectError(error.UnsupportedMethod, client.request(req));
 }
 
 test "HttpClient HttpRequest and HttpResponse" {
@@ -3534,4 +3744,94 @@ test "fuzz: chunked body decoder only errors or succeeds on arbitrary bytes" {
         "\r\n\r\n", // no hex on the size line at all
     };
     try std.testing.fuzz({}, fuzzChunkedBuffer, .{ .corpus = &corpus });
+}
+
+test "readResponse rejects malformed ambiguous framing and trailing bytes" {
+    const allocator = std.testing.allocator;
+    const malformed = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA",
+    };
+    for (malformed) |raw_resp| {
+        var fds: [2]std.posix.socket_t = undefined;
+        const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            else => return error.SkipZigTest,
+        }
+        defer _ = std.posix.system.close(fds[0]);
+        defer _ = std.posix.system.close(fds[1]);
+        try std.testing.expectEqual(@as(isize, @intCast(raw_resp.len)), std.c.write(fds[1], raw_resp.ptr, raw_resp.len));
+        const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+        var client = HttpClient.init(allocator, std.testing.io, 4, 1000);
+        defer client.deinit();
+        try std.testing.expectError(error.InvalidResponse, client.readResponse(stream));
+    }
+
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+    const good = "HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\nContent-Length: 2\r\n\r\nok";
+    try std.testing.expectEqual(@as(isize, @intCast(good.len)), std.c.write(fds[1], good.ptr, good.len));
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    var client = HttpClient.init(allocator, std.testing.io, 4, 1000);
+    defer client.deinit();
+    var resp = try client.readResponse(stream);
+    defer resp.deinit();
+    try std.testing.expectEqualStrings("ok", resp.body);
+}
+
+test "readResponseStreaming duplicate headers update one value without leaking" {
+    const allocator = std.testing.allocator;
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+    const raw_resp = "HTTP/1.1 200 OK\r\nX-Dup: first\r\nX-Dup: second\r\nContent-Length: 2\r\n\r\nok";
+    try std.testing.expectEqual(@as(isize, @intCast(raw_resp.len)), std.c.write(fds[1], raw_resp.ptr, raw_resp.len));
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    var client = HttpClient.init(allocator, std.testing.io, 4, 1000);
+    defer client.deinit();
+    const Sink = struct {
+        fn onChunk(_: *anyopaque, _: []const u8) anyerror!void {}
+    };
+    var sink: u8 = 0;
+    var resp = try client.readResponseStreaming(stream, &sink, Sink.onChunk);
+    defer resp.deinit();
+    try std.testing.expectEqualStrings("second", resp.headers.get("X-Dup").?);
+}
+
+test "readResponseStreaming rejects a response without framing" {
+    const allocator = std.testing.allocator;
+    var fds: [2]std.posix.socket_t = undefined;
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    defer _ = std.posix.system.close(fds[0]);
+    defer _ = std.posix.system.close(fds[1]);
+    const raw_resp = "HTTP/1.1 200 OK\r\n\r\nhello";
+    try std.testing.expectEqual(@as(isize, @intCast(raw_resp.len)), std.c.write(fds[1], raw_resp.ptr, raw_resp.len));
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
+    var client = HttpClient.init(allocator, std.testing.io, 4, 1000);
+    defer client.deinit();
+    const Sink = struct {
+        fn onChunk(_: *anyopaque, _: []const u8) anyerror!void {}
+    };
+    var sink: u8 = 0;
+    try std.testing.expectError(error.InvalidResponse, client.readResponseStreaming(stream, &sink, Sink.onChunk));
 }
