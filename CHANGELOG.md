@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`Route.bypass_middleware: bool = false`** — a route registered on `Server.addRoute` runs its handler directly, skipping the global + route middleware chain (request-id, access log, metrics, CORS, security headers, auth…). Intended for liveness probes / trivial hot endpoints where middleware chain cost dominates (measured ~10x throughput when the 17-layer chain is skipped). Opt-in; default behavior unchanged. Adds unit test `bypass_middleware: route handler runs without the middleware chain`.
+
 ## [0.44.0] - 2026-12-26
 
 ### FDE AI 交付基础设施升级（**破坏性：否**）
