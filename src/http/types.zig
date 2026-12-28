@@ -155,6 +155,13 @@ pub const Route = struct {
     /// Pre-computed global + route-specific middleware chain.
     /// Set by addRoute() — do not set manually.
     combined_middleware: []const Middleware = &.{},
+    /// When true, `addRoute` leaves `combined_middleware` empty: the handler runs
+    /// **without any global or route middleware** (no request-id, access log,
+    /// metrics, CORS, security headers, auth…). For liveness probes and other
+    /// hot, self-contained endpoints where the middleware chain cost dominates
+    /// (measured ~10x throughput on a trivial handler). Use sparingly: the route
+    /// is fully responsible for its own headers/body.
+    bypass_middleware: bool = false,
 };
 
 pub const Identity = struct {

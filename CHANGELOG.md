@@ -4,6 +4,7 @@
 
 ### Performance / Tooling
 
+- **`Route.bypass_middleware: bool = false`** — a route registered on `Server.addRoute` runs its handler directly, skipping the global + route middleware chain (request-id, access log, metrics, CORS, security headers, auth…). Intended for liveness probes / trivial hot endpoints where middleware chain cost dominates (measured ~10x throughput when the 17-layer chain is skipped). Opt-in; default behavior unchanged. Adds unit test `bypass_middleware: route handler runs without the middleware chain`.
 - **HTTP middleware hot path**: `requestId()` formats into a stack buffer instead of `allocator.print` (one fewer alloc+free per request); `loggingWith(.{ .sample_rate, .level })` adds sampling and configurable log level while `logging()` keeps its old behavior.
 - **`HttpMetricsCollector` latency histogram**: fixed lock-free buckets (`latency_bucket_upper_ms`) plus `percentileMs`; snapshot/report now expose bucket counts and p50/p95/p99.
 - **`zmodu audit` b11**: only exact `_ = <name>;` counts as discarding a catch capture (`_ = logFailure(..., err)` no longer false-positives).
