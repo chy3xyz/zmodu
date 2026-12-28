@@ -269,6 +269,7 @@ Mount `http.productionProfile` **before** registering any routes:
 | Body deadline | `body_timeout_ms` (default 30s) | Guards against Slow-POST attacks; returns HTTP `408` on timeout |
 | HTTP/2 limits | Inherited via `Server.http2ServeOptions` | Applies `max_body_size`, 16 KiB / 100 header limits (`SETTINGS_MAX_HEADER_LIST_SIZE`), and idle read timeout to h2c/HTTP/2 |
 | Handler timeout | `request_timeout_ms` | Bounds handler execution duration |
+| Probe fast path | `liveness_bypass_middleware` (default `true`) | `/health/live` skips the middleware chain (`Route.bypass_middleware`); `/health/ready` keeps it |
 | WebSocket outbound | `ws_write_timeout_ms` + `WsFramer.isWritable()` | Prevents slow WebSocket readers from blocking writer threads |
 
 ### 5.1 HTTP / WebSocket capacity contract (planning)

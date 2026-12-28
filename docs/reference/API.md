@@ -268,6 +268,7 @@ pub const ProductionConfig = struct {
     prometheus: bool = true,
     metrics_path: []const u8 = "/metrics",
     health: bool = true,
+    liveness_bypass_middleware: bool = true,  // /health/live skips middleware
     liveness_path: []const u8 = "health/live",
     readiness_path: []const u8 = "health/ready",
     dashboard: bool = false,

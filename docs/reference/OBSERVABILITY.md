@@ -30,6 +30,8 @@ Endpoints registered by `productionProfile`:
 
 Override default paths via `metrics_path`, `liveness_path`, and `readiness_path`.
 
+`GET /health/live` is registered with `Route.bypass_middleware = true` (`ProductionConfig.liveness_bypass_middleware`, default `true`): it answers directly and skips request-id, Prometheus golden signals, CORS, security headers, tracing and app-added auth/rate-limit middleware. That keeps K8s probe traffic from paying for the middleware chain (and from consuming auth/rate-limit quota), but means liveness hits are **not** counted in `http_requests_total`. `/health/ready` stays on the full chain because it performs real checks. Set `liveness_bypass_middleware = false` if you need liveness visible in middleware metrics.
+
 ## 2. HTTP Golden Signals
 
 `productionProfile` exports the following series by default:

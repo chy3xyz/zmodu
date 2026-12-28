@@ -256,6 +256,13 @@ pub const ProductionConfig = struct {
 
     /// Liveness + readiness probes (JSON).
     health: bool = true,
+    /// Liveness probe bypasses the global middleware chain
+    /// (`Route.bypass_middleware`): the handler is a self-contained JSON
+    /// response and the chain (request-id, metrics, CORS, security headers,
+    /// tracing, app auth/rate-limit) dominates probe cost. Readiness keeps
+    /// the full chain because it runs real dependency checks. Set `false` to
+    /// keep liveness observable through middleware like every other route.
+    liveness_bypass_middleware: bool = true,
     liveness_path: []const u8 = "health/live",
     readiness_path: []const u8 = "health/ready",
 
@@ -487,6 +494,7 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
             .method = .GET,
             .path = cfg.liveness_path,
             .handler = HealthEndpointMod.handleLiveness,
+            .bypass_middleware = cfg.liveness_bypass_middleware,
         });
         try server.addRoute(.{
             .method = .GET,
@@ -624,9 +632,10 @@ test "productionProfile applies backpressure, metrics and probes" {
     try std.testing.expect(server.global_middleware.items.len >= 7);
 
     // Exercise a route so the families have a series to render (status and
-    // latency are recorded after the handler returns).
+    // latency are recorded after the handler returns). Readiness runs through
+    // the chain; liveness bypasses it and is therefore not a metrics series.
     {
-        var hit = try Testkit.dispatch(&server, .GET, "/health/live", null);
+        var hit = try Testkit.dispatch(&server, .GET, "/health/ready", null);
         defer hit.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), hit.status_code);
     }
@@ -653,8 +662,9 @@ test "productionProfile applies backpressure, metrics and probes" {
         }) |metric| {
             try std.testing.expect(std.mem.indexOf(u8, resp.body, metric) != null);
         }
-        try std.testing.expect(std.mem.indexOf(u8, resp.body, "http_requests_total{route=\"/health/live\"}") != null);
-        try std.testing.expect(std.mem.indexOf(u8, resp.body, "http_request_duration_milliseconds_count{route=\"/health/live\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "http_requests_total{route=\"/health/ready\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "http_request_duration_milliseconds_count{route=\"/health/ready\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "route=\"/health/live\"") == null);
     }
 
     {
@@ -676,6 +686,41 @@ test "productionProfile applies backpressure, metrics and probes" {
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status_code);
     }
+}
+
+test "productionProfile liveness bypasses middleware while readiness keeps it" {
+    const allocator = std.testing.allocator;
+    const Testkit = @import("Testkit.zig");
+
+    var server = Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+    var state = ProductionProfileState.init(allocator);
+    defer state.deinit(allocator);
+
+    const Probe = struct {
+        var calls: usize = 0;
+        fn mw(ctx: *server_mod.Context, next: server_mod.HandlerFn, _: ?*anyopaque) anyerror!void {
+            calls += 1;
+            try next(ctx);
+        }
+    };
+    Probe.calls = 0;
+    try server.addMiddleware(.{ .func = Probe.mw });
+    try productionProfile(&server, .{ .prometheus = false, .dashboard = false }, &state);
+
+    {
+        var resp = try Testkit.dispatch(&server, .GET, "/health/live", null);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), Probe.calls);
+
+    {
+        var resp = try Testkit.dispatch(&server, .GET, "/health/ready", null);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    }
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
 }
 
 test "productionProfile honours custom endpoint paths" {

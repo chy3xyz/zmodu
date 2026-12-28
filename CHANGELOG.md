@@ -5,6 +5,7 @@
 ### Performance / Tooling
 
 - **`Route.bypass_middleware: bool = false`** — a route registered on `Server.addRoute` runs its handler directly, skipping the global + route middleware chain (request-id, access log, metrics, CORS, security headers, auth…). Intended for liveness probes / trivial hot endpoints where middleware chain cost dominates (measured ~10x throughput when the 17-layer chain is skipped). Opt-in; default behavior unchanged. Adds unit test `bypass_middleware: route handler runs without the middleware chain`.
+- **`productionProfile` liveness probe bypasses middleware by default** — `ProductionConfig.liveness_bypass_middleware: bool = true` registers `/health/live` with `Route.bypass_middleware`, so probes skip request-id/metrics/CORS/security-headers/tracing and any app middleware. `/health/ready` keeps the full chain (runs real checks). Trade-off: liveness hits are no longer counted in Prometheus `http_requests_total`; set the flag to `false` to opt back in.
 - **HTTP middleware hot path**: `requestId()` formats into a stack buffer instead of `allocator.print` (one fewer alloc+free per request); `loggingWith(.{ .sample_rate, .level })` adds sampling and configurable log level while `logging()` keeps its old behavior.
 - **`HttpMetricsCollector` latency histogram**: fixed lock-free buckets (`latency_bucket_upper_ms`) plus `percentileMs`; snapshot/report now expose bucket counts and p50/p95/p99.
 - **`zmodu audit` b11**: only exact `_ = <name>;` counts as discarding a catch capture (`_ = logFailure(..., err)` no longer false-positives).
