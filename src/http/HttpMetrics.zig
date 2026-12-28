@@ -36,6 +36,12 @@ pub fn httpMetricsMiddleware(collector: *HttpMetricsCollector) types.MiddlewareF
 pub const HttpMetricsCollector = struct {
     const Self = @This();
 
+    /// Upper bounds (ms) of the built-in latency histogram. The final bucket
+    /// counts everything above the last bound. Fixed cardinality keeps the
+    /// collector cheap and lock-free (one atomic add per request).
+    pub const latency_bucket_upper_ms = [_]f64{ 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 };
+    pub const latency_bucket_count = latency_bucket_upper_ms.len + 1;
+
     /// Request counter
     request_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Count by status code
@@ -47,6 +53,10 @@ pub const HttpMetricsCollector = struct {
         std.atomic.Value(u64).init(0),
         std.atomic.Value(u64).init(0),
     },
+    /// Latency histogram buckets (`latency_bucket_count` slots: one per upper
+    /// bound plus the overflow slot). Atomic like the counters, so recording
+    /// does not reintroduce a lock next to the existing min/max/total.
+    latency_buckets: [latency_bucket_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
     /// Total latency (seconds, f64 bits updated via atomic CAS)
     total_duration_bits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Min latency (seconds, f64 bits updated via atomic CAS)
@@ -131,6 +141,43 @@ pub const HttpMetricsCollector = struct {
         atomicAddF64(&self.total_duration_bits, duration_seconds);
         atomicMinF64(&self.min_duration_bits, duration_seconds);
         atomicMaxF64(&self.max_duration_bits, duration_seconds);
+        self.recordLatencyBucket(duration_seconds);
+    }
+
+    fn recordLatencyBucket(self: *Self, duration_seconds: f64) void {
+        const seconds = if (std.math.isNan(duration_seconds) or duration_seconds < 0) 0.0 else duration_seconds;
+        const ms = seconds * 1000.0;
+        var idx = latency_bucket_upper_ms.len;
+        for (latency_bucket_upper_ms, 0..) |upper, i| {
+            if (ms <= upper) {
+                idx = i;
+                break;
+            }
+        }
+        _ = self.latency_buckets[idx].fetchAdd(1, .monotonic);
+    }
+
+    /// Approximate latency percentile (0.0..1.0) in milliseconds from the
+    /// fixed buckets (returns the bucket upper bound; the overflow bucket
+    /// reports `latency_bucket_upper_ms[last]`). Returns 0 when no requests.
+    pub fn percentileMs(self: *Self, percentile: f64) f64 {
+        const p = std.math.clamp(percentile, 0.0, 1.0);
+        var total: u64 = 0;
+        var counts: [latency_bucket_count]u64 = undefined;
+        for (&counts, 0..) |*slot, i| {
+            slot.* = self.latency_buckets[i].load(.monotonic);
+            total += slot.*;
+        }
+        if (total == 0) return 0;
+        const target = @max(@as(u64, 1), @as(u64, @intFromFloat(@ceil(p * @as(f64, @floatFromInt(total))))));
+        var cumulative: u64 = 0;
+        for (counts, 0..) |n, i| {
+            cumulative += n;
+            if (cumulative >= target) {
+                return if (i < latency_bucket_upper_ms.len) latency_bucket_upper_ms[i] else latency_bucket_upper_ms[latency_bucket_upper_ms.len - 1];
+            }
+        }
+        return latency_bucket_upper_ms[latency_bucket_upper_ms.len - 1];
     }
 
     /// Average latency
@@ -148,10 +195,21 @@ pub const HttpMetricsCollector = struct {
     }
 
     /// Snapshot current counts (lock-free, thread-safe).
-    pub fn snapshot(self: *Self) struct { request_count: u64, status_counts: [6]u64, in_flight: u64, min_duration_seconds: f64, max_duration_seconds: f64 } {
+    pub fn snapshot(self: *Self) struct {
+        request_count: u64,
+        status_counts: [6]u64,
+        in_flight: u64,
+        min_duration_seconds: f64,
+        max_duration_seconds: f64,
+        latency_bucket_counts: [latency_bucket_count]u64,
+    } {
         var counts: [6]u64 = undefined;
         for (&counts, 0..) |*slot, i| {
             slot.* = self.status_counts[i].load(.monotonic);
+        }
+        var buckets: [latency_bucket_count]u64 = undefined;
+        for (&buckets, 0..) |*slot, i| {
+            slot.* = self.latency_buckets[i].load(.monotonic);
         }
         return .{
             .request_count = self.request_count.load(.monotonic),
@@ -159,6 +217,7 @@ pub const HttpMetricsCollector = struct {
             .in_flight = self.in_flight.load(.monotonic),
             .min_duration_seconds = @bitCast(self.min_duration_bits.load(.monotonic)),
             .max_duration_seconds = @bitCast(self.max_duration_bits.load(.monotonic)),
+            .latency_bucket_counts = buckets,
         };
     }
 
@@ -195,6 +254,9 @@ pub const HttpMetricsCollector = struct {
         try Emit.f(&buf, allocator, "  Avg Duration:      {d:.3}ms\n", .{avg_ms});
         try Emit.f(&buf, allocator, "  Min Duration:      {d:.3}ms\n", .{min_ms});
         try Emit.f(&buf, allocator, "  Max Duration:      {d:.3}ms\n", .{snap.max_duration_seconds * 1000});
+        try Emit.f(&buf, allocator, "  p50 Latency:       {d:.3}ms\n", .{self.percentileMs(0.50)});
+        try Emit.f(&buf, allocator, "  p95 Latency:       {d:.3}ms\n", .{self.percentileMs(0.95)});
+        try Emit.f(&buf, allocator, "  p99 Latency:       {d:.3}ms\n", .{self.percentileMs(0.99)});
 
         return buf.toOwnedSlice(allocator);
     }

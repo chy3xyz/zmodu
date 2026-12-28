@@ -411,6 +411,7 @@ pub fn main(init: std.process.Init) !void {
     runCommand(init.io, allocator, command, args.items[2..], home) catch |err| switch (err) {
         error.CliUsage => std.process.exit(2),
         error.RefuseOverwrite => std.process.exit(3),
+        error.VerifyFailed => std.process.exit(1),
         else => |e| {
             // User-level failure (missing file, unwritable output dir, …).
             // Returning it from `main` would print an error return trace whose
@@ -1244,6 +1245,7 @@ fn cmdVerify(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
             try stdout.print("{{\"pass\":false,\"summary\":\"{s}\"}}\n", .{report.summary});
         }
         try stdout.flush();
+        if (!report.pass) return error.VerifyFailed;
         return;
     }
 
@@ -1268,6 +1270,10 @@ fn cmdVerify(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
     }
     try stdout.print("summary: {s}\n", .{if (report.pass) "PASS" else "FAIL"});
     try stdout.flush();
+    // Callers (CI, shell scripts) need the exit code to mean pass/fail; the
+    // JSON body still carries `pass` for machine readers. `main` maps this to
+    // exit 1 without printing a second error line.
+    if (!report.pass) return error.VerifyFailed;
 }
 
 fn writeIndentedLines(stdout: anytype, text: []const u8) !void {

@@ -280,8 +280,11 @@ pub fn requestId() api.Middleware {
     return .{
         .func = struct {
             fn mw(ctx: *api.Context, next: api.HandlerFn, _: ?*anyopaque) anyerror!void {
-                const id = try ctx.allocator.print("{x:0>16}", .{request_id_counter.fetchAdd(1, .monotonic)});
-                defer ctx.allocator.free(id);
+                // Format into a stack buffer: `setHeader` owns its own copy, so
+                // the old `allocator.print` bought an extra alloc+free per
+                // request for nothing. Width 16 over u64 is exact.
+                var id_buf: [16]u8 = undefined;
+                const id = std.fmt.bufPrint(&id_buf, "{x:0>16}", .{request_id_counter.fetchAdd(1, .monotonic)}) catch "0000000000000000";
                 try ctx.setHeader("X-Request-Id", id);
                 try next(ctx);
             }
@@ -289,20 +292,73 @@ pub fn requestId() api.Middleware {
     };
 }
 
-/// Logging middleware - logs request method, path, status and duration
+/// Configuration for `loggingWith`.
+pub const LoggingOptions = struct {
+    /// Fraction of requests to log, clamped to `0.0..1.0`.
+    /// `1.0` (default) logs every request; `0.01` logs roughly 1%.
+    /// `0.0` disables the middleware's log line (the handler still runs).
+    sample_rate: f32 = 1.0,
+    /// `std.log` level for the per-request line. Default `.info`.
+    level: std.log.Level = .info,
+};
+
+var log_sample_counter = std.atomic.Value(u64).init(0);
+
+/// Logging middleware - logs request method, path, status and duration.
+/// Default: every request at `.info`; see `loggingWith` for sampling/level.
 pub fn logging() api.Middleware {
+    return loggingWith(.{});
+}
+
+/// Configurable logging middleware (`sample_rate`, `level`).
+/// `level` is comptime so `std.log`'s compile-time filtering still applies.
+pub fn loggingWith(comptime opts: LoggingOptions) api.Middleware {
+    const sample_ppm: u32 = blk: {
+        if (!(opts.sample_rate > 0.0)) break :blk 0;
+        if (opts.sample_rate >= 1.0) break :blk 1_000_000;
+        const ppm = @as(u64, @intFromFloat(@as(f64, opts.sample_rate) * 1_000_000.0));
+        break :blk @intCast(@max(ppm, 1));
+    };
     return .{
         .func = struct {
             fn mw(ctx: *api.Context, next: api.HandlerFn, _: ?*anyopaque) anyerror!void {
+                if (sample_ppm == 0) {
+                    try next(ctx);
+                    return;
+                }
                 const start_ms = Time.monotonicNowMilliseconds();
                 try next(ctx);
+                if (sample_ppm < 1_000_000) {
+                    const n = log_sample_counter.fetchAdd(1, .monotonic);
+                    if (n % 1_000_000 >= sample_ppm) return;
+                }
                 const elapsed = Time.monotonicNowMilliseconds() - start_ms;
-                std.log.info("{s} {s} {d} {d}ms", .{
-                    ctx.method.toString(),
-                    ctx.raw_path,
-                    ctx.status_code,
-                    elapsed,
-                });
+                switch (opts.level) {
+                    .debug => std.log.debug("{s} {s} {d} {d}ms", .{
+                        ctx.method.toString(),
+                        ctx.raw_path,
+                        ctx.status_code,
+                        elapsed,
+                    }),
+                    .info => std.log.info("{s} {s} {d} {d}ms", .{
+                        ctx.method.toString(),
+                        ctx.raw_path,
+                        ctx.status_code,
+                        elapsed,
+                    }),
+                    .warn => std.log.warn("{s} {s} {d} {d}ms", .{
+                        ctx.method.toString(),
+                        ctx.raw_path,
+                        ctx.status_code,
+                        elapsed,
+                    }),
+                    .err => std.log.err("{s} {s} {d} {d}ms", .{
+                        ctx.method.toString(),
+                        ctx.raw_path,
+                        ctx.status_code,
+                        elapsed,
+                    }),
+                }
             }
         }.mw,
     };
@@ -3778,4 +3834,39 @@ test "jwtAuthFromCatalogWithPermissions refuses numeric sub 0" {
     try mw.func(&ctx, next.n, mw.user_data);
     try std.testing.expect(!next.called);
     try std.testing.expectEqual(@as(u16, 401), ctx.status_code);
+}
+
+test "requestId sets a 16-hex header without allocator.print" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.init(allocator, .GET, "/ping");
+    defer ctx.deinit();
+
+    const mw = requestId();
+    const next = struct {
+        fn n(_: *api.Context) anyerror!void {}
+    }.n;
+    try mw.func(&ctx, next, mw.user_data);
+
+    const id = ctx.response_headers.get("X-Request-Id") orelse return error.MissingRequestId;
+    try std.testing.expectEqual(@as(usize, 16), id.len);
+    for (id) |ch| {
+        try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+    }
+}
+
+test "loggingWith sample_rate=0 still runs the handler" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.init(allocator, .GET, "/ping");
+    defer ctx.deinit();
+
+    const mw = loggingWith(.{ .sample_rate = 0.0, .level = .debug });
+    const Next = struct {
+        var called: bool = false;
+        fn n(_: *api.Context) anyerror!void {
+            called = true;
+        }
+    };
+    Next.called = false;
+    try mw.func(&ctx, Next.n, mw.user_data);
+    try std.testing.expect(Next.called);
 }

@@ -52,7 +52,7 @@ pub const usage =
     \\  Each declared domain path must exist.
     \\  The check output always says when the loose rule was applied, and to which modules.
     \\
-    \\Exit codes: 0 checks completed (read the summary), 2 invalid arguments
+    \\Exit codes: 0 checks passed, 1 one or more checks failed, 2 invalid arguments
     \\
 ;
 

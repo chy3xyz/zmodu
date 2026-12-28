@@ -1298,10 +1298,7 @@ fn lintFile(
         // b11 — unused catch capture (`catch |err| { _ = err;` → `catch {`).
         if (!config.disabled.contains("b11")) {
             if (pending_catch) |name| {
-                if (idx - pending_line <= 15 and std.mem.indexOf(u8, code_line, "_ = ") != null and
-                    std.mem.indexOf(u8, code_line, name) != null and
-                    std.mem.indexOf(u8, code_line, ";") != null)
-                {
+                if (idx - pending_line <= 15 and discardsCatchCapture(code_line, name)) {
                     try pushViolation(violations, allocator, "b11", rel_path, pending_line, "unused catch capture — write `catch {{` (Zig 0.17 discards the error set)", .{});
                     pending_catch = null;
                 }
@@ -2444,6 +2441,32 @@ fn containsSqlKeyword(haystack: []const u8, needle: []const u8) bool {
 
 fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// True only when `code_line` contains the exact discard statement `_ = <name>;`.
+/// The old substring heuristic also matched `_ = logFailure(..., err);` and even
+/// unrelated names containing `err` (e.g. `error_count`), producing false b11
+/// findings on catch blocks that did use the error.
+fn discardsCatchCapture(code_line: []const u8, name: []const u8) bool {
+    if (name.len == 0) return false;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code_line, from, "_")) |pos| {
+        from = pos + 1;
+        if (pos > 0 and isWordChar(code_line[pos - 1])) continue;
+        var j = pos + 1;
+        while (j < code_line.len and (code_line[j] == ' ' or code_line[j] == '\t')) j += 1;
+        if (j >= code_line.len or code_line[j] != '=') continue;
+        // Reject `==`, `=>`, and any other operator starting with `=`.
+        if (j + 1 < code_line.len and code_line[j + 1] == '=') continue;
+        j += 1;
+        while (j < code_line.len and (code_line[j] == ' ' or code_line[j] == '\t')) j += 1;
+        const start = j;
+        while (j < code_line.len and isWordChar(code_line[j])) j += 1;
+        if (!std.mem.eql(u8, code_line[start..j], name)) continue;
+        while (j < code_line.len and (code_line[j] == ' ' or code_line[j] == '\t')) j += 1;
+        if (j == code_line.len or code_line[j] == ';') return true;
+    }
+    return false;
 }
 
 fn looksLikeSql(line: []const u8) bool {
@@ -3805,6 +3828,46 @@ test "audit scanner handles BOM, unterminated literals, isWriteCall EOL, and b11
     }
     try std.testing.expect(saw_b20);
     try std.testing.expect(saw_b5);
+}
+
+test "b11 flags exact `_ = err;` but not uses of err in discarded calls" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    try std.testing.expect(discardsCatchCapture("    _ = err;", "err"));
+    try std.testing.expect(!discardsCatchCapture("    _ = logFailure(\"x\", err);", "err"));
+    try std.testing.expect(!discardsCatchCapture("    _ = error_count;", "err"));
+    try std.testing.expect(!discardsCatchCapture("    _ =other_err;", "err"));
+
+    try lintFile(
+        allocator,
+        "service.zig",
+        "fn h() void {\n" ++
+            "    foo() catch |err| {\n" ++
+            "        _ = logFailure(\"x\", err);\n" ++
+            "        _ = error_count;\n" ++
+            "    };\n" ++
+            "    bar() catch |err| {\n" ++
+            "        _ = err;\n" ++
+            "    };\n" ++
+            "}\n",
+        "src/modules/x/service.zig",
+        &cfg,
+        &violations,
+    );
+
+    var b11_count: usize = 0;
+    for (violations.items) |v| {
+        if (std.mem.eql(u8, v.rule, "b11")) b11_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), b11_count);
 }
 
 test "leftover batch4: audit rejects option-looking base-modules value" {

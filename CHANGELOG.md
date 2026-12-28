@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance / Tooling
+
+- **HTTP middleware hot path**: `requestId()` formats into a stack buffer instead of `allocator.print` (one fewer alloc+free per request); `loggingWith(.{ .sample_rate, .level })` adds sampling and configurable log level while `logging()` keeps its old behavior.
+- **`HttpMetricsCollector` latency histogram**: fixed lock-free buckets (`latency_bucket_upper_ms`) plus `percentileMs`; snapshot/report now expose bucket counts and p50/p95/p99.
+- **`zmodu audit` b11**: only exact `_ = <name>;` counts as discarding a catch capture (`_ = logFailure(..., err)` no longer false-positives).
+- **`zmodu verify` exit code**: failed checks return exit code 1 in both human and `--json` modes.
+
 ## [0.44.0] - 2026-12-26
 
 ### FDE AI 交付基础设施升级（**破坏性：否**）
