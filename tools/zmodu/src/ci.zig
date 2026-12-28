@@ -3,7 +3,8 @@
 //! Runs, in order: `zig build` (compile), `zig fmt --check`, `verify`
 //! (structure/imports), `audit` (best-practice rules), `deadcode`, `doctor`
 //! (architecture health: cycles + source-level entanglement), and `harden`
-//! (performance and security best practices).
+//! (performance and security best practices). `--ai` appends `ai audit`
+//! (opt-in FDE boundary scan).
 //! Exit: 0 all pass, 1 any step fails, 2 usage error.
 
 const std = @import("std");
@@ -14,15 +15,17 @@ const audit_mod = @import("audit.zig");
 const deadcode_mod = @import("deadcode.zig");
 const doctor_mod = @import("doctor.zig");
 const harden_mod = @import("harden.zig");
+const ai_audit_mod = @import("ai_audit.zig");
 const life_mod = @import("life.zig");
 
 pub const usage =
-    \\Usage: zmodu ci [dir] [--life]
+    \\Usage: zmodu ci [dir] [--life] [--ai]
     \\
     \\One-shot quality gate: zig build + zig fmt --check + verify + audit + deadcode + doctor + harden.
     \\
     \\Options:
     \\  --life       record failing gates as life issues (.life/issues/, dedup'd by fingerprint)
+    \\  --ai         also run `zmodu ai audit` (FDE boundary scan; blocking findings fail CI)
     \\  -h, --help   show this help
     \\
 ;
@@ -30,6 +33,7 @@ pub const usage =
 pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var dir: []const u8 = ".";
     var life_enabled = false;
+    var ai_enabled = false;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             writeOut(io, usage) catch return 1;
@@ -37,6 +41,10 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         }
         if (std.mem.eql(u8, arg, "--life")) {
             life_enabled = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--ai")) {
+            ai_enabled = true;
             continue;
         }
         if (arg.len > 0 and arg[0] == '-') return 2;
@@ -255,6 +263,25 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
             failed = true;
             recordStep(allocator, &results, &owned, "harden", false, "harden execution error");
             stdout.print("[harden] ERROR (exit {d})\n", .{harden_code}) catch return 1;
+        }
+    }
+
+    // 8. ai audit (opt-in --ai): FDE boundary scan. Advisory AI findings do not
+    // fail; blocking findings exit 1 (2 on scan/IO error — fail-closed).
+    if (ai_enabled) {
+        stdout.flush() catch return 1;
+        const ai_code = ai_audit_mod.run(io, allocator, &.{dir});
+        if (ai_code == 0) {
+            recordStep(allocator, &results, &owned, "ai", true, "ai audit");
+            stdout.print("[ai] PASS (no blocking AI boundary findings)\n", .{}) catch return 1;
+        } else if (ai_code == 1) {
+            failed = true;
+            recordStep(allocator, &results, &owned, "ai", false, "AI boundary");
+            stdout.print("[ai] FAIL (AI boundary findings)\n", .{}) catch return 1;
+        } else {
+            failed = true;
+            recordStep(allocator, &results, &owned, "ai", false, "ai audit execution error");
+            stdout.print("[ai] ERROR (exit {d})\n", .{ai_code}) catch return 1;
         }
     }
 

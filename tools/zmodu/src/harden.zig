@@ -347,6 +347,30 @@ fn scanFile(
         if (!ignored(raw_line, "timeout-disabled") and timeoutDisabled(window) and mentionsTimeout(trimmed)) {
             try addFinding(allocator, findings, "timeout-disabled", true, rel, idx, "header, body, request, write, or websocket timeout is set to 0, which disables the deadline");
         }
+        // Advisory hot-path checks: the signals that cost real throughput in
+        // production. They print but do not fail harden/CI.
+        if (!ignored(raw_line, "access-log-enabled") and
+            std.mem.indexOf(u8, trimmed, "access_log = true") != null)
+        {
+            try addFinding(allocator, findings, "access-log-enabled", false, rel, idx, "access_log ring is enabled: it takes a lock and copies strings per request; keep it off unless you read getEntries()/toJson()");
+        }
+        if (!ignored(raw_line, "liveness-middleware") and
+            std.mem.indexOf(u8, trimmed, "liveness_bypass_middleware = false") != null)
+        {
+            try addFinding(allocator, findings, "liveness-middleware", false, rel, idx, "liveness probe runs the full middleware chain; leave liveness_bypass_middleware at its default (true) unless probes must appear in middleware metrics");
+        }
+        if (!ignored(raw_line, "hot-path-log") and
+            std.mem.indexOf(u8, trimmed, "std.log.") != null and
+            (std.mem.indexOf(u8, window, "ctx.") != null or std.mem.indexOf(u8, trimmed, "ctx.") != null))
+        {
+            try addFinding(allocator, findings, "hot-path-log", false, rel, idx, "per-request log in the request path; prefer ctx.logScope, loggingWith(.{ .sample_rate, .level }), or disable production access/trace logs");
+        }
+        if (!ignored(raw_line, "borrow-health-check") and
+            std.mem.indexOf(u8, trimmed, "ZENT_POOL_HEALTH_CHECK_ON_BORROW") != null and
+            std.mem.indexOf(u8, trimmed, "false") == null)
+        {
+            try addFinding(allocator, findings, "borrow-health-check", false, rel, idx, "pool health check on every borrow runs a query per checkout; prefer background health checks");
+        }
         const alias_seed = aliasSeed(window, aliases.items) and std.mem.indexOf(u8, window, ".init") != null and
             (std.mem.indexOf(u8, trimmed, ".init") != null or aliasMention(trimmed, aliases.items));
         if (!ignored(raw_line, "weak-entropy") and ((weakEntropy(window) and startsEntropy(trimmed)) or alias_seed)) {
@@ -3395,6 +3419,30 @@ test "harden skips HTTP wiring rules when the project starts no server" {
         if (std.mem.indexOf(u8, n, "n/a") != null) saw_na = true;
     }
     try std.testing.expect(saw_na);
+}
+
+test "harden advisory hot-path rules flag log, liveness and cache footguns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data =
+        \\pub fn main() void {
+        \\    const cfg = ProductionConfig{ .http = .{ .access_log = true }, .liveness_bypass_middleware = false };
+        \\    const name = std.process.getEnvVarOwned("ZENT_POOL_HEALTH_CHECK_ON_BORROW");
+        \\    std.log.info("{s}", .{ctx.raw_path});
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("access-log-enabled"));
+    try std.testing.expect(report.hasRule("liveness-middleware"));
+    try std.testing.expect(report.hasRule("hot-path-log"));
+    try std.testing.expect(report.hasRule("borrow-health-check"));
+    try std.testing.expectEqual(@as(usize, 0), report.blockingCount());
 }
 
 test "harden writeJson escapes quotes and backslashes into valid JSON" {

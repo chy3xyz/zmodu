@@ -57,7 +57,15 @@ fn createOrder(ctx: *http.Context, self: *State) !void {
 }
 ```
 
-## 5. Conventions
+## 5. Production Request Logging Defaults
+
+`http.productionProfile` keeps per-request logging quiet by default:
+
+- `ProfileConfig.access_log` defaults to `false` (opt-in ring; enable only when you read `getEntries()` / `toJson()`).
+- `ProductionConfig.tracing_log` defaults to `null`, which follows `http.access_log`. With `access_log = false`, the tracing middleware still propagates `x-trace-id` / `traceparent` and sets `ctx.trace_id`, but does not emit a `std.log.info` line per request. Set `.tracing_log = true` explicitly if you want trace lines without the ring (and `.false` to silence them while keeping the ring).
+- Custom middleware logging should use `loggingWith(.{ .sample_rate = 0.01, .level = .debug })` rather than an unconditional `std.log.info` per request.
+
+## 6. Conventions
 
 1. **Use structured fields**: Pass key-value structs to `logger.info("event", .{ .key = val })` instead of interpolating strings.
 2. **Use `ctx.logScope` in HTTP handlers**: Preserves `trace_id` correlation across logs and traces.

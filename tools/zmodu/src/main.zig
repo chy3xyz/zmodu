@@ -616,7 +616,7 @@ fn printUsage() void {
         \\  graph [dir]       Render module dependency graph (Mermaid; --dot, --out <file>)
         \\  doctor [dir]      Architecture health: graph + imports + wiring (exit 1 on errors)
         \\  harden [dir]      Performance and security best-practice scan (exit 1 on blocking findings)
-        \\  ci [dir]          One-shot gate: build + fmt + verify + audit + deadcode + doctor + harden
+        \\  ci [dir]          One-shot gate: build + fmt + verify + audit + deadcode + doctor + harden (--ai adds ai audit; --life records issues)
         \\  saas <model.json>  SaaS backend module from a business model (org-scoped)
         \\  market             Curated module catalog: list | search <q> | info <id>
         \\  deadcode          Scan for unused declarations (dead code)

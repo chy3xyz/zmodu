@@ -120,6 +120,7 @@ Runs `zig build` → `zig fmt --check` → `verify` → `audit` → `deadcode` �
 
 ```bash
 ./zig-out/bin/zmodu ci [dir]
+./zig-out/bin/zmodu ci --ai [dir]   # also run `zmodu ai audit` (blocking findings fail)
 ```
 
 ### `zmodu harden` — Performance & Security Best-Practice Scan
@@ -143,6 +144,10 @@ Static scan of application `src/`. Blocking findings exit 1. Advisory findings p
 | `tenant-from-path` | blocking | The same keys are read from the route path and the same file does not also read the verified tenant or user |
 | `x402-allow-all` | blocking | `verifyPaymentAllowAll` is present |
 | `production-profile` / `preflight` / `allocator` / `panic-hook` / `conn-cap` | advisory | The composition root is missing that production wiring |
+| `access-log-enabled` | advisory | `access_log = true` is set; the ring costs a lock + per-request copies unless the app reads `getEntries()`/`toJson()` |
+| `liveness-middleware` | advisory | `liveness_bypass_middleware = false`; liveness probes run the full middleware chain |
+| `hot-path-log` | advisory | `std.log.*` with request fields (`ctx.`) in the request path; prefer `ctx.logScope` / `loggingWith(.{ .sample_rate, .level })` |
+| `borrow-health-check` | advisory | `ZENT_POOL_HEALTH_CHECK_ON_BORROW` enabled; a health query runs on every checkout |
 
 `tenantResolver(.{ .query_keys = &.{} })` is not a query-tenant finding. A tenant id read from a request header is not blocking. Ignore a single finding with `// harden: ignore <rule>` on that line. `tenant-from-query` and `weak-entropy` also honour `// audit: ignore b22` and `// audit: ignore b24`.
 

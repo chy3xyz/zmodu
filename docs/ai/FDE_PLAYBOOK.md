@@ -121,8 +121,9 @@ Before promoting a release to customer production, replace manual ad-hoc spot ch
 3. **Full repository & architecture gate (`zmodu ci`)**:
    ```bash
    zmodu ci
+   zmodu ci --ai
    ```
-   Runs all 7 checks in sequence: `build` -> `fmt` -> `verify` -> `audit` -> `deadcode` -> `doctor` -> `harden`. This gate does not run `EvalSuite` or `zmodu ai audit`; those stay separate sign-off steps.
+   Runs all 7 checks in sequence: `build` -> `fmt` -> `verify` -> `audit` -> `deadcode` -> `doctor` -> `harden`. By default this gate does not run `EvalSuite` or `zmodu ai audit`; those stay separate sign-off steps. Pass `--ai` to append `ai audit` (blocking AI boundary findings fail the gate).
 
 ---
 

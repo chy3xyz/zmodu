@@ -10,6 +10,8 @@
 - **`HttpMetricsCollector` latency histogram**: fixed lock-free buckets (`latency_bucket_upper_ms`) plus `percentileMs`; snapshot/report now expose bucket counts and p50/p95/p99.
 - **`zmodu audit` b11**: only exact `_ = <name>;` counts as discarding a catch capture (`_ = logFailure(..., err)` no longer false-positives).
 - **`zmodu verify` exit code**: failed checks return exit code 1 in both human and `--json` modes.
+- **`zmodu ci --ai`**: opt-in step appending `zmodu ai audit` (blocking AI boundary findings fail the gate); default 7-step gate unchanged.
+- **`zmodu harden` hot-path advisories**: non-blocking rules `access-log-enabled`, `liveness-middleware`, `hot-path-log`, and `borrow-health-check`; `docs/guide/LOGGING.md` documents `productionProfile` request-log defaults (`access_log = false`, `tracing_log` follows it, `loggingWith` sampling).
 
 ## [0.44.0] - 2026-12-26
 
