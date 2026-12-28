@@ -36,7 +36,14 @@ pub const Server = server_mod.Server;
 pub const ProfileConfig = struct {
     /// CORS + request-id + recover (panic → 500).
     security_basics: bool = true,
-    access_log: bool = true,
+    /// Ring-buffer access log (per-request mutex + 4 string dupes + eviction; the
+    /// entries are only readable via `state.access_logger.getEntries()`, nothing in
+    /// zmodu reads them). **Off by default** — measured on a 17-layer production
+    /// stack at ~8–12x throughput difference when left on for a hot route. Turn on
+    /// when you actually read the ring (`getEntries()` / `toJson()`).
+    access_log: bool = false,
+    /// Capacity of the access-log ring when `access_log = true` (0 = disabled).
+    access_log_max_entries: usize = 1024,
     metrics: bool = true,
     /// Idempotency requires an IdempotencyStore — log reminder when true.
     idempotency: bool = false,
@@ -72,8 +79,8 @@ pub fn applyHttpDefaults(server: *Server, cfg: ProfileConfig, state: *HttpProfil
         try server.addMiddleware(mw.recover());
     }
 
-    if (cfg.access_log) {
-        state.access_logger = AccessLog.AccessLogger.init(server.allocator, 1024);
+    if (cfg.access_log and cfg.access_log_max_entries > 0) {
+        state.access_logger = AccessLog.AccessLogger.init(server.allocator, cfg.access_log_max_entries);
         const logger = &state.access_logger.?;
         try server.addMiddleware(.{ .func = AccessLog.accessLogMiddleware(logger), .user_data = logger });
     }
@@ -258,10 +265,11 @@ pub const ProductionConfig = struct {
     /// `x-trace-id` injection + latency logging.
     tracing: bool = true,
     /// Per-request `std.log.info("[trace=…] …")` emission when `tracing = true`.
-    /// `null` (default) follows `http.access_log`: disabling access logging also
-    /// silences per-request trace logs (avoiding stderr lock contention under
-    /// high-concurrency keep-alive) while keeping `x-trace-id` / `traceparent`
-    /// propagation and `ctx.setTraceId` active.
+    /// `null` (default) follows `http.access_log`: with `access_log` now off by
+    /// default this also silences per-request trace logs (avoiding stderr lock
+    /// contention under high-concurrency keep-alive) while keeping `x-trace-id` /
+    /// `traceparent` propagation and `ctx.setTraceId` active. Set `tracing_log =
+    /// true` explicitly to keep per-request trace lines without the ring.
     tracing_log: ?bool = null,
 };
 
