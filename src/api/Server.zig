@@ -2556,6 +2556,16 @@ pub const Server = struct {
 
     pub fn addRoute(self: *Server, route: Route) !void {
         var r = route;
+        // `bypass_middleware`: run the handler directly, no global/route middleware
+        // (liveness probes etc. — chain cost dominates there).
+        if (route.bypass_middleware) {
+            r.middleware = &.{};
+            r.combined_middleware = &.{};
+            try self.router.addRoute(r);
+            self.route_count += 1;
+            std.log.debug("ROUTE: {s} {s} (bypass middleware)", .{ @tagName(r.method), r.path });
+            return;
+        }
         // Pre-compose global + route middleware so executeWithMiddleware
         // avoids alloc+memcpy+free per request.
         if (self.global_middleware.items.len > 0 or route.middleware.len > 0) {
@@ -10239,4 +10249,35 @@ test "sendErrorResponse keeps an explicit code in the envelope" {
     try ctx.sendErrorResponse(422, 4711, "Nope");
     try std.testing.expectEqual(@as(u16, 422), ctx.status_code);
     try std.testing.expectEqualStrings("{\"code\":4711,\"msg\":\"Nope\",\"data\":null}", ctx.response_body.items);
+}
+
+test "bypass_middleware: route handler runs without the middleware chain" {
+    const allocator = std.testing.allocator;
+    var server = Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+
+    const S = struct {
+        var ran: bool = false;
+        fn mw(ctx: *Context, next: HandlerFn, _: ?*anyopaque) anyerror!void {
+            ran = true;
+            try next(ctx);
+        }
+        fn handler(ctx: *Context) anyerror!void {
+            try ctx.json(200, "{\"ok\":true}");
+        }
+    };
+    S.ran = false;
+    try server.addMiddleware(.{ .func = S.mw });
+    try server.addRoute(.{ .method = .GET, .path = "/fast", .handler = S.handler, .bypass_middleware = true });
+    try server.addRoute(.{ .method = .GET, .path = "/slow", .handler = S.handler });
+
+    var fast = try @import("../http/Testkit.zig").dispatch(&server, .GET, "/fast", null);
+    defer fast.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), fast.status_code);
+    try std.testing.expect(!S.ran);
+
+    var slow = try @import("../http/Testkit.zig").dispatch(&server, .GET, "/slow", null);
+    defer slow.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), slow.status_code);
+    try std.testing.expect(S.ran);
 }
