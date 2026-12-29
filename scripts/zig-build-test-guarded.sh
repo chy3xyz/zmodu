@@ -76,6 +76,27 @@ done
 
 RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Isolate the Zig cache by build arguments. Without this, a fallback harvest
+# can pick up a valid test binary compiled from the same sources but with
+# different options (e.g. `-Dnet-tests=false` vs default), producing a false
+# failure on tests that the current options deliberately skip.
+ARGS_SIG="$(printf '%s\n' "${ARGS[@]}" | shasum -a 256 | awk '{print substr($1,1,12)}')"
+CACHE_DIR=""
+for ((i = 0; i < ${#ARGS[@]}; i += 1)); do
+  if [[ "${ARGS[i]}" == --cache-dir=* ]]; then
+    CACHE_DIR="${ARGS[i]#--cache-dir=}"
+  elif [[ "${ARGS[i]}" == --cache-dir && $((i + 1)) -lt ${#ARGS[@]} ]]; then
+    CACHE_DIR="${ARGS[i + 1]}"
+    break
+  fi
+done
+if [[ -z "$CACHE_DIR" ]]; then
+  CACHE_DIR="$RUN_DIR/.zig-cache/guard-$ARGS_SIG"
+  mkdir -p "$CACHE_DIR"
+  ARGS+=(--cache-dir "$CACHE_DIR")
+fi
+
 LOG="$(mktemp -t zm-guard.XXXXXX)"
 # A cached replay can stall in `--listen=-` without rewriting any test binary,
 # so "newer than this attempt" would miss valid cached artifacts. Instead,
@@ -149,13 +170,8 @@ done < <(pgrep -f "/test --cache-dir" || true)
 echo "zig-build-test-guarded: watchdog fired after $((SECONDS - START))s — falling back to standalone test binaries" >&2
 
 # ── standalone fallback ───────────────────────────────────────────────────────
-# Only harvest binaries belonging to the package under test. Sweeping the
-# whole repo's cache when testing `tools/zmodu` (or vice versa) runs unrelated
-# stale artifacts and turns a fast guard into a multi-minute false failure.
-CANDIDATE_DIRS=("$RUN_DIR/.zig-cache/o")
-if [[ "$RUN_DIR" == "$REPO_ROOT" ]]; then
-  CANDIDATE_DIRS+=("$REPO_ROOT/tools/zmodu/.zig-cache/o")
-fi
+# Harvest only the isolated cache for these exact build arguments.
+CANDIDATE_DIRS=("$CACHE_DIR/o")
 
 # A shared checkout's .zig-cache can hold foreign-format artifacts (a Linux
 # container mounted over the repo, a cross-compile). Executing one fails with
@@ -187,7 +203,7 @@ native_candidates() {
 # direct — or stalls again and leaves the binaries for the harvest.
 if [[ -z "$(native_candidates | head -1)" ]]; then
   {
-    echo "zm-test-guard: no fresh native test binaries under .zig-cache/o (cache"
+    echo "zm-test-guard: no fresh native test binaries under ${CACHE_DIR}/o (cache"
     echo "zm-test-guard: pruning or an early hang) — forcing one cached rebuild to"
     echo "zm-test-guard: re-materialize the artifacts before the standalone run."
   } >>"$LOG"
@@ -245,7 +261,7 @@ while IFS= read -r bin; do
   BSTART=$SECONDS
   # `exec` keeps the subshell pid == binary pid so the 600s timeout kill
   # below reaches the test binary itself, not an orphaned wrapper.
-  ( cd "$REPO_ROOT" && exec "$bin" --cache-dir="$REPO_ROOT/.zig-cache" --seed=0x1 >"$BLOG" 2>&1 ) &
+  ( cd "$REPO_ROOT" && exec "$bin" --cache-dir="$CACHE_DIR" --seed=0x1 >"$BLOG" 2>&1 ) &
  BPID=$!
   BKILLED=0
   while kill -0 "$BPID" 2>/dev/null; do
@@ -305,7 +321,7 @@ while IFS= read -r bin; do
 done < <(native_candidates | sort -r)
 
 if (( BIN_COUNT == 0 )); then
-  echo "zm-test-guard: FALLBACK COULD NOT RUN — no test binaries newer than all sources under .zig-cache/o" >>"$LOG"
+  echo "zm-test-guard: FALLBACK COULD NOT RUN — no test binaries newer than all sources under ${CACHE_DIR}/o" >>"$LOG"
   echo "zig-build-test-guarded: fallback found no fresh test binaries — cannot verify" >&2
   kill "$TAIL_PID" 2>/dev/null
     exit 1
