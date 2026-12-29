@@ -17,13 +17,16 @@
 #   bash scripts/zig-build-test-guarded.sh [guard options] [zig args...]
 #
 # Guard options:
-#   --timeout SECS   watchdog budget for the `zig` invocation (default 900)
-#   --dir PATH       working directory for the zig invocation (default: cwd);
-#                    also searched for freshly compiled test binaries
+#   --timeout SECS      overall watchdog budget for the `zig` invocation (default 900)
+#   --idle-timeout SECS no new test output for this long once the run phase
+#                       started means the listen protocol stalled (default 90;
+#                       silent compile time before the first test does not count)
+#   --dir PATH          working directory for the zig invocation (default: cwd);
+#                       also searched for freshly compiled test binaries
 #   --pass-on-fallback  exit 0 (instead of 75) when the watchdog fallback
-#                    passes — for CI steps that only need a boolean verdict
-#                    and stream the log (75 stays the default so interactive
-#                    callers can tell the two greens apart)
+#                       passes — for CI steps that only need a boolean verdict
+#                       and stream the log (75 stays the default so interactive
+#                       callers can tell the two greens apart)
 #
 # Everything after the guard options is passed verbatim to `zig` — e.g.
 #   bash scripts/zig-build-test-guarded.sh build test --summary all -Ddb=all
@@ -38,12 +41,14 @@
 #
 # Fallback verdicts are aggregated from the standalone binaries' exit codes,
 # cross-checked against their "N passed; M skipped; K failed." summaries.
-# Only binaries compiled within the last 90 minutes are considered — stale
-# cache entries from older code are never re-run. A binary that hangs
-# standalone (per-binary timeout) is a REAL product hang and fails the run.
+# Only binaries at least as new as the newest source file (and within the last
+# 90 minutes) are considered — stale cache entries from older runs are never
+# re-run. A binary that hangs standalone (per-binary timeout) is a REAL
+# product hang and fails the run.
 set -uo pipefail
 
 TIMEOUT=900
+IDLE_TIMEOUT=90
 RUN_DIR="$PWD"
 PASS_ON_FALLBACK=0
 ARGS=()
@@ -53,6 +58,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "zig-build-test-guarded: --timeout needs a value" >&2; exit 64; }
       TIMEOUT="$2"; shift 2 ;;
     --timeout=*) TIMEOUT="${1#--timeout=}"; shift ;;
+    --idle-timeout)
+      [[ $# -ge 2 ]] || { echo "zig-build-test-guarded: --idle-timeout needs a value" >&2; exit 64; }
+      IDLE_TIMEOUT="$2"; shift 2 ;;
+    --idle-timeout=*) IDLE_TIMEOUT="${1#--idle-timeout=}"; shift ;;
     --dir)
       [[ $# -ge 2 ]] || { echo "zig-build-test-guarded: --dir needs a value" >&2; exit 64; }
       RUN_DIR="$2"; shift 2 ;;
@@ -65,10 +74,21 @@ done
 
 [[ ${#ARGS[@]} -gt 0 ]] || { echo "zig-build-test-guarded: no zig arguments given" >&2; exit 64; }
 
+RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="$(mktemp -t zm-guard.XXXXXX)"
+# A cached replay can stall in `--listen=-` without rewriting any test binary,
+# so "newer than this attempt" would miss valid cached artifacts. Instead,
+# accept only binaries at least as new as the newest source file: cached
+# binaries built from the current tree qualify, while binaries compiled from
+# older source (or different -Ddb flags) are excluded.
+NEWEST_SRC="$(find "$REPO_ROOT/src" "$REPO_ROOT/tools" "$REPO_ROOT/examples" \
+    \( -name .zig-cache -o -name .zig-global-cache -o -name zig-pkg -o -name zig-out \) -prune -o \
+    -type f \( -name '*.zig' -o -name 'build.zig' -o -name 'build.zig.zon' \) \
+    -exec stat -f '%m' {} + 2>/dev/null | sort -n | tail -1)"
+[[ -n "$NEWEST_SRC" ]] || NEWEST_SRC=0
 
-echo "zig-build-test-guarded: zig ${ARGS[*]} (timeout ${TIMEOUT}s, dir ${RUN_DIR})"
+echo "zig-build-test-guarded: zig ${ARGS[*]} (timeout ${TIMEOUT}s, idle ${IDLE_TIMEOUT}s, dir ${RUN_DIR})"
 
 # `set -m` gives the background zig job its own process group, so the
 # watchdog can kill the whole runner tree (maker + test binaries) at once.
@@ -80,9 +100,26 @@ START=$SECONDS
 zig "${ARGS[@]}" >>"$LOG" 2>&1 &
 ZPID=$!
 HUNG=0
+LAST_SIZE=0
+LAST_CHANGE=$SECONDS
+RUN_PHASE=0
 while :; do
   if ! kill -0 "$ZPID" 2>/dev/null; then break; fi
+  CUR_SIZE="$(wc -c < "$LOG" | tr -d '[:space:]')"
+  if (( CUR_SIZE > LAST_SIZE )); then
+    LAST_SIZE=$CUR_SIZE
+    LAST_CHANGE=$SECONDS
+  fi
+  if (( RUN_PHASE == 0 )) && { grep -qE '^[0-9]+/[0-9]+ |zm-test-runner:' "$LOG" ||
+      pgrep -f '/test --cache-dir.*--listen=-' >/dev/null 2>&1; }; then
+    RUN_PHASE=1
+    LAST_CHANGE=$SECONDS
+  fi
   if (( SECONDS - START > TIMEOUT )); then HUNG=1; break; fi
+  if (( RUN_PHASE == 1 && SECONDS - LAST_CHANGE > IDLE_TIMEOUT )); then
+    echo "zm-test-guard: no test output for ${IDLE_TIMEOUT}s — listen protocol stalled" >>"$LOG"
+    HUNG=1; break
+  fi
   sleep 5
 done
 
@@ -112,8 +149,13 @@ done < <(pgrep -f "/test --cache-dir" || true)
 echo "zig-build-test-guarded: watchdog fired after $((SECONDS - START))s — falling back to standalone test binaries" >&2
 
 # ── standalone fallback ───────────────────────────────────────────────────────
-CANDIDATE_DIRS=("$REPO_ROOT/.zig-cache/o" "$REPO_ROOT/tools/zmodu/.zig-cache/o")
-[[ "$RUN_DIR" != "$REPO_ROOT" && "$RUN_DIR" != "$PWD" ]] && CANDIDATE_DIRS+=("$RUN_DIR/.zig-cache/o")
+# Only harvest binaries belonging to the package under test. Sweeping the
+# whole repo's cache when testing `tools/zmodu` (or vice versa) runs unrelated
+# stale artifacts and turns a fast guard into a multi-minute false failure.
+CANDIDATE_DIRS=("$RUN_DIR/.zig-cache/o")
+if [[ "$RUN_DIR" == "$REPO_ROOT" ]]; then
+  CANDIDATE_DIRS+=("$REPO_ROOT/tools/zmodu/.zig-cache/o")
+fi
 
 # A shared checkout's .zig-cache can hold foreign-format artifacts (a Linux
 # container mounted over the repo, a cross-compile). Executing one fails with
@@ -131,6 +173,8 @@ esac
 native_candidates() {
   find "${CANDIDATE_DIRS[@]}" -maxdepth 2 -type f -name test -mmin -90 2>/dev/null | while IFS= read -r bin; do
     [[ -x "$bin" ]] || continue
+    bmtime="$(stat -f '%m' "$bin" 2>/dev/null || echo 0)"
+    (( bmtime >= NEWEST_SRC )) || continue
     magic="$(od -An -tx1 -N4 "$bin" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')"
     [[ -z "$HOST_MAGIC" || "$magic" == "$HOST_MAGIC" ]] && printf '%s\n' "$bin"
   done
@@ -152,14 +196,29 @@ if [[ -z "$(native_candidates | head -1)" ]]; then
   zig "${ARGS[@]}" >>"$LOG" 2>&1 &
   ZPID2=$!
   HUNG2=0
+  LAST_SIZE2=0
+  LAST_CHANGE2=$SECONDS
+  RUN_PHASE2=0
   while kill -0 "$ZPID2" 2>/dev/null; do
-    if (( SECONDS - START2 > 420 )); then HUNG2=1; break; fi
+    CUR_SIZE2="$(wc -c < "$LOG" | tr -d '[:space:]')"
+    if (( CUR_SIZE2 > LAST_SIZE2 )); then
+      LAST_SIZE2=$CUR_SIZE2
+      LAST_CHANGE2=$SECONDS
+    fi
+    if (( RUN_PHASE2 == 0 )) && { grep -qE '^[0-9]+/[0-9]+ |zm-test-runner:' "$LOG" ||
+        pgrep -f '/test --cache-dir.*--listen=-' >/dev/null 2>&1; }; then
+      RUN_PHASE2=1
+      LAST_CHANGE2=$SECONDS
+    fi
+    if (( SECONDS - START2 > 420 )) || (( RUN_PHASE2 == 1 && SECONDS - LAST_CHANGE2 > IDLE_TIMEOUT )); then
+      HUNG2=1; break
+    fi
     sleep 5
   done
   if (( HUNG2 == 0 )); then
     wait "$ZPID2"; STATUS2=$?
     kill "$TAIL_PID" 2>/dev/null
-    exit "$STATUS2"
+        exit "$STATUS2"
   fi
   kill -- "-$ZPID2" 2>/dev/null || kill "$ZPID2" 2>/dev/null
   sleep 2
@@ -246,10 +305,10 @@ while IFS= read -r bin; do
 done < <(native_candidates | sort -r)
 
 if (( BIN_COUNT == 0 )); then
-  echo "zm-test-guard: FALLBACK COULD NOT RUN — no test binaries newer than 90m under .zig-cache/o" >>"$LOG"
+  echo "zm-test-guard: FALLBACK COULD NOT RUN — no test binaries newer than all sources under .zig-cache/o" >>"$LOG"
   echo "zig-build-test-guarded: fallback found no fresh test binaries — cannot verify" >&2
   kill "$TAIL_PID" 2>/dev/null
-  exit 1
+    exit 1
 fi
 
 {
