@@ -369,7 +369,14 @@ else
     # 0.17.0 macOS build-runner flake); both mean the suite really ran.
     GUARD_STATUS=0
     SUITE_START=$SECONDS
-    ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all || GUARD_STATUS=$?
+    # Optional extra flags for sandbox/offline release cuts (e.g.
+    # `ZMODU_RELEASE_TEST_ARGS=-Dnet-tests=false`). Default release gates
+    # stay unchanged.
+    if [[ -n "${ZMODU_RELEASE_TEST_ARGS:-}" ]]; then
+      ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all $ZMODU_RELEASE_TEST_ARGS || GUARD_STATUS=$?
+    else
+      ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all || GUARD_STATUS=$?
+    fi
     if [[ "$GUARD_STATUS" -ne 0 && "$GUARD_STATUS" -ne 75 ]]; then
       echo "release: test suite failed (exit $GUARD_STATUS)" >&2
       echo "release: fix the failure and re-run the same command; the version bump stays in the tree." >&2
