@@ -372,10 +372,13 @@ else
     # Optional extra flags for sandbox/offline release cuts (e.g.
     # `ZMODU_RELEASE_TEST_ARGS=-Dnet-tests=false`). Default release gates
     # stay unchanged.
+    # `-Dtest-force-run=true` guarantees the test-collection gate executes on
+    # this exact tree, so the static-only collection check below needs no
+    # second full test run.
     if [[ -n "${ZMODU_RELEASE_TEST_ARGS:-}" ]]; then
-      ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all $ZMODU_RELEASE_TEST_ARGS || GUARD_STATUS=$?
+      ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test -Dtest-force-run=true --summary all $ZMODU_RELEASE_TEST_ARGS || GUARD_STATUS=$?
     else
-      ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test --summary all || GUARD_STATUS=$?
+      ZIG_GLOBAL_CACHE_DIR=.zig-global-cache bash scripts/zig-build-test-guarded.sh build test -Dtest-force-run=true --summary all || GUARD_STATUS=$?
     fi
     if [[ "$GUARD_STATUS" -ne 0 && "$GUARD_STATUS" -ne 75 ]]; then
       echo "release: test suite failed (exit $GUARD_STATUS)" >&2
@@ -388,7 +391,7 @@ else
     echo "release: test-suite took $((SECONDS - SUITE_START))s"
 fi
 
-run_gate test-collection bash scripts/check-test-collection.sh
+run_gate test-collection bash scripts/check-test-collection.sh --static-only
 run_gate comptime-budget bash scripts/check-comptime-budget.sh
 
 echo "-- gate times --"

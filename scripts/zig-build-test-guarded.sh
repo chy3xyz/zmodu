@@ -19,7 +19,7 @@
 # Guard options:
 #   --timeout SECS      overall watchdog budget for the `zig` invocation (default 900)
 #   --idle-timeout SECS no new test output for this long once the run phase
-#                       started means the listen protocol stalled (default 90;
+#                       started means the listen protocol stalled (default 30;
 #                       silent compile time before the first test does not count)
 #   --dir PATH          working directory for the zig invocation (default: cwd);
 #                       also searched for freshly compiled test binaries
@@ -48,7 +48,7 @@
 set -uo pipefail
 
 TIMEOUT=900
-IDLE_TIMEOUT=90
+IDLE_TIMEOUT=30
 RUN_DIR="$PWD"
 PASS_ON_FALLBACK=0
 ARGS=()

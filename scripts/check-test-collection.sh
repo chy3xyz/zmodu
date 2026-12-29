@@ -40,6 +40,18 @@
 # cache; this script is what forces it to look at the tree *now* instead of
 # replaying a cached verdict.
 set -euo pipefail
+# `--static-only` skips the forced test runs and checks only the exclusion
+# claims. Callers that already ran `zig build test -Dtest-force-run=true` on
+# the same tree (e.g. scripts/release.sh) use it to avoid a second full suite.
+STATIC_ONLY=0
+for arg in "$@"; do
+  if [[ "$arg" == "--static-only" ]]; then
+    STATIC_ONLY=1
+  else
+    echo "check-test-collection: unknown option '$arg' (only --static-only)" >&2
+    exit 64
+  fi
+done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$ROOT/.zig-global-cache}"
@@ -88,41 +100,43 @@ for row in "${GATES[@]}"; do
     fi
   done < <(exclusions_of "$call_site")
 
-  # Forced run: the gate must look at the tree *now*, not at a cached verdict.
-  # A row with a filter executes only the gate test — the filter is applied at
-  # runtime (scripts/test-runner.zig), so the binary's `builtin.test_functions`
-  # still lists every collected test and the comparison is unchanged.
-  log="$(mktemp -t zm-test-collection.XXXXXX)"
-  pkg_dir="$(dirname "$build_zig")"
-  # Two spelled-out commands rather than an args array: the macOS bash is 3.2,
-  # where `"${arr[@]}"` on an empty array trips `set -u`.
-  # The forced run goes through zig-build-test-guarded.sh: the build runner's
-  # listen protocol can stall indefinitely on some hosts (known 0.17.0 macOS
-  # flake), and a gate that hangs forever protects nothing.
-  STATUS=0
-  if [[ "$filter" != "-" ]]; then
-    bash scripts/zig-build-test-guarded.sh --dir "$pkg_dir" --timeout 1200 build test -Dtest-force-run=true "-Dtest-filter=$filter" --summary all >"$log" 2>&1 || STATUS=$?
-  else
-    bash scripts/zig-build-test-guarded.sh --dir "$pkg_dir" --timeout 1200 build test -Dtest-force-run=true --summary all >"$log" 2>&1 || STATUS=$?
+  if (( STATIC_ONLY == 0 )); then
+    # Forced run: the gate must look at the tree *now*, not at a cached verdict.
+    # A row with a filter executes only the gate test — the filter is applied at
+    # runtime (scripts/test-runner.zig), so the binary's `builtin.test_functions`
+    # still lists every collected test and the comparison is unchanged.
+    log="$(mktemp -t zm-test-collection.XXXXXX)"
+    pkg_dir="$(dirname "$build_zig")"
+    # Two spelled-out commands rather than an args array: the macOS bash is 3.2,
+    # where `"${arr[@]}"` on an empty array trips `set -u`.
+    # The forced run goes through zig-build-test-guarded.sh: the build runner's
+    # listen protocol can stall indefinitely on some hosts (known 0.17.0 macOS
+    # flake), and a gate that hangs forever protects nothing.
+    STATUS=0
+    if [[ "$filter" != "-" ]]; then
+      bash scripts/zig-build-test-guarded.sh --dir "$pkg_dir" --timeout 1200 build test -Dtest-force-run=true "-Dtest-filter=$filter" --summary all >"$log" 2>&1 || STATUS=$?
+    else
+      bash scripts/zig-build-test-guarded.sh --dir "$pkg_dir" --timeout 1200 build test -Dtest-force-run=true --summary all >"$log" 2>&1 || STATUS=$?
+    fi
+    # 75 = the watchdog fired and the standalone fallback passed (the log
+    # carries the zm-test-guard banner). Both mean the gate really executed.
+    if [[ "$STATUS" -eq 0 || "$STATUS" -eq 75 ]]; then run_ok=1; else run_ok=0; fi
+    if [[ "$run_ok" -eq 1 ]]; then
+      # All three greps are `|| true`-guarded: under the hang-watchdog fallback
+      # (exit 75) the log carries zm-test-guard/zm-test-runner banners instead
+      # of a "Build Summary:" line, and an unguarded grep under
+      # `set -o pipefail` would kill this script silently at exactly that line
+      # (a gate that passed would read as a release failure with zero output).
+      grep -E 'Build Summary:' "$log" | tail -1 | sed "s|^|check-test-collection: ${pkg_dir}: |" || true
+      grep -E 'zm-test-guard:|zm-test-runner:' "$log" | tail -2 | sed 's/^/check-test-collection: /' || true
+      grep -E 'test-collection gate:' "$log" | sed 's/^/check-test-collection: /' || true
+    else
+      echo "check-test-collection: the test-collection gate failed in ${pkg_dir}:" >&2
+      cat "$log" >&2
+      fail=1
+    fi
+    rm -f "$log"
   fi
-  # 75 = the watchdog fired and the standalone fallback passed (the log
-  # carries the zm-test-guard banner). Both mean the gate really executed.
-  if [[ "$STATUS" -eq 0 || "$STATUS" -eq 75 ]]; then run_ok=1; else run_ok=0; fi
-  if [[ "$run_ok" -eq 1 ]]; then
-    # All three greps are `|| true`-guarded: under the hang-watchdog fallback
-    # (exit 75) the log carries zm-test-guard/zm-test-runner banners instead
-    # of a "Build Summary:" line, and an unguarded grep under
-    # `set -o pipefail` would kill this script silently at exactly that line
-    # (a gate that passed would read as a release failure with zero output).
-    grep -E 'Build Summary:' "$log" | tail -1 | sed "s|^|check-test-collection: ${pkg_dir}: |" || true
-    grep -E 'zm-test-guard:|zm-test-runner:' "$log" | tail -2 | sed 's/^/check-test-collection: /' || true
-    grep -E 'test-collection gate:' "$log" | sed 's/^/check-test-collection: /' || true
-  else
-    echo "check-test-collection: the test-collection gate failed in ${pkg_dir}:" >&2
-    cat "$log" >&2
-    fail=1
-  fi
-  rm -f "$log"
 done
 
 if [[ "$fail" -ne 0 ]]; then
