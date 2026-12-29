@@ -17,6 +17,17 @@ const Dir = std.Io.Dir;
 /// therefore reach a private file through a public name.
 pub const default_public = [_][]const u8{ "service.zig", "api.zig", "model.zig", "events.zig" };
 
+/// Default globs for composition roots (`main`, test harnesses, wiring barrels).
+/// These files may construct modules and reach their private files such as
+/// `module.zig` or `persistence.zig`.
+pub const default_composition_roots = [_][]const u8{
+    "src/*.zig",
+    "src/tests/**",
+    "src/bootstrap/**",
+    "src/wiring/**",
+    "src/composition/**",
+};
+
 pub const Options = struct {
     root: []const u8 = ".",
     /// Module pairs acknowledged as `"from->to"`.
@@ -25,6 +36,19 @@ pub const Options = struct {
     /// Subdomain edges acknowledged as `"shop/order->shop/catalog"`.
     /// This waives a missing `allowed` entry. It does not waive a private file.
     allow_domain: []const []const u8 = &.{},
+    /// Glob patterns (relative to the project root) for files treated as
+    /// composition roots. Empty keeps `default_composition_roots`.
+    composition_roots: []const []const u8 = &.{},
+    /// Baseline file path for ratcheting legacy findings. Relative paths are
+    /// resolved against `root`; `#` starts a comment line. One canonical
+    /// `kind|module|from_domain|to_domain|file|target` key per line. When set,
+    /// `Report.ok()` fails only on blocking findings whose key is not in the
+    /// baseline (unless `baseline_gates` is false). A missing file is treated
+    /// as an empty baseline.
+    baseline: ?[]const u8 = null,
+    /// Whether `Report.ok()` applies the loaded baseline. Set false to inspect
+    /// every finding while keeping baseline metadata on the report.
+    baseline_gates: bool = true,
 };
 
 pub const Finding = struct {
@@ -46,6 +70,36 @@ pub const Finding = struct {
         allocator.free(self.target);
         allocator.free(self.message);
     }
+
+    /// Canonical baseline key: `kind|module|from_domain|to_domain|file|target`.
+    /// Deliberately excludes line numbers so editing nearby code does not churn
+    /// the baseline file.
+    pub fn key(self: Finding, allocator: std.mem.Allocator) ![]u8 {
+        return allocator.print("{s}|{s}|{s}|{s}|{s}|{s}", .{
+            self.kind,
+            self.module,
+            self.from_domain,
+            self.to_domain,
+            self.file,
+            self.target,
+        });
+    }
+
+    fn keyBuf(self: Finding, buf: []u8) ![]u8 {
+        return std.fmt.bufPrint(buf, "{s}|{s}|{s}|{s}|{s}|{s}", .{
+            self.kind,
+            self.module,
+            self.from_domain,
+            self.to_domain,
+            self.file,
+            self.target,
+        });
+    }
+};
+
+pub const KindCount = struct {
+    kind: []const u8,
+    count: usize,
 };
 
 pub const Module = struct {
@@ -54,6 +108,9 @@ pub const Module = struct {
     file: []const u8,
     deps: []const []const u8,
     public: []const []const u8,
+    /// True when `.public_mode = .replace` makes a non-empty `public` list the
+    /// entire cross-module surface instead of extending the default four files.
+    public_replace: bool,
     allowed_dependencies: []const []const u8,
     publishes: []const []const u8,
     listens: []const []const u8,
@@ -111,22 +168,248 @@ pub const Interface = struct {
 pub const Report = struct {
     modules: []Module,
     findings: []Finding,
+    /// Keys loaded from `Options.baseline`; owned when `baseline_configured`.
+    baseline_keys: []const []const u8 = &.{},
+    baseline_configured: bool = false,
+    baseline_gates: bool = true,
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         for (self.modules) |*module| module.deinit(allocator);
         allocator.free(self.modules);
         for (self.findings) |finding| finding.deinit(allocator);
         allocator.free(self.findings);
+        if (self.baseline_configured) {
+            for (self.baseline_keys) |key| allocator.free(key);
+            allocator.free(self.baseline_keys);
+        }
         self.* = undefined;
     }
 
+    /// Gate result. Without a baseline this is "no blocking findings"; with
+    /// `Options.baseline` and `baseline_gates = true` it is "no *new* blocking
+    /// findings" (legacy keys already in the baseline are acknowledged).
     pub fn ok(self: Report) bool {
+        const gated = self.baseline_configured and self.baseline_gates;
         for (self.findings) |finding| {
-            if (finding.blocking) return false;
+            if (!finding.blocking) continue;
+            if (gated and self.hasKeyFor(finding)) continue;
+            return false;
         }
         return true;
     }
+
+    pub fn isBaselined(self: Report, finding: Finding, allocator: std.mem.Allocator) !bool {
+        _ = allocator;
+        return self.hasKeyFor(finding);
+    }
+
+    fn hasKeyFor(self: Report, finding: Finding) bool {
+        return self.hasKey(finding);
+    }
+
+    fn hasKey(self: Report, finding: Finding) bool {
+        if (!self.baseline_configured or self.baseline_keys.len == 0) return false;
+        var buf: [4096]u8 = undefined;
+        const key = finding.keyBuf(&buf) catch return false;
+        for (self.baseline_keys) |entry| {
+            if (std.mem.eql(u8, entry, key)) return true;
+        }
+        return false;
+    }
+
+    fn hasKeyString(self: Report, key: []const u8) bool {
+        for (self.baseline_keys) |entry| {
+            if (std.mem.eql(u8, entry, key)) return true;
+        }
+        return false;
+    }
+
+    /// Findings not acknowledged by the loaded baseline. Returned findings are
+    /// deep-copied and owned by the caller; free with `freeFindings`.
+    pub fn newFindings(self: Report, allocator: std.mem.Allocator) ![]Finding {
+        var out = std.ArrayList(Finding).empty;
+        errdefer {
+            for (out.items) |finding| finding.deinit(allocator);
+            out.deinit(allocator);
+        }
+        for (self.findings) |finding| {
+            if (self.baseline_configured and self.hasKey(finding)) continue;
+            const copy = try duplicateFinding(allocator, finding);
+            errdefer copy.deinit(allocator);
+            try out.append(allocator, copy);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Baseline keys that no longer match any current finding, newest ratchet
+    /// shrink candidates. Owned by the caller; free with `freeKeys`.
+    pub fn staleFindings(self: Report, allocator: std.mem.Allocator) ![][]const u8 {
+        var stale = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (stale.items) |key| allocator.free(key);
+            stale.deinit(allocator);
+        }
+        if (!self.baseline_configured) return stale.toOwnedSlice(allocator);
+        var matched = try allocator.alloc(bool, self.baseline_keys.len);
+        defer allocator.free(matched);
+        @memset(matched, false);
+        for (self.findings) |finding| {
+            var buf: [4096]u8 = undefined;
+            const key = finding.keyBuf(&buf) catch continue;
+            for (self.baseline_keys, 0..) |entry, i| {
+                if (std.mem.eql(u8, entry, key)) matched[i] = true;
+            }
+        }
+        for (self.baseline_keys, 0..) |entry, i| {
+            if (matched[i]) continue;
+            const dup = try allocator.dupe(u8, entry);
+            stale.append(allocator, dup) catch |err| {
+                allocator.free(dup);
+                return err;
+            };
+        }
+        return stale.toOwnedSlice(allocator);
+    }
+
+    /// Pretend a key was acknowledged without editing the baseline (used by
+    /// callers that build a report view). Does not affect `findings`.
+    pub fn isBaselineKey(self: Report, key: []const u8) bool {
+        return self.hasKeyString(key);
+    }
+
+    /// Counts by finding kind in first-seen order. Kind slices borrow `findings`.
+    pub fn kindCounts(self: Report, allocator: std.mem.Allocator) ![]KindCount {
+        var counts = std.ArrayList(KindCount).empty;
+        errdefer counts.deinit(allocator);
+        for (self.findings) |finding| {
+            var found = false;
+            for (counts.items) |*entry| {
+                if (std.mem.eql(u8, entry.kind, finding.kind)) {
+                    entry.count += 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try counts.append(allocator, .{ .kind = finding.kind, .count = 1 });
+        }
+        return counts.toOwnedSlice(allocator);
+    }
+
+    /// JSON rendering of the library report (`zmodu doctor --json` minus wiring
+    /// and graph data). Returned slice is owned by the caller.
+    pub fn renderJson(self: Report, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.print("{{\"ok\":{},\"modules\":[", .{self.ok()});
+        for (self.modules, 0..) |module, i| {
+            if (i > 0) try w.writeAll(",");
+            try w.writeAll("{\"name\":");
+            try writeJsonString(w, module.name);
+            try w.writeAll(",\"file\":");
+            try writeJsonString(w, module.file);
+            try w.writeAll("}");
+        }
+        try w.writeAll("],\"findings\":[");
+        for (self.findings, 0..) |finding, i| {
+            if (i > 0) try w.writeAll(",");
+            try w.writeAll("{\"kind\":");
+            try writeJsonString(w, finding.kind);
+            try w.writeAll(",\"module\":");
+            try writeJsonString(w, finding.module);
+            try w.writeAll(",\"from_domain\":");
+            try writeJsonString(w, finding.from_domain);
+            try w.writeAll(",\"to_domain\":");
+            try writeJsonString(w, finding.to_domain);
+            try w.writeAll(",\"file\":");
+            try writeJsonString(w, finding.file);
+            try w.writeAll(",\"target\":");
+            try writeJsonString(w, finding.target);
+            try w.writeAll(",\"message\":");
+            try writeJsonString(w, finding.message);
+            var buf: [4096]u8 = undefined;
+            const key = finding.keyBuf(&buf) catch "";
+            try w.writeAll(",\"key\":");
+            try writeJsonString(w, key);
+            try w.print(",\"blocking\":{},\"baselined\":{}}}", .{ finding.blocking, self.hasKey(finding) });
+        }
+        try w.writeAll("],\"kind_counts\":{");
+        const counts = try self.kindCounts(allocator);
+        defer allocator.free(counts);
+        for (counts, 0..) |entry, i| {
+            if (i > 0) try w.writeAll(",");
+            try writeJsonString(w, entry.kind);
+            try w.print(":{d}", .{entry.count});
+        }
+        try w.writeAll("},\"baseline\":{\"configured\":");
+        try w.print("{},\"entries\":{d},\"stale\":[", .{ self.baseline_configured, self.baseline_keys.len });
+        const stale = try self.staleFindings(allocator);
+        defer freeKeys(allocator, stale);
+        for (stale, 0..) |entry, i| {
+            if (i > 0) try w.writeAll(",");
+            try writeJsonString(w, entry);
+        }
+        try w.writeAll("]}}");
+        return out.toOwnedSlice();
+    }
 };
+
+fn duplicateFinding(allocator: std.mem.Allocator, finding: Finding) !Finding {
+    const kind = try allocator.dupe(u8, finding.kind);
+    errdefer allocator.free(kind);
+    const module = try allocator.dupe(u8, finding.module);
+    errdefer allocator.free(module);
+    const from_domain = try allocator.dupe(u8, finding.from_domain);
+    errdefer allocator.free(from_domain);
+    const to_domain = try allocator.dupe(u8, finding.to_domain);
+    errdefer allocator.free(to_domain);
+    const file = try allocator.dupe(u8, finding.file);
+    errdefer allocator.free(file);
+    const target = try allocator.dupe(u8, finding.target);
+    errdefer allocator.free(target);
+    const message = try allocator.dupe(u8, finding.message);
+    return .{
+        .kind = kind,
+        .module = module,
+        .from_domain = from_domain,
+        .to_domain = to_domain,
+        .file = file,
+        .target = target,
+        .message = message,
+        .blocking = finding.blocking,
+    };
+}
+
+pub fn freeFindings(allocator: std.mem.Allocator, findings: []Finding) void {
+    for (findings) |finding| finding.deinit(allocator);
+    allocator.free(findings);
+}
+
+pub fn freeKeys(allocator: std.mem.Allocator, keys: []const []const u8) void {
+    for (keys) |key| allocator.free(key);
+    allocator.free(keys);
+}
+
+fn writeJsonString(w: anytype, text: []const u8) !void {
+    try w.writeByte('"');
+    for (text) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u00{x:0>2}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
 
 pub fn verify(io: Io, allocator: std.mem.Allocator, options: Options) !Report {
     var modules = std.ArrayList(Module).empty;
@@ -146,6 +429,7 @@ pub fn verify(io: Io, allocator: std.mem.Allocator, options: Options) !Report {
     try flagModuleSymlinks(io, allocator, options.root, "src/modules", &findings);
     try flagModuleSymlinks(io, allocator, options.root, "src/apps", &findings);
     try checkDeclarations(allocator, modules.items, &findings);
+    try checkPublicDeclarations(io, allocator, options.root, modules.items, &findings);
     try scanImports(io, allocator, options, modules.items, &findings);
     try scanLayerImports(io, allocator, options.root, modules.items, &findings);
     try scanPublicReexports(io, allocator, options.root, modules.items, &findings);
@@ -153,10 +437,129 @@ pub fn verify(io: Io, allocator: std.mem.Allocator, options: Options) !Report {
     try scanEvents(io, allocator, options.root, modules.items, &findings);
     try scanOwns(io, allocator, options.root, modules.items, &findings);
 
+    var baseline_keys: []const []const u8 = &.{};
+    var baseline_configured = false;
+    if (options.baseline) |path| {
+        baseline_keys = try loadBaselineKeys(io, allocator, options.root, path);
+        errdefer freeKeys(allocator, baseline_keys);
+        baseline_configured = true;
+    }
+
     return .{
         .modules = try modules.toOwnedSlice(allocator),
         .findings = try findings.toOwnedSlice(allocator),
+        .baseline_keys = baseline_keys,
+        .baseline_configured = baseline_configured,
+        .baseline_gates = options.baseline_gates,
     };
+}
+
+pub const baseline_header = "# modulith baseline: kind|module|from_domain|to_domain|file|target\n";
+
+/// Resolve a baseline path: absolute paths are used verbatim, relative paths
+/// are relative to the project `root`.
+pub fn resolveBaselinePath(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return allocator.dupe(u8, path);
+    return std.fs.path.join(allocator, &.{ root, path });
+}
+
+/// Parse baseline text: one key per line, blank lines and `#` comments ignored.
+pub fn parseBaseline(allocator: std.mem.Allocator, content: []const u8) ![][]const u8 {
+    var keys = std.ArrayList([]const u8).empty;
+    errdefer {
+        for (keys.items) |key| allocator.free(key);
+        keys.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const dup = try allocator.dupe(u8, line);
+        keys.append(allocator, dup) catch |err| {
+            allocator.free(dup);
+            return err;
+        };
+    }
+    return keys.toOwnedSlice(allocator);
+}
+
+/// Load baseline keys from `path` (relative to `root`). A missing file is an
+/// empty baseline so the first `--update-baseline` / strict gate run works.
+pub fn loadBaselineKeys(io: Io, allocator: std.mem.Allocator, root: []const u8, path: []const u8) ![][]const u8 {
+    const full = try resolveBaselinePath(allocator, root, path);
+    defer allocator.free(full);
+    const content = Dir.cwd().readFileAlloc(io, full, allocator, Io.Limit.limited(4 << 20)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.FileNotFound => return allocator.alloc([]const u8, 0),
+        else => return err,
+    };
+    defer allocator.free(content);
+    return parseBaseline(allocator, content);
+}
+
+/// Format sorted, de-duplicated baseline text from findings.
+pub fn formatBaseline(allocator: std.mem.Allocator, findings: []const Finding) ![]u8 {
+    var keys = std.ArrayList([]const u8).empty;
+    defer {
+        for (keys.items) |key| allocator.free(key);
+        keys.deinit(allocator);
+    }
+    for (findings) |finding| {
+        const key = try finding.key(allocator);
+        var duplicate = false;
+        for (keys.items) |existing| {
+            if (std.mem.eql(u8, existing, key)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            allocator.free(key);
+            continue;
+        }
+        try keys.append(allocator, key);
+    }
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, baseline_header);
+    for (keys.items) |key| {
+        try out.appendSlice(allocator, key);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Write a baseline file for the findings (sorted unique keys). Returns the
+/// number of entries written.
+pub fn saveBaseline(
+    io: Io,
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    path: []const u8,
+    findings: []const Finding,
+) !usize {
+    const full = try resolveBaselinePath(allocator, root, path);
+    defer allocator.free(full);
+    if (std.fs.path.dirname(full)) |dir| {
+        Dir.cwd().createDirPath(io, dir) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+        };
+    }
+    const content = try formatBaseline(allocator, findings);
+    defer allocator.free(content);
+    try Dir.cwd().writeFile(io, .{ .sub_path = full, .data = content });
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        count += 1;
+    }
+    return count;
 }
 
 fn discover(
@@ -243,6 +646,7 @@ fn parseModule(allocator: std.mem.Allocator, src: []const u8, dir: []const u8, f
         .file = file_owned,
         .deps = try topList(allocator, body, ".dependencies"),
         .public = try topList(allocator, body, ".public"),
+        .public_replace = topEnumIs(body, ".public_mode", "replace"),
         .allowed_dependencies = try topList(allocator, body, ".allowed_dependencies"),
         .publishes = try topList(allocator, body, ".publishes"),
         .listens = try topList(allocator, body, ".listens"),
@@ -291,6 +695,16 @@ fn topTrue(body: []const u8, field: []const u8) bool {
     return std.mem.startsWith(u8, rest, "true");
 }
 
+fn topEnumIs(body: []const u8, field: []const u8, value: []const u8) bool {
+    const at = topField(body, field) orelse return false;
+    var i = skipTrivia(body, at + field.len);
+    if (i >= body.len or body[i] != '=') return false;
+    i = skipTrivia(body, i + 1);
+    if (i < body.len and body[i] == '.') i += 1;
+    const ident = identAt(body, i) orelse return false;
+    return std.mem.eql(u8, ident, value);
+}
+
 fn topList(allocator: std.mem.Allocator, body: []const u8, field: []const u8) ![]const []const u8 {
     const at = topField(body, field) orelse return allocator.alloc([]const u8, 0);
     return parseListAt(allocator, body, at);
@@ -312,7 +726,10 @@ fn topField(body: []const u8, field: []const u8) ?usize {
         if (c == '}') {
             if (depth > 0) depth -= 1;
         }
-        if (depth == 0 and std.mem.startsWith(u8, body[i..], field)) return i;
+        if (depth == 0 and std.mem.startsWith(u8, body[i..], field)) {
+            const after = i + field.len;
+            if (after >= body.len or !isIdentChar(body[after])) return i;
+        }
     }
     return null;
 }
@@ -444,6 +861,43 @@ fn checkDeclarations(allocator: std.mem.Allocator, modules: []const Module, out:
             if (!safePath(domain.path)) {
                 try appendFinding(allocator, out, "domain-decl-unreadable", module.name, domain.name, "", module.file, domain.path, "subdomain path must be relative and must not contain '..'", true);
             }
+            for (domain.interfaces, 0..) |iface, iface_i| {
+                if (iface.name.len == 0) {
+                    try appendFinding(allocator, out, "interface-decl-invalid", module.name, domain.name, "", module.file, "", "interface name must not be empty", true);
+                }
+                if (iface.files.len == 0) {
+                    const msg = try allocator.print("interface '{s}' declares no files", .{iface.name});
+                    defer allocator.free(msg);
+                    try appendFinding(allocator, out, "interface-decl-invalid", module.name, domain.name, "", module.file, iface.name, msg, true);
+                }
+                if (iface.name.len > 0 and domainIndex(module.domains, iface.name) != null) {
+                    const msg = try allocator.print("interface name '{s}' conflicts with a subdomain name", .{iface.name});
+                    defer allocator.free(msg);
+                    try appendFinding(allocator, out, "interface-duplicate", module.name, domain.name, "", module.file, iface.name, msg, true);
+                }
+                var duplicate_reported = false;
+                for (module.domains[0..domain_i]) |earlier| {
+                    for (earlier.interfaces) |prev| {
+                        if (std.mem.eql(u8, prev.name, iface.name)) {
+                            const msg = try allocator.print("interface '{s}' is declared more than once in module '{s}'", .{ iface.name, module.name });
+                            defer allocator.free(msg);
+                            try appendFinding(allocator, out, "interface-duplicate", module.name, domain.name, earlier.name, module.file, iface.name, msg, true);
+                            duplicate_reported = true;
+                            break;
+                        }
+                    }
+                    if (duplicate_reported) break;
+                }
+                if (!duplicate_reported) {
+                    for (domain.interfaces[0..iface_i]) |prev| {
+                        if (!std.mem.eql(u8, prev.name, iface.name)) continue;
+                        const msg = try allocator.print("interface '{s}' is declared more than once in module '{s}'", .{ iface.name, module.name });
+                        defer allocator.free(msg);
+                        try appendFinding(allocator, out, "interface-duplicate", module.name, domain.name, "", module.file, iface.name, msg, true);
+                        break;
+                    }
+                }
+            }
             for (module.domains[0..domain_i]) |earlier| {
                 if (std.mem.eql(u8, earlier.name, domain.name) or std.mem.eql(u8, earlier.path, domain.path)) {
                     try appendFinding(allocator, out, "domain-decl-unreadable", module.name, domain.name, "", module.file, "", "subdomain name or path is repeated", true);
@@ -468,8 +922,14 @@ fn checkDeclarations(allocator: std.mem.Allocator, modules: []const Module, out:
                 }
             }
         }
-        if (domainCycle(module.domains)) {
-            try appendFinding(allocator, out, "domain-cycle", module.name, "", "", module.file, "", "subdomain allowed-graph has a cycle", true);
+        if (try domainCyclePath(allocator, module.domains)) |path| {
+            defer allocator.free(path);
+            const msg = try allocator.print(
+                "subdomain allowed-graph has a cycle: {s}; make every edge mutual or merge these subdomains into one",
+                .{path},
+            );
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "domain-cycle", module.name, "", "", module.file, path, msg, true);
         }
         for (module.aggregate, 0..) |path, path_i| {
             if (!safePath(path)) {
@@ -485,6 +945,67 @@ fn checkDeclarations(allocator: std.mem.Allocator, modules: []const Module, out:
                     try appendFinding(allocator, out, "domain-decl-unreadable", module.name, domain.name, "", module.file, path, "aggregate path is also a subdomain path", true);
                 }
             }
+        }
+    }
+}
+
+fn checkPublicDeclarations(
+    io: Io,
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    modules: []const Module,
+    out: *std.ArrayList(Finding),
+) !void {
+    for (modules) |module| {
+        try checkPublicList(io, allocator, root, module, module.dir, module.public, "", out);
+        for (module.domains) |domain| {
+            const base = try joinSlash(allocator, &.{ module.dir, domain.path });
+            defer allocator.free(base);
+            try checkPublicList(io, allocator, root, module, base, domain.public, domain.name, out);
+            for (domain.interfaces) |iface| {
+                try checkPublicList(io, allocator, root, module, base, iface.files, domain.name, out);
+            }
+        }
+    }
+}
+
+fn checkPublicList(
+    io: Io,
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    module: Module,
+    base_dir: []const u8,
+    listed: []const []const u8,
+    domain_name: []const u8,
+    out: *std.ArrayList(Finding),
+) !void {
+    for (listed, 0..) |item, i| {
+        for (listed[0..i]) |earlier| {
+            if (!std.mem.eql(u8, earlier, item)) continue;
+            const msg = try allocator.print("public surface lists '{s}' more than once", .{item});
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "public-decl-duplicate", module.name, domain_name, "", module.file, item, msg, true);
+        }
+        if (!safePath(item) or item.len == 0) {
+            const msg = try allocator.print("public surface lists '{s}', which must be a relative path inside the module", .{item});
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "public-decl-missing", module.name, domain_name, "", module.file, item, msg, true);
+            continue;
+        }
+        const rel = try joinSlash(allocator, &.{ base_dir, item });
+        defer allocator.free(rel);
+        const abs = try std.fs.path.join(allocator, &.{ root, rel });
+        defer allocator.free(abs);
+        const stat = Dir.cwd().statFile(io, abs, .{}) catch {
+            const msg = try allocator.print("public surface lists '{s}', but '{s}' does not exist", .{ item, rel });
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "public-decl-missing", module.name, domain_name, "", module.file, item, msg, true);
+            continue;
+        };
+        if (stat.kind != .file) {
+            const msg = try allocator.print("public surface lists '{s}', but '{s}' is not a file", .{ item, rel });
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "public-decl-missing", module.name, domain_name, "", module.file, item, msg, true);
         }
     }
 }
@@ -541,9 +1062,11 @@ fn scanImports(
                 }
                 const within = resolved[dest.dir.len + 1 ..];
                 if (!isPublicFile(dest, within)) {
+                    const surface = try publicSurface(allocator, dest);
+                    defer allocator.free(surface);
                     const msg = try allocator.print(
-                        "cross-module import must use the public surface of '{s}', got '{s}'; import service.zig/model.zig/events.zig (or re-exported Tx) instead",
-                        .{ dest.name, within },
+                        "cross-module import must use the public surface of '{s}', got '{s}'; public surface: {s} (or re-exported Tx) instead",
+                        .{ dest.name, within, surface },
                     );
                     defer allocator.free(msg);
                     try appendFinding(allocator, out, "module-private-file", module.name, "", dest.name, rel_file, resolved, msg, true);
@@ -671,6 +1194,7 @@ fn flagPrivateReexport(
         return;
     }
     if (isPublicFile(module, within)) return;
+    if (isSubdomainPublicFile(module, within)) return;
     const msg = try allocator.print(
         "public file '{s}' re-exports private file '{s}'; expose a thin wrapper or public DTO instead",
         .{ rel_file, target },
@@ -687,11 +1211,10 @@ const ConstBinding = struct {
 
 fn nextConstBinding(content: []const u8, pos: *usize) ?ConstBinding {
     while (pos.* < content.len) {
-        const at = std.mem.indexOfPos(u8, content, pos.*, "const") orelse return null;
+        const at = nextCodeMarker(content, "const", pos.*) orelse return null;
         pos.* = at + "const".len;
         if (at > 0 and isIdentChar(content[at - 1])) continue;
         if (at + "const".len < content.len and isIdentChar(content[at + "const".len])) continue;
-        if (lineIsComment(content, at)) continue;
         var i = skipTrivia(content, at + "const".len);
         const name = identAt(content, i) orelse continue;
         i = skipTrivia(content, i + name.len);
@@ -767,10 +1290,9 @@ fn flagUsingnamespaceAliases(
     out: *std.ArrayList(Finding),
 ) !void {
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, content, pos, "usingnamespace")) |at| {
+    while (nextCodeMarker(content, "usingnamespace", pos)) |at| {
         pos = at + "usingnamespace".len;
         if (at > 0 and isIdentChar(content[at - 1])) continue;
-        if (lineIsComment(content, at)) continue;
         var before = at;
         while (before > 0 and isImportSpace(content[before - 1])) before -= 1;
         if (before < 3 or !std.mem.eql(u8, content[before - 3 .. before], "pub")) continue;
@@ -956,12 +1478,17 @@ fn domainFilePublic(from: Domain, dest: Domain, within: []const u8) bool {
 }
 
 fn mayImportPersistence(base: []const u8) bool {
-    return std.mem.eql(u8, base, "service.zig") or
+    if (std.mem.eql(u8, base, "service.zig") or
         std.mem.eql(u8, base, "persistence.zig") or
         std.mem.eql(u8, base, "module.zig") or
         std.mem.eql(u8, base, "root.zig") or
         std.mem.eql(u8, base, "test.zig") or
-        std.mem.eql(u8, base, "tests.zig");
+        std.mem.eql(u8, base, "tests.zig")) return true;
+    if (std.mem.startsWith(u8, base, "service_") and std.mem.endsWith(u8, base, ".zig")) return true;
+    if (std.mem.startsWith(u8, base, "tests_") and std.mem.endsWith(u8, base, ".zig")) return true;
+    if (std.mem.startsWith(u8, base, "test_") and std.mem.endsWith(u8, base, ".zig")) return true;
+    if (std.mem.endsWith(u8, base, "_test.zig")) return true;
+    return false;
 }
 
 /// These files stay inside the module even when a public list names them.
@@ -1054,7 +1581,7 @@ fn scanShared(
         const rel_file = try joinSlash(allocator, &.{ "src", entry.path });
         defer allocator.free(rel_file);
         if (moduleOfPath(modules, rel_file) != null) continue;
-        if (compositionRoot(rel_file)) continue;
+        if (isCompositionRoot(rel_file, options)) continue;
         const abs_file = try std.fs.path.join(allocator, &.{ options.root, rel_file });
         defer allocator.free(abs_file);
         const content = Dir.cwd().readFileAlloc(io, abs_file, allocator, Io.Limit.limited(1 << 20)) catch |err| switch (err) {
@@ -1078,16 +1605,61 @@ fn scanShared(
     }
 }
 
-fn compositionRoot(rel_file: []const u8) bool {
-    if (!std.mem.startsWith(u8, rel_file, "src/")) return false;
-    const rest = rel_file["src/".len..];
-    if (std.mem.indexOfScalar(u8, rest, '/') == null) return true;
-    return std.mem.startsWith(u8, rest, "tests/");
+fn isCompositionRoot(rel_file: []const u8, options: Options) bool {
+    const patterns = if (options.composition_roots.len > 0) options.composition_roots else &default_composition_roots;
+    for (patterns) |pattern| {
+        if (globMatch(pattern, rel_file)) return true;
+    }
+    return false;
+}
+
+fn globMatch(pattern: []const u8, text: []const u8) bool {
+    return globMatchAt(pattern, 0, text, 0);
+}
+
+fn globMatchAt(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize) bool {
+    var p = p_start;
+    var t = t_start;
+    while (p < pattern.len) {
+        if (pattern[p] == '*') {
+            if (p + 1 < pattern.len and pattern[p + 1] == '*') {
+                var next = p + 2;
+                while (next < pattern.len and pattern[next] == '*') next += 1;
+                // Trailing `**` matches the rest of the path.
+                if (next == pattern.len) return true;
+                // `**/` also matches zero directories.
+                if (pattern[next] == '/' and globMatchAt(pattern, next + 1, text, t)) return true;
+                var k = t;
+                while (k <= text.len) : (k += 1) {
+                    if (globMatchAt(pattern, next, text, k)) return true;
+                }
+                return false;
+            }
+            var k = t;
+            while (true) {
+                if (globMatchAt(pattern, p + 1, text, k)) return true;
+                if (k >= text.len or text[k] == '/') break;
+                k += 1;
+            }
+            return false;
+        }
+        if (t >= text.len or pattern[p] != text[t]) return false;
+        p += 1;
+        t += 1;
+    }
+    return t == text.len;
 }
 
 fn scanEvents(io: Io, allocator: std.mem.Allocator, root: []const u8, modules: []const Module, out: *std.ArrayList(Finding)) !void {
     for (modules) |module| {
         if (module.publishes.len == 0 and module.listens.len == 0) continue;
+        const seen_publishes = try allocator.alloc(bool, module.publishes.len);
+        defer allocator.free(seen_publishes);
+        @memset(seen_publishes, false);
+        const seen_listens = try allocator.alloc(bool, module.listens.len);
+        defer allocator.free(seen_listens);
+        @memset(seen_listens, false);
+
         const abs_dir = try std.fs.path.join(allocator, &.{ root, module.dir });
         defer allocator.free(abs_dir);
         var dir = Dir.cwd().openDir(io, abs_dir, .{ .iterate = true }) catch continue;
@@ -1106,34 +1678,101 @@ fn scanEvents(io: Io, allocator: std.mem.Allocator, root: []const u8, modules: [
                 else => continue,
             };
             defer allocator.free(content);
-            var i: usize = 0;
-            while (std.mem.indexOfPos(u8, content, i, "eventBus(")) |at| {
-                i = at + "eventBus(".len;
-                const event = typeArg(content, i) orelse continue;
-                const publishes = busUses(content, at, ".publish(");
-                const listens = busUses(content, at, ".subscribe(");
-                if (publishes and !contains(module.publishes, event)) {
-                    const msg = try std.fmt.allocPrint(allocator, "module '{s}' publishes '{s}' but publishes does not list it", .{ module.name, event });
-                    defer allocator.free(msg);
-                    try appendFinding(allocator, out, "event-undeclared", module.name, "", "", rel_file, event, msg, true);
+
+            // Typed `eventBus(T)` use.
+            var search: usize = 0;
+            while (nextCodeMarker(content, "eventBus", search)) |at| {
+                const after_name = at + "eventBus".len;
+                search = after_name;
+                if (at > 0 and isIdentChar(content[at - 1])) continue;
+                if (after_name < content.len and isIdentChar(content[after_name])) continue;
+                const open = skipTrivia(content, after_name);
+                if (open >= content.len or content[open] != '(') continue;
+                const event = typeArg(content, open + 1) orelse continue;
+                const publishes = busUses(content, open + 1, ".publish(");
+                const listens = busUses(content, open + 1, ".subscribe(");
+                if (publishes) {
+                    if (!markDeclared(module.publishes, seen_publishes, event)) {
+                        const msg = try std.fmt.allocPrint(allocator, "module '{s}' publishes '{s}' but publishes does not list it", .{ module.name, event });
+                        defer allocator.free(msg);
+                        try appendFinding(allocator, out, "event-undeclared", module.name, "", "", rel_file, event, msg, true);
+                    }
                 }
-                if (listens and !contains(module.listens, event)) {
-                    const msg = try std.fmt.allocPrint(allocator, "module '{s}' listens to '{s}' but listens does not list it", .{ module.name, event });
-                    defer allocator.free(msg);
-                    try appendFinding(allocator, out, "event-undeclared", module.name, "", "", rel_file, event, msg, true);
+                if (listens) {
+                    if (!markDeclared(module.listens, seen_listens, event)) {
+                        const msg = try std.fmt.allocPrint(allocator, "module '{s}' listens to '{s}' but listens does not list it", .{ module.name, event });
+                        defer allocator.free(msg);
+                        try appendFinding(allocator, out, "event-undeclared", module.name, "", "", rel_file, event, msg, true);
+                    }
                 }
             }
+
+            // String-event convention: `publish("event_name", ...)` / `subscribe("event_name", ...)`.
+            var publish_pos: usize = 0;
+            while (nextStringEventCall(content, "publish", &publish_pos)) |event| {
+                if (markDeclared(module.publishes, seen_publishes, event)) continue;
+                const msg = try std.fmt.allocPrint(allocator, "module '{s}' publishes '{s}' but publishes does not list it", .{ module.name, event });
+                defer allocator.free(msg);
+                try appendFinding(allocator, out, "event-undeclared", module.name, "", "", rel_file, event, msg, true);
+            }
+            var subscribe_pos: usize = 0;
+            while (nextStringEventCall(content, "subscribe", &subscribe_pos)) |event| {
+                if (markDeclared(module.listens, seen_listens, event)) continue;
+                const msg = try std.fmt.allocPrint(allocator, "module '{s}' listens to '{s}' but listens does not list it", .{ module.name, event });
+                defer allocator.free(msg);
+                try appendFinding(allocator, out, "event-undeclared", module.name, "", "", rel_file, event, msg, true);
+            }
+        }
+
+        for (module.publishes, 0..) |event, i| {
+            if (seen_publishes[i]) continue;
+            const msg = try allocator.print("module '{s}' declares publishes '{s}' but no publish use was found", .{ module.name, event });
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "event-declared-unused", module.name, "", "", module.file, event, msg, false);
+        }
+        for (module.listens, 0..) |event, i| {
+            if (seen_listens[i]) continue;
+            const msg = try allocator.print("module '{s}' declares listens '{s}' but no subscribe use was found", .{ module.name, event });
+            defer allocator.free(msg);
+            try appendFinding(allocator, out, "event-declared-unused", module.name, "", "", module.file, event, msg, false);
         }
     }
 }
 
-/// True when `needle` appears after this `eventBus(` and before the next one.
-/// A file that both publishes and subscribes is attributed per bus, not as a
-/// whole-file flag applied to every event type in the file.
-fn busUses(content: []const u8, bus_at: usize, needle: []const u8) bool {
-    const start = bus_at + "eventBus(".len;
-    const end = std.mem.indexOfPos(u8, content, start, "eventBus(") orelse content.len;
-    return std.mem.indexOfPos(u8, content[0..end], start, needle) != null;
+fn markDeclared(declared: []const []const u8, seen: []bool, event: []const u8) bool {
+    for (declared, 0..) |name, i| {
+        if (std.mem.eql(u8, name, event)) {
+            seen[i] = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Next `publish("event", …)` / `subscribe("event", …)` call in code (comments
+/// and string literals are skipped). `pos` advances past the event literal.
+fn nextStringEventCall(content: []const u8, method: []const u8, pos: *usize) ?[]const u8 {
+    while (nextCodeMarker(content, method, pos.*)) |at| {
+        pos.* = at + method.len;
+        if (at > 0 and isIdentChar(content[at - 1])) continue;
+        if (pos.* < content.len and isIdentChar(content[pos.*])) continue;
+        var j = skipTrivia(content, pos.*);
+        if (j >= content.len or content[j] != '(') continue;
+        j = skipTrivia(content, j + 1);
+        if (j >= content.len or content[j] != '"') continue;
+        const event = stringAt(content, j) orelse continue;
+        pos.* = j + 1 + event.len + 1;
+        return event;
+    }
+    return null;
+}
+
+/// True when `needle` appears in code after this `eventBus(...)` and before
+/// the next `eventBus` site. A file that both publishes and subscribes is
+/// attributed per bus, not as a whole-file flag applied to every event type.
+fn busUses(content: []const u8, start: usize, needle: []const u8) bool {
+    const end = nextCodeMarker(content, "eventBus", start) orelse content.len;
+    return nextCodeMarker(content[0..end], needle, start) != null;
 }
 
 fn scanOwns(io: Io, allocator: std.mem.Allocator, root: []const u8, modules: []const Module, out: *std.ArrayList(Finding)) !void {
@@ -1161,38 +1800,211 @@ fn scanOwns(io: Io, allocator: std.mem.Allocator, root: []const u8, modules: []c
                 else => continue,
             };
             defer allocator.free(content);
-            try checkOwnedNames(allocator, module, owner, rel_file, content, "sql_table_name", out);
-            try checkOwnedNames(allocator, module, owner, rel_file, content, "Schema(", out);
+            try checkOwnedSqlTableNames(allocator, module, owner, rel_file, content, out);
+            try checkOwnedSchemaCalls(allocator, module, owner, rel_file, content, out);
         }
     }
 }
 
-fn checkOwnedNames(
+/// Scans a file starting at `start`, skipping comments and string/char literals.
+/// Returns the next index where `marker` appears as code, or null.
+fn nextCodeMarker(content: []const u8, marker: []const u8, start: usize) ?usize {
+    var i = start;
+    while (i < content.len) {
+        if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '/') {
+            i += 2;
+            while (i < content.len and content[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '*') {
+            i = skipBlockComment(content, i) orelse return null;
+            continue;
+        }
+        if (content[i] == '\\' and i + 1 < content.len and content[i + 1] == '\\') {
+            i += 2;
+            while (i < content.len and content[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (content[i] == '"' or content[i] == '\'') {
+            const end = skipQuoted(content, i) orelse return null;
+            i = end;
+            continue;
+        }
+        if (std.mem.startsWith(u8, content[i..], marker)) return i;
+        i += 1;
+    }
+    return null;
+}
+
+fn skipQuoted(content: []const u8, open: usize) ?usize {
+    const quote = content[open];
+    var i = open + 1;
+    while (i < content.len) {
+        if (content[i] == '\\') {
+            i += 2;
+            continue;
+        }
+        if (content[i] == quote) return i + 1;
+        i += 1;
+    }
+    return null;
+}
+
+/// Skip a `/* ... */` block comment, supporting nesting. Returns the index just
+/// after the closing `*/`, or null when the comment is unterminated.
+fn skipBlockComment(content: []const u8, start: usize) ?usize {
+    var i = start + 2;
+    var depth: usize = 1;
+    while (i + 1 < content.len) {
+        if (content[i] == '/' and content[i + 1] == '*') {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if (content[i] == '*' and content[i + 1] == '/') {
+            depth -= 1;
+            i += 2;
+            if (depth == 0) return i;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn stringAt(content: []const u8, quote_open: usize) ?[]const u8 {
+    if (quote_open >= content.len or content[quote_open] != '"') return null;
+    var i = quote_open + 1;
+    const start = i;
+    while (i < content.len) {
+        if (content[i] == '\\') {
+            i += 2;
+            continue;
+        }
+        if (content[i] == '"') return content[start..i];
+        i += 1;
+    }
+    return null;
+}
+
+fn sqlTableNameAfter(content: []const u8, at: usize) ?[]const u8 {
+    const marker = "sql_table_name";
+    if (at > 0 and (isIdentChar(content[at - 1]) or content[at - 1] == '.')) return null;
+    const after_marker = at + marker.len;
+    if (after_marker < content.len and isIdentChar(content[after_marker])) return null;
+    var i = skipTrivia(content, after_marker);
+    if (i < content.len and content[i] == ':') {
+        i += 1;
+        while (i < content.len and content[i] != '=' and content[i] != ';') : (i += 1) {}
+    }
+    i = skipTrivia(content, i);
+    if (i >= content.len or content[i] != '=') return null;
+    i = skipTrivia(content, i + 1);
+    return stringAt(content, i);
+}
+
+fn checkOwnedSqlTableNames(
     allocator: std.mem.Allocator,
     module: Module,
     owner: usize,
     rel_file: []const u8,
     content: []const u8,
-    marker: []const u8,
     out: *std.ArrayList(Finding),
 ) !void {
     var search: usize = 0;
-    while (std.mem.indexOfPos(u8, content, search, marker)) |at| {
-        search = at + marker.len;
-        const table = literalAfter(content, search) orelse continue;
-        if (contains(module.domains[owner].owns, table)) continue;
-        const msg = try allocator.print(
-            "schema '{s}' is not owned by subdomain '{s}'; add '{s}' to subdomain owns or move the query into the owning subdomain",
-            .{ table, module.domains[owner].name, table },
-        );
-        defer allocator.free(msg);
-        try appendFinding(allocator, out, "schema-unowned", module.name, module.domains[owner].name, "", rel_file, table, msg, true);
+    while (nextCodeMarker(content, "sql_table_name", search)) |at| {
+        search = at + "sql_table_name".len;
+        const table = sqlTableNameAfter(content, at) orelse continue;
+        try reportUnownedTable(allocator, module, owner, rel_file, table, out);
     }
+}
+
+fn checkOwnedSchemaCalls(
+    allocator: std.mem.Allocator,
+    module: Module,
+    owner: usize,
+    rel_file: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(Finding),
+) !void {
+    var search: usize = 0;
+    while (nextCodeMarker(content, "Schema", search)) |at| {
+        search = at + "Schema".len;
+        if (at > 0 and isIdentChar(content[at - 1])) continue;
+        const after_marker = at + "Schema".len;
+        if (after_marker < content.len and isIdentChar(content[after_marker])) continue;
+        var i = skipTrivia(content, after_marker);
+        if (i >= content.len or content[i] != '(') continue;
+        i = skipTrivia(content, i + 1);
+        const table = stringAt(content, i) orelse continue;
+        try reportUnownedTable(allocator, module, owner, rel_file, table, out);
+    }
+}
+
+fn reportUnownedTable(
+    allocator: std.mem.Allocator,
+    module: Module,
+    owner: usize,
+    rel_file: []const u8,
+    table: []const u8,
+    out: *std.ArrayList(Finding),
+) !void {
+    if (contains(module.domains[owner].owns, table)) return;
+    const msg = try allocator.print(
+        "schema '{s}' is not owned by subdomain '{s}'; add '{s}' to subdomain owns or move the query into the owning subdomain",
+        .{ table, module.domains[owner].name, table },
+    );
+    defer allocator.free(msg);
+    try appendFinding(allocator, out, "schema-unowned", module.name, module.domains[owner].name, "", rel_file, table, msg, true);
+}
+
+fn isSubdomainPublicFile(module: *const Module, within: []const u8) bool {
+    if (domainPublicFile(module, within) != null) return true;
+    const index = ownerOf(module.domains, within) orelse return false;
+    const domain = module.domains[index];
+    if (within.len <= domain.path.len) return false;
+    const in_domain = within[domain.path.len + 1 ..];
+    if (staysInsideModule(in_domain)) return false;
+    for (domain.interfaces) |iface| {
+        if (contains(iface.files, in_domain)) return true;
+    }
+    return false;
+}
+
+fn publicSurface(allocator: std.mem.Allocator, module: *const Module) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var seen = std.ArrayList([]const u8).empty;
+    defer seen.deinit(allocator);
+    const include_default = !module.public_replace or module.public.len == 0;
+    if (include_default) {
+        for (default_public) |name| {
+            try appendSurfaceName(allocator, &out, &seen, name);
+        }
+    }
+    for (module.public) |name| {
+        try appendSurfaceName(allocator, &out, &seen, name);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendSurfaceName(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    seen: *std.ArrayList([]const u8),
+    name: []const u8,
+) !void {
+    if (staysInsideModule(name)) return;
+    if (contains(seen.items, name)) return;
+    try seen.append(allocator, name);
+    if (out.items.len > 0) try out.appendSlice(allocator, ", ");
+    try out.appendSlice(allocator, name);
 }
 
 fn isPublicFile(module: *const Module, within: []const u8) bool {
     if (staysInsideModule(within)) return false;
-    if (module.public.len > 0) return contains(module.public, within);
+    if (module.public_replace and module.public.len > 0) return contains(module.public, within);
+    if (contains(module.public, within)) return true;
     for (default_public) |name| {
         if (std.mem.eql(u8, name, within)) return true;
     }
@@ -1240,7 +2052,20 @@ const ImportIter = struct {
     pos: usize = 0,
 
     fn next(self: *ImportIter) ?[]const u8 {
-        const hit = nextImportLiteral(self.content, &self.pos) orelse return null;
+        var import_pos = self.pos;
+        const import_hit = nextImportLiteral(self.content, &import_pos);
+        var embed_pos = self.pos;
+        const embed_hit = nextEmbedLiteral(self.content, &embed_pos);
+        if (import_hit == null and embed_hit == null) return null;
+        const hit = if (import_hit == null)
+            embed_hit.?
+        else if (embed_hit == null)
+            import_hit.?
+        else if (import_hit.?.at <= embed_hit.?.at)
+            import_hit.?
+        else
+            embed_hit.?;
+        self.pos = hit.after;
         return hit.path;
     }
 };
@@ -1253,7 +2078,9 @@ pub const ImportLiteralHit = struct {
 };
 
 /// Next literal `@import` path. Spaces, newlines, and comments may sit between
-/// `@import`, `(`, and the string. `pos` advances past the match.
+/// `@import`, `(`, and the string. Only code positions are matched: `@import`
+/// text inside line/block comments, string literals, or multiline `\\` strings
+/// is ignored. `pos` advances past the match.
 pub fn nextImportLiteral(content: []const u8, pos: *usize) ?ImportLiteralHit {
     return nextBuiltinLiteral(content, "@import", pos);
 }
@@ -1264,21 +2091,61 @@ pub fn nextEmbedLiteral(content: []const u8, pos: *usize) ?ImportLiteralHit {
 }
 
 fn nextBuiltinLiteral(content: []const u8, builtin: []const u8, pos: *usize) ?ImportLiteralHit {
-    while (pos.* < content.len) {
-        const at = std.mem.indexOfPos(u8, content, pos.*, builtin) orelse return null;
-        pos.* = at + builtin.len;
-        if (at > 0 and isIdentChar(content[at - 1])) continue;
-        if (lineIsComment(content, at)) continue;
-        var i = skipTrivia(content, pos.*);
-        if (i >= content.len or content[i] != '(') continue;
-        i = skipTrivia(content, i + 1);
-        if (i >= content.len or content[i] != '"') continue;
-        const start = i + 1;
-        const end_rel = std.mem.indexOfScalar(u8, content[start..], '"') orelse return null;
-        const after = start + end_rel + 1;
-        pos.* = after;
-        return .{ .path = content[start .. start + end_rel], .at = at, .after = after };
+    var i = pos.*;
+    while (i < content.len) {
+        const c = content[i];
+        if (c == '/' and i + 1 < content.len and content[i + 1] == '/') {
+            i += 2;
+            while (i < content.len and content[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (c == '/' and i + 1 < content.len and content[i + 1] == '*') {
+            i = skipBlockComment(content, i) orelse break;
+            continue;
+        }
+        if (c == '\\' and i + 1 < content.len and content[i + 1] == '\\') {
+            i += 2;
+            while (i < content.len and content[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            i = skipQuoted(content, i) orelse break;
+            continue;
+        }
+        if (std.mem.startsWith(u8, content[i..], builtin)) {
+            const at = i;
+            const after_builtin = at + builtin.len;
+            if ((at == 0 or !isIdentChar(content[at - 1])) and
+                (after_builtin >= content.len or !isIdentChar(content[after_builtin])))
+            {
+                var j = skipTrivia(content, after_builtin);
+                if (j < content.len and content[j] == '(') {
+                    j = skipTrivia(content, j + 1);
+                    if (j < content.len and content[j] == '"') {
+                        const start = j + 1;
+                        var k = start;
+                        while (k < content.len) : (k += 1) {
+                            if (content[k] == '\\') {
+                                k += 1;
+                                continue;
+                            }
+                            if (content[k] == '"') {
+                                const after = k + 1;
+                                pos.* = after;
+                                return .{ .path = content[start..k], .at = at, .after = after };
+                            }
+                        }
+                        pos.* = content.len;
+                        return null;
+                    }
+                }
+            }
+            i = after_builtin;
+            continue;
+        }
+        i += 1;
     }
+    pos.* = content.len;
     return null;
 }
 
@@ -1295,9 +2162,7 @@ fn skipTrivia(content: []const u8, start: usize) usize {
             continue;
         }
         if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < content.len and !(content[i] == '*' and content[i + 1] == '/')) i += 1;
-            if (i + 1 < content.len) i += 2 else i = content.len;
+            i = skipBlockComment(content, i) orelse content.len;
             continue;
         }
         break;
@@ -1307,13 +2172,6 @@ fn skipTrivia(content: []const u8, start: usize) usize {
 
 fn isImportSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
-}
-
-fn lineIsComment(content: []const u8, at: usize) bool {
-    var start = at;
-    while (start > 0 and content[start - 1] != '\n') start -= 1;
-    const trimmed = std.mem.trimStart(u8, content[start..at], " \t");
-    return std.mem.startsWith(u8, trimmed, "//");
 }
 
 fn resolveImport(allocator: std.mem.Allocator, from_file: []const u8, target: []const u8) ![]u8 {
@@ -1353,33 +2211,83 @@ fn joinSlash(allocator: std.mem.Allocator, parts: []const []const u8) ![]u8 {
 
 fn safePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/' or path[0] == '\\') return false;
+    for (path) |c| {
+        if (c == '\\' or c == ':' or c == 0) return false;
+    }
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return false;
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
     }
     return true;
 }
 
-fn domainCycle(domains: []const Domain) bool {
-    if (domains.len == 0 or domains.len > 64) return domains.len > 64;
-    var state: [64]u8 = undefined;
-    @memset(state[0..domains.len], 0);
-    for (domains, 0..) |_, i| {
-        if (domainCycleFrom(domains, i, state[0..domains.len])) return true;
+fn domainCyclePath(allocator: std.mem.Allocator, domains: []const Domain) !?[]u8 {
+    if (domains.len == 0) return null;
+    const visited = try allocator.alloc(bool, domains.len);
+    defer allocator.free(visited);
+    var stack = std.ArrayList(usize).empty;
+    defer stack.deinit(allocator);
+    for (domains, 0..) |domain, from| {
+        for (domain.allowed) |target| {
+            const to = domainIndex(domains, target) orelse interfaceOwner(domains, target) orelse continue;
+            if (to == from) continue;
+            // An edge whose reverse exists is a reciprocal dependency. A cycle
+            // is allowed only when every edge on it is reciprocal, so only
+            // non-reciprocal edges can start a blocking cycle.
+            if (allowsDomain(domains, to, from)) continue;
+            @memset(visited, false);
+            stack.clearRetainingCapacity();
+            visited[to] = true;
+            try stack.append(allocator, to);
+            if (!try domainReachable(allocator, domains, to, from, visited, &stack)) continue;
+            return try renderCycleFromEdge(allocator, domains, from, stack.items);
+        }
+    }
+    return null;
+}
+
+fn domainReachable(
+    allocator: std.mem.Allocator,
+    domains: []const Domain,
+    current: usize,
+    goal: usize,
+    visited: []bool,
+    stack: *std.ArrayList(usize),
+) !bool {
+    if (current == goal) return true;
+    for (domains[current].allowed) |target| {
+        const next = domainIndex(domains, target) orelse interfaceOwner(domains, target) orelse continue;
+        if (visited[next]) continue;
+        visited[next] = true;
+        try stack.append(allocator, next);
+        if (try domainReachable(allocator, domains, next, goal, visited, stack)) return true;
+        _ = stack.pop();
     }
     return false;
 }
 
-fn domainCycleFrom(domains: []const Domain, index: usize, state: []u8) bool {
-    if (state[index] == 1) return true;
-    if (state[index] == 2) return false;
-    state[index] = 1;
-    for (domains[index].allowed) |target| {
+fn allowsDomain(domains: []const Domain, from: usize, dest: usize) bool {
+    for (domains[from].allowed) |target| {
         const next = domainIndex(domains, target) orelse interfaceOwner(domains, target) orelse continue;
-        if (domainCycleFrom(domains, next, state)) return true;
+        if (next == dest) return true;
     }
-    state[index] = 2;
     return false;
+}
+
+fn renderCycleFromEdge(
+    allocator: std.mem.Allocator,
+    domains: []const Domain,
+    from: usize,
+    cycle_nodes: []const usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, domains[from].name);
+    for (cycle_nodes) |node| {
+        try out.appendSlice(allocator, " -> ");
+        try out.appendSlice(allocator, domains[node].name);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn domainIndex(domains: []const Domain, name: []const u8) ?usize {
@@ -2282,4 +3190,648 @@ test "doctor flags a symlinked module nested below a group directory" {
     defer report.deinit(allocator);
     try std.testing.expect(!report.ok());
     try std.testing.expect(hasKind(report.findings, "module-symlink"));
+}
+
+test "verify owns scans only declarations, not aliases, member access, or comments" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo/kernel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .domains = &.{
+        \\        .{ .name = "kernel", .path = "kernel", .public = &.{"model.zig"}, .owns = &.{ "demo_pending", "demo_commission" } },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/kernel/model.zig", .data =
+        \\pub const DemoPending = struct {
+        \\    pub const sql_table_name: []const u8 = "demo_pending";
+        \\    pub const table_name = sql_table_name;
+        \\    pub const json_names = [_]struct { db: []const u8, json: []const u8 }{
+        \\        .{ .db = "id", .json = "id" },
+        \\    };
+        \\    id: ?i64 = null,
+        \\};
+        \\// sql_table_name = "comment_table";
+        \\// Schema("comment_schema", .{});
+        \\pub const DemoCommission = struct {
+        \\    pub const sql_table_name = "demo_commission";
+        \\    period: []const u8 = "";
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/kernel/persistence.zig", .data =
+        \\pub fn upsertSql(comptime T: type) []const u8 {
+        \\    // sql_table_name = "sql_comment_table";
+        \\    return "INSERT INTO " ++ T.sql_table_name ++ " (id) VALUES ($1)";
+        \\}
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var ok = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer ok.deinit(allocator);
+    try std.testing.expect(ok.ok());
+    try std.testing.expect(!hasKind(ok.findings, "schema-unowned"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/kernel/model.zig", .data =
+        \\pub const DemoPending = struct { pub const sql_table_name: []const u8 = "demo_pending"; };
+        \\pub const Extra = struct { pub const sql_table_name: []const u8 = "unowned_table"; };
+        \\pub const Other = Schema("unowned_schema", .{});
+        \\
+    });
+    var bad = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer bad.deinit(allocator);
+    var saw_table = false;
+    var saw_schema = false;
+    for (bad.findings) |finding| {
+        if (!std.mem.eql(u8, finding.kind, "schema-unowned")) continue;
+        if (std.mem.eql(u8, finding.target, "unowned_table")) saw_table = true;
+        if (std.mem.eql(u8, finding.target, "unowned_schema")) saw_schema = true;
+    }
+    try std.testing.expect(saw_table);
+    try std.testing.expect(saw_schema);
+}
+
+test "verify treats bootstrap/wiring/composition files and configured globs as composition roots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo");
+    try tmp.dir.createDirPath(io, "src/bootstrap");
+    try tmp.dir.createDirPath(io, "src/foundation");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{ .name = "demo", .dependencies = &.{} };
+        \\pub const model = @import("model.zig");
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/model.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/bootstrap/wire.zig", .data =
+        \\const demo = @import("../modules/demo/module.zig");
+        \\pub const n = demo.model.n;
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/foundation/db.zig", .data =
+        \\const demo = @import("../modules/demo/module.zig");
+        \\pub const n = demo.model.n;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    var flagged_bootstrap = false;
+    var flagged_foundation = false;
+    for (report.findings) |finding| {
+        if (!std.mem.eql(u8, finding.kind, "shared-private-file")) continue;
+        if (std.mem.eql(u8, finding.file, "src/bootstrap/wire.zig")) flagged_bootstrap = true;
+        if (std.mem.eql(u8, finding.file, "src/foundation/db.zig")) flagged_foundation = true;
+    }
+    try std.testing.expect(!flagged_bootstrap);
+    try std.testing.expect(flagged_foundation);
+
+    var configured = try verify(io, allocator, .{
+        .root = path_buf[0..dir_len],
+        .composition_roots = &.{ "src/bootstrap/**", "src/foundation/**" },
+    });
+    defer configured.deinit(allocator);
+    try std.testing.expect(configured.ok());
+}
+
+test "composition-root globs support ** across zero or more directories" {
+    try std.testing.expect(globMatch("src/*.zig", "src/main.zig"));
+    try std.testing.expect(!globMatch("src/*.zig", "src/nested/main.zig"));
+    try std.testing.expect(globMatch("src/**/wire.zig", "src/wire.zig"));
+    try std.testing.expect(globMatch("src/**/wire.zig", "src/bootstrap/wire.zig"));
+    try std.testing.expect(globMatch("src/**/wire.zig", "src/a/b/wire.zig"));
+    try std.testing.expect(globMatch("src/bootstrap/**", "src/bootstrap/wire.zig"));
+    try std.testing.expect(!globMatch("src/bootstrap/**", "src/foundation/wire.zig"));
+    try std.testing.expect(!safePath("../outside.zig"));
+    try std.testing.expect(!safePath("nested\\outside.zig"));
+}
+
+test "verify lets service_* and test files import persistence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{ .name = "demo", .dependencies = &.{} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/persistence.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/service_split.zig", .data =
+        \\const p = @import("persistence.zig");
+        \\pub const n = p.n;
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/service_split_test.zig", .data =
+        \\const p = @import("persistence.zig");
+        \\pub const n = p.n;
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/api.zig", .data =
+        \\const p = @import("persistence.zig");
+        \\pub const n = p.n;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    var flagged = std.ArrayList([]const u8).empty;
+    defer flagged.deinit(allocator);
+    for (report.findings) |finding| {
+        if (std.mem.eql(u8, finding.kind, "layer-persistence-import")) try flagged.append(allocator, finding.file);
+    }
+    try std.testing.expectEqual(@as(usize, 1), flagged.items.len);
+    try std.testing.expect(std.mem.eql(u8, flagged.items[0], "src/modules/demo/api.zig"));
+}
+
+test "verify extends the default public surface, allows public re-export of subdomain public, and reports the real surface" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo/kernel");
+    try tmp.dir.createDirPath(io, "src/modules/consumer");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .domains = &.{
+        \\        .{ .name = "kernel", .path = "kernel", .public = &.{"types.zig"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/kernel/types.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/service.zig", .data =
+        \\pub const types = @import("kernel/types.zig");
+        \\pub const n = types.n;
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/api.zig", .data =
+        \\const service = @import("service.zig");
+        \\pub const n = service.n;
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/model.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/events.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/module.zig", .data =
+        \\pub const info = .{ .name = "consumer", .dependencies = &.{"demo"} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/service.zig", .data =
+        \\const api = @import("../demo/api.zig");
+        \\const model = @import("../demo/model.zig");
+        \\const types = @import("../demo/kernel/types.zig");
+        \\pub const n = api.n + model.n + types.n;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+
+    var first = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer first.deinit(allocator);
+    try std.testing.expect(!hasKind(first.findings, "public-reexport-private"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .public = &.{ "service.zig", "kernel/types.zig" },
+        \\    .domains = &.{
+        \\        .{ .name = "kernel", .path = "kernel", .public = &.{"types.zig"} },
+        \\    },
+        \\};
+        \\
+    });
+    var extended = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer extended.deinit(allocator);
+    try std.testing.expect(extended.ok());
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .public = &.{"service.zig"},
+        \\    .public_mode = .replace,
+        \\    .domains = &.{
+        \\        .{ .name = "kernel", .path = "kernel", .public = &.{"types.zig"} },
+        \\    },
+        \\};
+        \\
+    });
+    var replaced = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer replaced.deinit(allocator);
+    var saw_surface = false;
+    for (replaced.findings) |finding| {
+        if (!std.mem.eql(u8, finding.kind, "module-private-file")) continue;
+        if (std.mem.indexOf(u8, finding.message, "public surface: service.zig") != null and
+            std.mem.indexOf(u8, finding.message, "model.zig/events.zig") == null) saw_surface = true;
+    }
+    try std.testing.expect(saw_surface);
+}
+
+test "verify reports missing or duplicate public declarations" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo/kernel");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .public = &.{ "service.zig", "service.zig", "ghost.zig" },
+        \\    .domains = &.{
+        \\        .{ .name = "kernel", .path = "kernel", .public = &.{"missing.zig"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/service.zig", .data = "pub const n = 1;\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(hasKind(report.findings, "public-decl-duplicate"));
+    var missing: usize = 0;
+    for (report.findings) |finding| {
+        if (std.mem.eql(u8, finding.kind, "public-decl-missing")) missing += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), missing);
+}
+
+test "verify accepts mutual subdomain cycles and reports a non-mutual cycle path" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo/engine");
+    try tmp.dir.createDirPath(io, "src/modules/demo/dataset");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .domains = &.{
+        \\        .{ .name = "engine", .path = "engine", .public = &.{"service.zig"}, .allowed = &.{"dataset"} },
+        \\        .{ .name = "dataset", .path = "dataset", .public = &.{"service.zig"}, .allowed = &.{"engine"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/engine/service.zig", .data =
+        \\const d = @import("../dataset/service.zig");
+        \\pub const n = d.n;
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/dataset/service.zig", .data =
+        \\const e = @import("../engine/service.zig");
+        \\pub const n = e.n;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var mutual = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer mutual.deinit(allocator);
+    try std.testing.expect(mutual.ok());
+    try std.testing.expect(!hasKind(mutual.findings, "domain-cycle"));
+
+    try tmp.dir.createDirPath(io, "src/modules/cyc/a");
+    try tmp.dir.createDirPath(io, "src/modules/cyc/b");
+    try tmp.dir.createDirPath(io, "src/modules/cyc/c");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cyc/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "cyc",
+        \\    .domains = &.{
+        \\        .{ .name = "a", .path = "a", .public = &.{"service.zig"}, .allowed = &.{"b"} },
+        \\        .{ .name = "b", .path = "b", .public = &.{"service.zig"}, .allowed = &.{"c"} },
+        \\        .{ .name = "c", .path = "c", .public = &.{"service.zig"}, .allowed = &.{"a"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cyc/a/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cyc/b/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/cyc/c/service.zig", .data = "pub const n = 1;\n" });
+    var cyclic = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer cyclic.deinit(allocator);
+    var saw_cycle = false;
+    for (cyclic.findings) |finding| {
+        if (!std.mem.eql(u8, finding.kind, "domain-cycle")) continue;
+        if (std.mem.indexOf(u8, finding.message, "a -> b -> c -> a") != null) saw_cycle = true;
+    }
+    try std.testing.expect(saw_cycle);
+}
+
+test "verify rejects a non-mutual cycle that shares an edge with a mutual cycle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/shop/a");
+    try tmp.dir.createDirPath(io, "src/modules/shop/b");
+    try tmp.dir.createDirPath(io, "src/modules/shop/c");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "shop",
+        \\    .domains = &.{
+        \\        .{ .name = "a", .path = "a", .public = &.{"service.zig"}, .allowed = &.{ "b", "c" } },
+        \\        .{ .name = "b", .path = "b", .public = &.{"service.zig"}, .allowed = &.{"a"} },
+        \\        .{ .name = "c", .path = "c", .public = &.{"service.zig"}, .allowed = &.{"b"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/a/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/b/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/c/service.zig", .data = "pub const n = 1;\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    var saw_cycle = false;
+    for (report.findings) |finding| {
+        if (!std.mem.eql(u8, finding.kind, "domain-cycle")) continue;
+        if (std.mem.indexOf(u8, finding.message, "a -> c -> b -> a") != null) saw_cycle = true;
+    }
+    try std.testing.expect(saw_cycle);
+    try std.testing.expect(!report.ok());
+}
+
+test "verify baseline ratchets legacy findings and reports stale keys" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo");
+    try tmp.dir.createDirPath(io, "src/modules/consumer");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{ .name = "demo", .dependencies = &.{} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/persistence.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/module.zig", .data =
+        \\pub const info = .{ .name = "consumer", .dependencies = &.{"demo"} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/service.zig", .data =
+        \\const p = @import("../demo/persistence.zig");
+        \\pub const n = p.n;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    var before = try verify(io, allocator, .{ .root = root, .baseline = "modulith_baseline.txt" });
+    defer before.deinit(allocator);
+    try std.testing.expect(!before.ok());
+    const new_before = try before.newFindings(allocator);
+    defer freeFindings(allocator, new_before);
+    try std.testing.expect(new_before.len > 0);
+    const key = try new_before[0].key(allocator);
+    defer allocator.free(key);
+    try std.testing.expect(std.mem.indexOf(u8, key, "|consumer|") != null);
+
+    const written = try saveBaseline(io, allocator, root, "modulith_baseline.txt", before.findings);
+    try std.testing.expect(written == before.findings.len);
+
+    var after = try verify(io, allocator, .{ .root = root, .baseline = "modulith_baseline.txt" });
+    defer after.deinit(allocator);
+    try std.testing.expect(after.ok());
+    const new_after = try after.newFindings(allocator);
+    defer freeFindings(allocator, new_after);
+    try std.testing.expectEqual(@as(usize, 0), new_after.len);
+    const stale_after = try after.staleFindings(allocator);
+    defer freeKeys(allocator, stale_after);
+    try std.testing.expectEqual(@as(usize, 0), stale_after.len);
+
+    // A new violation beyond the baseline still fails the gate.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/extra.zig", .data =
+        \\const p = @import("../demo/persistence.zig");
+        \\pub const m = p.n;
+        \\
+    });
+    var regression = try verify(io, allocator, .{ .root = root, .baseline = "modulith_baseline.txt" });
+    defer regression.deinit(allocator);
+    try std.testing.expect(!regression.ok());
+    const new_regression = try regression.newFindings(allocator);
+    defer freeFindings(allocator, new_regression);
+    try std.testing.expectEqual(@as(usize, 1), new_regression.len);
+
+    // Removing the legacy import leaves a stale baseline key but the gate passes.
+    try tmp.dir.deleteFile(io, "src/modules/consumer/extra.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/service.zig", .data = "pub const n = 2;\n" });
+    var shrunk = try verify(io, allocator, .{ .root = root, .baseline = "modulith_baseline.txt" });
+    defer shrunk.deinit(allocator);
+    try std.testing.expect(shrunk.ok());
+    const stale_shrunk = try shrunk.staleFindings(allocator);
+    defer freeKeys(allocator, stale_shrunk);
+    try std.testing.expect(stale_shrunk.len > 0);
+}
+
+test "verify treats @embedFile like @import for private cross-module files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo");
+    try tmp.dir.createDirPath(io, "src/modules/consumer");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{ .name = "demo", .dependencies = &.{} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/persistence.zig", .data = "pub const secret = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/module.zig", .data =
+        \\pub const info = .{ .name = "consumer", .dependencies = &.{"demo"} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/service.zig", .data =
+        \\const src = @embedFile("../demo/persistence.zig");
+        \\pub const len = src.len;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(hasKind(report.findings, "module-private-file"));
+    try std.testing.expect(!report.ok());
+}
+
+test "verify ignores @import and @embedFile text inside comments and strings" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo");
+    try tmp.dir.createDirPath(io, "src/modules/consumer");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{ .name = "demo", .dependencies = &.{} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/persistence.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/module.zig", .data =
+        \\pub const info = .{ .name = "consumer", .dependencies = &.{"demo"} };
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/service.zig", .data =
+        \\// @import("../demo/persistence.zig")
+        \\/* block: @import("../demo/persistence.zig") and @embedFile("../demo/persistence.zig") */
+        \\pub const x = 1; // trailing: @import("../demo/persistence.zig")
+        \\const doc =
+        \\    \\ multiline @import("../demo/persistence.zig")
+        \\;
+        \\const literal = "@import(\"../demo/persistence.zig\") @embedFile(\"../demo/persistence.zig\")";
+        \\pub const n = x + doc.len + literal.len;
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(report.ok());
+    try std.testing.expect(!hasKind(report.findings, "module-private-file"));
+
+    // A real import after those comments is still detected.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/consumer/service.zig", .data =
+        \\/* @import("../demo/persistence.zig") */
+        \\const p = @import("../demo/persistence.zig");
+        \\pub const n = p.n;
+        \\
+    });
+    var bad = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer bad.deinit(allocator);
+    try std.testing.expect(hasKind(bad.findings, "module-private-file"));
+}
+
+test "verify reports duplicate or empty interfaces and missing interface files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo/engine");
+    try tmp.dir.createDirPath(io, "src/modules/demo/dataset");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "demo",
+        \\    .dependencies = &.{},
+        \\    .domains = &.{
+        \\        .{ .name = "engine", .path = "engine", .public = &.{"service.zig"},
+        \\           .interfaces = &.{ .{ .name = "engine.api", .files = &.{"ghost.zig"} } } },
+        \\        .{ .name = "dataset", .path = "dataset", .public = &.{"service.zig"},
+        \\           .interfaces = &.{
+        \\               .{ .name = "engine.api", .files = &.{"service.zig"} },
+        \\               .{ .name = "", .files = &.{} },
+        \\           }, .allowed = &.{"engine.api"} },
+        \\    },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/engine/service.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/dataset/service.zig", .data = "pub const n = 2;\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(hasKind(report.findings, "interface-duplicate"));
+    try std.testing.expect(hasKind(report.findings, "interface-decl-invalid"));
+    try std.testing.expect(hasKind(report.findings, "public-decl-missing"));
+    try std.testing.expect(!report.ok());
+}
+
+test "verify checks string publish/subscribe events and reports dangling declarations" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/custom");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/custom/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "custom",
+        \\    .dependencies = &.{},
+        \\    .publishes = &.{"policy_created"},
+        \\    .listens = &.{ "policy_settled", "never_used" },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/custom/service.zig", .data =
+        \\pub fn emit(bus: anytype) !void {
+        \\    // bus.publish("commented_out", .{});
+        \\    const text = "bus.publish(\"in_string\", .{})";
+        \\    _ = text;
+        \\    try bus.publish("policy_deleted", .{});
+        \\    try bus.subscribe("policy_settled", handler);
+        \\}
+        \\fn handler(_: anytype) void {}
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.ok());
+    var saw_deleted = false;
+    var saw_settled_declared = false;
+    var saw_unused = false;
+    for (report.findings) |finding| {
+        if (std.mem.eql(u8, finding.kind, "event-undeclared") and std.mem.eql(u8, finding.target, "policy_deleted")) saw_deleted = true;
+        if (std.mem.eql(u8, finding.kind, "event-undeclared") and std.mem.eql(u8, finding.target, "policy_settled")) saw_settled_declared = true;
+        if (std.mem.eql(u8, finding.kind, "event-declared-unused") and std.mem.eql(u8, finding.target, "never_used") and !finding.blocking) saw_unused = true;
+        if (std.mem.eql(u8, finding.target, "commented_out") or std.mem.eql(u8, finding.target, "in_string")) {
+            return error.UnexpectedFinding;
+        }
+    }
+    try std.testing.expect(saw_deleted);
+    try std.testing.expect(!saw_settled_declared);
+    try std.testing.expect(saw_unused);
+}
+
+test "verify counts eventBus acquisition only for the matching publish or subscribe call" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/orders");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/orders/module.zig", .data =
+        \\pub const info = .{
+        \\    .name = "orders",
+        \\    .dependencies = &.{},
+        \\    .publishes = &.{"OrderCreated"},
+        \\    .listens = &.{ "OrderCreated", "OrderCancelled" },
+        \\};
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/orders/service.zig", .data =
+        \\pub fn emit(ctx: anytype) !void {
+        \\    const bus = try ctx.eventBus(OrderCreated);
+        \\    try bus.publish(.{});
+        \\}
+        \\pub fn acquireOnly(ctx: anytype) !void {
+        \\    _ = try ctx.eventBus(OrderCancelled);
+        \\}
+        \\
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var report = try verify(io, allocator, .{ .root = path_buf[0..dir_len] });
+    defer report.deinit(allocator);
+    var created_unused: usize = 0;
+    var cancelled_unused: usize = 0;
+    for (report.findings) |finding| {
+        try std.testing.expect(!std.mem.eql(u8, finding.kind, "event-undeclared"));
+        if (!std.mem.eql(u8, finding.kind, "event-declared-unused")) continue;
+        try std.testing.expect(!finding.blocking);
+        if (std.mem.eql(u8, finding.target, "OrderCreated")) created_unused += 1;
+        if (std.mem.eql(u8, finding.target, "OrderCancelled")) cancelled_unused += 1;
+    }
+    // publishes(OrderCreated) is satisfied by publish; listens(OrderCreated)
+    // and listens(OrderCancelled) are not, even though both buses were acquired.
+    try std.testing.expectEqual(@as(usize, 1), created_unused);
+    try std.testing.expectEqual(@as(usize, 1), cancelled_unused);
 }

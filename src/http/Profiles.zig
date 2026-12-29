@@ -20,6 +20,7 @@ const server_mod = @import("../api/Server.zig");
 const mw = @import("../api/Middleware.zig");
 const AccessLog = @import("AccessLog.zig");
 const HttpMetrics = @import("HttpMetrics.zig");
+const http_types = @import("types.zig");
 const CircuitBreaker = @import("../resilience/CircuitBreaker.zig").CircuitBreaker;
 const RateLimiter = @import("../resilience/RateLimiter.zig").RateLimiter;
 const PrometheusMetrics = @import("../metrics/PrometheusMetrics.zig").PrometheusMetrics;
@@ -104,11 +105,11 @@ fn metricsMiddleware(collector: *HttpMetrics.HttpMetricsCollector) server_mod.Mi
             c.beginRequest();
             next(ctx) catch |err| {
                 const elapsed_ms: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start_ms, 0));
-                c.endRequest(500, elapsed_ms / 1000.0);
+                c.observe(500, elapsed_ms / 1000.0);
                 return err;
             };
             const elapsed_ms: f64 = @floatFromInt(@max(Time.monotonicNowMilliseconds() -| start_ms, 0));
-            c.endRequest(if (ctx.responded) ctx.status_code else 200, elapsed_ms / 1000.0);
+            c.observe(if (ctx.responded) ctx.status_code else 200, elapsed_ms / 1000.0);
         }
     };
     return .{ .func = S.handler, .user_data = @ptrCast(collector) };
@@ -278,6 +279,13 @@ pub const ProductionConfig = struct {
     /// `traceparent` propagation and `ctx.setTraceId` active. Set `tracing_log =
     /// true` explicitly to keep per-request trace lines without the ring.
     tracing_log: ?bool = null,
+
+    /// Opt-in per-middleware timing (`Server.middleware_profile`). When true,
+    /// each request records nested elapsed ns per chain slot on the `Context`
+    /// and accumulates totals exposed by the dashboard's `/api/dashboard/stats`
+    /// under `middleware_timing`. Leave false on latency-sensitive routes: it
+    /// adds two clock reads per middleware.
+    profile_middleware: bool = false,
 };
 
 /// Owns everything `productionProfile` allocates. The caller keeps it on the
@@ -300,6 +308,8 @@ pub const ProductionProfileState = struct {
     /// Scrapes `Server.active_connections` / `connections_rejected_total` into
     /// Prometheus when `prometheus = true` (#14). Must outlive scrapes.
     conn_metrics: ?ConnMetricsBridge = null,
+    /// Aggregate middleware timings when `profile_middleware = true`.
+    middleware_profile: http_types.MiddlewareProfile = .{},
 
     pub fn init(allocator: std.mem.Allocator) ProductionProfileState {
         _ = allocator;
@@ -371,6 +381,7 @@ pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *Product
 
     // 2. Security + observability middleware (CORS, request-id, recover, access log, counters).
     try applyHttpDefaults(server, cfg.http, &state.http_state);
+    if (cfg.profile_middleware) server.middleware_profile = &state.middleware_profile;
     try server.addMiddleware(try mw.securityHeaders(null));
     if (cfg.tracing) {
         const log_requests = cfg.tracing_log orelse cfg.http.access_log;
@@ -745,6 +756,33 @@ test "productionProfile honours custom endpoint paths" {
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status_code);
     }
+}
+
+test "productionProfile wires middleware_profile when profile_middleware is enabled" {
+    const allocator = std.testing.allocator;
+    const Testkit = @import("Testkit.zig");
+
+    var server = Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+    var state = ProductionProfileState.init(allocator);
+    defer state.deinit(allocator);
+
+    try productionProfile(&server, .{
+        .prometheus = false,
+        .dashboard = false,
+        .profile_middleware = true,
+        .http = .{ .access_log = false },
+    }, &state);
+    try std.testing.expect(server.middleware_profile == &state.middleware_profile);
+
+    {
+        var resp = try Testkit.dispatch(&server, .GET, "/health/ready", null);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    }
+    const outer = state.middleware_profile.snapshot(0) orelse return error.MissingProfile;
+    try std.testing.expectEqual(@as(u64, 1), outer.count);
+    try std.testing.expect(outer.total_ns > 0);
 }
 
 test "ResilienceProfileState.init does not leak on OOM" {

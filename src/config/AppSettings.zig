@@ -31,6 +31,11 @@ pub fn parseU32(env: *const EnvMap, key: []const u8, default_value: u32) u32 {
     return std.fmt.parseInt(u32, raw, 10) catch default_value;
 }
 
+pub fn parseU64(env: *const EnvMap, key: []const u8, default_value: u64) u64 {
+    const raw = env.get(key) orelse return default_value;
+    return std.fmt.parseInt(u64, raw, 10) catch default_value;
+}
+
 pub fn parseUsize(env: *const EnvMap, key: []const u8, default_value: usize) usize {
     const raw = env.get(key) orelse return default_value;
     return std.fmt.parseInt(usize, raw, 10) catch default_value;
@@ -204,6 +209,10 @@ pub const ZentPool = struct {
     /// `null` = leave zent default (`Options.query_timeout_ms = null`).
     query_timeout_ms: ?u32,
     health_check_on_borrow: bool,
+    /// Minimum age (ms) between borrow health-check pings per connection
+    /// (zent ≥1.1 `Options.health_check_interval_ms`). `0` pings every borrow;
+    /// `ZENT_POOL_PRESET=production` matches zent's 5000 ms recommendation.
+    health_check_interval_ms: u64,
     /// True when `ZENT_POOL_PRESET=production` (or alias `prod`).
     production_preset: bool,
 };
@@ -217,6 +226,7 @@ pub fn loadZentPool(env: *const EnvMap) ZentPool {
     const def_wait: u32 = if (production) 2_000 else 0;
     const def_idle: u32 = 300;
     const def_life: u32 = 3_600;
+    const def_health_interval: u64 = if (production) 5_000 else 0;
 
     const max_from_db = parseUsize(env, "DB_MAX_OPEN", def_max);
     const max_connections = if (env.get("ZENT_POOL_MAX")) |_|
@@ -248,6 +258,7 @@ pub fn loadZentPool(env: *const EnvMap) ZentPool {
         .max_lifetime_secs = parseU32(env, "ZENT_POOL_MAX_LIFETIME_SECS", def_life),
         .query_timeout_ms = query_timeout_ms,
         .health_check_on_borrow = health,
+        .health_check_interval_ms = parseU64(env, "ZENT_POOL_HEALTH_CHECK_INTERVAL_MS", def_health_interval),
         .production_preset = production,
     };
 }
@@ -992,6 +1003,17 @@ test "zent pool production preset" {
     try std.testing.expect(p.min_connections == 4);
     try std.testing.expect(p.max_connections == 16);
     try std.testing.expect(p.max_wait_ms == 2000);
+    try std.testing.expectEqual(@as(u64, 5_000), p.health_check_interval_ms);
+}
+
+test "zent pool health check interval defaults and env override" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(u64, 0), loadZentPool(&env).health_check_interval_ms);
+    try env.put("ZENT_POOL_HEALTH_CHECK_INTERVAL_MS", "2500");
+    try std.testing.expectEqual(@as(u64, 2_500), loadZentPool(&env).health_check_interval_ms);
+    try env.put("ZENT_POOL_PRESET", "production");
+    try std.testing.expectEqual(@as(u64, 2_500), loadZentPool(&env).health_check_interval_ms);
 }
 
 test "zent pool max falls back to DB_MAX_OPEN" {

@@ -28,7 +28,8 @@ pub const VerifyReport = struct {
 };
 
 pub const usage =
-    \\Usage: zmodu verify [dir] [--json]
+    \\Usage: zmodu verify [dir] [--json] [--composition-root glob]
+    \\                   [--baseline file] [--update-baseline] [--fail-on-stale]
     \\
     \\Verify an existing zmodu project: module layout, import resolution, compile.
     \\
@@ -36,8 +37,15 @@ pub const usage =
     \\  dir          project root (default: .)
     \\
     \\Options:
-    \\  -j, --json   print the summary as JSON only (no per-check detail)
-    \\  -h, --help   show this help
+    \\  -j, --json         print the summary as JSON only (no per-check detail)
+    \\      --composition-root G
+    \\                     replace composition-root globs used by the modulith check (repeatable)
+    \\      --baseline F   ratchet legacy modulith boundary findings using baseline file F
+    \\  -u, --update-baseline
+    \\                     write current modulith findings to the baseline file and pass
+    \\      --fail-on-stale
+    \\                     fail when baseline entries no longer match any finding
+    \\  -h, --help         show this help
     \\
     \\Module layout rule (src/modules/ and src/apps/, including nested module.zig):
     \\  Strict: model.zig, persistence.zig, service.zig, api.zig, module.zig, root.zig.
@@ -56,8 +64,24 @@ pub const usage =
     \\
 ;
 
+pub const Options = struct {
+    /// Replace the default composition-root globs for the modulith check.
+    composition_roots: []const []const u8 = &.{},
+    /// Baseline file path for modulith boundary findings (relative to project dir
+    /// unless absolute). See `zmodu.modulith.Options.baseline`.
+    baseline: ?[]const u8 = null,
+    /// Rewrite the baseline file with the current findings and report pass.
+    update_baseline: bool = false,
+    /// Treat stale baseline entries as a failure.
+    fail_on_stale: bool = false,
+};
+
 /// Run all verification checks against a generated project directory.
 pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const u8) !VerifyReport {
+    return verifyProjectWithOptions(allocator, io, project_dir, .{});
+}
+
+pub fn verifyProjectWithOptions(allocator: std.mem.Allocator, io: Io, project_dir: []const u8, opts: Options) !VerifyReport {
     var checks = std.ArrayList(CheckResult).empty;
     errdefer {
         for (checks.items) |c| {
@@ -87,6 +111,14 @@ pub fn verifyProject(allocator: std.mem.Allocator, io: Io, project_dir: []const 
         .details = try allocator.print("check error: {}", .{err}),
     };
     try appendCheck(allocator, &checks, &errs, &warns, imports);
+
+    // 2b. Modulith boundary rules (with optional baseline ratchet).
+    const boundary = checkModulithBoundary(allocator, io, project_dir, opts) catch |err| CheckResult{
+        .name = "modulith_boundary",
+        .status = .fail,
+        .details = try allocator.print("check error: {}", .{err}),
+    };
+    try appendCheck(allocator, &checks, &errs, &warns, boundary);
 
     // 3. Compile
     const compile = checkCompile(allocator, io, project_dir) catch |err| CheckResult{
@@ -609,6 +641,82 @@ fn checkFileImports(
     }
 }
 
+fn checkModulithBoundary(
+    allocator: std.mem.Allocator,
+    io: Io,
+    project_dir: []const u8,
+    opts: Options,
+) !CheckResult {
+    var report = modulith.verify(io, allocator, .{
+        .root = project_dir,
+        .composition_roots = opts.composition_roots,
+        .baseline = opts.baseline,
+    }) catch |err| {
+        return .{
+            .name = "modulith_boundary",
+            .status = .fail,
+            .details = try allocator.print("modulith check error: {}", .{err}),
+        };
+    };
+    defer report.deinit(allocator);
+
+    if (opts.update_baseline) {
+        const baseline_path = opts.baseline orelse ".zmodu/modulith-baseline.txt";
+        const written = modulith.saveBaseline(io, allocator, project_dir, baseline_path, report.findings) catch |err| {
+            return .{
+                .name = "modulith_boundary",
+                .status = .fail,
+                .details = try allocator.print("cannot write baseline '{s}': {}", .{ baseline_path, err }),
+            };
+        };
+        return .{
+            .name = "modulith_boundary",
+            .status = .pass,
+            .details = try allocator.print("baseline updated: {d} entries -> {s}", .{ written, baseline_path }),
+        };
+    }
+
+    const new_findings = try report.newFindings(allocator);
+    defer modulith.freeFindings(allocator, new_findings);
+    const stale = try report.staleFindings(allocator);
+    defer modulith.freeKeys(allocator, stale);
+
+    var details = std.ArrayList(u8).empty;
+    errdefer details.deinit(allocator);
+    var new_blocking: usize = 0;
+    for (new_findings) |finding| {
+        if (finding.blocking) new_blocking += 1;
+        const line = try allocator.print("{s} {s}: {s} ({s})\n", .{ finding.kind, finding.module, finding.message, finding.file });
+        defer allocator.free(line);
+        try details.appendSlice(allocator, line);
+    }
+    if (stale.len > 0) {
+        const header = try allocator.print("stale baseline entries ({d}):\n", .{stale.len});
+        defer allocator.free(header);
+        try details.appendSlice(allocator, header);
+        for (stale) |key| {
+            const line = try allocator.print("  {s}\n", .{key});
+            defer allocator.free(line);
+            try details.appendSlice(allocator, line);
+        }
+    }
+    if (new_blocking > 0 or (opts.fail_on_stale and stale.len > 0)) {
+        return .{ .name = "modulith_boundary", .status = .fail, .details = try details.toOwnedSlice(allocator) };
+    }
+    if (details.items.len > 0) {
+        return .{ .name = "modulith_boundary", .status = .warn, .details = try details.toOwnedSlice(allocator) };
+    }
+    const baselined = report.findings.len;
+    return .{
+        .name = "modulith_boundary",
+        .status = .pass,
+        .details = if (report.baseline_configured)
+            try allocator.print("0 new boundary findings ({d} baselined)", .{baselined})
+        else
+            try allocator.dupe(u8, "no modulith boundary findings"),
+    };
+}
+
 /// Spawn `zig build` in the project directory and check if it succeeds.
 fn checkCompile(allocator: std.mem.Allocator, io: Io, project_dir: []const u8) !CheckResult {
     return checkCompileWith(allocator, io, project_dir, "zig");
@@ -858,6 +966,42 @@ test "checkModuleIntegrity accepts a domains module without the flat file list" 
     defer if (missing.details) |d| allocator.free(d);
     try std.testing.expect(missing.status == .fail);
     try std.testing.expect(std.mem.indexOf(u8, missing.details.?, "shop/trade/order") != null);
+}
+
+test "checkModulithBoundary honors composition_roots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/demo");
+    try tmp.dir.createDirPath(io, "src/foundation");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/module.zig", .data =
+        \\pub const info = .{ .name = "demo", .dependencies = &.{} };
+        \\pub const model = @import("model.zig");
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/demo/model.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/foundation/wire.zig", .data =
+        \\const demo = @import("../modules/demo/module.zig");
+        \\pub const n = demo.model.n;
+        \\
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..path_len];
+
+    const failing = try checkModulithBoundary(allocator, io, root, .{});
+    defer if (failing.details) |d| allocator.free(d);
+    try std.testing.expect(failing.status == .fail);
+    try std.testing.expect(std.mem.indexOf(u8, failing.details.?, "shared-private-file") != null);
+
+    const passing = try checkModulithBoundary(allocator, io, root, .{
+        .composition_roots = &.{"src/foundation/**"},
+    });
+    defer if (passing.details) |d| allocator.free(d);
+    try std.testing.expect(passing.status == .pass);
 }
 
 test "checkModuleIntegrity rejects table-less-looking dir without pub const info" {

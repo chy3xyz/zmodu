@@ -32,6 +32,25 @@ Override default paths via `metrics_path`, `liveness_path`, and `readiness_path`
 
 `GET /health/live` is registered with `Route.bypass_middleware = true` (`ProductionConfig.liveness_bypass_middleware`, default `true`): it answers directly and skips request-id, Prometheus golden signals, CORS, security headers, tracing and app-added auth/rate-limit middleware. That keeps K8s probe traffic from paying for the middleware chain (and from consuming auth/rate-limit quota), but means liveness hits are **not** counted in `http_requests_total`. `/health/ready` stays on the full chain because it performs real checks. Set `liveness_bypass_middleware = false` if you need liveness visible in middleware metrics.
 
+### Per-Middleware Timing (opt-in)
+
+`productionProfile` can record how long each middleware slot in the composed chain takes. Enable it with `.profile_middleware = true` (or wire `server.middleware_profile = &state.middleware_profile` yourself). With `.dashboard = true`, `GET /api/dashboard/stats` then includes a `middleware_timing` array (`[]` when unwired):
+
+```json
+"middleware_timing": [
+  {"slot": 0, "count": 42, "total_ns": 812345, "avg_ns": 19341},
+  {"slot": 1, "count": 42, "total_ns": 123456, "avg_ns": 2939}
+]
+```
+
+- `slot` is the index in the route's composed chain: global middleware first, then route middleware. Routes with different chains share slot numbers.
+- Measurements are **nested**: slot `i` includes downstream middleware and the handler, so `total_ns` at slot 0 is the whole chain while the innermost slot is closest to handler cost.
+- `count` is the number of completed middleware executions; `total_ns` / `avg_ns` are cumulative nanoseconds.
+- Routes registered with `Route.bypass_middleware` record nothing. Slots beyond `http.MiddlewareProfile.max_slots` (24) are ignored.
+- The default is `false`: enabling it adds a monotonic clock read before and after each middleware plus one small per-request arena buffer for the 24 slot values. With profiling off the request context carries only a null field.
+
+`Server.middleware_profile` works without `productionProfile` too; each `Context` also carries the per-request nested timings in `ctx.middlewareElapsed(slot)` (`0` when profiling is off or the slot did not run). The built-in dashboard renders the same rows as a table when `.dashboard = true` and the profile is wired.
+
 ## 2. HTTP Golden Signals
 
 `productionProfile` exports the following series by default:

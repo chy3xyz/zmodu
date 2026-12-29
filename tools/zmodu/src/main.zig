@@ -328,7 +328,7 @@ const zmodu_zon_url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v" ++ 
 /// "expected .hash = ..." hint is printed verbatim. (`zig fetch <the same url>`
 /// prints the same string directly and is what was used for the last refresh —
 /// `--fetch` alone did not surface the hint unless the dependency was built.)
-const zmodu_zon_hash = "zmodu-0.43.9-gBUSK6vjtgC6AaVISgrZ2fiYIAy0rqmMKp7YhW4Qt5Nr";
+const zmodu_zon_hash = "zmodu-0.44.0-gBUSKwuR1gCJRntAaGZW2OC0E3ifEf1XLD1eQFj1lBiB";
 
 comptime {
     // The pinned hash can only be computed **after** the tag for its version
@@ -1197,7 +1197,12 @@ test "test-collection gate: every source file with tests is collected" {
 fn cmdVerify(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
     var project_dir: []const u8 = ".";
     var json_mode = false;
-    for (args) |arg| {
+    var opts = verify_mod.Options{};
+    var composition_roots: std.ArrayList([]const u8) = .empty;
+    defer composition_roots.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
@@ -1208,6 +1213,37 @@ fn cmdVerify(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
             try help_out.writeAll(verify_mod.usage);
             try help_out.flush();
             return;
+        } else if (std.mem.eql(u8, arg, "--composition-root")) {
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                std.log.err("missing value for `zmodu verify --composition-root <glob>`", .{});
+                return error.CliUsage;
+            }
+            i += 1;
+            try composition_roots.append(allocator, args[i]);
+        } else if (std.mem.startsWith(u8, arg, "--composition-root=")) {
+            const value = arg["--composition-root=".len..];
+            if (value.len == 0) return error.CliUsage;
+            try composition_roots.append(allocator, value);
+        } else if (std.mem.eql(u8, arg, "--baseline")) {
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                std.log.err("missing value for `zmodu verify --baseline <file>`", .{});
+                return error.CliUsage;
+            }
+            i += 1;
+            opts.baseline = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--baseline=")) {
+            const value = arg["--baseline=".len..];
+            if (value.len == 0) return error.CliUsage;
+            opts.baseline = value;
+        } else if (std.mem.eql(u8, arg, "-u") or std.mem.eql(u8, arg, "--update-baseline")) {
+            opts.update_baseline = true;
+        } else if (std.mem.startsWith(u8, arg, "--update-baseline=")) {
+            const value = arg["--update-baseline=".len..];
+            if (value.len == 0) return error.CliUsage;
+            opts.baseline = value;
+            opts.update_baseline = true;
+        } else if (std.mem.eql(u8, arg, "--fail-on-stale")) {
+            opts.fail_on_stale = true;
         } else if (arg.len > 0 and arg[0] == '-') {
             std.log.err("unknown flag for `zmodu verify`: {s}", .{arg});
             return error.CliUsage;
@@ -1216,7 +1252,8 @@ fn cmdVerify(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8)
         }
     }
 
-    const report = try verify_mod.verifyProject(allocator, io, project_dir);
+    opts.composition_roots = composition_roots.items;
+    const report = try verify_mod.verifyProjectWithOptions(allocator, io, project_dir, opts);
     defer {
         // Free details for passing checks (failing check details are shared with errors)
         for (report.checks) |c| {
@@ -1804,11 +1841,12 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.appendSlice(allocator, "    const target = b.standardTargetOptions(.{});\n");
     try buf.appendSlice(allocator, "    const optimize = b.standardOptimizeOption(.{});\n");
     try buf.appendSlice(allocator, "\n");
+    try buf.print(allocator, "    // Default derived from the scaffold DSN; override with `-Ddb=<drivers>`.\n", .{});
+    try buf.print(allocator, "    const db_link = b.option([]const u8, \"db\", \"SQLx drivers to link: sqlite|postgres|mysql|all (comma-list ok)\") orelse \"{s}\";\n", .{db_link});
     try buf.appendSlice(allocator, "    const zmodu_dep = b.dependency(\"zmodu\", .{\n");
     try buf.appendSlice(allocator, "        .target = target,\n");
     try buf.appendSlice(allocator, "        .optimize = optimize,\n");
-    try buf.appendSlice(allocator, "        // Link only the drivers you need: sqlite|postgres|mysql|all (comma-list ok)\n");
-    try buf.print(allocator, "        .db = \"{s}\",\n", .{db_link});
+    try buf.appendSlice(allocator, "        .db = db_link,\n");
     try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "\n");
     try buf.appendSlice(allocator, "    const zmodu_mod = zmodu_dep.module(\"zmodu\");\n");
@@ -1820,7 +1858,7 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "    env_settings_mod.addImport(\"zmodu\", zmodu_mod);\n");
     try buf.appendSlice(allocator, "\n");
-    try buf.appendSlice(allocator, "    const exe_mod = b.createModule(.{ \n");
+    try buf.appendSlice(allocator, "    const exe_mod = b.createModule(.{\n");
     try buf.appendSlice(allocator, "        .root_source_file = b.path(\"src/main.zig\"),\n");
     try buf.appendSlice(allocator, "        .target = target,\n");
     try buf.appendSlice(allocator, "        .optimize = optimize,\n");
@@ -1828,7 +1866,10 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.appendSlice(allocator, "    exe_mod.addImport(\"zmodu\", zmodu_mod);\n");
     try buf.appendSlice(allocator, "    exe_mod.addImport(\"env_settings\", env_settings_mod);\n");
     try buf.appendSlice(allocator, "\n");
-    try buf.print(allocator, "    const exe = b.addExecutable(.{{ .name = \"{s}\", .root_module = exe_mod }});\n", .{project_name});
+    try buf.appendSlice(allocator, "    const exe = b.addExecutable(.{\n");
+    try buf.print(allocator, "        .name = \"{s}\",\n", .{project_name});
+    try buf.appendSlice(allocator, "        .root_module = exe_mod,\n");
+    try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "\n");
     try buf.appendSlice(allocator, "    b.installArtifact(exe);\n");
     try buf.appendSlice(allocator, "\n");
@@ -1838,14 +1879,14 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.appendSlice(allocator, "    const run_step = b.step(\"run\", \"Run the app\");\n");
     try buf.appendSlice(allocator, "    run_step.dependOn(&run_cmd.step);\n");
     try buf.appendSlice(allocator, "\n");
-    try buf.appendSlice(allocator, "    const unit_tests_mod = b.createModule(.{ \n");
+    try buf.appendSlice(allocator, "    const unit_tests_mod = b.createModule(.{\n");
     try buf.appendSlice(allocator, "        .root_source_file = b.path(\"src/tests.zig\"),\n");
     try buf.appendSlice(allocator, "        .target = target,\n");
     try buf.appendSlice(allocator, "        .optimize = optimize,\n");
     try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "    unit_tests_mod.addImport(\"zmodu\", zmodu_dep.module(\"zmodu\"));\n");
     try buf.appendSlice(allocator, "\n");
-    try buf.appendSlice(allocator, "    const unit_tests = b.addTest(.{ \n");
+    try buf.appendSlice(allocator, "    const unit_tests = b.addTest(.{\n");
     try buf.appendSlice(allocator, "        .root_module = unit_tests_mod,\n");
     try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "\n");
@@ -2568,18 +2609,24 @@ fn appendOptionalModuleSchemas(
 ) !void {
     const schema_out = try allocator.print("{s}/schema.sql", .{project_dir});
     defer allocator.free(schema_out);
-    const schema_exists = fileExists(io, schema_out);
+    const current: ?[]u8 = if (fileExists(io, schema_out))
+        try std.Io.Dir.cwd().readFileAlloc(io, schema_out, allocator, std.Io.Limit.limited(100 * 1024 * 1024))
+    else
+        null;
+    defer if (current) |c| allocator.free(c);
 
     var extra = std.ArrayList(u8).empty;
     defer extra.deinit(allocator);
-    const module_schemas = [_]struct { enabled: bool, rel: []const u8 }{
-        .{ .enabled = sopts.with_aichat, .rel = "src/modules/ai/chat/schema.sql" },
-        .{ .enabled = sopts.with_websocket, .rel = "src/modules/im/schema.sql" },
-        .{ .enabled = sopts.with_agent, .rel = "src/modules/ai/agent/schema.sql" },
-        .{ .enabled = sopts.with_web4, .rel = "src/modules/web4/schema.sql" },
+    const module_schemas = [_]struct { enabled: bool, rel: []const u8, marker: []const u8 }{
+        .{ .enabled = sopts.with_aichat, .rel = "src/modules/ai/chat/schema.sql", .marker = "CREATE TABLE IF NOT EXISTS ai_conversation" },
+        .{ .enabled = sopts.with_websocket, .rel = "src/modules/im/schema.sql", .marker = "CREATE TABLE IF NOT EXISTS im_message" },
+        .{ .enabled = sopts.with_agent, .rel = "src/modules/ai/agent/schema.sql", .marker = "CREATE TABLE IF NOT EXISTS ai_agent_run" },
+        .{ .enabled = sopts.with_web4, .rel = "src/modules/web4/schema.sql", .marker = "CREATE TABLE IF NOT EXISTS web4_identity" },
     };
     for (module_schemas) |item| {
         if (!item.enabled) continue;
+        // Re-running scaffold must not duplicate the optional module's DDL.
+        if (current) |c| if (std.mem.indexOf(u8, c, item.marker) != null) continue;
         const path = try allocator.print("{s}/{s}", .{ project_dir, item.rel });
         defer allocator.free(path);
         const body = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, std.Io.Limit.limited(4 * 1024 * 1024)) catch continue;
@@ -2590,15 +2637,9 @@ fn appendOptionalModuleSchemas(
         if (body.len == 0 or body[body.len - 1] != '\n') try extra.append(allocator, '\n');
     }
     if (extra.items.len == 0) return;
-    if (!schema_exists) {
-        try safeWrite(io, allocator, schema_out, extra.items, gen_opts);
-        return;
-    }
-    const current = try std.Io.Dir.cwd().readFileAlloc(io, schema_out, allocator, std.Io.Limit.limited(100 * 1024 * 1024));
-    defer allocator.free(current);
     var merged = std.ArrayList(u8).empty;
     defer merged.deinit(allocator);
-    try merged.appendSlice(allocator, current);
+    if (current) |c| try merged.appendSlice(allocator, c);
     try merged.appendSlice(allocator, extra.items);
     try safeWrite(io, allocator, schema_out, merged.items, gen_opts);
 }
@@ -2626,9 +2667,12 @@ fn safeWrite(io: std.Io, allocator: std.mem.Allocator, path: []const u8, content
     }
 
     const exists = fileExists(io, path);
-    // `--force` always takes the file over; otherwise only a file the manifest
-    // still vouches for is ours to rewrite in place.
-    const in_place = opts.force or (exists and isGeneratedUnchanged(io, allocator, path, opts));
+    // `--force`, a file we already wrote earlier in this same command, or a
+    // file the manifest still vouches for is ours to rewrite in place. This
+    // lets step 8.5 append optional module DDL to the schema.sql step 8 just
+    // wrote without parking a confusing `.gen.new` copy next to it.
+    const in_place = opts.force or (exists and
+        (wasWrittenThisRun(opts.written, path) or isGeneratedUnchanged(io, allocator, path, opts)));
 
     var new_path_buf: ?[]const u8 = null;
     const target = if (exists and !in_place) blk: {
@@ -2650,6 +2694,16 @@ fn safeWrite(io: std.Io, allocator: std.mem.Allocator, path: []const u8, content
     if (opts.written) |written| {
         if (new_path_buf == null) try written.record(allocator, path);
     }
+}
+
+/// True when this command already wrote `path` to its real target, so a later
+/// step in the same scaffold may refine it (e.g. appending optional schemas).
+fn wasWrittenThisRun(written: ?*const WrittenFiles, path: []const u8) bool {
+    const w = written orelse return false;
+    for (w.paths.items) |p| {
+        if (std.mem.eql(u8, p, path)) return true;
+    }
+    return false;
 }
 
 /// True when `path` still holds exactly the bytes we recorded in the manifest —
@@ -8666,7 +8720,8 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         \\# ZENT_POOL_MIN=1
         \\# ZENT_POOL_MAX=8
         \\# ZENT_POOL_MAX_WAIT_MS=0
-        \\# ZENT_POOL_HEALTH_CHECK=true
+        \\# ZENT_POOL_HEALTH_CHECK_ON_BORROW=true
+        \\# ZENT_POOL_HEALTH_CHECK_INTERVAL_MS=5000   # zent >=1.1; 0 = ping every borrow
         \\
         \\# Redis / cache
         \\REDIS_HOST=127.0.0.1
@@ -10106,7 +10161,7 @@ fn generateAgentModule(io: std.Io, allocator: std.mem.Allocator, project_dir: []
         \\# AI Agent Module
         \\## ReAct execution loop: Think → Act → Observe → repeat
         \\## API: POST /admin-api/ai/agent/run JSON `{"goal":"..."}` (query `goal` still accepted), GET /admin-api/ai/agent/runs
-        \\## Apply schema.sql before the first run.
+        \\## Apply the root `schema.sql` (includes ai_agent_run / ai_agent_step when generated with --with-agent) or this module's `schema.sql` before the first run.
         \\## Skills: register via zmodu.ai.SkillRegistry, agent dispatches automatically
         \\## Multi-tenant: agent runs scoped to tenant_id
     , gen_opts);
@@ -12651,9 +12706,25 @@ fn isScaffoldTimestampColumn(name: []const u8) bool {
         std.mem.eql(u8, name, "create_time") or std.mem.eql(u8, name, "update_time");
 }
 
+fn isStampableColumn(col: ColumnDef) bool {
+    return isScaffoldTimestampColumn(col.name) and col.col_type == .int and
+        !col.nullable and !col.has_default and !col.is_primary_key;
+}
+
+fn isCreatedStampColumn(name: []const u8) bool {
+    return std.mem.eql(u8, name, "created_at") or std.mem.eql(u8, name, "create_time");
+}
+
 fn tableHasStampableTimestamp(table: TableDef) bool {
     for (table.columns) |col| {
-        if (isScaffoldTimestampColumn(col.name) and col.col_type == .int and !col.nullable and !col.has_default and !col.is_primary_key) return true;
+        if (isStampableColumn(col)) return true;
+    }
+    return false;
+}
+
+fn tableHasUpdatedStamp(table: TableDef) bool {
+    for (table.columns) |col| {
+        if (isStampableColumn(col) and !isCreatedStampColumn(col.name)) return true;
     }
     return false;
 }
@@ -12673,16 +12744,18 @@ fn emitCreateTimestampStamp(buf: *std.ArrayList(u8), allocator: std.mem.Allocato
 fn emitUpdateTimestampStamp(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, table: TableDef, src: []const u8, tenant_column: []const u8, pk_field: []const u8, unscoped: []const u8) !void {
     if (!tableHasStampableTimestamp(table)) return;
     try buf.print(allocator, "        var stamped = {s};\n", .{src});
-    try buf.appendSlice(allocator, "        const now = zmodu.Time.wallClockSeconds(self.persistence.backend.client.io);\n");
+    // `now` is only consumed when an updated_at/update_time column exists; a
+    // created_at-only table would otherwise emit an unused local constant.
+    if (tableHasUpdatedStamp(table)) {
+        try buf.appendSlice(allocator, "        const now = zmodu.Time.wallClockSeconds(self.persistence.backend.client.io);\n");
+    }
     var has_created = false;
     var created_field_owned: ?[]u8 = null;
     defer if (created_field_owned) |f| allocator.free(f);
     for (table.columns) |col| {
-        if (!(isScaffoldTimestampColumn(col.name) and col.col_type == .int and !col.nullable and !col.has_default and !col.is_primary_key)) continue;
-        if (std.mem.eql(u8, col.name, "created_at") or std.mem.eql(u8, col.name, "create_time")) {
-            has_created = true;
-            created_field_owned = try zigFieldName(allocator, col.name);
-        }
+        if (!isStampableColumn(col) or !isCreatedStampColumn(col.name)) continue;
+        has_created = true;
+        created_field_owned = try zigFieldName(allocator, col.name);
     }
     if (has_created) {
         const created_field = created_field_owned.?;
@@ -12700,8 +12773,7 @@ fn emitUpdateTimestampStamp(buf: *std.ArrayList(u8), allocator: std.mem.Allocato
         try buf.appendSlice(allocator, "        }\n");
     }
     for (table.columns) |col| {
-        if (!(isScaffoldTimestampColumn(col.name) and col.col_type == .int and !col.nullable and !col.has_default and !col.is_primary_key)) continue;
-        if (std.mem.eql(u8, col.name, "created_at") or std.mem.eql(u8, col.name, "create_time")) continue;
+        if (!isStampableColumn(col) or isCreatedStampColumn(col.name)) continue;
         const field = try zigFieldName(allocator, col.name);
         defer allocator.free(field);
         try buf.print(allocator, "        if (stamped.{s} == 0) stamped.{s} = now;\n", .{ field, field });
@@ -12728,6 +12800,8 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\
         \\const std = @import("std");
         \\const zmodu = @import("zmodu");
+        \\// Print the current request METHOD/path on panic instead of a bare trace.
+        \\pub const panic = zmodu.panicHook;
         \\// Optional app-local surface: `@import("env_settings")` re-exports zmodu.AppSettings
         \\// and is the place to nest private keys (see docs/guide/APP_CONFIG.md).
         \\
@@ -12817,7 +12891,10 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\    };
         \\    var db_client = try zmodu.data.sqlx.Client.open(allocator, init.io, db_cfg);
         \\    defer db_client.deinit();
-        \\    std.log.info("DB connected: {s}@{s}:{d}/{s}", .{ sqlx_f.username, sqlx_f.host, sqlx_f.port, sqlx_f.database });
+        \\    switch (db_driver) {
+        \\        .sqlite => std.log.info("DB connected: sqlite {s}", .{db_cfg.sqlite_path}),
+        \\        else => std.log.info("DB connected: {s}@{s}:{d}/{s}", .{ db_cfg.username, db_cfg.host, db_cfg.port, db_cfg.database }),
+        \\    }
         \\
     );
     try buf.print(allocator, "    zmodu.setTenantColumn(\"{s}\");\n", .{sopts.tenant_column});
@@ -12978,11 +13055,17 @@ fn generateScaffoldMainZig(allocator: std.mem.Allocator, project_name: []const u
         \\    // Sample: cp examples/_shared/config.runtime.example.json ./config.runtime.json
         \\    var ext = zmodu.ExternalizedConfig.init(allocator, init.io);
         \\    defer ext.deinit();
-        \\    const runtime_path = env.get("CONFIG_RUNTIME") orelse "config.runtime.json";
-        \\    try ext.watchFile(runtime_path, zmodu.jsonFlatFileLoader);
-        \\    try ext.addListener(&server, zmodu.http.Server.externalizedConfigListener);
-        \\    try ext.watch(.{ .interval_ms = 1000 });
         \\    defer ext.stopWatching();
+        \\    const runtime_path = env.get("CONFIG_RUNTIME") orelse "config.runtime.json";
+        \\    if (std.Io.Dir.cwd().access(init.io, runtime_path, .{})) |_| {
+        \\        try ext.watchFile(runtime_path, zmodu.jsonFlatFileLoader);
+        \\        try ext.addListener(&server, zmodu.http.Server.externalizedConfigListener);
+        \\        try ext.watch(.{ .interval_ms = 1000 });
+        \\    } else |err| switch (err) {
+        \\        // Optional file: stay quiet on Day-1, fail loudly on real I/O errors.
+        \\        error.FileNotFound => {},
+        \\        else => return err,
+        \\    }
         \\    server.withGracefulDrain(zmodu.getInFlightCounter());
         \\    // CORS (set CORS_ORIGIN in production; never wildcard '*' with auth)
         \\    const cors_origins = [_][]const u8{env.get("CORS_ORIGIN") orelse "http://localhost:3000"};
@@ -18336,4 +18419,67 @@ test "cmdModule rejects quoted or newline module names (template injection)" {
     const bad = "x\" };\nconst pwned = 1;\nconst z = \"";
     try std.testing.expect(!isSafeZigModuleName(bad));
     try std.testing.expect(!isSafeZigModuleName("line\nbreak"));
+}
+
+test "emitUpdateTimestampStamp emits now only when an updated_at column exists" {
+    const allocator = std.testing.allocator;
+    const pk = ColumnDef{ .name = "id", .col_type = .int, .nullable = false, .is_primary_key = true, .is_unique = false, .has_default = false, .comment = null };
+    const created = ColumnDef{ .name = "created_at", .col_type = .int, .nullable = false, .is_primary_key = false, .is_unique = false, .has_default = false, .comment = null };
+    const updated = ColumnDef{ .name = "updated_at", .col_type = .int, .nullable = false, .is_primary_key = false, .is_unique = false, .has_default = false, .comment = null };
+
+    var created_only_cols = [_]ColumnDef{ pk, created };
+    const created_only = TableDef{ .name = "orders", .columns = &created_only_cols, .foreign_keys = &.{} };
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try emitUpdateTimestampStamp(&buf, allocator, created_only, "entity", "tenant_id", "id", "Unscoped");
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "const now") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "stamped.created_at = row.created_at") != null);
+
+    var both_cols = [_]ColumnDef{ pk, created, updated };
+    const both = TableDef{ .name = "orders", .columns = &both_cols, .foreign_keys = &.{} };
+    var buf2 = std.ArrayList(u8).empty;
+    defer buf2.deinit(allocator);
+    try emitUpdateTimestampStamp(&buf2, allocator, both, "entity", "tenant_id", "id", "Unscoped");
+    try std.testing.expect(std.mem.indexOf(u8, buf2.items, "const now = zmodu.Time.wallClockSeconds") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf2.items, "stamped.updated_at = now") != null);
+}
+
+test "generateBuildZig exposes -Ddb and emits fmt-clean source" {
+    const allocator = std.testing.allocator;
+    const code = try generateBuildZig(allocator, "fde_app", "sqlite");
+    defer allocator.free(code);
+    try std.testing.expect(std.mem.indexOf(u8, code, "b.option([]const u8, \"db\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, ".db = db_link,") != null);
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(!std.mem.endsWith(u8, line, " "));
+        try std.testing.expect(!std.mem.endsWith(u8, line, "\t"));
+    }
+}
+
+test "scaffold --with-agent merges agent DDL into root schema.sql without --force" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+    const sql_path = try allocator.print("{s}/customer.sql", .{root});
+    defer allocator.free(sql_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "customer.sql",
+        .data = "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, total INTEGER NOT NULL, created_at INTEGER NOT NULL);\n",
+    });
+    try cmdScaffold(io, allocator, &.{ "--sql", sql_path, "--name", "fdeapp", "--out", root, "--with-agent" });
+    const schema_path = try allocator.print("{s}/fdeapp/schema.sql", .{root});
+    defer allocator.free(schema_path);
+    const schema = try std.Io.Dir.cwd().readFileAlloc(io, schema_path, allocator, .limited(1 << 20));
+    defer allocator.free(schema);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "CREATE TABLE orders") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "CREATE TABLE IF NOT EXISTS ai_agent_run") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "CREATE TABLE IF NOT EXISTS ai_agent_step") != null);
+    const sidecar = try allocator.print("{s}.gen.new", .{schema_path});
+    defer allocator.free(sidecar);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sidecar, .{}));
 }

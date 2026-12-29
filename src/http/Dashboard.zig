@@ -11,6 +11,13 @@
 //!     length. Both include the dashboard's own 5 routes / the chain that
 //!     serves them, and grow for routes registered after the dashboard
 //!     mounts (the trie is read, not snapshotted).
+//!   * `stats.middleware_timing` (always present; `[]` unless
+//!     `Server.middleware_profile` is wired) — one row per middleware chain
+//!     slot that has run: `{ slot, count, total_ns, avg_ns }`. Slot `i` is the
+//!     i-th middleware of the route's composed chain (global middleware
+//!     first, then route middleware) and its elapsed time is nested (includes
+//!     downstream middleware and the handler). Routes with different
+//!     middleware chains share slot indexes; bypass routes record nothing.
 //!   * `stats.http` (present only when `DataSource.http_metrics` is wired) —
 //!     cumulative request counters plus an in-flight snapshot from
 //!     `HttpMetricsCollector`; they include the dashboard's own polling when
@@ -168,11 +175,37 @@ fn handleStats(ctx: *Context) !void {
             ctx.allocator.free(infos);
             middleware = srv.global_middleware.items.len;
         }
+    }
 
+    // `middleware_timing` is `[]` unless `Server.middleware_profile` (or
+    // `ProductionConfig.profile_middleware`) is wired; slots follow the
+    // composed chain (global first), totals are nested elapsed ns.
+    var timing = std.ArrayList(u8).empty;
+    defer timing.deinit(ctx.allocator);
+    try timing.appendSlice(ctx.allocator, "[");
+    var first_timing = true;
+    if (source) |s| {
+        if (s.server) |srv| {
+            if (srv.middleware_profile) |prof| {
+                var slot: usize = 0;
+                while (slot < Server.MiddlewareProfile.max_slots) : (slot += 1) {
+                    if (prof.snapshot(slot)) |snap| {
+                        if (!first_timing) try timing.append(ctx.allocator, ',');
+                        first_timing = false;
+                        const avg_ns = snap.total_ns / @max(snap.count, 1);
+                        try timing.print(ctx.allocator, "{{\"slot\":{d},\"count\":{d},\"total_ns\":{d},\"avg_ns\":{d}}}", .{ slot, snap.count, snap.total_ns, avg_ns });
+                    }
+                }
+            }
+        }
+    }
+    try timing.appendSlice(ctx.allocator, "]");
+
+    if (source) |s| {
         if (s.http_metrics) |collector| {
             const snap = collector.snapshot();
             const json = try ctx.allocator.print(
-                \\{{"modules":{d},"routes":{d},"middleware":{d},"events":0,"uptime_seconds":{d},"tests":{{"passed":{d},"failed":{d},"skipped":{d},"total":{d}}},"http":{{"requests":{d},"in_flight":{d},"r2xx":{d},"r4xx":{d},"r5xx":{d}}}}}
+                \\{{"modules":{d},"routes":{d},"middleware":{d},"events":0,"uptime_seconds":{d},"tests":{{"passed":{d},"failed":{d},"skipped":{d},"total":{d}}},"middleware_timing":{s},"http":{{"requests":{d},"in_flight":{d},"r2xx":{d},"r4xx":{d},"r5xx":{d}}}}}
             , .{
                 system_info.module_count,
                 routes,
@@ -182,6 +215,7 @@ fn handleStats(ctx: *Context) !void {
                 system_info.test_failed,
                 system_info.test_skipped,
                 system_info.test_passed + system_info.test_failed + system_info.test_skipped,
+                timing.items,
                 snap.request_count,
                 snap.in_flight,
                 // Status buckets follow HttpMetricsCollector.StatusBucket:
@@ -197,7 +231,7 @@ fn handleStats(ctx: *Context) !void {
     }
 
     const json = try ctx.allocator.print(
-        \\{{"modules":{d},"routes":{d},"middleware":{d},"events":0,"uptime_seconds":{d},"tests":{{"passed":{d},"failed":{d},"skipped":{d},"total":{d}}}}}
+        \\{{"modules":{d},"routes":{d},"middleware":{d},"events":0,"uptime_seconds":{d},"tests":{{"passed":{d},"failed":{d},"skipped":{d},"total":{d}}},"middleware_timing":{s}}}
     , .{
         system_info.module_count,
         routes,
@@ -207,6 +241,7 @@ fn handleStats(ctx: *Context) !void {
         system_info.test_failed,
         system_info.test_skipped,
         system_info.test_passed + system_info.test_failed + system_info.test_skipped,
+        timing.items,
     });
     defer ctx.allocator.free(json);
     try ctx.json(200, json);
@@ -247,9 +282,10 @@ const DASHBOARD_HTML =
     \\function dash(){
     \\  return {
     \\    dark:true, tab:'overview',
-    \\    stats:{modules:0,routes:0,middleware:0,uptime_seconds:0,tests:{passed:0,failed:0,skipped:0,total:0},http:null},
+    \\    stats:{modules:0,routes:0,middleware:0,uptime_seconds:0,tests:{passed:0,failed:0,skipped:0,total:0},http:null,middleware_timing:[]},
     \\    sys:{version:'',zig:'',os:'',status:''},
     \\    modules:[],
+    \\    fmtNs(n){ return n>=1e6 ? (n/1e6).toFixed(2)+'ms' : n>=1e3 ? (n/1e3).toFixed(1)+'µs' : n+'ns'; },
     \\    init(){ this.refresh(); setInterval(()=>this.refresh(),5000); },
     \\    refresh(){
     \\      fetch('/api/dashboard/stats').then(r=>r.json()).then(j=>{this.stats=j;}).catch(()=>{});
@@ -315,6 +351,26 @@ const DASHBOARD_HTML =
     \\    <div class="card"><div class="stat-label">Routes</div><div class="stat text-zinc-500" x-text="stats.routes"></div></div>
     \\    <div class="card"><div class="stat-label">Middleware</div><div class="stat text-zinc-500" x-text="stats.middleware"></div></div>
     \\  </div>
+    \\  <!-- Middleware timing (only rendered when Server.middleware_profile is wired) -->
+    \\  <div class="card mb-6" x-show="stats.middleware_timing && stats.middleware_timing.length>0">
+    \\    <div class="stat-label mb-3">Middleware Timing (nested, per chain slot)</div>
+    \\    <table class="w-full text-sm">
+    \\      <thead><tr class="text-left text-zinc-500 border-b border-zinc-200 dark:border-zinc-700">
+    \\        <th class="py-2 pr-4 font-medium">Slot</th><th class="py-2 pr-4 font-medium">Count</th>
+    \\        <th class="py-2 pr-4 font-medium">Total</th><th class="py-2 font-medium">Avg</th>
+    \\      </tr></thead>
+    \\      <tbody>
+    \\        <template x-for="row in stats.middleware_timing" :key="row.slot">
+    \\          <tr class="border-b border-zinc-100 dark:border-zinc-800">
+    \\            <td class="py-2 pr-4 font-mono" x-text="row.slot"></td>
+    \\            <td class="py-2 pr-4" x-text="row.count"></td>
+    \\            <td class="py-2 pr-4" x-text="fmtNs(row.total_ns)"></td>
+    \\            <td class="py-2" x-text="fmtNs(row.avg_ns)"></td>
+    \\          </tr>
+    \\        </template>
+    \\      </tbody>
+    \\    </table>
+    \\  </div>
     \\  <!-- System Info + Health -->
     \\  <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
     \\    <div class="card">
@@ -367,7 +423,7 @@ const DASHBOARD_HTML =
     \\<div class="max-w-7xl mx-auto px-6 pt-6" x-show="tab==='api'" x-cloak>
     \\<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
     \\  <div class="card"><div class="stat-label mb-2">GET /api/dashboard/modules</div><code class="text-xs text-zinc-400">Module rows from DataSource.modules</code></div>
-    \\  <div class="card"><div class="stat-label mb-2">GET /api/dashboard/stats</div><code class="text-xs text-zinc-400">Counts: routes, middleware, tests, http counters</code></div>
+    \\  <div class="card"><div class="stat-label mb-2">GET /api/dashboard/stats</div><code class="text-xs text-zinc-400">Counts: routes, middleware, tests, http counters, middleware timing</code></div>
     \\  <div class="card"><div class="stat-label mb-2">GET /api/dashboard/system</div><code class="text-xs text-zinc-400">Version, Zig version, OS, status</code></div>
     \\  <div class="card"><div class="stat-label mb-2">GET /health/live</div><code class="text-xs text-zinc-400">K8s liveness probe</code></div>
     \\  <div class="card"><div class="stat-label mb-2">GET /health/ready</div><code class="text-xs text-zinc-400">K8s readiness probe</code></div>
@@ -409,6 +465,8 @@ test "Dashboard HTML is valid" {
     // The page renders real values fetched from the JSON feeds — no leftover
     // format placeholders, no HTMX attrs swapping raw JSON into the DOM.
     try std.testing.expect(std.mem.containsAtLeast(u8, DASHBOARD_HTML, 1, "fetch('/api/dashboard/stats')"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, DASHBOARD_HTML, 1, "middleware_timing"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, DASHBOARD_HTML, 1, "fmtNs(row.avg_ns)"));
     try std.testing.expect(std.mem.indexOf(u8, DASHBOARD_HTML, "{d}") == null);
     try std.testing.expect(std.mem.indexOf(u8, DASHBOARD_HTML, "hx-get") == null);
     // Badge + footer render the build-time version, not a stale literal.
@@ -438,6 +496,7 @@ const StatsDoc = struct {
     uptime_seconds: i64,
     tests: struct { passed: usize, failed: usize, skipped: usize, total: usize },
     http: ?struct { requests: u64, in_flight: u64, r2xx: u64, r4xx: u64, r5xx: u64 } = null,
+    middleware_timing: ?[]struct { slot: usize, count: u64, total_ns: u64, avg_ns: u64 } = null,
 };
 
 test "dashboard stats serve real route and middleware counts" {
@@ -504,6 +563,46 @@ test "dashboard stats include http counters when wired" {
     try std.testing.expectEqual(@as(u64, 0), http.in_flight);
 }
 
+test "dashboard stats expose middleware_timing when server profile is wired" {
+    const allocator = std.testing.allocator;
+    var server = Server.Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+
+    const Pass = struct {
+        fn mw(ctx: *Context, next: Server.HandlerFn, _: ?*anyopaque) anyerror!void {
+            try next(ctx);
+        }
+    };
+    var profile = Server.MiddlewareProfile{};
+    server.middleware_profile = &profile;
+    try server.addMiddleware(.{ .func = Pass.mw });
+    try server.addRoute(.{ .method = .GET, .path = "/hello", .handler = struct {
+        fn handle(ctx: *Context) !void {
+            try ctx.text(200, "hi");
+        }
+    }.handle });
+
+    {
+        var resp = try Testkit.dispatch(&server, .GET, "/hello", null);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    }
+
+    var source = DataSource{ .server = &server };
+    var group = RouteRegistrar.init(&server, "");
+    try registerRoutesWith(&group, &source);
+
+    var resp = try Testkit.dispatch(&server, .GET, "/api/dashboard/stats", null);
+    defer resp.deinit(allocator);
+    const parsed = try std.json.parseFromSlice(StatsDoc, allocator, resp.body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const timing = parsed.value.middleware_timing orelse return error.NoTimingBlock;
+    try std.testing.expect(timing.len >= 1);
+    try std.testing.expectEqual(@as(usize, 0), timing[0].slot);
+    try std.testing.expect(timing[0].count >= 1);
+    try std.testing.expect(timing[0].total_ns > 0);
+}
+
 test "dashboard without source reports honest zeros" {
     const allocator = std.testing.allocator;
     var server = Server.Server.init(std.testing.io, allocator, 0);
@@ -519,6 +618,8 @@ test "dashboard without source reports honest zeros" {
     try std.testing.expectEqual(@as(usize, 0), parsed.value.routes);
     try std.testing.expectEqual(@as(usize, 0), parsed.value.middleware);
     try std.testing.expect(parsed.value.http == null);
+    const timing = parsed.value.middleware_timing orelse return error.NoTimingBlock;
+    try std.testing.expectEqual(@as(usize, 0), timing.len);
 
     var mresp = try Testkit.dispatch(&server, .GET, "/api/dashboard/modules", null);
     defer mresp.deinit(allocator);

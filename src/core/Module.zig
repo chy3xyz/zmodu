@@ -132,16 +132,31 @@ test "ApplicationModules register and get" {
 //   pub fn init() !void { ... }              // called at startup (dep order)
 //   pub fn deinit() void { ... }             // called at shutdown (reverse order)
 
-/// A business area inside one module. `path` is relative to the module
-/// directory (`trade/order`). `public` lists files other subdomains may import,
-/// relative to that directory. `allowed` names the subdomains this one may
-/// depend on. All three default to empty, and a module that declares no
-/// `domains` keeps the previous checks.
+/// A named slice of the public surface. Another subdomain may allow
+/// `"catalog.api"` instead of the whole subdomain. `name` must be non-empty
+/// and unique across the module (and must not equal a subdomain name); `files`
+/// must be non-empty, list existing files relative to the subdomain, and not
+/// repeat an entry. `verify` / `doctor` report `interface-decl-invalid`,
+/// `interface-duplicate`, and `public-decl-missing` when these are violated.
 pub const NamedInterface = struct {
     name: []const u8,
     files: []const []const u8 = &.{},
 };
 
+pub const PublicMode = enum {
+    /// `Module.public` adds files to the default surface (`service.zig`,
+    /// `api.zig`, `model.zig`, `events.zig`).
+    extend,
+    /// A non-empty `Module.public` replaces the default surface.
+    replace,
+};
+
+/// A business area inside one module. `path` is relative to the module
+/// directory (`trade/order`). `public` lists files other subdomains may import,
+/// relative to that directory. `allowed` names the subdomains this one may
+/// depend on; reciprocal cycles are accepted as one intentional SCC, while a
+/// non-mutual cycle is rejected with its path. All three default to empty, and a
+/// module that declares no `domains` keeps the previous checks.
 pub const Subdomain = struct {
     name: []const u8,
     path: []const u8,
@@ -171,16 +186,25 @@ pub const Module = struct {
     /// When non-empty, every name in `dependencies` must appear here.
     /// Empty leaves `dependencies` unconstrained beyond the existing checks.
     allowed_dependencies: []const []const u8 = &.{},
-    /// Files other modules may import, relative to this module's directory.
-    /// Empty selects `service.zig`, `api.zig`, `model.zig`, `events.zig`.
+    /// Extra files other modules may import, relative to this module's
+    /// directory. By default (`public_mode = .extend`) these add to
+    /// `service.zig`, `api.zig`, `model.zig`, `events.zig`; set
+    /// `.public_mode = .replace` to make a non-empty list the whole surface.
     /// `persistence.zig`, `root.zig`, and `module.zig` stay inside the module
     /// even when this list names them. `root.zig` is the composition-root barrel
     /// for `main` and tests.
     public: []const []const u8 = &.{},
-    /// Event type names this module publishes. Empty, together with an empty
-    /// `listens`, leaves event declarations unchecked.
+    /// How `public` combines with the default four-file surface.
+    public_mode: PublicMode = .extend,
+    /// Event type names (or string event names) this module publishes. Empty,
+    /// together with an empty `listens`, leaves event declarations unchecked.
+    /// When non-empty, `verify` / `doctor` check `eventBus(T)` with a following
+    /// `.publish(`, plus string-literal `publish("event", ...)` calls; an entry
+    /// with no matching use reports advisory `event-declared-unused`.
     publishes: []const []const u8 = &.{},
-    /// Event type names this module subscribes to.
+    /// Event type names (or string event names) this module subscribes to.
+    /// Checked like `publishes` against `eventBus(T).subscribe(` and
+    /// `subscribe("event", ...)`.
     listens: []const []const u8 = &.{},
 };
 

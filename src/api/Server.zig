@@ -53,6 +53,7 @@ pub const Identity = types.Identity;
 pub const EnvelopeDialect = types.EnvelopeDialect;
 pub const FieldSource = types.FieldSource;
 pub const Context = types.Context;
+pub const MiddlewareProfile = types.MiddlewareProfile;
 const isTchar = types.isTchar;
 const validateResponseField = types.validateResponseField;
 const headerLookup = types.headerLookup;
@@ -1953,6 +1954,11 @@ pub const Server = struct {
     /// Path rewriter callback (optional) — runs before router.match().
     /// Use for ThinkPHP /api/* compat, legacy URL mapping, prefix stripping.
     path_rewriter: ?PathRewriterFn = null,
+    /// Optional opt-in per-middleware timing sink (`types.MiddlewareProfile`).
+    /// When set, every request records elapsed ns per chain slot into
+    /// `Context.middleware_elapsed_ns` and accumulates totals here. Leave
+    /// `null` in production (two clock reads + two atomics per middleware).
+    middleware_profile: ?*types.MiddlewareProfile = null,
     ws_buffer_pool: ?*BufferPool = null,
     ws_uring: ?*WsUring = null,
     name: []const u8,
@@ -2610,12 +2616,19 @@ pub const Server = struct {
     }
 
     fn executeWithMiddleware(self: *Server, ctx: *Context, final_handler: HandlerFn, combined_middleware: []const Middleware) !void {
-        _ = self;
         PanicHook.setRequestContext(ctx.method.toString(), ctx.path);
         defer PanicHook.clearRequestContext();
         ctx.chain_middlewares = combined_middleware;
         ctx.chain_handler = final_handler;
         ctx.chain_index = 0;
+        ctx.middleware_profile = self.middleware_profile;
+        if (ctx.middleware_elapsed_ns) |old| ctx.allocator.free(old);
+        ctx.middleware_elapsed_ns = null;
+        if (self.middleware_profile != null) {
+            const elapsed = try ctx.allocator.alloc(u64, types.MiddlewareProfile.max_slots);
+            @memset(elapsed, 0);
+            ctx.middleware_elapsed_ns = elapsed;
+        }
 
         try runMiddlewareChain(ctx);
     }
@@ -4416,9 +4429,22 @@ fn requestLineIsHead(raw: []const u8) bool {
 
 fn runMiddlewareChain(ctx: *Context) anyerror!void {
     if (ctx.chain_index < ctx.chain_middlewares.len) {
-        const mw = ctx.chain_middlewares[ctx.chain_index];
+        const index = ctx.chain_index;
+        const mw = ctx.chain_middlewares[index];
         ctx.chain_index += 1;
-        try mw.func(ctx, runMiddlewareChain, mw.user_data);
+        if (ctx.middleware_profile) |sink| {
+            const start = Time.monotonicNow();
+            defer {
+                const elapsed: u64 = @intCast(@max(Time.monotonicNow() - start, 0));
+                if (ctx.middleware_elapsed_ns) |buf| {
+                    if (index < buf.len) buf[index] = elapsed;
+                }
+                sink.record(index, elapsed);
+            }
+            try mw.func(ctx, runMiddlewareChain, mw.user_data);
+        } else {
+            try mw.func(ctx, runMiddlewareChain, mw.user_data);
+        }
     } else {
         try ctx.chain_handler(ctx);
     }
@@ -10280,4 +10306,137 @@ test "bypass_middleware: route handler runs without the middleware chain" {
     defer slow.deinit(allocator);
     try std.testing.expectEqual(@as(u16, 200), slow.status_code);
     try std.testing.expect(S.ran);
+}
+
+test "Server.middleware_profile records per-slot middleware timings" {
+    const allocator = std.testing.allocator;
+    var server = Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+
+    var profile = types.MiddlewareProfile{};
+    server.middleware_profile = &profile;
+
+    const Pass = struct {
+        fn mw(ctx: *Context, next: HandlerFn, _: ?*anyopaque) anyerror!void {
+            try next(ctx);
+        }
+    };
+    try server.addMiddleware(.{ .func = Pass.mw });
+    try server.addMiddleware(.{ .func = Pass.mw });
+    try server.addRoute(.{
+        .method = .GET,
+        .path = "/prof",
+        .handler = struct {
+            fn h(ctx: *Context) anyerror!void {
+                try ctx.json(200, "{}");
+            }
+        }.h,
+    });
+
+    for (0..2) |_| {
+        var ctx = try Context.init(allocator, .GET, "/prof");
+        defer ctx.deinit();
+        try server.handleForTest(&ctx);
+        try std.testing.expect(ctx.middlewareElapsed(0) >= ctx.middlewareElapsed(1));
+        try std.testing.expect(ctx.middlewareElapsed(1) > 0);
+        try std.testing.expectEqual(@as(u64, 0), ctx.middlewareElapsed(2));
+    }
+    const outer = profile.snapshot(0) orelse return error.MissingProfile;
+    const inner = profile.snapshot(1) orelse return error.MissingProfile;
+    try std.testing.expectEqual(@as(u64, 2), outer.count);
+    try std.testing.expectEqual(@as(u64, 2), inner.count);
+    try std.testing.expect(outer.total_ns >= inner.total_ns);
+
+    profile.reset();
+    try std.testing.expect(profile.snapshot(0) == null);
+
+    // With profiling disabled, requests allocate no per-slot buffer and the
+    // accessor reports 0 for every slot.
+    server.middleware_profile = null;
+    var plain = try Context.init(allocator, .GET, "/prof");
+    defer plain.deinit();
+    try server.handleForTest(&plain);
+    try std.testing.expectEqual(@as(u16, 200), plain.status_code);
+    try std.testing.expect(plain.middleware_elapsed_ns == null);
+    try std.testing.expectEqual(@as(u64, 0), plain.middlewareElapsed(0));
+    try std.testing.expect(profile.snapshot(0) == null);
+}
+
+test "Server.middleware_profile tracks route middleware, errors and short circuits" {
+    const allocator = std.testing.allocator;
+    var server = Server.init(std.testing.io, allocator, 0);
+    defer server.deinit();
+
+    var profile = types.MiddlewareProfile{};
+    server.middleware_profile = &profile;
+
+    const Pass = struct {
+        fn mw(ctx: *Context, next: HandlerFn, _: ?*anyopaque) anyerror!void {
+            try next(ctx);
+        }
+    };
+    const Boom = struct {
+        fn mw(_: *Context, _: HandlerFn, _: ?*anyopaque) anyerror!void {
+            return error.Boom;
+        }
+    };
+    const Short = struct {
+        fn mw(ctx: *Context, _: HandlerFn, _: ?*anyopaque) anyerror!void {
+            try ctx.text(204, "");
+        }
+    };
+    try server.addMiddleware(.{ .func = Pass.mw });
+
+    const boom_mws = [_]types.Middleware{.{ .func = Boom.mw }};
+    try server.addRoute(.{
+        .method = .GET,
+        .path = "/err",
+        .middleware = &boom_mws,
+        .handler = struct {
+            fn h(_: *Context) anyerror!void {
+                unreachable;
+            }
+        }.h,
+    });
+    const short_mws = [_]types.Middleware{.{ .func = Short.mw }};
+    try server.addRoute(.{
+        .method = .GET,
+        .path = "/short",
+        .middleware = &short_mws,
+        .handler = struct {
+            fn h(_: *Context) anyerror!void {
+                unreachable;
+            }
+        }.h,
+    });
+
+    {
+        var ctx = try Context.init(allocator, .GET, "/err");
+        defer ctx.deinit();
+        try server.handleForTest(&ctx);
+        try std.testing.expectEqual(@as(u16, 500), ctx.status_code);
+        // Profiling enabled for this request: the per-slot buffer was allocated.
+        try std.testing.expect(ctx.middleware_elapsed_ns != null);
+        // Slots past the chain length stay 0; the two executed slots are
+        // accounted for in the cumulative profile below (a near-zero-duration
+        // synthetic call may round to 0 ns on coarse monotonic clocks).
+        try std.testing.expectEqual(@as(u64, 0), ctx.middlewareElapsed(2));
+    }
+    {
+        var ctx = try Context.init(allocator, .GET, "/short");
+        defer ctx.deinit();
+        try server.handleForTest(&ctx);
+        try std.testing.expectEqual(@as(u16, 204), ctx.status_code);
+        try std.testing.expect(ctx.middleware_elapsed_ns != null);
+        try std.testing.expectEqual(@as(u64, 0), ctx.middlewareElapsed(2));
+    }
+
+    const s0 = profile.snapshot(0) orelse return error.MissingSlot;
+    try std.testing.expectEqual(@as(u64, 2), s0.count);
+    // Slot 1 aggregates the two routes' single route-middleware slot (the
+    // composed chain is global-first, then route middleware).
+    const s1 = profile.snapshot(1) orelse return error.MissingSlot;
+    try std.testing.expectEqual(@as(u64, 2), s1.count);
+    try std.testing.expect(s0.total_ns >= s1.total_ns);
+    try std.testing.expect(profile.snapshot(2) == null);
 }

@@ -273,12 +273,15 @@ pub const ProductionConfig = struct {
     readiness_path: []const u8 = "health/ready",
     dashboard: bool = false,
     tracing: bool = true,
+    profile_middleware: bool = false,  // opt-in per-middleware timing (dashboard middleware_timing)
 };
 
 pub fn productionProfile(server: *Server, cfg: ProductionConfig, state: *ProductionProfileState) !void
 ```
 
 `addRoute` snapshots the global middleware chain at registration, so `productionProfile` must run before any `server.addRoute` or `router.mountAll`. `state` must outlive the server.
+
+`profile_middleware = true` sets `Server.middleware_profile = &state.middleware_profile`, recording elapsed nanoseconds per composed middleware slot (nested; slot 0 is the outermost global middleware) and exposing cumulative `middleware_timing` rows in `GET /api/dashboard/stats` (the dashboard page renders them as a table). Per-request timings are available in handlers via `ctx.middlewareElapsed(slot)` (`0` when profiling is off); with profiling off the request path allocates nothing for timing and the context field is null. Leave it `false` on latency-sensitive paths: each middleware pays two extra clock reads. Routes registered with `bypass_middleware` record nothing. See [`OBSERVABILITY.md`](./OBSERVABILITY.md).
 
 | Default golden signal | Type |
 |---|---|
@@ -331,6 +334,27 @@ fn authMiddleware(ctx: *Context, next: HandlerFn, user_data: ?*anyopaque) anyerr
 }
 try server.addMiddleware(.{ .func = authMiddleware });
 ```
+
+### Middleware timing profile (opt-in)
+
+Wire `Server.middleware_profile` to a caller-owned `http.MiddlewareProfile` to collect per-chain-slot timings. `ProductionConfig.profile_middleware = true` does this automatically (`ProductionProfileState.middleware_profile`) and the dashboard's `/api/dashboard/stats` exposes the totals as `middleware_timing`.
+
+```zig
+var profile = zmodu.http.MiddlewareProfile{};
+server.middleware_profile = &profile;  // keep `profile` alive as long as the server
+
+// Inside a handler: nested elapsed ns for chain slot 0..23 (0 if not profiling).
+const outer_ns = ctx.middlewareElapsed(0);
+
+// Off the request path: cumulative totals, or reset to start a new window.
+if (profile.snapshot(0)) |snap| {
+    _ = snap.count;
+    _ = snap.total_ns;
+}
+profile.reset();
+```
+
+The sink is lock-free (atomic u64 totals) and holds up to `MiddlewareProfile.max_slots = 24` slots; slots at or beyond the limit are ignored. A slot index is the position in the route's composed chain (global middleware first, then route middleware), so routes with different chains share slot numbers. Timing is nested: slot `i` includes downstream middleware and the handler. `Route.bypass_middleware` routes record nothing. With profiling off, requests allocate no timing buffer and `ctx.middlewareElapsed(slot)` returns `0`.
 
 Runtime routes live on a scope (`router.scope("/api/v1").get(...)`) and are not in the permission catalog.
 

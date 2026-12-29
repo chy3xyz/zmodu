@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v1.0.0** (pinned by both examples), zmodu **v0.15.22+**, Zig **0.17.1**
+- zent **v1.1.1** (pinned by both examples and `adapters/zent`), zmodu **v0.15.22+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -91,6 +91,8 @@ Simple CRUD, existing SQL and reports go to sqlx; dense graphs with tenant row i
 | Masking and projection | `zent.codegen.toMaskedJson(...)`, `q.Select(&.{"id","name"})` | `Sensitive()` renders `"***"`; projection skips large text/blob columns. |
 | Restore and bulk delete | `DeleteBuilder.Restore(id)` / `BulkDelete` + `IN` | Restore clears `deleted_at`; bulk soft delete is one UPDATE. |
 | Transaction from a pool | `zent.codegen.beginTxFromDriver(infos, pool.asDriver(), alloc)` | Typed `TxClient` without a root client; re-entry degrades to savepoint (§6.4). |
+| Per-request query stats (v1.1.0) | `q.withStats(&stats)` on `Query` / `Create` / `BulkInsert` / `Update` / `Delete` / `BulkUpdate` / `BulkDelete` | `zent.sql_driver.QueryStats` counts `queries` / `execs`, `query_us` / `wait_us`, and `tx_begin` / `tx_commit` / `tx_rollback` for pooled drivers (`Lease` and pooled transactions included). Attach before execution; read after the request (§6.3). |
+| Windowed paging (v1.1.0) | `q.paged(page, page_size)` | Eligible single-table queries fold `COUNT(*) OVER()` into one statement; other shapes (and empty pages past the first) fall back to `Count()` + `All()`. Offsets saturate instead of overflowing. `Modify` still returns `PagedIncompatibleWithModify`. |
 | Aggregate DTO columns | `sql.SelectExpr("COUNT(*)", "like_count")` + `Selector.addColumn` + `Row.columnIndex("like_count")` | Counts return with the main query; pair with `sql.OrderExprSql`. Prefer **v0.97.5** `GroupBy`+`Aggregate`+`ScanStrict` for multi-agg DTOs. |
 | Report Modify / Scan (v0.97.5) | `Query.Modify` + `Scan`/`ScanStrict`/`ScanInt`; `Update.Modify` + `as`/`join`; `zent.scope.appendForClient` | Ent-style reports without JoinRow; joined tables opt-in scoped. Free with `respondScan` / `deinitScanRows` (not on `ScanIn`). |
 | Request-scoped entities | `codegen.ManagedEntity` / `managedEntity` + `dupeEntityTo(arena, …)` | Allocator-bound entities; deep copies (typed JSON, two edge levels) live in the request arena. |
@@ -183,7 +185,7 @@ zmodu_zent.installStdLog(graph.types, &client);
 zmodu_zent.installZentErrorMap(); // PrivacyDenied→403, UniqueViolation→409, …
 ```
 
-Production: use `ConnPool` (prefer `Options.productionRecommended()` from zent ≥0.98) and pass `asDriver()` to `makeClient`; wire `zent.sql_pool_metrics.Bridge` (and `writePrometheusLabeled` from ≥0.99 when you label pool/role/replica/shard) when you scrape pool health. `ReadWritePool` / `PoolSet` circuits (≥0.99) keep replica/shard failure local — handle `ReplicaUnavailable` / `ShardUnavailable`. Migrations are conservative by default (`drop_columns` and `allow_data_loss` need explicit `MigrateOptions`; opt in `reject_cross_graph_edges = true` when a single-graph migration must fail closed). `:memory:` means one connection. Order: open/pool → `migrateSchema` → `makeClient` → `installStdLog` / `installZentErrorMap` → inject persistence → start modules → listen.
+Production: use `ConnPool` (prefer `Options.productionRecommended()` from zent ≥0.98; zent ≥1.1 sets `health_check_interval_ms = 5_000` so a request-scoped `Lease` skips redundant borrow pings) and pass `asDriver()` to `makeClient`; wire `zent.sql_pool_metrics.Bridge` (and `writePrometheusLabeled` from ≥0.99 when you label pool/role/replica/shard) when you scrape pool health. zent ≥1.1 also emits `zent_pool_ping_total`, `zent_pool_last_health_check_age_ms`, `zent_pool_borrow_hold_ms`, prepared-statement cache counters, and `zent_slow_query_*` (slow queries now cover `Lease` and pooled transactions; set `slow_query_threshold_ms` + `Metrics.onSlowQuery`). `ReadWritePool` / `PoolSet` circuits (≥0.99) keep replica/shard failure local — handle `ReplicaUnavailable` / `ShardUnavailable`. Migrations are conservative by default (`drop_columns` and `allow_data_loss` need explicit `MigrateOptions`; opt in `reject_cross_graph_edges = true` when a single-graph migration must fail closed). `:memory:` means one connection. Order: open/pool → `migrateSchema` → `makeClient` → `installStdLog` / `installZentErrorMap` → inject persistence → start modules → listen.
 
 ### 6.1 Testing
 
@@ -209,6 +211,8 @@ var client = zent.codegen.client.makeClient(infos, allocator, pool.asDriver());
 
 Do not leak individual pooled connections to modules. Ensure no borrow or query is in flight before closing the pool.
 
+On zent ≥1.1, `health_check_interval_ms` (default `0`; `productionRecommended()` sets `5_000`) skips the borrow ping when the connection was checked within the window. zmodu apps configure it with `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` via `loadZentPool` / `zmodu_zent.optionsFromZentPool` (see [APP_CONFIG.md](../guide/APP_CONFIG.md) §1.2).
+
 ### 6.3 Observability
 
 `sql_logger.Logger` callbacks take no context, so forward to `std.log` (or an application `StructuredLogger`). Prefer the adapter one-liner:
@@ -220,6 +224,20 @@ zmodu_zent.installStdLog(infos, &client);
 ```
 
 Log metadata only; never log passwords, tokens or sensitive values. Put the application trace id in `LogContext.trace_id`.
+
+Per-request query accounting (zent ≥1.1): attach one `QueryStats` to every builder the request executes, then read it after the handler finishes:
+
+```zig
+var stats: zent.sql_driver.QueryStats = .{};
+_ = try q.withStats(&stats).All();
+// create/update/delete/bulk builders accept the same `.withStats(&stats)`.
+std.log.info("queries={d} execs={d} query_us={d} wait_us={d} tx={d}/{d}/{d}", .{
+    stats.queries, stats.execs, stats.query_us, stats.wait_us,
+    stats.tx_begin, stats.tx_commit, stats.tx_rollback,
+});
+```
+
+Counters only advance through pooled drivers (`ConnPool` / `Lease` / pooled transactions); direct single-connection drivers ignore `stats`. `QueryStats.reset()` reuses the struct on a worker thread.
 
 ### 6.4 Transactions
 
@@ -322,8 +340,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "git+https://github.com/chy3xyz/zent?ref=v1.0.0#7efb6c60e8fcca282fd85afe4984e2eca5e7285b",
-    .hash = "zent-1.0.0-oiur-7t4RQDdksAuxV-44P9imVyifXc5cXqjUmdrFQc1",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v1.1.1#54a4ca4339de1d746527912393e8c989fd0008ac",
+    .hash = "zent-1.1.1-oiur-9O4RgA_EFqNJ2-vJ9CSSp4FBXKJ8l-SKHkvvRwE",
 },
 ```
 
@@ -341,7 +359,7 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v0.99.7 → v1.0.0 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
+Upgrade procedure: change the pin → delete `.zig-cache` and `zig-pkg/` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v1.0.0 → v1.1.0 → v1.1.1 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
 
 ## Adapter (`zmodu_zent`)
 
@@ -349,7 +367,7 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 
 ```zon
 .zmodu = .{ .path = "…" },
-.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.0.0#…", .hash = "zent-1.0.0-…" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.1.1#54a4ca4339de1d746527912393e8c989fd0008ac", .hash = "zent-1.1.1-oiur-9O4RgA_EFqNJ2-vJ9CSSp4FBXKJ8l-SKHkvvRwE" },
 .zmodu_zent = .{ .path = "…/adapters/zent" },
 ```
 
@@ -365,17 +383,17 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 | `sqlite.open` / `openWithOptions` | SQLite open with explicit `strict_numeric_text` (default on) |
 | `StoreEnv` / `TestEnv` / `PooledEnv` / `ShardedEnv` | Re-exports of `zent.helpers` |
 | `openPooledSqlite` / `openPooledSqliteFromSettings` | File SQLite + `AppSettings.zent_pool` → `PooledEnv`；`:memory:` → use `StoreEnv` |
-| `optionsFromZentPool` / `optionsFromSettings` | Map `ZentPool` onto `ConnPool.Options` (full idle/wait when self-init) |
+| `optionsFromZentPool` / `optionsFromSettings` | Map `ZentPool` onto `ConnPool.Options` (full idle/wait/health interval when self-init; `health_check_interval_ms` only when the Options shape has it, i.e. zent ≥1.1) |
 | `sqlxClient` / `sqlxClientFromPool` / `sqlxClientFromEnv` | Wrap a zent `Driver` / `ConnPool` / `StoreEnv` / `PooledEnv` into `zmodu.data.sqlx.Client` (via `Client.openExternal`), so zmodu's SQL-backed components (`DistributedLock.SqlLock`, `Outbox`, `CatalogPermDb`, `TransactionJournal`, `X402Store`, AI `RunAuditStore` / `PersistentApprovalQueue` / `BusinessAlert` / `kpi`) reuse zent's connection/pool with **zero native sqlx drivers** (`.db = "none"`). Uses zent's `Row.columnType` hook for exact cell typing and translates `?` → `$N` on PostgreSQL. |
 
 Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`installStdLog`, `installZentErrorMapExtra`, `CrudApi` masked list/get, `products/counts` via Aggregate+`ScanStrict`, `setMoneyFields`). Business entity transactions and framework-component calls remain separate transactions even when sharing a zent `ConnPool` via `sqlxClientFromEnv`.
 
 ### zent CLI via `zmodu zent`
 
-zent v1.0.0 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
+zent v1.1.1 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
 
 ```bash
-# After `zig build` in a zent v1.0.0 checkout:
+# After `zig build` in a zent v1.1.1 checkout:
 export ZENT_HOME=/path/to/zent
 # or point at the binaries directly:
 # export ZENT_GEN_SCHEMA=/path/to/zent/zig-out/bin/gen_schema
@@ -425,6 +443,8 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v1.1.1 | **Pool metric monotonicity + lease ping timestamp** — `ConnPool.Stats.cache_*` (and `zent_pool_prepare_*` / `zent_pool_statement_*` counters) retire closed connections' counters into lifetime totals so exported `*_total` series never go backwards on idle reap, max-lifetime eviction, or dead-connection drop; `Lease.asDriver().ping()` now stamps `last_health_check_at`, so `last_health_check_age_ms` and `health_check_interval_ms` observe explicit lease pings. | Non-breaking from v1.1.0. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild; no code change required. |
+| v1.1.0 | **Per-request query accounting + pool observability + windowed `paged()`** — `sql_driver.QueryStats` + `.withStats(&stats)` on every builder (`Query`, `Create`, `BulkInsert`, `Update`, `Delete`, `BulkUpdate`, `BulkDelete`), `driver.retryTxCtx`; `QueryBuilder.paged()` folds `COUNT(*) OVER()` into one statement where eligible (fallback `Count`+`All`), overflowing `Page()`/`paged()` offsets saturate; `ConnPool.Options.health_check_interval_ms` (default `0`; `productionRecommended()` sets `5_000`), `Stats` adds `ping_total` / `last_health_check_age_ms` / prepared-cache counters, `Metrics.onBorrowHold` / `onSlowQuery`, `sql_pool_metrics.Bridge` emits the new `zent_pool_*` / `zent_slow_query_*` families; slow-query metrics cover `Lease` and pooled transactions. | Non-breaking from v1.0.0. Repin, delete `.zig-cache`, rebuild. Adopt `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` (or `productionRecommended()`), attach `withStats` per request, and scrape the new bridge metrics. |
 | v1.0.0 | **1.0.0 GA — Round-4 bug sweep (57 verified fixes)** across PG/MySQL/SQLite drivers (`PQprepare` eviction, savepoint release, `BIGINT UNSIGNED` guard, SQLite expired context), graph/DDL (one-sided M2M `Through`, keyless views, soft-delete column everywhere), query (`QueryIterator` UAF fix, `CursorKeyset` UUID/String PK, `First`/`Exist` `Limit(0)`), mutations & CRUD services (UUID/String PK edges, `insertMany`/`upsertMany` mixed `TimeMixin`). | Non-breaking from v0.99.7. Repin, delete `.zig-cache`, rebuild. |
 | v0.99.7 | **Fail-closed multi-tenant scoping + pool/driver hardening (v0.99.2–v0.99.7)** — `driver.classify` splits `.constraint`/`.statement` out of `.client`; `ConnPool` defaults `statement_cache = true`, `reset_session_on_release = true` (PG evicts prepared statements on release), adds `pool.lease()`, `ensureMinConnections()`, `ReadWritePool.lsn_wait_ms`, and `driverInTransaction` no longer blocks on `borrow()` (nested savepoint `beginTx` must pass `tx.client`, not the pool client); `DataScopePolicy` / `scope` / `Restore` / `OrderByEdgeCount` / `EntQL` fail-closed; soft-delete enforced on `Update`/`BulkUpdate`. | Nested `beginTx` on a pooled client must pass `tx.client` so it reuses the outer connection as a `SAVEPOINT`; exhaustive switches on `driver.Class` need `.constraint`/`.statement`. Repin, delete `.zig-cache`, rebuild. |
 | v0.99.1 | **Consumer pool env interop + `Options.with` (#8)** — documents `ZENT_POOL_*` / `DB_REPLICA_URL`·`PG_REPLICA_DSN` as app-side keys; `ConnPool.Options.with(.{…})` overlays onto `productionRecommended()` without reading env. Pool size / `connect` restart-only. | Optional: adopt `.with` overlays from `loadZentPool`; align health key to `ZENT_POOL_HEALTH_CHECK_ON_BORROW`. Repin. |

@@ -71,6 +71,32 @@ fn validateDomainDeclarations(modules: *ApplicationModules) !void {
                 std.log.warn("Module '{s}' has a subdomain with an empty or unsafe path", .{module.name});
                 return ZmoduError.DependencyViolation;
             }
+            try rejectDuplicateEntries(module.name, domain.public, "subdomain public");
+            for (domain.interfaces, 0..) |iface, iface_i| {
+                if (iface.name.len == 0 or iface.files.len == 0) {
+                    std.log.warn("Module '{s}' has an interface with an empty name or file list", .{module.name});
+                    return ZmoduError.DependencyViolation;
+                }
+                if (domainNamed(module.domains, iface.name)) {
+                    std.log.warn("Module '{s}' interface '{s}' conflicts with a subdomain name", .{ module.name, iface.name });
+                    return ZmoduError.DependencyViolation;
+                }
+                for (domain.interfaces[0..iface_i]) |earlier_iface| {
+                    if (std.mem.eql(u8, earlier_iface.name, iface.name)) {
+                        std.log.warn("Module '{s}' repeats interface name '{s}'", .{ module.name, iface.name });
+                        return ZmoduError.DependencyViolation;
+                    }
+                }
+                for (module.domains[0..i]) |earlier_domain| {
+                    for (earlier_domain.interfaces) |earlier_iface| {
+                        if (std.mem.eql(u8, earlier_iface.name, iface.name)) {
+                            std.log.warn("Module '{s}' repeats interface name '{s}'", .{ module.name, iface.name });
+                            return ZmoduError.DependencyViolation;
+                        }
+                    }
+                }
+                try rejectDuplicateEntries(module.name, iface.files, "interface files");
+            }
             for (domain.owns) |owned| {
                 for (module.domains[0..i]) |earlier| {
                     if (containsName(earlier.owns, owned)) {
@@ -96,8 +122,9 @@ fn validateDomainDeclarations(modules: *ApplicationModules) !void {
                 }
             }
         }
-        if (try domainGraphHasCycle(modules.allocator, module.domains)) {
-            std.log.warn("Module '{s}' subdomain allowed-graph has a cycle", .{module.name});
+        if (try domainGraphHasBlockingCycle(modules.allocator, module.domains)) |cycle_path| {
+            defer modules.allocator.free(cycle_path);
+            std.log.warn("Module '{s}' subdomain allowed-graph has a cycle: {s}; make every edge mutual or merge the subdomains", .{ module.name, cycle_path });
             return ZmoduError.CircularDependency;
         }
         for (module.aggregate, 0..) |path, i| {
@@ -117,6 +144,16 @@ fn validateDomainDeclarations(modules: *ApplicationModules) !void {
                     return ZmoduError.DependencyViolation;
                 }
             }
+        }
+    }
+}
+
+fn rejectDuplicateEntries(module_name: []const u8, listed: []const []const u8, label: []const u8) !void {
+    for (listed, 0..) |item, i| {
+        for (listed[0..i]) |earlier| {
+            if (!std.mem.eql(u8, earlier, item)) continue;
+            std.log.warn("Module '{s}' {s} surface repeats '{s}'", .{ module_name, label, item });
+            return ZmoduError.DependencyViolation;
         }
     }
 }
@@ -156,27 +193,73 @@ fn safeDomainPath(path: []const u8) bool {
     return true;
 }
 
-fn domainGraphHasCycle(allocator: std.mem.Allocator, domains: []const Subdomain) !bool {
-    if (domains.len == 0) return false;
-    const seen = try allocator.alloc(u8, domains.len);
-    defer allocator.free(seen);
-    @memset(seen, 0);
-    for (domains, 0..) |_, i| {
-        if (try domainCycleFrom(domains, i, seen)) return true;
+fn domainGraphHasBlockingCycle(allocator: std.mem.Allocator, domains: []const Subdomain) !?[]u8 {
+    if (domains.len == 0) return null;
+    const visited = try allocator.alloc(bool, domains.len);
+    defer allocator.free(visited);
+    var stack = std.ArrayList(usize).empty;
+    defer stack.deinit(allocator);
+    for (domains, 0..) |domain, from| {
+        for (domain.allowed) |target| {
+            const to = domainIndex(domains, target) orelse interfaceIndex(domains, target) orelse continue;
+            if (to == from) continue;
+            // An edge whose reverse exists is a reciprocal dependency. A cycle
+            // is allowed only when every edge on it is reciprocal, so only
+            // non-reciprocal edges can start a blocking cycle.
+            if (allowsDomain(domains, to, from)) continue;
+            @memset(visited, false);
+            stack.clearRetainingCapacity();
+            visited[to] = true;
+            try stack.append(allocator, to);
+            if (!try domainReachable(allocator, domains, to, from, visited, &stack)) continue;
+            return try renderCycleFromEdge(allocator, domains, from, stack.items);
+        }
+    }
+    return null;
+}
+
+fn domainReachable(
+    allocator: std.mem.Allocator,
+    domains: []const Subdomain,
+    current: usize,
+    goal: usize,
+    visited: []bool,
+    stack: *std.ArrayList(usize),
+) !bool {
+    if (current == goal) return true;
+    for (domains[current].allowed) |target| {
+        const next = domainIndex(domains, target) orelse interfaceIndex(domains, target) orelse continue;
+        if (visited[next]) continue;
+        visited[next] = true;
+        try stack.append(allocator, next);
+        if (try domainReachable(allocator, domains, next, goal, visited, stack)) return true;
+        _ = stack.pop();
     }
     return false;
 }
 
-fn domainCycleFrom(domains: []const Subdomain, index: usize, seen: []u8) !bool {
-    if (seen[index] == 1) return true;
-    if (seen[index] == 2) return false;
-    seen[index] = 1;
-    for (domains[index].allowed) |target| {
+fn allowsDomain(domains: []const Subdomain, from: usize, dest: usize) bool {
+    for (domains[from].allowed) |target| {
         const next = domainIndex(domains, target) orelse interfaceIndex(domains, target) orelse continue;
-        if (try domainCycleFrom(domains, next, seen)) return true;
+        if (next == dest) return true;
     }
-    seen[index] = 2;
     return false;
+}
+
+fn renderCycleFromEdge(
+    allocator: std.mem.Allocator,
+    domains: []const Subdomain,
+    from: usize,
+    cycle_nodes: []const usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, domains[from].name);
+    for (cycle_nodes) |node| {
+        try out.appendSlice(allocator, " -> ");
+        try out.appendSlice(allocator, domains[node].name);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn domainIndex(domains: []const Subdomain, name: []const u8) ?usize {
@@ -301,7 +384,7 @@ test "validateModules circular dependency" {
     try std.testing.expectError(error.CircularDependency, result);
 }
 
-test "validateModules accepts a subdomain allow-list and rejects a cycle" {
+test "validateModules accepts a subdomain allow-list, mutual cycles, and rejects a non-mutual cycle" {
     const allocator = std.testing.allocator;
     var modules = ApplicationModules.init(allocator);
     defer modules.deinit();
@@ -314,15 +397,40 @@ test "validateModules accepts a subdomain allow-list and rejects a cycle" {
     try modules.register(shop);
     try validateModules(&modules);
 
+    var mutual = ApplicationModules.init(allocator);
+    defer mutual.deinit();
+    var mutual_shop = ModuleInfo.init("shop", "Shop", &.{});
+    mutual_shop.domains = &.{
+        .{ .name = "engine", .path = "engine", .allowed = &.{"dataset"} },
+        .{ .name = "dataset", .path = "dataset", .allowed = &.{"engine"} },
+    };
+    try mutual.register(mutual_shop);
+    try validateModules(&mutual);
+
     var cyclic = ApplicationModules.init(allocator);
     defer cyclic.deinit();
     var bad = ModuleInfo.init("shop", "Shop", &.{});
     bad.domains = &.{
         .{ .name = "a", .path = "a", .allowed = &.{"b"} },
-        .{ .name = "b", .path = "b", .allowed = &.{"a"} },
+        .{ .name = "b", .path = "b", .allowed = &.{"c"} },
+        .{ .name = "c", .path = "c", .allowed = &.{"a"} },
     };
     try cyclic.register(bad);
     try std.testing.expectError(error.CircularDependency, validateModules(&cyclic));
+}
+
+test "validateModules rejects a non-mutual cycle through a mutual edge" {
+    const allocator = std.testing.allocator;
+    var modules = ApplicationModules.init(allocator);
+    defer modules.deinit();
+    var shop = ModuleInfo.init("shop", "Shop", &.{});
+    shop.domains = &.{
+        .{ .name = "a", .path = "a", .allowed = &.{ "b", "c" } },
+        .{ .name = "b", .path = "b", .allowed = &.{"a"} },
+        .{ .name = "c", .path = "c", .allowed = &.{"b"} },
+    };
+    try modules.register(shop);
+    try std.testing.expectError(error.CircularDependency, validateModules(&modules));
 }
 
 test "validateModules rejects an aggregate path that matches a subdomain" {

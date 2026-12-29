@@ -55,7 +55,43 @@ pub const scanModules = @import("core/ModuleScanner.zig").scanModules;
 /// Fails with a dependency error: missing dep, self-dependency, or a cycle.
 pub const validateModules = @import("core/ModuleValidator.zig").validateModules;
 /// Source-level modulith check: public surface, declared dependencies, subdomains.
-pub const modulith = @import("core/ModulithVerify.zig");
+pub const modulith = struct {
+    const impl = @import("core/ModulithVerify.zig");
+    pub const default_public = impl.default_public;
+    pub const default_composition_roots = impl.default_composition_roots;
+    pub const Options = impl.Options;
+    pub const Finding = impl.Finding;
+    pub const KindCount = impl.KindCount;
+    pub const Module = impl.Module;
+    pub const Domain = impl.Domain;
+    pub const Interface = impl.Interface;
+    pub const Report = impl.Report;
+    pub const ImportLiteralHit = impl.ImportLiteralHit;
+    pub const baseline_header = impl.baseline_header;
+    pub const verify = impl.verify;
+    pub const nextImportLiteral = impl.nextImportLiteral;
+    pub const nextEmbedLiteral = impl.nextEmbedLiteral;
+    pub const resolveBaselinePath = impl.resolveBaselinePath;
+    pub const parseBaseline = impl.parseBaseline;
+    pub const loadBaselineKeys = impl.loadBaselineKeys;
+    pub const formatBaseline = impl.formatBaseline;
+    pub const saveBaseline = impl.saveBaseline;
+    pub const freeFindings = impl.freeFindings;
+    pub const freeKeys = impl.freeKeys;
+
+    /// Compile-time module dependency-graph analyser.
+    const graph_impl = @import("core/ModuleGraph.zig");
+    pub const ModuleGraph = graph_impl;
+
+    /// Validate a comptime module tuple with `ModuleGraph.validateOrFail`. Use
+    /// from `Application.init` projects or tests that want the same compile-time
+    /// DAG gate as `ApplicationBuilder.build`.
+    pub fn validateModuleGraph(comptime modules: []const type) void {
+        graph_impl.validateOrFail(modules);
+    }
+};
+/// Compile-time module dependency-graph analyser (`analyze` / `validateOrFail`).
+pub const ModuleGraph = @import("core/ModuleGraph.zig");
 /// Per-module resources: bulkhead, rate limiter, circuit breaker, worker pool.
 pub const ModuleRuntime = @import("core/ModuleRuntime.zig").ModuleRuntime;
 /// Runtimes by module name; checks per-module quotas against system capacity.
@@ -493,4 +529,22 @@ pub const run_history = @import("test/run_history.zig");
 test {
     _ = @import("tests.zig");
     _ = @import("core/WorkerPool.zig");
+}
+
+test "modulith exports ModuleGraph and validateModuleGraph" {
+    const Leaf = struct {
+        pub const info = @import("core/Module.zig").Module{
+            .name = "leaf",
+            .description = "leaf",
+        };
+    };
+    const Parent = struct {
+        pub const info = @import("core/Module.zig").Module{
+            .name = "parent",
+            .description = "parent",
+            .dependencies = &.{"leaf"},
+        };
+    };
+    modulith.validateModuleGraph(&.{ Parent, Leaf });
+    ModuleGraph.validateOrFail(&.{ Parent, Leaf });
 }

@@ -58,6 +58,14 @@ const Options = struct {
     allowed: std.ArrayList([]const u8) = .empty,
     /// Subdomain edges acknowledged as `"shop/order->shop/catalog"`.
     allowed_domains: std.ArrayList([]const u8) = .empty,
+    /// Extra composition-root globs (repeatable).
+    composition_roots: std.ArrayList([]const u8) = .empty,
+    /// Baseline file for ratcheting legacy modulith findings (`--baseline`).
+    baseline: ?[]const u8 = null,
+    /// Rewrite the baseline file with the current findings (`--update-baseline`).
+    update_baseline: bool = false,
+    /// Exit 1 when baseline entries no longer match any finding (`--fail-on-stale`).
+    fail_on_stale: bool = false,
     /// Skip the source scans (graph analysis only).
     skip_imports: bool = false,
 };
@@ -98,7 +106,7 @@ pub fn doctorJsonFor(io: Io, allocator: std.mem.Allocator, project_dir: []const 
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    try renderJson(owned.report, boundary.findings, wiring, &out.writer);
+    try renderJson(owned.report, boundary.findings, wiring, &.{}, false, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -109,11 +117,15 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         opts.allowed.deinit(allocator);
         for (opts.allowed_domains.items) |a| allocator.free(a);
         opts.allowed_domains.deinit(allocator);
+        for (opts.composition_roots.items) |a| allocator.free(a);
+        opts.composition_roots.deinit(allocator);
     }
     parseArgs(allocator, args, &opts) catch {
         std.debug.print(
             \\usage: zmodu doctor [dir] [--json] [--max-deps N] [--max-consumers N]
-            \\                    [--allow from->to] [--allow-domain mod/a->mod/b] [--skip-imports]
+            \\                    [--allow from->to] [--allow-domain mod/a->mod/b]
+            \\                    [--composition-root glob] [--skip-imports]
+            \\                    [--baseline file] [--update-baseline] [--fail-on-stale]
             \\
         , .{});
         return 2;
@@ -129,11 +141,45 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         .root = opts.dir,
         .allow = opts.allowed.items,
         .allow_domain = opts.allowed_domains.items,
+        .composition_roots = opts.composition_roots.items,
+        .baseline = opts.baseline,
     }) catch |err| {
         std.debug.print("doctor: cannot scan modules under '{s}': {s}\n", .{ opts.dir, @errorName(err) });
         return 2;
     };
     defer boundary.deinit(allocator);
+
+    if (opts.update_baseline) {
+        const baseline_path = opts.baseline orelse ".zmodu/modulith-baseline.txt";
+        const written = modulith.saveBaseline(io, allocator, opts.dir, baseline_path, boundary.findings) catch |err| {
+            std.debug.print("doctor: cannot write baseline '{s}': {s}\n", .{ baseline_path, @errorName(err) });
+            return 2;
+        };
+        // Keep stdout valid JSON in --json mode; the baseline notice is text.
+        if (!opts.json) {
+            var out_buf: [4096]u8 = undefined;
+            var out_file = std.Io.File.stdout();
+            var out_writer = out_file.writer(io, &out_buf);
+            out_writer.interface.print("baseline updated: {d} entries -> {s}\n", .{ written, baseline_path }) catch return 2;
+            out_writer.interface.flush() catch return 2;
+        }
+        // Re-scan with the freshly written baseline so this same run still
+        // produces the full doctor report (graph, wiring, other findings)
+        // while treating the saved boundary findings as acknowledged.
+        const refreshed = modulith.verify(io, allocator, .{
+            .root = opts.dir,
+            .allow = opts.allowed.items,
+            .allow_domain = opts.allowed_domains.items,
+            .composition_roots = opts.composition_roots.items,
+            .baseline = baseline_path,
+        }) catch |err| {
+            std.debug.print("doctor: cannot reload baseline '{s}': {s}\n", .{ baseline_path, @errorName(err) });
+            return 2;
+        };
+        boundary.deinit(allocator);
+        boundary = refreshed;
+        opts.baseline = baseline_path;
+    }
 
     // Build the node list the shared analyser takes.
     const nodes = allocator.alloc(graph_mod.Node, boundary.modules.len) catch return 2;
@@ -151,7 +197,20 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var owned = graph_mod.analyzeRuntime(allocator, nodes, .{ .max_dependencies = opts.max_deps }) catch return 2;
     defer owned.deinit();
 
-    const boundary_findings: []const modulith.Finding = if (opts.skip_imports) &.{} else boundary.findings;
+    const all_boundary: []const modulith.Finding = if (opts.skip_imports) &.{} else boundary.findings;
+    var new_findings_owned: ?[]modulith.Finding = null;
+    defer if (new_findings_owned) |owned_findings| modulith.freeFindings(allocator, owned_findings);
+    var boundary_findings: []const modulith.Finding = all_boundary;
+    var stale_keys: []const []const u8 = &.{};
+    var stale_owned = false;
+    defer if (stale_owned) modulith.freeKeys(allocator, stale_keys);
+    if (opts.baseline != null and !opts.skip_imports) {
+        new_findings_owned = boundary.newFindings(allocator) catch return 2;
+        boundary_findings = new_findings_owned.?;
+        const loaded_stale = boundary.staleFindings(allocator) catch return 2;
+        stale_keys = loaded_stale;
+        stale_owned = true;
+    }
 
     // Advisory pass: DI/event wiring. Text heuristics only — never a blocking
     // finding, and honest about what it cannot see (see `renderWiring`).
@@ -168,7 +227,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         var out_file = std.Io.File.stdout();
         var out_writer = out_file.writer(io, &out_buf);
         const w = &out_writer.interface;
-        renderJson(owned.report, boundary_findings, wiring, w) catch return 2;
+        renderJson(owned.report, boundary_findings, wiring, stale_keys, opts.fail_on_stale, w) catch return 2;
         w.flush() catch return 2;
     } else {
         var out_buf: [8192]u8 = undefined;
@@ -177,22 +236,34 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         const w = &out_writer.interface;
         graph_mod.renderText(owned.report, w) catch return 2;
         if (boundary_findings.len > 0) {
-            w.print("\nboundary findings ({d}):\n", .{boundary_findings.len}) catch return 2;
+            if (opts.baseline != null) {
+                w.print("\nboundary findings ({d} new, {d} baselined):\n", .{ boundary_findings.len, all_boundary.len - boundary_findings.len }) catch return 2;
+            } else {
+                w.print("\nboundary findings ({d}):\n", .{boundary_findings.len}) catch return 2;
+            }
             for (boundary_findings) |f| {
                 const sev = if (f.blocking) "error" else "warn";
                 w.print("  [{s}] {s} {s} ({s})\n", .{ sev, f.kind, f.message, f.file }) catch return 2;
             }
             w.writeAll("  (import a public file, declare the dependency, or `--allow from->to` for a missing dependency; `--allow-domain mod/a->mod/b` for a missing subdomain edge. Neither flag allows a private file.)\n") catch return 2;
         }
+        if (stale_keys.len > 0) {
+            w.print("\nstale baseline entries ({d}; remove them or re-run --update-baseline):\n", .{stale_keys.len}) catch return 2;
+            for (stale_keys) |key| {
+                w.print("  {s}\n", .{key}) catch return 2;
+            }
+        }
         renderWiring(wiring, opts.max_consumers, w) catch return 2;
         w.flush() catch return 2;
     }
 
     // A private cross-module import, an undeclared dependency, a public
-    // re-export of a private file, and a subdomain violation all fail the gate.
+    // re-export of a private file, and a subdomain violation all fail the gate;
+    // baseline entries acknowledged in the baseline file do not.
     for (boundary_findings) |f| {
         if (f.blocking) return 1;
     }
+    if (opts.fail_on_stale and stale_keys.len > 0) return 1;
     return if (owned.report.ok()) 0 else 1;
 }
 
@@ -205,6 +276,24 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, opts: *Opti
             opts.json = true;
         } else if (std.mem.eql(u8, a, "--skip-imports")) {
             opts.skip_imports = true;
+        } else if (std.mem.eql(u8, a, "--baseline")) {
+            if (i + 1 >= args.len) return Error.CliUsage;
+            i += 1;
+            if (args[i].len == 0 or args[i][0] == '-') return Error.CliUsage;
+            opts.baseline = args[i];
+        } else if (std.mem.startsWith(u8, a, "--baseline=")) {
+            const value = a["--baseline=".len..];
+            if (value.len == 0) return Error.CliUsage;
+            opts.baseline = value;
+        } else if (std.mem.eql(u8, a, "--update-baseline") or std.mem.eql(u8, a, "-u")) {
+            opts.update_baseline = true;
+        } else if (std.mem.startsWith(u8, a, "--update-baseline=")) {
+            const value = a["--update-baseline=".len..];
+            if (value.len == 0) return Error.CliUsage;
+            opts.baseline = value;
+            opts.update_baseline = true;
+        } else if (std.mem.eql(u8, a, "--fail-on-stale")) {
+            opts.fail_on_stale = true;
         } else if (std.mem.eql(u8, a, "--max-deps")) {
             if (i + 1 >= args.len) return Error.CliUsage;
             i += 1;
@@ -227,6 +316,13 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, opts: *Opti
             const copy = try allocator.dupe(u8, args[i]);
             errdefer allocator.free(copy);
             try opts.allowed_domains.append(allocator, copy);
+        } else if (std.mem.eql(u8, a, "--composition-root")) {
+            if (i + 1 >= args.len) return Error.CliUsage;
+            i += 1;
+            if (args[i].len == 0 or args[i][0] == '-') return Error.CliUsage;
+            const copy = try allocator.dupe(u8, args[i]);
+            errdefer allocator.free(copy);
+            try opts.composition_roots.append(allocator, copy);
         } else if (a.len > 0 and a[0] == '-') {
             return Error.CliUsage;
         } else {
@@ -914,6 +1010,8 @@ fn renderJson(
     report: graph_mod.Report,
     boundary_findings: []const modulith.Finding,
     wiring: Wiring,
+    stale_keys: []const []const u8,
+    fail_on_stale: bool,
     w: anytype,
 ) !void {
     var boundary_ok = true;
@@ -923,6 +1021,7 @@ fn renderJson(
             break;
         }
     }
+    if (fail_on_stale and stale_keys.len > 0) boundary_ok = false;
     const overall_ok = report.ok() and boundary_ok;
 
     try w.writeAll("{\"modules\":[");
@@ -1118,7 +1217,7 @@ test "doctor JSON reports the graph and the findings" {
     };
     var buf: [4096]u8 = undefined;
     var stream = std.Io.Writer.fixed(&buf);
-    try renderJson(report, &.{}, .{}, &stream);
+    try renderJson(report, &.{}, .{}, &.{}, false, &stream);
     const json = stream.buffered();
     try std.testing.expect(std.mem.indexOf(u8, json, "\"modules\":[{\"name\":\"a\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"orphan\"") != null);
@@ -1369,6 +1468,35 @@ test "stringArgAt skips nested call literals and isCommented ignores inline comm
     const second = indexOfUncommented(src, "ctx.service(", first + 1).?;
     try std.testing.expectEqualStrings("cache", stringArgAt(src, second).?);
     try std.testing.expect(indexOfUncommented(src, "ctx.service(", second + 1) == null);
+}
+
+test "doctor --update-baseline writes the baseline and still runs graph checks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/modules/alpha");
+    try tmp.dir.createDirPath(io, "src/modules/beta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/alpha/module.zig",
+        .data = "pub const info = .{ .name = \"alpha\", .dependencies = &.{\"beta\"} };\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/beta/module.zig",
+        .data = "pub const info = .{ .name = \"beta\", .dependencies = &.{\"alpha\"} };\n",
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const project_dir = path_buf[0..dir_len];
+
+    const status = run(io, allocator, &.{ project_dir, "--update-baseline", "--baseline", "modulith-baseline.txt" });
+    try std.testing.expectEqual(@as(u8, 1), status);
+
+    const baseline_file = try std.fs.path.join(allocator, &.{ project_dir, "modulith-baseline.txt" });
+    defer allocator.free(baseline_file);
+    try Dir.cwd().access(io, baseline_file, .{});
 }
 
 test "leftover batch4: doctor rejects option-looking allow values" {

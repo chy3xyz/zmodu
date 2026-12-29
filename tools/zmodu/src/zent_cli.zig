@@ -1,4 +1,4 @@
-//! `zmodu zent` — compatibility bridge to zent v1.0.0 CLI tools.
+//! `zmodu zent` — compatibility bridge to zent v1.1.1 CLI tools.
 //!
 //! The published zent package omits `examples/`, so `gen_schema` and
 //! `check_sql` live only in a zent git checkout (`zig build`). This command
@@ -14,7 +14,7 @@ const builtin = @import("builtin");
 const help_text =
     \\Usage: zmodu zent <command> [args...]
     \\
-    \\Compatibility bridge to zent v1.0.0 CLI tools. Arguments after the
+    \\Compatibility bridge to zent v1.1.1 CLI tools. Arguments after the
     \\subcommand are forwarded unchanged to the real zent binary.
     \\
     \\Commands:
@@ -32,7 +32,7 @@ const help_text =
     \\    3. check_sql on PATH
     \\
     \\zent's published package does not include these CLIs (examples/ is not
-    \\in the package). Build them from a zent v1.0.0 checkout:
+    \\in the package). Build them from a zent v1.1.1 checkout:
     \\  zig build
     \\  export ZENT_HOME=/path/to/zent
     \\or set ZENT_GEN_SCHEMA / ZENT_CHECK_SQL to the binary.
@@ -42,7 +42,7 @@ const help_text =
 const missing_hint =
     \\zmodu zent: cannot find {s}.
     \\zent's published package does not include the CLI (examples/ is not in the package).
-    \\Build it from a zent v1.0.0 checkout:
+    \\Build it from a zent v1.1.1 checkout:
     \\  zig build
     \\  export ZENT_HOME=/path/to/zent
     \\or set ZENT_GEN_SCHEMA / ZENT_CHECK_SQL to the binary.

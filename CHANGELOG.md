@@ -2,7 +2,26 @@
 
 ## [Unreleased]
 
-### Performance / Tooling
+### 依赖：zent v1.0.0 → v1.1.1（含 v1.1.0，**破坏性：否**）
+
+- `adapters/zent`、`examples/zent-modulith`、`examples/metaverse-creative` 与相关文档统一升级锁定至 **zent v1.1.1**（`54a4ca4339de1d746527912393e8c989fd0008ac`，hash `zent-1.1.1-oiur-9O4RgA_EFqNJ2-vJ9CSSp4FBXKJ8l-SKHkvvRwE`）；`zmodu zent gen-schema|check-sql` 的提示与文档同步到 v1.1.1。v1.1.1 在 v1.1.0 之上修复池缓存计数器跨连接回收的单调性，并让 `Lease.asDriver().ping()` 刷新健康检查时间戳。
+- `AppSettings.ZentPool` / `loadZentPool` 新增 `health_check_interval_ms`：读取 `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS`（默认 `0`；`ZENT_POOL_PRESET=production` 默认 `5000`，对齐 zent `productionRecommended()`）。`zmodu_zent.optionsFromZentPool` 在目标 `Options` 含该字段时（zent ≥1.1）原样映射；旧版 Options 形状继续编译。
+- 文档记录 zent v1.1.0 新能力：`QueryStats` + `.withStats(&stats)` 请求级查询计数、`paged()` 单语句 `COUNT(*) OVER()` 折叠与偏移饱和、`ConnPool.Options.health_check_interval_ms`、`zent_pool_ping_total` / `last_health_check_age_ms` / `borrow_hold_ms` / prepared-cache / `zent_slow_query_*` 指标。`zmodu harden` 的 `borrow-health-check` 建议在存在健康检查间隔配置时不再告警。
+
+### Modulith
+
+- **`owns` declaration scan**: `schema-unowned` now matches only actual `sql_table_name` declarations and `Schema("Name", ...)` calls outside comments and string literals; aliases (`pub const table_name = sql_table_name`), member access (`T.sql_table_name`), and SQL string concatenation no longer false-positive.
+- **Composition roots**: `src/bootstrap/**`, `src/wiring/**`, and `src/composition/**` join `src/*.zig` and `src/tests/**` as default composition roots; `Options.composition_roots` / `zmodu doctor --composition-root <glob>` override the globs.
+- **Layer rule**: `service_*.zig`, `test_*.zig`, `tests_*.zig`, and `*_test.zig` may import `persistence.zig` alongside `service.zig` / `test(s).zig`.
+- **Public surface**: `Module.public` now extends the default four-file surface by default (`.public_mode = .replace` restores replacement), module-level public files may re-export subdomain public/interface files, `module-private-file` lists the actual public surface, and `public-decl-missing` / `public-decl-duplicate` flag invalid declarations.
+- **Subdomain cycles**: reciprocal `allowed` cycles are accepted as one intentional SCC; non-mutual cycles report the cycle path and merge suggestion in both `doctor` and startup validation.
+- **Lexical import scan**: `@import` text in line/block comments and string/multiline literals no longer produces findings; `@embedFile` is now scanned alongside `@import` and enforces the same public-surface, dependency, and layer rules for `.zig` targets.
+- **Declaration checks**: `verify` / `doctor` flag missing or repeated `Module.public`, subdomain `public`, and `interfaces[].files` entries (`public-decl-missing` / `public-decl-duplicate`), plus empty, duplicate, or subdomain-conflicting interface declarations (`interface-decl-invalid` / `interface-duplicate`); startup validation rejects the same invalid interface declarations.
+- **Baseline ratchet**: `Options.baseline`, `Report.newFindings` / `staleFindings` / `renderJson`, and `zmodu doctor|verify --baseline <file> --update-baseline --fail-on-stale` ratchet legacy findings by canonical `kind|module|from_domain|to_domain|file|target` key.
+- **Comptime graph gate on `Application.init`**: direct `Application.init` now runs `ModuleGraph.validateOrFail` like `ApplicationBuilder.build`; `zmodu.ModuleGraph` and `zmodu.modulith.ModuleGraph` / `validateModuleGraph` are exported for tests and custom entry points.
+- **Event declarations**: `publishes` / `listens` now also check literal `publish("event", ...)` / `subscribe("event", ...)` calls (string-event buses) and report advisory `event-declared-unused` for declarations with no matching use. Acquiring `eventBus(T)` alone no longer counts as a publish or subscribe use.
+
+### Security / Tooling
 
 - **`Route.bypass_middleware: bool = false`** — a route registered on `Server.addRoute` runs its handler directly, skipping the global + route middleware chain (request-id, access log, metrics, CORS, security headers, auth…). Intended for liveness probes / trivial hot endpoints where middleware chain cost dominates (measured ~10x throughput when the 17-layer chain is skipped). Opt-in; default behavior unchanged. Adds unit test `bypass_middleware: route handler runs without the middleware chain`.
 - **`productionProfile` liveness probe bypasses middleware by default** — `ProductionConfig.liveness_bypass_middleware: bool = true` registers `/health/live` with `Route.bypass_middleware`, so probes skip request-id/metrics/CORS/security-headers/tracing and any app middleware. `/health/ready` keeps the full chain (runs real checks). Trade-off: liveness hits are no longer counted in Prometheus `http_requests_total`; set the flag to `false` to opt back in.
@@ -12,6 +31,9 @@
 - **`zmodu verify` exit code**: failed checks return exit code 1 in both human and `--json` modes.
 - **`zmodu ci --ai`**: opt-in step appending `zmodu ai audit` (blocking AI boundary findings fail the gate); default 7-step gate unchanged.
 - **`zmodu harden` hot-path advisories**: non-blocking rules `access-log-enabled`, `liveness-middleware`, `hot-path-log`, and `borrow-health-check`; `docs/guide/LOGGING.md` documents `productionProfile` request-log defaults (`access_log = false`, `tracing_log` follows it, `loggingWith` sampling).
+- **Opt-in per-middleware timing profile**: `http.MiddlewareProfile` + `Server.middleware_profile` record nested elapsed nanoseconds per composed middleware slot (`Context.middlewareElapsed(slot)`, atomic totals). `ProductionConfig.profile_middleware = true` wires it to `ProductionProfileState`, and `GET /api/dashboard/stats` exposes cumulative rows under `middleware_timing` (`slot`, `count`, `total_ns`, `avg_ns`; `[]` when unwired), rendered as a table in the dashboard page. Default is off so the request hot path carries no per-request timing buffer (null field, helper returns 0; enabling allocates one 24-slot arena buffer per request); `bypass_middleware` routes record nothing. See `docs/reference/OBSERVABILITY.md` and `docs/reference/API.md`.
+- **`HttpMetricsCollector.observe()`**: one-call helper that records a completed request (decrements `in_flight`, records status + duration); the built-in metrics middleware now uses it, while `beginRequest()` / `endRequest()` stay available.
+- **FDE Day-1 scaffold experience**: refreshed generated `build.zig.zon` hash to the released v0.44.0 tarball; generated `build.zig` now exposes `-Ddb=<drivers>` (default still derived from the scaffold DSN) and is `zig fmt`-clean; update stamping no longer emits an unused `const now` when a table only has `created_at`; `--with-agent` (and other optional modules) now appends their DDL into the root `schema.sql` in place without leaving a `schema.sql.gen.new` sidecar, and skips duplicate DDL on re-run; generated `main.zig` wires `pub const panic = zmodu.panicHook`, logs the real SQLite path, and no longer warns about an absent optional `config.runtime.json`. `examples/ai-ops` now uses tenant-scoped alert/evidence SQL and resolves the escalated approval via the queue's generated run id, so both `zig build run` and `zig build test` pass.
 
 ## [0.44.0] - 2026-12-26
 

@@ -185,6 +185,58 @@ pub const EnvelopeDialect = enum {
     ruoyi,
 };
 
+/// Opt-in per-middleware timing sink shared by a `Server` and its request
+/// contexts (`Server.middleware_profile`). Slot indexes follow the composed
+/// middleware chain (global middleware first, then route middleware). Times
+/// are nested: slot `i` includes every downstream middleware.
+pub const MiddlewareProfile = struct {
+    pub const max_slots: usize = 24;
+
+    const Slot = struct {
+        total_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    };
+
+    slots: [max_slots]Slot = @splat(.{}),
+
+    pub const Snapshot = struct {
+        total_ns: u64,
+        count: u64,
+    };
+
+    pub fn record(self: *MiddlewareProfile, index: usize, elapsed_ns: u64) void {
+        if (index >= max_slots) return;
+        // Publish the time update before the count increment, so a snapshot
+        // that acquires the new count also observes at least that elapsed time.
+        _ = self.slots[index].total_ns.fetchAdd(elapsed_ns, .monotonic);
+        _ = self.slots[index].count.fetchAdd(1, .release);
+    }
+
+    /// Aggregate for a chain slot, or `null` when it has never run (or is
+    /// beyond `max_slots`). The two counters are not a single atomic snapshot;
+    /// a concurrently updating slot can read as slightly newer or older than a
+    /// quiescent one, but never as count > 0 with the pre-update total.
+    pub fn snapshot(self: *const MiddlewareProfile, index: usize) ?Snapshot {
+        if (index >= max_slots) return null;
+        const count = self.slots[index].count.load(.acquire);
+        if (count == 0) return null;
+        return .{
+            .total_ns = self.slots[index].total_ns.load(.monotonic),
+            .count = count,
+        };
+    }
+
+    /// Clear all slots. Call only while no request is recording/snapshotting
+    /// (the counters are independent atomics, so this is not a linearizable
+    /// concurrent reset).
+    pub fn reset(self: *MiddlewareProfile) void {
+        for (&self.slots) |*slot| {
+            slot.count.store(0, .release);
+            slot.total_ns.store(0, .release);
+        }
+    }
+};
+
 pub const FieldSource = enum {
     path,
     query,
@@ -292,6 +344,22 @@ pub const Context = struct {
     chain_middlewares: []const Middleware = &.{},
     chain_handler: *const fn (*Context) anyerror!void = undefined,
     chain_index: usize = 0,
+    /// Set by `Server.executeWithMiddleware` from `Server.middleware_profile`.
+    /// `middleware_elapsed_ns` is filled per chain slot (nested: includes
+    /// downstream middleware) only when profiling is enabled; slots past
+    /// `MiddlewareProfile.max_slots` are not recorded. Allocated from
+    /// `ctx.allocator` (the request arena in production) and freed in
+    /// `deinit`/`resetArena`, so the disabled path pays nothing beyond a null
+    /// field.
+    middleware_profile: ?*MiddlewareProfile = null,
+    middleware_elapsed_ns: ?[]u64 = null,
+
+    /// Elapsed nanoseconds recorded for chain slot `slot`, or `0` when
+    /// profiling is off / the slot did not run.
+    pub fn middlewareElapsed(self: *const Context, slot: usize) u64 {
+        const buf = self.middleware_elapsed_ns orelse return 0;
+        return if (slot < buf.len) buf[slot] else 0;
+    }
 
     /// Get allocator for request-scoped allocations (headers, params, body).
     pub fn arenaAlloc(self: *Context) std.mem.Allocator {
@@ -300,6 +368,9 @@ pub const Context = struct {
 
     /// Reset per-request state between keep-alive requests.
     pub fn resetArena(self: *Context) void {
+        if (self.middleware_elapsed_ns) |buf| self.allocator.free(buf);
+        self.middleware_elapsed_ns = null;
+        self.middleware_profile = null;
         self.query.deinit();
         self.freeStringMap(&self.params);
         self.freeHeaders();
@@ -485,6 +556,8 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
+        if (self.middleware_elapsed_ns) |buf| self.allocator.free(buf);
+        self.middleware_elapsed_ns = null;
         self.query.deinit();
         self.freeStringMap(&self.params);
         self.params.deinit();
@@ -1671,6 +1744,32 @@ test "bindJsonLoose frees earlier fields on later field parse failure" {
     defer ctx.deinit();
     ctx.body = "{\"userName\":\"alice\",\"tags\":[\"a\",\"b\"],\"count\":\"not-an-int\"}";
     try std.testing.expectError(error.InvalidJson, ctx.bindJsonLoose(Dto));
+}
+
+test "MiddlewareProfile records slots, ignores out-of-range and resets" {
+    var profile = MiddlewareProfile{};
+
+    try std.testing.expect(profile.snapshot(0) == null);
+    try std.testing.expect(profile.snapshot(MiddlewareProfile.max_slots) == null);
+
+    profile.record(0, 120);
+    profile.record(0, 280);
+    profile.record(1, 50);
+    // Out-of-range slots are ignored rather than corrupting memory.
+    profile.record(MiddlewareProfile.max_slots, 999_999);
+    profile.record(MiddlewareProfile.max_slots + 7, 999_999);
+
+    const s0 = profile.snapshot(0) orelse return error.MissingSlot;
+    try std.testing.expectEqual(@as(u64, 2), s0.count);
+    try std.testing.expectEqual(@as(u64, 400), s0.total_ns);
+    const s1 = profile.snapshot(1) orelse return error.MissingSlot;
+    try std.testing.expectEqual(@as(u64, 1), s1.count);
+    try std.testing.expectEqual(@as(u64, 50), s1.total_ns);
+    try std.testing.expect(profile.snapshot(MiddlewareProfile.max_slots) == null);
+
+    profile.reset();
+    try std.testing.expect(profile.snapshot(0) == null);
+    try std.testing.expect(profile.snapshot(1) == null);
 }
 
 test "deepCopy rolls back partial allocations on OOM" {

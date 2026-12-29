@@ -376,11 +376,11 @@ fn runDemo(allocator: std.mem.Allocator, io: std.Io, verbose: bool, serve: bool,
     try client.connect();
     _ = try client.exec(outbox_table_sql, &.{});
     _ = try client.exec(
-        "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, status TEXT)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER, status TEXT)",
         &.{},
     );
     _ = try client.exec(
-        "INSERT INTO orders (amount, status) VALUES (100, 'failed'), (50000, 'failed'), (50, 'paid')",
+        "INSERT INTO orders (tenant_id, amount, status) VALUES (1, 100, 'failed'), (1, 50000, 'failed'), (1, 50, 'paid')",
         &.{},
     );
 
@@ -398,7 +398,7 @@ fn runDemo(allocator: std.mem.Allocator, io: std.Io, verbose: bool, serve: bool,
     const alert_rules = [_]ai.alerts.AlertRule{
         .{
             .name = "failed orders",
-            .sql = "SELECT id FROM orders WHERE status = 'failed'",
+            .sql = "SELECT id FROM orders WHERE tenant_id = ? AND status = 'failed'",
             .message_template = "orders stuck in failed state",
         },
     };
@@ -423,7 +423,7 @@ fn runDemo(allocator: std.mem.Allocator, io: std.Io, verbose: bool, serve: bool,
         }
     };
     const evidence_queries = [_]ai.reporter.ReportQuery{
-        .{ .name = "failed orders", .sql = "SELECT id, amount, status FROM orders WHERE status = 'failed' ORDER BY amount DESC" },
+        .{ .name = "failed orders", .sql = "SELECT id, amount, status FROM orders WHERE tenant_id = ? AND status = 'failed' ORDER BY amount DESC", .args = &.{.{ .int = 1 }} },
     };
     var diagnosis = ai.diagnose.DiagnosisFlow.init(allocator, &backend, Diagnoser.run);
     diagnosis.evidence_queries = &evidence_queries;
@@ -535,8 +535,24 @@ fn runDemo(allocator: std.mem.Allocator, io: std.Io, verbose: bool, serve: bool,
         return PipelineResult{ .alerts = alerts, .diagnosis_cause = "", .large_status = large.status, .small_status = small.status, .notify_delivered = report.delivered, .outbox_consumed = poll.delivered, .queue = &approval_queue };
     } else {
         try std.testing.expect(catalog.findEntry(.GET, "api/approvals/pending") != null);
-        var matched = server.router.match(allocator, .POST, "/api/approvals/order-2/approve") orelse return error.RouteNotFound;
-        var http_ctx = try http.Context.init(allocator, .POST, "/api/approvals/order-2/approve");
+        // Escalations get their own generated approval id (independent of
+        // `large.run_id` and the subject), so read the pending queue for it.
+        var pending = std.ArrayList(ai.approval_api.PendingApproval).empty;
+        defer {
+            for (pending.items) |item| {
+                allocator.free(item.run_id);
+                allocator.free(item.subject);
+                allocator.free(item.note);
+                allocator.free(item.step_name);
+            }
+            pending.deinit(allocator);
+        }
+        try approval_queue.listPending(allocator, &pending, 1);
+        try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+        const approve_path = try allocator.print("/api/approvals/{s}/approve", .{pending.items[0].run_id});
+        defer allocator.free(approve_path);
+        var matched = server.router.match(allocator, .POST, approve_path) orelse return error.RouteNotFound;
+        var http_ctx = try http.Context.init(allocator, .POST, approve_path);
         defer http_ctx.deinit();
         // What the catalog JWT middleware writes in production: the API answers
         // inside the verified tenant, never from an X-Tenant-ID header.

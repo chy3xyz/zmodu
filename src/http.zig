@@ -33,6 +33,10 @@ pub const Context = types.Context;
 pub const Route = types.Route;
 /// Middleware entry: a function plus optional `user_data` passed to it.
 pub const Middleware = types.Middleware;
+/// Opt-in per-middleware timing sink (`Server.middleware_profile`): lock-free
+/// per-slot elapsed-ns totals, exposed by `Context.middlewareElapsed` and the
+/// dashboard's `middleware_timing` rows.
+pub const MiddlewareProfile = types.MiddlewareProfile;
 /// Handler signature: `fn (*Context) anyerror!void`.
 pub const HandlerFn = types.HandlerFn;
 /// HTTP method enum (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS).

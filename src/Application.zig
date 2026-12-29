@@ -139,7 +139,12 @@ pub const Application = struct {
         max_blocking_workers: usize = 0,
     };
 
-    /// Initialize application with modules
+    /// Initialize application with modules.
+    ///
+    /// Like `ApplicationBuilder.build`, this runs the compile-time module graph
+    /// gate (`ModuleGraph.validateOrFail`) on the comptime `modules_tuple`. Use
+    /// `ApplicationBuilder.buildUnchecked` when the module set is assembled
+    /// dynamically and must skip the comptime gate.
     pub fn init(
         io: std.Io,
         allocator: std.mem.Allocator,
@@ -147,6 +152,24 @@ pub const Application = struct {
         comptime modules_tuple: anytype,
         options: Config,
     ) !Self {
+        return initInternal(io, allocator, app_name, modules_tuple, options, true);
+    }
+
+    fn initInternal(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        app_name: []const u8,
+        comptime modules_tuple: anytype,
+        options: Config,
+        comptime check_graph: bool,
+    ) !Self {
+        if (check_graph) {
+            const module_list: []const type = comptime blk: {
+                const arr: [modules_tuple.len]type = modules_tuple;
+                break :blk &arr;
+            };
+            ModuleGraph.validateOrFail(module_list);
+        }
         var modules = try scanModules(allocator, modules_tuple);
         errdefer modules.deinit();
 
@@ -641,7 +664,7 @@ pub const ApplicationBuilder = struct {
             };
             ModuleGraph.validateOrFail(module_list);
         }
-        var app = try Application.init(
+        var app = try Application.initInternal(
             self.io,
             self.allocator,
             self.app_name,
@@ -657,6 +680,8 @@ pub const ApplicationBuilder = struct {
                 .max_blocking_workers = self.max_blocking_workers,
                 .expect_drivers = self.expect_drivers,
             },
+            // Already validated above when `check_graph` is true.
+            false,
         );
         errdefer app.deinit();
         for (self.pending_services.items) |p| {

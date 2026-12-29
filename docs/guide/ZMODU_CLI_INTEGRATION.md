@@ -147,18 +147,21 @@ Static scan of application `src/`. Blocking findings exit 1. Advisory findings p
 | `access-log-enabled` | advisory | `access_log = true` is set; the ring costs a lock + per-request copies unless the app reads `getEntries()`/`toJson()` |
 | `liveness-middleware` | advisory | `liveness_bypass_middleware = false`; liveness probes run the full middleware chain |
 | `hot-path-log` | advisory | `std.log.*` with request fields (`ctx.`) in the request path; prefer `ctx.logScope` / `loggingWith(.{ .sample_rate, .level })` |
-| `borrow-health-check` | advisory | `ZENT_POOL_HEALTH_CHECK_ON_BORROW` enabled; a health query runs on every checkout |
+| `borrow-health-check` | advisory | `ZENT_POOL_HEALTH_CHECK_ON_BORROW` enabled without a health-check interval; a health query runs on every checkout unless `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` (zent ≥1.1) skips recent checks |
 
 `tenantResolver(.{ .query_keys = &.{} })` is not a query-tenant finding. A tenant id read from a request header is not blocking. Ignore a single finding with `// harden: ignore <rule>` on that line. `tenant-from-query` and `weak-entropy` also honour `// audit: ignore b22` and `// audit: ignore b24`.
 
 ### `zmodu doctor` — Module Graph & Import Entanglement Check
 
-Scans module declarations and source imports without compiling the project. Fails (exit 1) on circular, missing, self, or duplicate dependencies, a dependency on an `is_internal` module, a name outside a non-empty `allowed_dependencies` list, and when a module imports another module's private files. Default public files are `service.zig`, `api.zig`, `model.zig`, and `events.zig`. `root.zig` is for `main` and tests. `--allow from->to` acknowledges a missing dependency declaration and still rejects a private file. Modules that declare `domains` are also checked for subdomain `allowed` edges; acknowledge one missing edge with `--allow-domain mod/a->mod/b`. `--json` reports boundary results in `boundaries`.
+Scans module declarations and source imports without compiling the project. Fails (exit 1) on circular, missing, self, or duplicate dependencies, a dependency on an `is_internal` module, a name outside a non-empty `allowed_dependencies` list, and when a module imports or `@embedFile`s another module's private files. Default public files are `service.zig`, `api.zig`, `model.zig`, and `events.zig`; `Module.public` extends them by default (`Module.public_mode = .replace` switches to replacement), and public lists are checked for missing/duplicate entries. `root.zig` is for `main` and tests. `--allow from->to` acknowledges a missing dependency declaration and still rejects a private file. Modules that declare `domains` are also checked for subdomain `allowed` edges and interface declarations; acknowledge one missing edge with `--allow-domain mod/a->mod/b`. `zmodu doctor --composition-root <glob>` and `zmodu verify --composition-root <glob>` (repeatable) replace the default composition-root globs (`src/*.zig`, `src/tests/**`, `src/bootstrap/**`, `src/wiring/**`, `src/composition/**`). `--baseline <file>` ratchets legacy findings, `--update-baseline` writes the current findings to the baseline (default `.zmodu/modulith-baseline.txt`), and `--fail-on-stale` makes stale baseline keys fail. `--json` reports boundary results in `boundaries`.
 
 ```bash
 ./zig-out/bin/zmodu doctor [dir]
 ./zig-out/bin/zmodu doctor --json
 ./zig-out/bin/zmodu doctor --allow-domain shop/trade.order->shop/catalog
+./zig-out/bin/zmodu doctor --baseline .zmodu/modulith-baseline.txt
+./zig-out/bin/zmodu doctor --update-baseline
+./zig-out/bin/zmodu verify --baseline .zmodu/modulith-baseline.txt --fail-on-stale
 ./zig-out/bin/zmodu graph --out docs/modules.md
 ```
 
@@ -211,7 +214,7 @@ The `zmodu ai export-skills` command below exports **product** runtime skills (`
 ./zig-out/bin/zmodu ai openapi --in skills.json --out openapi.json
 # FDE static scan: unbounded agents, private IPs; empty allowlists warn
 ./zig-out/bin/zmodu ai audit
-# zent v1.0.0 generators (CLI lives in a zent git checkout, not the published package)
+# zent v1.1.1 generators (CLI lives in a zent git checkout, not the published package)
 ./zig-out/bin/zmodu zent gen-schema --sql schema.sql -o src/schema.zig
 ./zig-out/bin/zmodu zent check-sql --help
 

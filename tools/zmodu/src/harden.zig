@@ -367,7 +367,8 @@ fn scanFile(
         }
         if (!ignored(raw_line, "borrow-health-check") and
             std.mem.indexOf(u8, trimmed, "ZENT_POOL_HEALTH_CHECK_ON_BORROW") != null and
-            std.mem.indexOf(u8, trimmed, "false") == null)
+            std.mem.indexOf(u8, trimmed, "false") == null and
+            !healthCheckIntervalConfigured(code))
         {
             try addFinding(allocator, findings, "borrow-health-check", false, rel, idx, "pool health check on every borrow runs a query per checkout; prefer background health checks");
         }
@@ -1850,6 +1851,93 @@ fn originalLine(content: []const u8, line_no: usize) []const u8 {
         if (idx == line_no) return line;
     }
     return "";
+}
+
+/// A configured health-check interval is either a real Zig identifier in code
+/// (e.g. `.health_check_interval_ms = 5000`) or the environment-variable name
+/// passed as a call argument (e.g. `getEnv("ZENT_POOL_HEALTH_CHECK_INTERVAL_MS")`).
+/// Comments are already stripped from `code`; string/char literals are skipped
+/// for the identifier check, and a bare string literal is not an argument.
+fn healthCheckIntervalConfigured(code: []const u8) bool {
+    return codeHasIdentifier(code, "health_check_interval_ms") or
+        codeHasEnvVarArg(code, "ZENT_POOL_HEALTH_CHECK_INTERVAL_MS");
+}
+
+fn codeHasIdentifier(code: []const u8, ident: []const u8) bool {
+    var i: usize = 0;
+    while (i < code.len) {
+        const c = code[i];
+        if (c == '"' or c == '\'') {
+            i = skipQuotedLiteral(code, i) orelse return false;
+            continue;
+        }
+        if (std.mem.startsWith(u8, code[i..], ident)) {
+            const before_ok = i == 0 or !identChar(code[i - 1]);
+            const end = i + ident.len;
+            const after_ok = end >= code.len or !identChar(code[end]);
+            if (before_ok and after_ok) return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn codeHasEnvVarArg(code: []const u8, env_name: []const u8) bool {
+    var i: usize = 0;
+    while (i < code.len) {
+        const c = code[i];
+        if (c == '\'') {
+            i = skipQuotedLiteral(code, i) orelse return false;
+            continue;
+        }
+        if (c != '"') {
+            i += 1;
+            continue;
+        }
+        var j = i + 1;
+        while (j < code.len) {
+            if (code[j] == '\\') {
+                j += 2;
+                continue;
+            }
+            if (code[j] == '"') break;
+            j += 1;
+        }
+        if (j >= code.len) return false;
+        if (std.mem.eql(u8, code[i + 1 .. j], env_name) and isDirectCallArg(code, i, j + 1)) return true;
+        i = j + 1;
+    }
+    return false;
+}
+
+fn skipQuotedLiteral(code: []const u8, open: usize) ?usize {
+    const quote = code[open];
+    var i = open + 1;
+    while (i < code.len) {
+        if (code[i] == '\\') {
+            i += 2;
+            continue;
+        }
+        if (code[i] == quote) return i + 1;
+        i += 1;
+    }
+    return null;
+}
+
+fn isDirectCallArg(code: []const u8, open_quote: usize, after_quote: usize) bool {
+    var p = open_quote;
+    var saw_prev = false;
+    while (p > 0) {
+        p -= 1;
+        if (!std.ascii.isWhitespace(code[p])) {
+            saw_prev = true;
+            break;
+        }
+    }
+    if (!saw_prev or (code[p] != '(' and code[p] != ',')) return false;
+    var n = after_quote;
+    while (n < code.len and std.ascii.isWhitespace(code[n])) n += 1;
+    return n < code.len and (code[n] == ')' or code[n] == ',');
 }
 
 fn stripComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
@@ -3443,6 +3531,66 @@ test "harden advisory hot-path rules flag log, liveness and cache footguns" {
     try std.testing.expect(report.hasRule("hot-path-log"));
     try std.testing.expect(report.hasRule("borrow-health-check"));
     try std.testing.expectEqual(@as(usize, 0), report.blockingCount());
+}
+
+test "harden borrow-health-check accepts a configured health check interval" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data =
+        \\pub fn main() void {
+        \\    _ = "ZENT_POOL_HEALTH_CHECK_ON_BORROW=true";
+        \\    const cfg = .{ .health_check_interval_ms = 5000 };
+        \\    _ = cfg;
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.hasRule("borrow-health-check"));
+}
+
+test "harden borrow-health-check accepts the interval env var when it is read as a call argument" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data =
+        \\pub fn main() void {
+        \\    _ = "ZENT_POOL_HEALTH_CHECK_ON_BORROW=true";
+        \\    const value = getEnvVarOwned(allocator, "ZENT_POOL_HEALTH_CHECK_INTERVAL_MS");
+        \\    _ = value;
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.hasRule("borrow-health-check"));
+}
+
+test "harden borrow-health-check ignores interval text in strings and comments" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/main.zig", .data =
+        \\pub fn main() void {
+        \\    _ = "ZENT_POOL_HEALTH_CHECK_ON_BORROW=true";
+        \\    _ = "ZENT_POOL_HEALTH_CHECK_INTERVAL_MS=5000";
+        \\    // .health_check_interval_ms = 5000;
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.hasRule("borrow-health-check"));
 }
 
 test "harden writeJson escapes quotes and backslashes into valid JSON" {

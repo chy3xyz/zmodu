@@ -134,6 +134,12 @@ pub const HttpMetricsCollector = struct {
         self.recordRequest(status, duration_seconds);
     }
 
+    /// Record one completed in-flight request in a single call: decrements
+    /// `in_flight` (clamped at 0) and records status + duration.
+    pub fn observe(self: *Self, status: u16, duration_seconds: f64) void {
+        self.endRequest(status, duration_seconds);
+    }
+
     /// Record one request (backward-compatible: counters only, no in_flight).
     pub fn recordRequest(self: *Self, status: u16, duration_seconds: f64) void {
         _ = self.request_count.fetchAdd(1, .monotonic);
@@ -341,6 +347,29 @@ test "HttpMetricsCollector lock-free concurrent updates stay exact" {
     try std.testing.expectEqual(@as(u64, 0), snap.in_flight);
     try std.testing.expect(snap.min_duration_seconds <= 0.0021);
     try std.testing.expect(snap.max_duration_seconds >= 0.0019);
+}
+
+test "HttpMetricsCollector observe pairs in-flight decrement with recording" {
+    var collector = HttpMetricsCollector.init();
+
+    collector.beginRequest();
+    collector.beginRequest();
+    try std.testing.expectEqual(@as(u64, 2), collector.snapshot().in_flight);
+
+    collector.observe(200, 0.025);
+    try std.testing.expectEqual(@as(u64, 1), collector.snapshot().in_flight);
+    try std.testing.expectEqual(@as(u64, 1), collector.snapshot().request_count);
+
+    collector.observe(404, 0.005);
+    // Extra observe without a matching begin must not underflow in_flight.
+    collector.observe(500, 0.001);
+
+    const snap = collector.snapshot();
+    try std.testing.expectEqual(@as(u64, 0), snap.in_flight);
+    try std.testing.expectEqual(@as(u64, 3), snap.request_count);
+    try std.testing.expectEqual(@as(u64, 1), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.success)]);
+    try std.testing.expectEqual(@as(u64, 1), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.client_error)]);
+    try std.testing.expectEqual(@as(u64, 1), snap.status_counts[@backingInt(HttpMetricsCollector.StatusBucket.server_error)]);
 }
 
 test "HttpMetricsCollector zero-request report avoids +inf min duration and guards bad elapsed" {

@@ -38,6 +38,10 @@ pub fn optionsFromZentPool(comptime Options: type, pool: zmodu.app_settings.Zent
         opts.health_check_on_borrow = pool.health_check_on_borrow;
         opts.query_timeout_ms = pool.query_timeout_ms;
     }
+    // zent ≥1.1 only: keep older Options shapes (and tests) compiling.
+    if (@hasField(Options, "health_check_interval_ms")) {
+        opts.health_check_interval_ms = pool.health_check_interval_ms;
+    }
     return opts;
 }
 
@@ -93,6 +97,7 @@ test "optionsFromZentPool production preset shape" {
         max_idle_secs: u32 = 300,
         max_lifetime_secs: u32 = 3600,
         health_check_on_borrow: bool = true,
+        health_check_interval_ms: u64 = 0,
         query_timeout_ms: ?u32 = null,
 
         pub fn productionRecommended() @This() {
@@ -100,6 +105,7 @@ test "optionsFromZentPool production preset shape" {
                 .min_connections = 4,
                 .max_connections = 16,
                 .max_wait_ms = 2000,
+                .health_check_interval_ms = 5000,
             };
         }
 
@@ -120,12 +126,14 @@ test "optionsFromZentPool production preset shape" {
         .max_lifetime_secs = 3600,
         .query_timeout_ms = null,
         .health_check_on_borrow = true,
+        .health_check_interval_ms = 5000,
         .production_preset = true,
     };
     const opts = optionsFromZentPool(Options, zpool);
     try std.testing.expect(opts.min_connections == 4);
     try std.testing.expect(opts.max_connections == 16);
     try std.testing.expect(opts.max_wait_ms == 2000);
+    try std.testing.expectEqual(@as(u64, 5000), opts.health_check_interval_ms);
 }
 
 test "requireFileSqlite rejects memory path" {
@@ -151,6 +159,7 @@ test "optionsFromZentPool clamps zero and inverted pool bounds" {
         .max_lifetime_secs = 3600,
         .query_timeout_ms = null,
         .health_check_on_borrow = true,
+        .health_check_interval_ms = 0,
         .production_preset = false,
     };
     const opts_zero = optionsFromZentPool(Options, zero_pool);
@@ -165,6 +174,7 @@ test "optionsFromZentPool clamps zero and inverted pool bounds" {
         .max_lifetime_secs = 3600,
         .query_timeout_ms = null,
         .health_check_on_borrow = true,
+        .health_check_interval_ms = 0,
         .production_preset = false,
     };
     const opts_inv = optionsFromZentPool(Options, inverted_pool);

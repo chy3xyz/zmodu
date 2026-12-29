@@ -69,9 +69,9 @@ pub fn deinit() void {}
 | Cross-domain side effect | `app.eventBus(T)` or transactional outbox | [EVENTS_DI.md](./EVENTS_DI.md) |
 | Cross-instance messaging | Kafka / RobustMQ (`zmodu.KafkaProducer`) | [DISTRIBUTED.md](../reference/DISTRIBUTED.md) |
 
-Cross-module imports may land only on the other module's public surface. When `Module.public` is empty, that surface is `service.zig`, `api.zig`, `model.zig`, and `events.zig`. `root.zig` is the barrel `main` and tests use to construct a module; another module must not import it, because the barrel may re-export `persistence.zig`. A public file must not re-export a private file as a whole module, including through a local alias (`const persistence = @import("persistence.zig"); pub const store = persistence;`). Re-exporting one declaration is allowed (`pub const Tx = persistence.Tx`). `persistence.zig`, `root.zig`, and `module.zig` stay inside the module, even when `Module.public` or a subdomain `public` list names them. Inside one module, only `service.zig`, `persistence.zig`, `module.zig`, `root.zig`, `test.zig`, and `tests.zig` may import `persistence.zig`; every other file goes through `service.zig`. `@import` may put spaces, a newline, or a comment between the name, `(`, and the path. A cross-module transaction re-exports `Tx` from `service.zig`, and the orchestrating service imports that file.
+Cross-module imports may land only on the other module's public surface. The default surface is `service.zig`, `api.zig`, `model.zig`, and `events.zig`; `Module.public` adds files to that default surface (`public_mode = .extend`), and `.public_mode = .replace` makes a non-empty `Module.public` the whole surface. `root.zig` is the barrel `main` and tests use to construct a module; another module must not import it, because the barrel may re-export `persistence.zig`. A public file must not re-export a private file as a whole module, including through a local alias (`const persistence = @import("persistence.zig"); pub const store = persistence;`). Re-exporting one declaration is allowed (`pub const Tx = persistence.Tx`). A module-level public file may re-export a file already listed in a subdomain's `public` (or named interface) without also repeating it in `Module.public`. `persistence.zig`, `root.zig`, and `module.zig` stay inside the module, even when `Module.public` or a subdomain `public` list names them. `public-decl-missing` / `public-decl-duplicate` report a public list entry that does not exist or is repeated. Inside one module, only `service.zig`, `service_*.zig`, `persistence.zig`, `module.zig`, `root.zig`, `test.zig`, `tests.zig`, `test_*.zig`, `tests_*.zig`, and `*_test.zig` may import `persistence.zig`; every other file goes through the service layer. `@import` and `@embedFile` may put spaces, a newline, or a comment between the name, `(`, and the path. Both are subject to the same public-surface, dependency, and layer checks for `.zig` targets, and the source scan skips comments and string literals (`//`, nested `/* */`, `"..."`, and multiline `\\` strings), so mentioning `@import` in documentation does not produce a finding. A cross-module transaction re-exports `Tx` from `service.zig`, and the orchestrating service imports that file. A private-import `module-private-file` finding lists the target module's actual public surface.
 
-The importing module must list the target in `dependencies`. `zmodu doctor` and `zmodu.modulith.verify` fail on a private file or an undeclared import. `--allow from->to` acknowledges a missing `dependencies` entry. It does not allow a private file. `main`, other `src/*.zig` files, and `src/tests/` are composition roots and may construct persistence directly. A shared directory such as `src/foundation` or `src/business` may import a module only through that module's public surface.
+The importing module must list the target in `dependencies`. `zmodu doctor` and `zmodu.modulith.verify` fail on a private file or an undeclared import. `--allow from->to` acknowledges a missing `dependencies` entry. It does not allow a private file. `main`, other `src/*.zig` files, `src/tests/**`, and wiring directories `src/bootstrap/**`, `src/wiring/**`, and `src/composition/**` are composition roots and may construct persistence directly. Replace the default patterns with `Options.composition_roots` globs, or set them from the CLI with `zmodu doctor --composition-root <glob>` or `zmodu verify --composition-root <glob>` (repeatable). A shared directory such as `src/foundation` or `src/business` may import a module only through that module's public surface.
 
 `allowed_dependencies`, when non-empty, is checked by the comptime module graph, startup validation, and `zmodu doctor`.
 
@@ -93,17 +93,17 @@ pub const info = zmodu.api.Module{
 };
 ```
 
-`Application` startup rejects a repeated name or path, an `allowed` entry that names no subdomain in the same module, a subdomain that allows itself, and a cycle in the `allowed` graph. `allowed_dependencies`, when non-empty, must contain every name in `dependencies`. An `aggregate` path must be relative, unique, and different from every subdomain `path`.
+`Application` startup rejects a repeated name or path, an `allowed` entry that names no subdomain in the same module, a subdomain that allows itself, and a non-mutual cycle in the `allowed` graph. Mutual dependencies are allowed: when every edge on a cycle is reciprocal (for example `engine` allows `dataset` and `dataset` allows `engine`), the cycle is treated as one intentional strongly connected component. A non-mutual cycle is still rejected, and both startup and `zmodu doctor` report the cycle path with a merge suggestion (`a -> b -> c -> a; ... merge these subdomains into one`). `allowed_dependencies`, when non-empty, must contain every name in `dependencies`. An `aggregate` path must be relative, unique, and different from every subdomain `path`.
 
 `zmodu doctor` then reads those literals from `module.zig` and walks the module directory. A file in one subdomain may import another subdomain only when `allowed` names it and the imported file is on that subdomain's `public` list or a named interface. The module root, and each directory listed in `aggregate`, are composition layers. A `.zig` file directly inside one of those directories may import any subdomain, and only that subdomain's public files or named interfaces. `module.zig` and `root.zig` at the module root may still reach subdomain internals. A subdomain file must not import a composition file. A `.zig` file under the module that belongs to no declared path and no aggregate directory is `undeclared-domain-dir`. These findings fail `doctor` (exit 1). Acknowledge one edge with `--allow-domain shop/trade.order->shop/catalog`.
 
-Doctor, `zmodu verify`, `zmodu audit`, `zmodu graph`, and `zmodu.modulith.verify(.{ .root = "." })` discover `module.zig` under `src/modules` and `src/apps`, including nested module directories. A subdomain may list schema names in `owns`. The same name on two subdomains is `schema-owner-conflict`. When any subdomain declares `owns`, a `sql_table_name` or zent `Schema("Name")` under that path must be in the owner's list.
+Doctor, `zmodu verify`, `zmodu audit`, `zmodu graph`, and `zmodu.modulith.verify(.{ .root = "." })` discover `module.zig` under `src/modules` and `src/apps`, including nested module directories. A subdomain may list schema names in `owns`. The same name on two subdomains is `schema-owner-conflict`. When any subdomain declares `owns`, table declarations under that path must be in the owner's list. The scan reads actual declarations (`pub const sql_table_name: ... = "table"` and zent `Schema("Name", ...)` calls) outside comments and string literals; aliases (`pub const table_name = sql_table_name`), member access (`T.sql_table_name`), and dynamically concatenated SQL are ignored, so they no longer trigger `schema-unowned`.
 
 A declaration example lives in [`examples/modulith-domains`](../../examples/modulith-domains/). Tests can call `ModulithTest.verifyProject(allocator, ".")`.
 
-`allowed` may name a subdomain or a named interface (`"catalog.api"`). An interface lists the files that edge may import. `--allow-domain` acknowledges a missing `allowed` entry and still rejects a private file.
+`allowed` may name a subdomain or a named interface (`"catalog.api"`). An interface lists the files that edge may import. Interface names must be non-empty and unique across the module (and must not equal a subdomain name); `interfaces[].files` must be non-empty and must not repeat entries. `public`, `domains[].public`, and `interfaces[].files` are existence declarations: `verify` / `doctor` report `public-decl-missing` (or `public-decl-duplicate`) when an entry does not exist or is repeated, and `interface-decl-invalid` / `interface-duplicate` for invalid interface declarations. Startup validation rejects the same empty/duplicate names and interface file lists; file existence is checked by `verify` / `doctor`. `--allow-domain` acknowledges a missing `allowed` entry and still rejects a private file.
 
-When `publishes` or `listens` is non-empty, each `eventBus` type is checked against the `.publish(` or `.subscribe(` calls that follow that `eventBus(` and precede the next one. A publish of one event does not mark every other bus in the same file.
+When `publishes` or `listens` is non-empty, each `eventBus(T)` type is checked against the `.publish(` or `.subscribe(` calls that follow that `eventBus(` and precede the next one; a publish of one event does not mark every other bus in the same file. Merely acquiring `eventBus(T)` counts as neither a publish nor a subscribe. The same declarations also cover string-event buses: a literal `publish("event_name", ...)` must be listed in `publishes`, and `subscribe("event_name", ...)` in `listens` (`event-undeclared`, blocking). A declared name with no matching typed or string publish/subscribe call reports the advisory `event-declared-unused`. Custom helpers that wrap an event bus cannot be seen through this text scan; call `publish` / `subscribe` with the literal event name (or list the name explicitly) if you want the gate to cover them.
 
 ### 2.5 Designing Subdomain Boundaries
 
@@ -120,6 +120,23 @@ Split by business capability and table ownership, not by technical layer. Keep a
 | Capability reused by several top-level modules | Promote it to a top-level module and list it in `dependencies` |
 
 Keep `public` small (`service.zig`, `api.zig`, `model.zig`); leave `persistence.zig` private. Unlike Spring Modulith nested modules, zmodu subdomains may not import parent composition files (`domain-imports-aggregate`), and composition files may import only subdomain public surfaces — keeping parent `persistence.zig` from leaking through a subdomain.
+
+### 2.6 Baseline Ratchet for Legacy Repositories
+
+A large repository can adopt the boundary gate incrementally. Pass `--baseline <file>` to `zmodu doctor` or `zmodu verify` to acknowledge existing findings while still failing on new ones:
+
+```bash
+zmodu doctor --update-baseline          # write current findings to .zmodu/modulith-baseline.txt (or --baseline file)
+zmodu doctor --baseline .zmodu/modulith-baseline.txt
+zmodu verify --baseline .zmodu/modulith-baseline.txt --fail-on-stale
+```
+
+The baseline is a text file with one canonical key per line and `#` comments; keys are sorted and de-duplicated. The format is `kind|module|from_domain|to_domain|file|target` and deliberately excludes line numbers, so unrelated edits do not churn the file. A missing baseline file is treated as an empty baseline.
+
+- `Report.ok()` fails only on blocking findings whose key is not in the baseline (`Options.baseline_gates = false` disables the gate while still loading metadata).
+- `Report.newFindings(allocator)` returns the unacknowledged findings; `Report.staleFindings(allocator)` returns baseline keys that no longer match any finding. `Report.renderJson` / `Report.kindCounts` expose counts without requiring a CLI.
+- `--fail-on-stale` makes stale entries fail the gate. Without it, the CLI prints them as shrink candidates; remove them or re-run `--update-baseline`.
+- `verify --update-baseline` writes the boundary baseline and reports the `modulith_boundary` check as passing.
 
 ## 3. High-Concurrency Practices
 
@@ -164,6 +181,8 @@ pub fn main(init: std.process.Init) !void {
     defer app.stop();
 }
 ```
+
+Both `ApplicationBuilder.build(...)` and `Application.init(...)` run the comptime `ModuleGraph.validateOrFail` gate on their module tuple: a missing, misspelled, duplicate, internal, disallowed, or cyclic dependency is a compile error before `main` runs. `ApplicationBuilder.buildUnchecked(...)` skips the comptime gate when the module set is assembled dynamically; startup validation (`validateModules`) still runs. To invoke the same gate from a test or from an `Application.init` project without constructing an application, use `zmodu.modulith.validateModuleGraph(&.{ ModuleA, ModuleB })` (or `zmodu.ModuleGraph.analyze` / `validateOrFail`).
 
 ## 5. Per-Application Module State
 
