@@ -39,6 +39,22 @@ description: Encodes current zmodu coding rules for ComptimeRouter routes, Path 
 - 在框架仓库根跑会写文件的 `zmodu module|api|event|health|config`（用 `--dry-run` 或临时目录）。
 - `zig build zmodu -- --test-filter` 以及第二次热缓存 `zig build test` 当作“测过了”。聚焦测试用 `bash scripts/test-fast.sh --filter`；要确实执行用 `--force-run`。
 
+## SQL / data-layer decision card (sqlx vs zent)
+
+- **zmodu + built-in sqlx** (default scaffold, `data.SqlxBackend` / `*data.Client`):
+  - Static single-table CRUD → `data.Repository(T)` / `CrudService` / scaffold templates; model declares `sql_tenant_column`; use `*ForTenant` or explicit `*Unscoped`.
+  - Dynamic conditions → `data.scopedQuery(T, exec, tenant_id)` (comptime column checks, mandatory tenant predicate, bound args); `first/all/count/update/delete` own cleanup. `update`/`delete` refuse tenant-wide writes unless `.unsafeTenantWide()`.
+  - Multi-step write → `backend.withTx(ctx.sqlContext(), R, fn(*sqlx.Transaction) !R)`; inside pass `tx` to `scopedQuery`, never call outer `db.exec`.
+  - Unavoidable raw SQL → `*data.Client` + `?` bound args + `queryRowOptional` / `queryRowPartialOptional` (`NotFound → null`); `// audit: ignore b3 <reason>` only for non-injectable constants.
+  - Stored timestamps → `zmodu.Time.wallClockSeconds(io)`; durations/deadlines use monotonic clock.
+- **zmodu + zent ≥1.2.1** (`zmodu_zent` adapter, `.db = "none"` on zmodu; upstream `AI_SQL_CONTRACT.md（zent 上游）` / `SQL_COOKBOOK.md（zent 上游）`):
+  - Never mix zent transactions with `data.sqlx` transactions; one data layer per app.
+  - Preflight: `zig build export-schema` for logical/physical column names and dialect types; copy golden patterns from `examples/sql_patterns/main.zig` instead of inventing API spellings.
+  - Declarative queries → `zent.codegen.QueryOptions` + `QueryBuilder.apply(opts)` (completion-checked fields, `UnknownField` hints); multi-field writes → `Create/Update/Bulk*.setFields` (`null` writes SQL NULL, not skip).
+  - Request scope → `pool.leaseCtx(&ctx)` + `withStats(&stats)` + `paged()`; tenant scope → `withPrivacyFromCtx` / `zent.scope`; pool via `zmodu_zent.optionsFromZentPool` (`ZENT_POOL_*`).
+  - Raw SQL → one `?` template via `zent.sql_statement.render(dialect, alloc, sql, args)` (`ParamCountMismatch` / `MixedPlaceholders`); raw `driver.query*` / `exec*` require `zent.scope.forClient` + `withClause` / `writeClause` or `// zent-scope: pass-through <reason>`. Never string-interpolate tenant ids.
+  - Verify → `check_sql --preview --param N`, `$ZENT_HOME/scripts/check-ai-sql.sh`, `ai-sql-review.sh`, `zent.sql_testing.withSqliteMemory`; ownership is four-way (`deinitRows`/`deinitRow`, `AllOwned.deinit`, `PagedResult.deinit`, `*In(arena)` only `arena.deinit`).
+
 ## 分层示例
 
 ```zig

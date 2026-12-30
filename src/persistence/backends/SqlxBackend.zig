@@ -118,6 +118,25 @@ pub const SqlxBackend = struct {
             return err;
         };
     }
+
+    /// Run `func` inside one transaction with automatic commit / rollback and
+    /// request-deadline propagation. The callback receives `*sqlx.Transaction`
+    /// (usable directly with `data.scopedQuery(T, tx, tenant_id)`), so it cannot
+    /// accidentally execute statements on the outer `Client` outside the tx.
+    /// Rollback failure is logged at debug level and never masks the main error.
+    pub fn withTx(
+        self: @This(),
+        ctx: sqlx.SqlContext,
+        comptime R: type,
+        comptime func: anytype,
+    ) !R {
+        if (self.ctx.isDone() or ctx.isDone()) return error.Timeout;
+        var tx = try self.beginTx();
+        errdefer tx.rollback() catch |err| std.log.debug("[sqlx] rollback failed: {}", .{err});
+        const value = try func(&tx);
+        try self.commitTx(&tx);
+        return value;
+    }
 };
 
 test "ORM with SqlxBackend end-to-end (sqlite)" {
@@ -257,4 +276,65 @@ test "SqlxBackend transaction methods honor expired SqlContext while rollback st
     try std.testing.expectError(error.Timeout, live_backend.commitTx(&tx));
     // Rollback must still run so the connection is never leaked in an open transaction.
     try live_backend.rollbackTx(&tx);
+}
+
+test "SqlxBackend.withTx commits on success and rolls back on error" {
+    const allocator = std.testing.allocator;
+    const data = @import("../../data.zig");
+
+    const Item = struct {
+        pub const sql_table_name: []const u8 = "wtx_item";
+        pub const sql_tenant_column: ?[]const u8 = "tenant_id";
+        id: i64,
+        tenant_id: i64,
+        status: i64,
+    };
+
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE wtx_item (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, status INTEGER NOT NULL)", &.{});
+    _ = try client.exec("INSERT INTO wtx_item (id, tenant_id, status) VALUES (1, 1, 1)", &.{});
+    const backend = SqlxBackend{ .allocator = allocator, .client = &client };
+
+    const committed = try backend.withTx(.{}, u64, struct {
+        fn run(tx: *sqlx.Transaction) !u64 {
+            var q = data.scopedQuery(Item, tx, 1);
+            defer q.deinit();
+            return try q.set("status", 8).whereEq("id", 1).update();
+        }
+    }.run);
+    try std.testing.expectEqual(@as(u64, 1), committed);
+
+    const rolled_back = backend.withTx(.{}, void, struct {
+        fn run(tx: *sqlx.Transaction) !void {
+            var q = data.scopedQuery(Item, tx, 1);
+            defer q.deinit();
+            _ = try q.set("status", 99).whereEq("id", 1).update();
+            return error.SimulatedFailure;
+        }
+    }.run);
+    try std.testing.expectError(error.SimulatedFailure, rolled_back);
+
+    var check = data.scopedQuery(Item, backend, 1);
+    defer check.deinit();
+    const row = (try check.first()).?;
+    try std.testing.expectEqual(@as(i64, 8), row.status);
+}
+
+test "sqlx.Client.queryRowPartialOptional maps NotFound to null" {
+    const allocator = std.testing.allocator;
+    const Row = struct { id: i64, tenant_id: i64 };
+
+    var client = sqlx.Client.init(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec("CREATE TABLE opt_row (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL)", &.{});
+    _ = try client.exec("INSERT INTO opt_row (id, tenant_id) VALUES (1, 7)", &.{});
+
+    const found = try client.queryRowPartialOptional(Row, "SELECT id, tenant_id FROM opt_row WHERE id = ?", &.{.{ .int = 1 }});
+    try std.testing.expectEqual(@as(i64, 7), found.?.tenant_id);
+    const missing = try client.queryRowPartialOptional(Row, "SELECT id, tenant_id FROM opt_row WHERE id = ?", &.{.{ .int = 2 }});
+    try std.testing.expect(missing == null);
+    const exact = try client.queryRowOptional(Row, "SELECT id, tenant_id FROM opt_row WHERE id = ?", &.{.{ .int = 1 }});
+    try std.testing.expectEqual(@as(i64, 1), exact.?.id);
+    try std.testing.expect((try client.queryRowOptional(Row, "SELECT id, tenant_id FROM opt_row WHERE id = ?", &.{.{ .int = 3 }})) == null);
 }

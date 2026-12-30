@@ -21,6 +21,9 @@ pub const SqlxBackend = @import("persistence/backends/SqlxBackend.zig").SqlxBack
 /// Built on the framework's default backend; new-project ORM choice (zent is a
 /// parallel stack, not a framework dependency) → `docs/reference/ZENT.md` §2.
 pub const Repository = orm.Orm(SqlxBackend).Repository;
+/// Model-aware chainable SQL queries with mandatory tenant scope and bound args.
+pub const ScopedQuery = orm.ScopedQuery;
+pub const scopedQuery = orm.scopedQuery;
 /// Generic CRUD service — entity persistence without passthrough boilerplate.
 pub const CrudService = @import("data/CrudService.zig").CrudService;
 /// Event published by `CrudService` writes — feed a bus or the outbox.

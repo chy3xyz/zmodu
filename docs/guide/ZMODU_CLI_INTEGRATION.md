@@ -214,7 +214,7 @@ The `zmodu ai export-skills` command below exports **product** runtime skills (`
 ./zig-out/bin/zmodu ai openapi --in skills.json --out openapi.json
 # FDE static scan: unbounded agents, private IPs; empty allowlists warn
 ./zig-out/bin/zmodu ai audit
-# zent v1.2.0 generators (CLI lives in a zent git checkout, not the published package)
+# zent v1.2.1 generators (CLI lives in a zent git checkout, not the published package)
 ./zig-out/bin/zmodu zent gen-schema --sql schema.sql -o src/schema.zig
 ./zig-out/bin/zmodu zent check-sql --help
 

@@ -908,7 +908,7 @@ fn lintFile(
         if (std.mem.startsWith(u8, raw_trimmed, "\\\\")) {
             if ((std.mem.eql(u8, file_name, "persistence.zig") or std.mem.eql(u8, file_name, "service.zig")) and !config.disabled.contains("b3")) {
                 if (looksLikeSql(raw_trimmed) and hasNonEmptyStringLiteral(raw_trimmed) and !onlyConstantStringComparisons(raw_trimmed)) {
-                    try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — use ? placeholders with bound args", .{});
+                    try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — bind values with ? (sqlx: data.scopedQuery / queryRowPartialOptional; zent: QueryOptions + QueryBuilder.apply / setFields / zent.sql_statement.render); // audit: ignore b3 <reason> only for non-injectable constants", .{});
                 }
             }
             continue;
@@ -1339,7 +1339,17 @@ fn lintFile(
             if (looksLikeSql(trimmed) and hasNonEmptyStringLiteral(trimmed) and
                 !onlyConstantStringComparisons(trimmed) and !config.disabled.contains("b3"))
             {
-                try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — use ? placeholders with bound args", .{});
+                try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — bind values with ? (sqlx: data.scopedQuery / queryRowPartialOptional; zent: QueryOptions + QueryBuilder.apply / setFields / zent.sql_statement.render); // audit: ignore b3 <reason> only for non-injectable constants", .{});
+            }
+            // b27 — sqlx beginTx must be paired with errdefer rollback (or use
+            // backend.withTx, which owns the lifecycle). Only inspects sqlx
+            // call shapes so zent projects are unaffected.
+            if (std.mem.indexOf(u8, code_line, ".beginTx(") != null and
+                std.mem.indexOf(u8, code_line, "withTx") == null and
+                !config.disabled.contains("b27") and
+                !hasRollbackNearby(scan_content, idx, 12))
+            {
+                try pushViolation(violations, allocator, "b27", rel_path, idx, "sqlx beginTx without a nearby errdefer rollback — prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`", .{});
             }
         }
 
@@ -1483,6 +1493,19 @@ fn lintFile(
             vi += 1;
         }
     }
+}
+
+/// True when a line in [line_no, line_no + window] pairs `errdefer` with
+/// `rollback`. Used by b27 to check manual sqlx transaction teardown.
+fn hasRollbackNearby(content: []const u8, line_no: usize, window: usize) bool {
+    var it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
+    var idx: usize = 0;
+    while (it.next()) |l| : (idx += 1) {
+        if (idx < line_no) continue;
+        if (idx > line_no + window) break;
+        if (std.mem.indexOf(u8, l, "errdefer") != null and std.mem.indexOf(u8, l, "rollback") != null) return true;
+    }
+    return false;
 }
 
 /// Strip an optional UTF-8 BOM at the start of a source buffer.
@@ -2781,6 +2804,18 @@ fn printJson(
     try stdout.flush();
 }
 
+/// Copy-pasteable fix direction for a rule, included in `--json` findings so
+/// AI coding agents can repair violations without reading the full rulebook.
+/// Two-stack aware: sqlx and zent get distinct guidance.
+pub fn fixHint(rule: []const u8) []const u8 {
+    if (std.mem.eql(u8, rule, "b3")) return "sqlx: bind with ? via data.scopedQuery(T, exec, tenant_id).whereEq(...) or queryRowPartialOptional; zent >=1.2.1: QueryOptions + QueryBuilder.apply / setFields, raw SQL via zent.sql_statement.render + zent.scope + check_sql --preview; // audit: ignore b3 <reason> only for non-injectable constants";
+    if (std.mem.eql(u8, rule, "b8")) return "import the target module's public service.zig (or add it to Module.public); never import another module's persistence.zig";
+    if (std.mem.eql(u8, rule, "b22")) return "tenant/user identity comes from JWT aud attr (ctx.tenantId()), then data.scopedQuery(T, backend, tenant_id) / zent withPrivacyFromCtx";
+    if (std.mem.eql(u8, rule, "b23")) return "sqlx: release scanned rows with their owner allocator (defer result.deinit / freeScanned); zent four-way ownership: deinitRows/deinitRow, AllOwned.deinit, PagedResult.deinit, *In(arena) only arena.deinit";
+    if (std.mem.eql(u8, rule, "b27")) return "prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`";
+    return "see .agents/skills/zmodu/SKILL.md and docs/guide/BEST_PRACTICES.md for the exact fix";
+}
+
 /// Build the audit JSON report as an owned string (baseline zeros when not
 /// computed). Shared by the CLI, `zmodu ci` and the MCP server.
 pub fn buildJsonString(
@@ -2807,6 +2842,8 @@ pub fn buildJsonString(
         try appendJsonEscaped(&buf, allocator, v.file);
         try appendPrint(&buf, allocator, ",\"line\":{d},\"message\":", .{v.line});
         try appendJsonEscaped(&buf, allocator, v.message);
+        try buf.appendSlice(allocator, ",\"fix_hint\":");
+        try appendJsonEscaped(&buf, allocator, fixHint(v.rule));
         try buf.append(allocator, '}');
     }
     try appendPrint(&buf, allocator, "],\"baseline\":{{\"added\":{d},\"suppressed\":{d},\"removed\":{d}}}}}\n", .{ baseline.added, baseline.suppressed, baseline.removed });
@@ -3449,6 +3486,32 @@ test "audit line-level ignore comment suppresses that line's violations" {
     try std.testing.expectEqual(@as(usize, 1), rules.get("b10").?);
 }
 
+test "audit b27 flags sqlx beginTx without errdefer rollback" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    try lintFile(allocator, "service.zig", "var tx = try db.beginTx();\ntry tx.exec(\"UPDATE t SET a = ?\", &.{.{ .int = 1 }});\ntry tx.commit();\n", "src/modules/x/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b27", violations.items[0].rule);
+    try std.testing.expect(std.mem.indexOf(u8, violations.items[0].message, "withTx") != null);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    try lintFile(allocator, "service.zig", "var tx = try db.beginTx();\nerrdefer tx.rollback() catch |err| std.log.debug(\"rollback: {}\", .{err});\ntry tx.commit();\n", "src/modules/x/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    try lintFile(allocator, "service.zig", "try backend.withTx(.{}, u64, struct { fn run(tx: *Tx) !u64 { return 1; } }.run);\n", "src/modules/x/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+}
+
 test "audit line-level ignore covers b8 and multiline SQL b3" {
     const allocator = std.testing.allocator;
     var cfg = RuleConfig{};
@@ -3793,6 +3856,10 @@ test "audit buildJsonString and writeBaseline escape quotes, backslashes, and co
     const first = parsed.value.object.get("violations").?.array.items[0].object;
     try std.testing.expectEqualStrings("src\\mod\\\"a\"\x07.zig", first.get("file").?.string);
     try std.testing.expectEqualStrings("err \"code\":0\nnext", first.get("message").?.string);
+    try std.testing.expect(first.get("fix_hint") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixHint("b3"), "data.scopedQuery") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixHint("b3"), "QueryBuilder.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixHint("b27"), "withTx") != null);
 
     const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(dir);

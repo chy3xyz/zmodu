@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### 依赖：zent v1.2.0 → v1.2.1（**破坏性：否**）
+
+- `adapters/zent`、`examples/zent-modulith`、`examples/metaverse-creative` 与文档统一升级锁定至 **zent v1.2.1**（`c13a2d1216de40fd6992609f0cd183215e73647d`，hash `zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be`）；`zmodu zent` CLI 提示同步到 v1.2.1。
+- 按上游 `docs/AI_SQL_CONTRACT.md` / `docs/SQL_COOKBOOK.md` 调整 AI 编程文档与脚本（zent 分支）：`AGENTS.md`、三份 `SKILL.md`、scaffold 生成的 `AGENTS.md` / skills、`zmodu context --json` 的 zent 规则、`audit` b3/b23 的 `fix_hint`、`docs/reference/ZENT.md` §6.5、`docs/guide/BEST_PRACTICES.md`：先 `zig build export-schema`，声明式查询用 `QueryOptions` + `QueryBuilder.apply`，裸 SQL 用 `zent.sql_statement.render` + `zent.scope` + `check_sql --preview` / `check-ai-sql.sh`，结果所有权四选一。
+
 ## [0.46.0] - 2026-12-30
 
 ### 依赖：zent v1.1.1 → v1.2.0（**破坏性：否**）
@@ -7,6 +14,19 @@
 - `adapters/zent`、`examples/zent-modulith`、`examples/metaverse-creative` 与相关文档统一升级锁定至 **zent v1.2.0**（`2f8819aff7b92dc13d31433aa10bd2cafc3936ab`，hash `zent-1.2.0-oiur-7YtRwAmLmQPFBTnxuc0q8IGUWRk8WnZiwWHM4Be`）；`zmodu zent` CLI 提示同步到 v1.2.0。
 - `AppSettings.ZentPool` / `loadZentPool` 新增 `preserve_prepared_on_reset`（`ZENT_POOL_PRESERVE_PREPARED_ON_RESET`，默认 `false`），`zmodu_zent.optionsFromZentPool` 在目标 `Options` 含该字段时（zent ≥1.2）原样映射；PG-only 复用选项，需 borrower 不改 `search_path`/role 且不用 TEMP/DDL；`.env.example` 同步。
 - 最佳实践完善：`docs/guide/BEST_PRACTICES.md` 与 `docs/reference/ZENT.md` §6.5 补充 v1.2.0 的 `QueryBuilder.apply`、`setFields`（`null` 写 SQL NULL 而非跳过）、`Lease` + `QueryStats` + `paged()` 请求路径，以及 `preserve_prepared_on_reset` 边界和 PG `DEALLOCATE ALL` 单回合重置说明。
+
+### AI 开发效率 / SQL 安全护栏（two-stack aware）
+
+- **SQL 决策卡（sqlx vs zent 两栈正交）**：写入 `AGENTS.md`、`.agents/skills/zmodu/SKILL.md`（同步 `.claude`/`.cursor`）与 scaffold 生成的 `AGENTS.md` / skills，明确两栈各自入口与“勿混事务”；`ScopedQuery` 的 comptime 列错误与 `audit` b3 消息均指向对应栈的正确写法。
+- **`ScopedQuery` 危险写护栏**：`update()` / `delete()` 除注入的租户谓词外还要求至少一个业务谓词，否则返回 `error.TenantWideWriteRequiresPredicate`；显式 `.unsafeTenantWide()` 作为一眼可见的逃生口。
+- **`zmodu audit` b27**：检测 sqlx `beginTx()` 附近缺少 `errdefer rollback`（推荐 `SqlxBackend.withTx`），不影响 zent 项目。
+
+### sqlx CRUD ergonomics
+
+- **`data.scopedQuery(T, exec, tenant_id)` / `data.ScopedQuery`**: model-aware chainable SQL over `SqlxBackend` or `*sqlx.Transaction` — comptime column/type validation, mandatory `sql_tenant_column` predicate, bound values collected alongside clauses, allocation-error latching, and terminators `first() !?T`, `all() !QueryResult(T)`, `count() !usize`, `update() !u64`, `delete() !u64` owning their cleanup.
+- **`SqlxBackend.withTx(ctx, R, func)`**: automatic `beginTx` / `commit` / `errdefer rollback` with `SqlContext` deadline propagation; callback receives `*sqlx.Transaction` so statements cannot accidentally use the outer client.
+- **`sqlx.Client.queryRowOptional` / `queryRowPartialOptional`**: map `error.NotFound` to `null` and propagate real DB errors unchanged, eliminating the repeated catch switch in hand-written SQL.
+- Docs updated: `MODULE_LAYERS.md` §3.1.1, `API.md` §17, `BEST_PRACTICES.md` §2.2.
 
 ### Fixes
 

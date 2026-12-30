@@ -31,34 +31,63 @@ pub const Product = struct {
 
 Conventions:
 - Declare `pub const sql_tenant_column: ?[]const u8 = "tenant_id"` on multi-tenant models so unscoped queries fail at compile time unless explicitly calling `*Unscoped` methods.
-- Document string ownership: strings scanned via `queryRowPartial` / `queryRowsPartial` are owned by the caller's allocator; strings from `queryRowPartialBorrowed` are valid only within the `BorrowedRow(T)` scope.
+- Document string ownership: rows from `sqlx.Client.queryRowPartial` / `queryRowsPartial` or `SqlxBackend.queryRow` / `queryRows` own their strings (free scanned string fields with `data.sqlx.freeScanned`, or `QueryResult.deinit`); strings from `queryRowPartialBorrowed` are valid only within the `BorrowedRow(T)` scope.
 - Keep pure domain calculations (such as `available = qty - reserved`) on the model struct rather than in HTTP handlers.
 
 ## 3. Persistence Layer (`persistence.zig`)
 
 ### 3.1 Repository & Query Methods
 
+For standard CRUD on a single table, prefer the generated `data.Repository(T)` over `data.orm.Orm(data.SqlxBackend)` (see [`API.md`](../reference/API.md) §17 and §4.2 below). The hand-written SQL shape below is for custom queries that need their own SQL text; **`Backend` here is `*data.Client` (`sqlx.Client`)**, as in `examples/tenant-shop/`:
+
 ```zig
 pub fn ProductPersistence(comptime Backend: type) type {
     return struct {
-        db: Backend,
+        db: Backend, // *data.Client (sqlx.Client)
 
         pub fn init(db: Backend) @This() {
             return .{ .db = db };
         }
 
         pub fn findById(self: *@This(), tenant_id: i64, id: i64) !?model.Product {
-            return self.db.queryRowPartial(
+            // `queryRowPartialOptional` maps `error.NotFound` to `null` and
+            // propagates real DB errors unchanged (owned strings: caller frees).
+            return self.db.queryRowPartialOptional(
                 model.Product,
                 "SELECT id, tenant_id, name, price_cents, status, created_at, updated_at FROM products WHERE tenant_id = ? AND id = ?",
                 &.{ .{ .int = tenant_id }, .{ .int = id } },
-            ) catch |err| switch (err) {
-                error.NotFound => null,
-                else => err,
-            };
+            );
         }
     };
 };
+```
+
+If your persistence struct holds `data.SqlxBackend` instead of `*data.Client`, the method names differ: `queryRow(T, sql, args) !?T` already maps `error.NotFound` to `null` (no `catch` needed), `queryRows(T, sql, args) !sqlx.QueryResult(T)`, `exec`, `beginTx() !data.sqlx.Transaction`, plus `queryRowPartialBorrowed` for arena-borrowed rows; see `src/persistence/backends/SqlxBackend.zig`.
+
+#### 3.1.1 Model-aware chainable queries (dynamic conditions)
+
+For dynamic filters or hand-written CRUD that must stay tenant-safe, `data.scopedQuery(T, exec, tenant_id)` composes column checks, tenant injection and `?` bound values in one chain; `exec` can be `data.SqlxBackend` or `*data.sqlx.Transaction`. Column names are validated against `T` at comptime, `sql_tenant_column` is required, and terminators own their cleanup:
+
+```zig
+var q = data.scopedQuery(model.Product, self.backend, tenant_id);
+defer q.deinit();
+const one = (try q.whereEq("status", 1).orderBy("id", .desc).first()) orelse return null;
+// first() !?T · all() !sqlx.QueryResult(T) (caller deinit) · count() !usize
+// set("status", 2).whereEq("id", id).update() !u64 · whereEq(...).delete() !u64
+// update() / delete() refuse tenant-wide writes unless `.unsafeTenantWide()` is called
+// (error.TenantWideWriteRequiresPredicate when only the injected tenant predicate exists)
+```
+
+Wrap multi-step writes in `backend.withTx(ctx.sqlContext(), R, fn)` so every statement inside the callback shares one `*data.sqlx.Transaction` and cannot accidentally use the outer client:
+
+```zig
+try self.backend.withTx(ctx.sqlContext(), u64, struct {
+    fn run(tx: *data.sqlx.Transaction) !u64 {
+        var q = data.scopedQuery(model.Product, tx, tenant_id);
+        defer q.deinit();
+        return try q.set("status", 2).whereEq("id", id).update();
+    }
+}.run);
 ```
 
 Naming conventions:
@@ -85,7 +114,7 @@ pub const Tx = struct {
 };
 ```
 
-The sibling module re-exports those helpers from `service.zig` (`pub const Tx = persistence.Tx`). The orchestrating service imports that public file and runs all steps on the same `Transaction`:
+`tx: *data.sqlx.Transaction` is the same type returned by `(*data.Client).beginTx()` and by `data.SqlxBackend.beginTx()` (`SqlxBackend.Tx` is an alias for `sqlx.Transaction`); `tx.queryRow` / `tx.queryRows` additionally take an `allocator`, while `tx.exec` does not. The sibling module re-exports those helpers from `service.zig` (`pub const Tx = persistence.Tx`). The orchestrating service imports that public file and runs all steps on the same `Transaction`:
 
 ```zig
 // inventory/service.zig
@@ -127,12 +156,14 @@ pub fn checkout(self: *Self, cmd: CheckoutCmd) !CheckoutResult {
     var tx = try self.db.beginTx();
     errdefer tx.rollback() catch |err| std.log.err("[order] rollback failed: {}", .{err});
 
-    const now: i64 = @intCast(zmodu.Time.wallClockSeconds(self.io));
+    const now: i64 = zmodu.Time.wallClockSeconds(self.io); // wall clock for persisted timestamps
     const order_id = try order_persist.Tx.insertOrder(&tx, cmd, now);
     try tx.commit();
     return .{ .order_id = order_id };
 }
 ```
+
+`self.io` is the `std.Io` from `std.process.Init.io` or `ctx.io`. Use `Time.wallClockSeconds(io)` for stored timestamps and `Time.monotonicNowSeconds()` / `monotonicNowMilliseconds()` for durations and deadlines. The `errdefer tx.rollback() catch |err| std.log.err(...)` cleanup is intentional: rollback errors must not mask the original failure. For single-callback transactions, `backend.withTx(ctx.sqlContext(), R, fn)` centralizes `beginTx` / `errdefer rollback` / `commit` and request-deadline propagation (§3.1.1).
 
 ### 4.2 Zero-Boilerplate CRUD (`data.CrudService`)
 

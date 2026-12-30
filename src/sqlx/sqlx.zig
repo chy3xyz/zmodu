@@ -6923,6 +6923,25 @@ pub const Client = struct {
     /// (`freeScanned`). For scope-local use prefer `queryRowPartialBorrowed`.
     pub const queryRowPartialOwned = queryRowPartial;
 
+    /// `queryRow` with `error.NotFound` mapped to `null` (other DB errors
+    /// propagate unchanged) — replaces the repeated
+    /// `catch |err| switch (err) { error.NotFound => null, else => err }`.
+    pub fn queryRowOptional(self: *Client, comptime T: type, sql_str: []const u8, args: []const Value) !?T {
+        return self.queryRow(T, sql_str, args) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+    }
+
+    /// Partial-scan equivalent of `queryRowOptional` (owned strings; caller
+    /// frees with `freeScanned` or uses `queryRowPartialBorrowed`).
+    pub fn queryRowPartialOptional(self: *Client, comptime T: type, sql_str: []const u8, args: []const Value) !?T {
+        return self.queryRowPartial(T, sql_str, args) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+    }
+
     /// Arena-borrowed RAII variant of `queryRowPartial`: returns a
     /// `BorrowedRow(T)` that owns the scan arena; `[]const u8` fields point
     /// **into** that arena (no dupe). Missing columns are zeroed as in

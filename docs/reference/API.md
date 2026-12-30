@@ -530,18 +530,44 @@ Consumers: `cron.Scheduler.setLock(lock, ttl_ms)` (key `cron:<job>`) and `data.M
 
 ## 17. Data and repository
 
+`data.Repository(T)` is `data.orm.Orm(data.SqlxBackend).Repository(T)` — a typed CRUD facade over `SqlxBackend` (`src/persistence/Orm.zig`). Construct it from the backend's `Orm` instance:
+
 ```zig
-pub fn Repository(comptime T: type) type {
-    pub fn findById(self: *Self, id: i64) !?T
-    pub fn findByIds(self: *Self, allocator: Allocator, ids: []const i64) !QueryResult(T)  // one round trip
-    pub fn insert(self: *Self, entity: T) !T
-    pub fn insertMany(self: *Self, allocator: Allocator, entities: []const T) !void         // one round trip
-    pub fn upsertMany(self: *Self, allocator: Allocator, entities: []const T, conflict_columns: []const []const u8) !void
-    pub fn update(self: *Self, entity: T) !void
-    pub fn delete(self: *Self, id: i64) !void
-    pub fn findAll(self: *Self, buf: []T) ![]T
-}
+// Application-side persistence shape (illustrative):
+const Persistence = struct {
+    backend: data.SqlxBackend,
+    orm: data.orm.Orm(data.SqlxBackend),
+    fn init(backend: data.SqlxBackend) @This() {
+        return .{ .backend = backend, .orm = .{ .backend = backend } };
+    }
+    fn repo(self: *@This()) data.Repository(model.Product) {
+        return .{ .orm = &self.orm };
+    }
+};
+
+// Representative methods (all take `@This()` by value):
+// findById(id: anytype) !?T          · findByIds(alloc, ids: []const i64) !sqlx.QueryResult(T)
+// findAll() !sqlx.QueryResult(T)     · findPage(page, size) !PageResult(T)
+// insert(entity: T) !T               · insertMany(alloc, entities: []const T) !void
+// upsertMany(alloc, entities, conflict_columns: []const []const u8) !void
+// update(entity: T) !void            · updatePartial(alloc, entity: T) !void
+// updateReturning(entity: T) !u64    · delete(id: anytype) !void · deleteByIdReturning(id) !u64
 ```
+
+**Tenant scope is compile-time enforced.** When `T` declares `pub const sql_tenant_column: ?[]const u8 = "tenant_id"`, calling an unscoped method (`findById`, `findAll`, `insert`, `update`, `delete`, `findPage`, …) is a `@compileError`; use the explicit `*ForTenant` or `*Unscoped` forms instead:
+
+```zig
+var repo = persistence.repo();
+const one = try repo.findByIdForTenant("tenant_id", tenant_id, id);            // !?T
+var page = try repo.findPageFilteredForTenant("tenant_id", alloc, tenant_id, "", &.{}, page_no, size);
+const created = try repo.insertUnscoped(row);                                 // caller pinned row.tenant_id
+const affected = try repo.updateForTenant("tenant_id", tenant_id, row);       // !u64 (0 = missing/other tenant)
+const removed = try repo.deleteForTenant("tenant_id", tenant_id, id);         // !u64
+```
+
+`sqlx.QueryResult(T)` owns its scanned strings: call `defer result.deinit(allocator)` (or `findPage*`'s `PageResult.deinit`). To propagate a request deadline into every statement, construct a scoped `Orm` with `var orm = data.orm.Orm(data.SqlxBackend){ .backend = backend, .ctx = ctx.sqlContext() }` and build the repository from `&orm` (or call `orm.withContext(ctx.sqlContext())`).
+
+For dynamic conditions or hand-written SQL that must remain tenant-safe, `data.scopedQuery(T, exec, tenant_id)` builds a model-aware chain with comptime column checks, automatic `sql_tenant_column` injection and bound arguments; terminators `first() !?T`, `all() !sqlx.QueryResult(T)`, `count() !usize`, `update() !u64`, `delete() !u64` own their cleanup. `update()` / `delete()` require a predicate beyond the injected tenant filter (otherwise `error.TenantWideWriteRequiresPredicate`); `.unsafeTenantWide()` is the explicit escape hatch. Pair it with `backend.withTx(ctx.sqlContext(), R, fn)` for automatic `beginTx`/`commit`/`errdefer rollback` and request-deadline propagation. For raw parameterized SQL, `sqlx.Client` offers `queryRowOptional` / `queryRowPartialOptional` (`error.NotFound → null`, other errors propagate), and `SqlxBackend` offers `queryRow() !?T`, `queryRows()`, `exec()`, `beginTx()` and `*Tx` variants. See [`MODULE_LAYERS.md`](../guide/MODULE_LAYERS.md) §3.
 
 `data.bulk` (`src/sqlx/Bulk.zig`) generates multi-row statements for hand-written SQL: `bulk.insertMany(alloc, &client, table, columns, rows, dialect, .{ .conflict_columns = ... })`. `sqlx.Client`, `sqlx.Transaction` and `SqlxBackend` are all valid exec targets. A conflict suffix renders as `ON CONFLICT (...) DO UPDATE` on SQLite/PostgreSQL and `ON DUPLICATE KEY UPDATE` on MySQL.
 

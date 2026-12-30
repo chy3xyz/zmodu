@@ -1748,6 +1748,435 @@ pub fn Orm(comptime B: type) type {
 
 // ==================== Tests ====================
 
+// ==================== Model-aware chainable queries ====================
+
+fn comptimeColumnExists(comptime T: type, comptime col: []const u8) void {
+    comptime {
+        const meta = Model(T);
+        var found = false;
+        var available: []const u8 = "";
+        for (meta.sql_columns) |c| {
+            if (std.mem.eql(u8, c, col)) found = true;
+            available = available ++ (if (available.len == 0) "" else ", ") ++ c;
+        }
+        if (!found) {
+            @compileError("ScopedQuery: column '" ++ col ++ "' does not exist on model '" ++ @typeName(T) ++ "' (available: " ++ available ++ "; for zent use QueryBuilder.apply / setFields instead)");
+        }
+    }
+}
+
+fn sqlxValueFromOrm(v: anytype) sqlx.Value {
+    return switch (toOrmValue(v)) {
+        .null => .null,
+        .int => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+        .string => |s| .{ .string = s },
+        .bool => |b| .{ .bool = b },
+    };
+}
+
+fn comptimeStructHasField(comptime E: type, comptime name: []const u8) bool {
+    const info = @typeInfo(E);
+    const s = switch (info) {
+        .@"struct" => info.@"struct",
+        .pointer => |p| switch (@typeInfo(p.child)) {
+            .@"struct" => |child| child,
+            else => return false,
+        },
+        else => return false,
+    };
+    var found = false;
+    inline for (s.field_names) |f| {
+        if (std.mem.eql(u8, f, name)) found = true;
+    }
+    return found;
+}
+
+/// Chainable, model-aware query over `E = data.SqlxBackend` or `E = *data.sqlx.Transaction`.
+///
+/// Constructed through `scopedQuery(T, exec, tenant_id)`: when `T` declares
+/// `sql_tenant_column`, the tenant predicate and its first bound value are
+/// injected automatically, so a caller cannot forget the tenant filter or
+/// misorder its `?` arguments. Column names are validated at comptime; chain
+/// methods latch allocation errors and terminators (`first`, `all`, `count`,
+/// `update`, `delete`) surface them and own all cleanup.
+pub fn ScopedQuery(comptime T: type, comptime E: type) type {
+    const meta = Model(T);
+    comptime if (meta.tenant_column == null) {
+        @compileError("ScopedQuery requires `pub const sql_tenant_column: ?[]const u8 = \"tenant_id\";` on model '" ++ @typeName(T) ++ "' (or use data.Repository(T) / zent withPrivacyFromCtx)");
+    };
+    comptime if (!comptimeStructHasField(E, "allocator")) {
+        @compileError("ScopedQuery exec type '" ++ @typeName(E) ++ "' must expose an `allocator` field");
+    };
+
+    return struct {
+        const Self = @This();
+        const tenant_col_sql = comptimeSqlIdent(meta.tenant_column.?);
+        const tenant_where = tenant_col_sql ++ " = ?";
+        const select_cols = comptimeColumnList(meta.sql_columns, meta.fields, meta.camel_case);
+        const is_backend = comptimeStructHasField(E, "client");
+        pub const Order = enum { asc, desc };
+
+        allocator: std.mem.Allocator,
+        exec: E,
+        where_clauses: std.ArrayList([]const u8) = .empty,
+        where_args: std.ArrayList(sqlx.Value) = .empty,
+        set_clauses: std.ArrayList([]const u8) = .empty,
+        set_args: std.ArrayList(sqlx.Value) = .empty,
+        order_col: ?[]const u8 = null,
+        order_desc: bool = false,
+        limit_val: ?usize = null,
+        offset_val: ?usize = null,
+        allow_tenant_wide: bool = false,
+        pending_error: ?std.mem.Allocator.Error = null,
+
+        pub fn init(exec: E, tenant_id: i64) Self {
+            var q = Self{ .allocator = exec.allocator, .exec = exec };
+            comptime {
+                const tenant_col = meta.tenant_column.?;
+                comptimeColumnExists(T, tenant_col);
+            }
+            q.appendWhere(tenant_where, .{ .int = tenant_id });
+            return q;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.where_clauses.deinit(self.allocator);
+            self.where_args.deinit(self.allocator);
+            self.set_clauses.deinit(self.allocator);
+            self.set_args.deinit(self.allocator);
+            self.* = undefined;
+        }
+
+        fn latch(self: *Self, err: std.mem.Allocator.Error) void {
+            if (self.pending_error == null) self.pending_error = err;
+        }
+
+        fn checkPending(self: *const Self) !void {
+            if (self.pending_error) |err| return err;
+        }
+
+        fn appendWhere(self: *Self, clause: []const u8, value: sqlx.Value) void {
+            self.where_clauses.append(self.allocator, clause) catch |err| {
+                self.latch(err);
+                return;
+            };
+            self.where_args.append(self.allocator, value) catch |err| self.latch(err);
+        }
+
+        /// Add a comptime-checked equality predicate and bind its value in the
+        /// same call: `whereEq("status", 1)` → `status = ?` + `.{ .int = 1 }`.
+        pub fn whereEq(self: *Self, comptime col: []const u8, value: anytype) *Self {
+            comptime {
+                comptimeColumnExists(T, col);
+            }
+            const clause = comptime comptimeSqlIdent(col) ++ " = ?";
+            self.appendWhere(clause, sqlxValueFromOrm(value));
+            return self;
+        }
+
+        /// Add a `SET` assignment for `update()`; values are bound before WHERE
+        /// arguments regardless of the order `whereEq` / `set` were chained.
+        pub fn set(self: *Self, comptime col: []const u8, value: anytype) *Self {
+            comptime {
+                comptimeColumnExists(T, col);
+            }
+            const clause = comptime comptimeSqlIdent(col) ++ " = ?";
+            self.set_clauses.append(self.allocator, clause) catch |err| {
+                self.latch(err);
+                return self;
+            };
+            self.set_args.append(self.allocator, sqlxValueFromOrm(value)) catch |err| self.latch(err);
+            return self;
+        }
+
+        pub fn orderBy(self: *Self, comptime col: []const u8, dir: Order) *Self {
+            comptime {
+                comptimeColumnExists(T, col);
+            }
+            self.order_col = comptime comptimeSqlIdent(col);
+            self.order_desc = dir == .desc;
+            return self;
+        }
+
+        pub fn limit(self: *Self, n: usize) *Self {
+            self.limit_val = n;
+            return self;
+        }
+
+        pub fn offset(self: *Self, n: usize) *Self {
+            self.offset_val = n;
+            return self;
+        }
+
+        /// Deliberate escape hatch for tenant-wide UPDATE / DELETE. By default
+        /// both terminators require at least one predicate beyond the injected
+        /// tenant filter, so an AI-generated `.delete()` cannot wipe a tenant.
+        pub fn unsafeTenantWide(self: *Self) *Self {
+            self.allow_tenant_wide = true;
+            return self;
+        }
+
+        fn checkWriteScope(self: *const Self) !void {
+            // Index 0 is always the constructor's tenant predicate.
+            if (!self.allow_tenant_wide and self.where_clauses.items.len <= 1) {
+                return error.TenantWideWriteRequiresPredicate;
+            }
+        }
+
+        fn buildWhere(self: *const Self, buf: *std.ArrayList(u8)) !void {
+            try buf.appendSlice(self.allocator, " WHERE ");
+            for (self.where_clauses.items, 0..) |clause, i| {
+                if (i > 0) try buf.appendSlice(self.allocator, " AND ");
+                try buf.appendSlice(self.allocator, clause);
+            }
+        }
+
+        fn buildArgs(self: *const Self, include_set: bool) ![]sqlx.Value {
+            var out = std.ArrayList(sqlx.Value).empty;
+            errdefer out.deinit(self.allocator);
+            if (include_set) try out.appendSlice(self.allocator, self.set_args.items);
+            try out.appendSlice(self.allocator, self.where_args.items);
+            return out.toOwnedSlice(self.allocator);
+        }
+
+        fn buildSelectSql(self: *const Self, force_one: bool) ![]u8 {
+            var buf = std.ArrayList(u8).empty;
+            errdefer buf.deinit(self.allocator);
+            try buf.appendSlice(self.allocator, "SELECT ");
+            try buf.appendSlice(self.allocator, select_cols);
+            try buf.appendSlice(self.allocator, " FROM ");
+            try buf.appendSlice(self.allocator, comptimeSqlIdent(meta.table_name));
+            try self.buildWhere(&buf);
+            if (self.order_col) |col| {
+                try buf.appendSlice(self.allocator, " ORDER BY ");
+                try buf.appendSlice(self.allocator, col);
+                try buf.appendSlice(self.allocator, if (self.order_desc) " DESC" else " ASC");
+            }
+            const lim = if (force_one) 1 else self.limit_val;
+            if (lim) |n| try buf.print(self.allocator, " LIMIT {d}", .{n});
+            if (self.offset_val) |n| try buf.print(self.allocator, " OFFSET {d}", .{n});
+            return buf.toOwnedSlice(self.allocator);
+        }
+
+        fn rawQuery(self: *const Self, sql: []const u8, args: []const sqlx.Value) !sqlx.Rows {
+            if (is_backend) {
+                if (self.exec.ctx.isDone()) return error.Timeout;
+                return self.exec.client.query(sql, args);
+            } else {
+                return self.exec.*.query(self.allocator, sql, args);
+            }
+        }
+
+        fn rawExec(self: *const Self, sql: []const u8, args: []const sqlx.Value) !sqlx.ExecResult {
+            if (is_backend) {
+                return self.exec.client.execCtx(self.exec.ctx, sql, args);
+            } else {
+                return self.exec.*.exec(sql, args);
+            }
+        }
+
+        /// First matching row, or `null` (NotFound is handled internally).
+        pub fn first(self: *const Self) !?T {
+            try self.checkPending();
+            const sql = try self.buildSelectSql(true);
+            defer self.allocator.free(sql);
+            const args = try self.buildArgs(false);
+            defer self.allocator.free(args);
+            var rows = try self.rawQuery(sql, args);
+            defer rows.deinit();
+            if (rows.rows.len == 0) return null;
+            return try rows.rows[0].scan(self.allocator, T);
+        }
+
+        /// All matching rows; caller owns `QueryResult.deinit(allocator)`.
+        pub fn all(self: *const Self) !sqlx.QueryResult(T) {
+            try self.checkPending();
+            const sql = try self.buildSelectSql(false);
+            defer self.allocator.free(sql);
+            const args = try self.buildArgs(false);
+            defer self.allocator.free(args);
+            var rows = try self.rawQuery(sql, args);
+            return sqlx.scanRowsToOwned(T, &rows, false) catch |err| {
+                rows.deinit();
+                return err;
+            };
+        }
+
+        pub fn count(self: *const Self) !usize {
+            try self.checkPending();
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(self.allocator);
+            try buf.appendSlice(self.allocator, "SELECT COUNT(*) AS n FROM ");
+            try buf.appendSlice(self.allocator, comptimeSqlIdent(meta.table_name));
+            try self.buildWhere(&buf);
+            const args = try self.buildArgs(false);
+            defer self.allocator.free(args);
+            var rows = try self.rawQuery(buf.items, args);
+            defer rows.deinit();
+            if (rows.rows.len == 0) return 0;
+            var row = rows.rows[0];
+            const v = row.get("n") orelse return 0;
+            return switch (v) {
+                .int => |i| if (i > 0) @intCast(i) else 0,
+                .string => |s| std.fmt.parseInt(usize, s, 10) catch 0,
+                else => 0,
+            };
+        }
+
+        /// Execute an UPDATE built from `set(...)` + `whereEq(...)`; returns affected rows.
+        /// Requires a non-tenant predicate unless `.unsafeTenantWide()` was called.
+        pub fn update(self: *const Self) !u64 {
+            try self.checkPending();
+            if (self.set_clauses.items.len == 0) return error.NoFieldsToUpdate;
+            try self.checkWriteScope();
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(self.allocator);
+            try buf.appendSlice(self.allocator, "UPDATE ");
+            try buf.appendSlice(self.allocator, comptimeSqlIdent(meta.table_name));
+            try buf.appendSlice(self.allocator, " SET ");
+            for (self.set_clauses.items, 0..) |clause, i| {
+                if (i > 0) try buf.appendSlice(self.allocator, ", ");
+                try buf.appendSlice(self.allocator, clause);
+            }
+            try self.buildWhere(&buf);
+            const args = try self.buildArgs(true);
+            defer self.allocator.free(args);
+            const res = try self.rawExec(buf.items, args);
+            return res.rows_affected;
+        }
+
+        /// Execute a DELETE scoped by the tenant + chained predicates; returns affected rows.
+        /// Requires a non-tenant predicate unless `.unsafeTenantWide()` was called.
+        pub fn delete(self: *const Self) !u64 {
+            try self.checkPending();
+            try self.checkWriteScope();
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(self.allocator);
+            try buf.appendSlice(self.allocator, "DELETE FROM ");
+            try buf.appendSlice(self.allocator, comptimeSqlIdent(meta.table_name));
+            try self.buildWhere(&buf);
+            const args = try self.buildArgs(false);
+            defer self.allocator.free(args);
+            const res = try self.rawExec(buf.items, args);
+            return res.rows_affected;
+        }
+    };
+}
+
+/// Start a tenant-scoped chain on `exec` (`data.SqlxBackend` or `*data.sqlx.Transaction`).
+/// `defer q.deinit()` releases the accumulated clauses and bound values.
+pub fn scopedQuery(comptime T: type, exec: anytype, tenant_id: i64) ScopedQuery(T, @TypeOf(exec)) {
+    return ScopedQuery(T, @TypeOf(exec)).init(exec, tenant_id);
+}
+
+test "ScopedQuery chain enforces tenant scope and binds values (sqlite)" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const Item = struct {
+        pub const sql_table_name: []const u8 = "sq_item";
+        pub const sql_tenant_column: ?[]const u8 = "tenant_id";
+        id: i64,
+        tenant_id: i64,
+        name: []const u8,
+        status: i64,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        "CREATE TABLE sq_item (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, name TEXT NOT NULL, status INTEGER NOT NULL)",
+        &.{},
+    );
+    _ = try client.exec(
+        "INSERT INTO sq_item (id, tenant_id, name, status) VALUES (1, 1, 'a', 1), (2, 1, 'b', 2), (3, 2, 'c', 1)",
+        &.{},
+    );
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+
+    var q = data.scopedQuery(Item, backend, 1);
+    defer q.deinit();
+    const first = (try q.whereEq("status", 1).orderBy("id", .desc).first()).?;
+    defer allocator.free(first.name);
+    try std.testing.expectEqual(@as(i64, 1), first.id);
+
+    var q_offset = data.scopedQuery(Item, backend, 1);
+    defer q_offset.deinit();
+    const second = (try q_offset.orderBy("id", .asc).offset(1).first()).?;
+    defer allocator.free(second.name);
+    try std.testing.expectEqual(@as(i64, 2), second.id);
+
+    var q_count = data.scopedQuery(Item, backend, 1);
+    defer q_count.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try q_count.count());
+
+    var q_all = data.scopedQuery(Item, backend, 1);
+    defer q_all.deinit();
+    var rows = try q_all.orderBy("id", .asc).all();
+    defer rows.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+
+    // SET args are bound before WHERE args; cross-tenant update affects 0 rows.
+    var q_update = data.scopedQuery(Item, backend, 1);
+    defer q_update.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try q_update.set("status", 9).whereEq("id", 2).update());
+    var q_cross = data.scopedQuery(Item, backend, 2);
+    defer q_cross.deinit();
+    try std.testing.expectEqual(@as(u64, 0), try q_cross.set("status", 9).whereEq("id", 1).update());
+
+    var q_verify = data.scopedQuery(Item, backend, 1);
+    defer q_verify.deinit();
+    const updated = (try q_verify.whereEq("id", 2).first()).?;
+    defer allocator.free(updated.name);
+    try std.testing.expectEqual(@as(i64, 9), updated.status);
+
+    // A tenant-only DELETE / UPDATE is refused unless explicitly marked wide.
+    var q_wide = data.scopedQuery(Item, backend, 1);
+    defer q_wide.deinit();
+    try std.testing.expectError(error.TenantWideWriteRequiresPredicate, q_wide.delete());
+    try std.testing.expectError(error.TenantWideWriteRequiresPredicate, q_wide.set("status", 0).update());
+
+    var q_delete = data.scopedQuery(Item, backend, 1);
+    defer q_delete.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try q_delete.unsafeTenantWide().delete());
+}
+
+test "ScopedQuery works on a sqlx.Transaction" {
+    const allocator = std.testing.allocator;
+    const data = @import("../data.zig");
+
+    const Item = struct {
+        pub const sql_table_name: []const u8 = "sq_tx_item";
+        pub const sql_tenant_column: ?[]const u8 = "tenant_id";
+        id: i64,
+        tenant_id: i64,
+        status: i64,
+    };
+
+    var client = try data.Client.open(allocator, std.testing.io, .{ .driver = .sqlite, .sqlite_path = ":memory:" });
+    defer client.deinit();
+    _ = try client.exec(
+        "CREATE TABLE sq_tx_item (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, status INTEGER NOT NULL)",
+        &.{},
+    );
+    _ = try client.exec("INSERT INTO sq_tx_item (id, tenant_id, status) VALUES (1, 1, 1), (2, 2, 1)", &.{});
+    const backend = data.SqlxBackend{ .allocator = allocator, .client = &client };
+
+    var tx = try client.beginTx();
+    {
+        var q = data.scopedQuery(Item, &tx, 1);
+        defer q.deinit();
+        try std.testing.expectEqual(@as(u64, 1), try q.set("status", 7).whereEq("id", 1).update());
+    }
+    try tx.commit();
+
+    var q = data.scopedQuery(Item, backend, 1);
+    defer q.deinit();
+    const row = (try q.first()).?;
+    try std.testing.expectEqual(@as(i64, 7), row.status);
+}
+
 test "Model metadata extraction" {
     const User = struct {
         pub const sql_table_name: []const u8 = "users";

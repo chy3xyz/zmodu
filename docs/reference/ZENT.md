@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v1.2.0** (pinned by both examples and `adapters/zent`), zmodu **v0.45.0+**, Zig **0.17.1**
+- zent **v1.2.1** (pinned by both examples and `adapters/zent`), zmodu **v0.46.0+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -293,6 +293,13 @@ Rules that prevent subtle bugs:
 - `paged()` folds `COUNT(*) OVER()` into the page statement for eligible single-table reads (fallback `Count()` + `All()`), and saturates overflowing offsets instead of panicking.
 - Prepared statements across connection releases: PostgreSQL `resetSession` now folds `DEALLOCATE ALL` into one round trip; if pooled borrowers never change `search_path`/role and never use TEMP objects or DDL, `ZENT_POOL_PRESERVE_PREPARED_ON_RESET=true` (mapped to `Options.preserve_prepared_on_reset` by `optionsFromZentPool`) reuses cached statements across leases. Keep the default `false` otherwise to avoid stale relation OIDs; SQLite already preserves, MySQL cannot.
 
+**zent ≥1.2.1 — AI SQL contract (upstream `AI_SQL_CONTRACT.md（zent 上游）` / `SQL_COOKBOOK.md（zent 上游）`):**
+
+- Before writing SQL, get the machine-readable schema snapshot (`zig build export-schema` / `zent.graph.doc_exporter.toJsonDoc`) instead of grepping physical column names.
+- Use `zent.codegen.QueryOptions` as the named option bag for `QueryBuilder.apply(opts)` (completion-checked fields; `UnknownField` shows the closest declared field); copy golden patterns from `examples/sql_patterns/main.zig` / `SQL_COOKBOOK.md` instead of inventing API spellings.
+- For unavoidable raw SQL, write one `?` template and call `zent.sql_statement.render(dialect, alloc, template, args)` (PG `$N` translation + `ParamCountMismatch` / `MixedPlaceholders`), and scope raw `driver.query*` / `exec*` through `zent.scope.forClient` + `withClause` / `writeClause` (legit pass-through: `// zent-scope: pass-through <reason>`). Never string-interpolate tenant ids.
+- Verify offline first: `check_sql --preview --sql "…" --param N`, then `$ZENT_HOME/scripts/check-ai-sql.sh` / `ai-sql-review.sh`, and `zent.sql_testing.withSqliteMemory` for leak-checked SQL tests (published zent package omits `examples/` / `scripts/`, so those CLIs live in a zent checkout via `ZENT_HOME`).
+
 ## 7. Schema and edges
 
 ```zig
@@ -377,8 +384,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.0#2f8819aff7b92dc13d31433aa10bd2cafc3936ab",
-    .hash = "zent-1.2.0-oiur-7YtRwAmLmQPFBTnxuc0q8IGUWRk8WnZiwWHM4Be",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.1#c13a2d1216de40fd6992609f0cd183215e73647d",
+    .hash = "zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be",
 },
 ```
 
@@ -396,7 +403,7 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` and `zig-pkg/` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v1.0.0 → v1.1.0 → v1.1.1 → v1.2.0 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
+Upgrade procedure: change the pin → delete `.zig-cache` and `zig-pkg/` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v1.0.0 → v1.1.0 → v1.1.1 → v1.2.0 → v1.2.1 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
 
 ## Adapter (`zmodu_zent`)
 
@@ -404,7 +411,7 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 
 ```zon
 .zmodu = .{ .path = "…" },
-.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.0#2f8819aff7b92dc13d31433aa10bd2cafc3936ab", .hash = "zent-1.2.0-oiur-7YtRwAmLmQPFBTnxuc0q8IGUWRk8WnZiwWHM4Be" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.1#c13a2d1216de40fd6992609f0cd183215e73647d", .hash = "zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be" },
 .zmodu_zent = .{ .path = "…/adapters/zent" },
 ```
 
@@ -427,10 +434,10 @@ Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`in
 
 ### zent CLI via `zmodu zent`
 
-zent v1.2.0 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
+zent v1.2.1 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
 
 ```bash
-# After `zig build` in a zent v1.2.0 checkout:
+# After `zig build` in a zent v1.2.1 checkout:
 export ZENT_HOME=/path/to/zent
 # or point at the binaries directly:
 # export ZENT_GEN_SCHEMA=/path/to/zent/zig-out/bin/gen_schema
@@ -480,6 +487,7 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v1.2.1 | **AI SQL contract + portable raw-SQL rendering + offline preview/lint** — `AI_SQL_CONTRACT.md（zent 上游）` and `SQL_COOKBOOK.md（zent 上游）`; `zent.sql_statement.render(dialect, alloc, "… ? …", args)` translates `?` → `$N` on PostgreSQL and checks `error.ParamCountMismatch` / `error.MixedPlaceholders`; `check_sql --preview`, `scripts/check-ai-sql.sh`, `scripts/ai-sql-review.sh`, `zig build export-schema` (`toJsonDoc`) and `zent.sql_testing.withSqliteMemory`; `zent.codegen.QueryOptions` for completion-checked `QueryBuilder.apply` + `UnknownField` closest-name hints; `$` inside PG identifiers no longer fakes mixed placeholders. | Non-breaking from v1.2.0. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild. For AI-written SQL, follow the zent branch of the SQL decision card (`zmodu context --json` / `.agents/skills/zmodu/SKILL.md`): export schema JSON first, use `QueryOptions`, `render` + `zent.scope` for raw SQL, and run offline preview / scope lint. |
 | v1.2.0 | **`QueryBuilder.apply` + `setFields` + PG prepared-cache reset fix** — `apply` configures runtime query options from one struct (`where`, `where_entql`, `order_by`, `group_by`, `having`, `limit`, `offset`, `distinct`, `with_trashed`, `for_update*`, `timeout_ms`, `stats`), skipping `null` optionals and rejecting unknown fields at comptime; `Create` / `Update` / `BulkInsert` / `BulkUpdate` `setFields` sets multiple entity fields via `setFieldValue`; PG `resetSession` folds `DEALLOCATE ALL` into the existing cleanup round trip (1 instead of N+1). `ConnPool.Options.preserve_prepared_on_reset` (default `false`, PG only) keeps cached named statements across release resets; SQLite already preserves, MySQL cannot. | Non-breaking from v1.1.1. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild. For PG pools with stable `search_path`/role and no TEMP objects/DDL, opt into `ZENT_POOL_PRESERVE_PREPARED_ON_RESET=true` via `optionsFromZentPool`; keep `false` by default. |
 | v1.1.1 | **Pool metric monotonicity + lease ping timestamp** — `ConnPool.Stats.cache_*` (and `zent_pool_prepare_*` / `zent_pool_statement_*` counters) retire closed connections' counters into lifetime totals so exported `*_total` series never go backwards on idle reap, max-lifetime eviction, or dead-connection drop; `Lease.asDriver().ping()` now stamps `last_health_check_at`, so `last_health_check_age_ms` and `health_check_interval_ms` observe explicit lease pings. | Non-breaking from v1.1.0. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild; no code change required. |
 | v1.1.0 | **Per-request query accounting + pool observability + windowed `paged()`** — `sql_driver.QueryStats` + `.withStats(&stats)` on every builder (`Query`, `Create`, `BulkInsert`, `Update`, `Delete`, `BulkUpdate`, `BulkDelete`), `driver.retryTxCtx`; `QueryBuilder.paged()` folds `COUNT(*) OVER()` into one statement where eligible (fallback `Count`+`All`), overflowing `Page()`/`paged()` offsets saturate; `ConnPool.Options.health_check_interval_ms` (default `0`; `productionRecommended()` sets `5_000`), `Stats` adds `ping_total` / `last_health_check_age_ms` / prepared-cache counters, `Metrics.onBorrowHold` / `onSlowQuery`, `sql_pool_metrics.Bridge` emits the new `zent_pool_*` / `zent_slow_query_*` families; slow-query metrics cover `Lease` and pooled transactions. | Non-breaking from v1.0.0. Repin, delete `.zig-cache`, rebuild. Adopt `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` (or `productionRecommended()`), attach `withStats` per request, and scrape the new bridge metrics. |

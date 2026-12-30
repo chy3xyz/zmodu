@@ -40,6 +40,7 @@ const graph_mod = @import("module_graph");
 const doctor_mod = @import("doctor.zig");
 const harden_mod = @import("harden.zig");
 const runtime_mod = @import("runtime.zig");
+const context_mod = @import("context.zig");
 const ci_mod = @import("ci.zig");
 const saas_mod = @import("saas.zig");
 const market_mod = @import("market.zig");
@@ -78,6 +79,7 @@ const Command = enum {
     market,
     deadcode,
     runtime,
+    context,
     help,
     version,
 };
@@ -328,7 +330,7 @@ const zmodu_zon_url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v" ++ 
 /// "expected .hash = ..." hint is printed verbatim. (`zig fetch <the same url>`
 /// prints the same string directly and is what was used for the last refresh —
 /// `--fetch` alone did not surface the hint unless the dependency was built.)
-const zmodu_zon_hash = "zmodu-0.45.0-gBUSK8cW2QC2nCu5QBfNpP-5DvivsY1wQxxfNaDFQlWT";
+const zmodu_zon_hash = "zmodu-0.46.0-gBUSK0M92QCNGNCCOJrWo6T58Fx9nDTUAfj-3RreepaK";
 
 comptime {
     // The pinned hash can only be computed **after** the tag for its version
@@ -453,6 +455,7 @@ fn runCommand(io: std.Io, allocator: std.mem.Allocator, command: Command, cmd_ar
         .market => cmdMarket(io, allocator, cmd_args),
         .deadcode => cmdDeadcode(io, allocator, cmd_args),
         .runtime => cmdRuntime(io, allocator, cmd_args),
+        .context => cmdContext(io, allocator, cmd_args),
         .help => {
             if (cmd_args.len != 0) {
                 std.log.err("`zmodu help` does not accept arguments (got {d}).", .{cmd_args.len});
@@ -577,6 +580,7 @@ fn parseCommand(cmd: []const u8) ?Command {
     if (std.mem.eql(u8, cmd, "zent")) return .zent;
     if (std.mem.eql(u8, cmd, "deadcode")) return .deadcode;
     if (std.mem.eql(u8, cmd, "runtime")) return .runtime;
+    if (std.mem.eql(u8, cmd, "context")) return .context;
     if (std.mem.eql(u8, cmd, "help")) return .help;
     if (std.mem.eql(u8, cmd, "version")) return .version;
     if (std.mem.eql(u8, cmd, "--help")) return .help;
@@ -622,6 +626,8 @@ fn printUsage() void {
         \\  deadcode          Scan for unused declarations (dead code)
         \\  runtime [dir]     Static runtime wiring: workers + capacities, primitives,
         \\                    timer sites, recorder/trace, clock (--json)
+        \\  context [dir]     Machine-readable project map: data stack, modules,
+        \\                    rules, templates and gates (for AI agents / MCP)
         \\  generate <t>   Alias: generate module|event|api|orm [...]
         \\  help            Show help
         \\  version         Show version
@@ -1021,6 +1027,12 @@ fn cmdRuntime(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8
     if (code != 0) std.process.exit(code);
 }
 
+/// `zmodu context [dir]` — JSON project map for AI agents.
+fn cmdContext(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) void {
+    const code = context_mod.run(io, allocator, args);
+    if (code != 0) std.process.exit(code);
+}
+
 /// `zmodu saas <model.json> [--out <dir>] [--tenant-column <col>] [--dialect <sqlite|postgres|mysql>] [--dry-run] [--force]`
 /// — emit an org-scoped schema from a business model and feed it to the
 /// canonical `zmodu orm` pipeline (model/persistence/service/api + routes).
@@ -1150,6 +1162,7 @@ test "cli submodule coverage gates (saas + market + audit + doctor + verify)" {
     _ = @import("doctor.zig");
     _ = @import("harden.zig");
     _ = @import("runtime.zig");
+    _ = @import("context.zig");
     // Without this, verify.zig's tests are not part of the test graph at all
     // (nothing else in it is referenced from a test) and silently never run.
     _ = @import("verify.zig");
@@ -1840,6 +1853,7 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.appendSlice(allocator, "pub fn build(b: *std.Build) void {\n");
     try buf.appendSlice(allocator, "    const target = b.standardTargetOptions(.{});\n");
     try buf.appendSlice(allocator, "    const optimize = b.standardOptimizeOption(.{});\n");
+    try buf.appendSlice(allocator, "    const test_force_run = b.option(bool, \"test-force-run\", \"Re-execute test binaries even when Zig cached a passing run\") orelse false;\n");
     try buf.appendSlice(allocator, "\n");
     try buf.print(allocator, "    // Default derived from the scaffold DSN; override with `-Ddb=<drivers>`.\n", .{});
     try buf.print(allocator, "    const db_link = b.option([]const u8, \"db\", \"SQLx drivers to link: sqlite|postgres|mysql|all (comma-list ok)\") orelse \"{s}\";\n", .{db_link});
@@ -1891,6 +1905,7 @@ fn generateBuildZig(allocator: std.mem.Allocator, project_name: []const u8, db_l
     try buf.appendSlice(allocator, "    });\n");
     try buf.appendSlice(allocator, "\n");
     try buf.appendSlice(allocator, "    const run_unit_tests = b.addRunArtifact(unit_tests);\n");
+    try buf.appendSlice(allocator, "    if (test_force_run) run_unit_tests.has_side_effects = true;\n");
     try buf.appendSlice(allocator, "    const test_step = b.step(\"test\", \"Run unit tests\");\n");
     try buf.appendSlice(allocator, "    test_step.dependOn(&run_unit_tests.step);\n");
     try buf.appendSlice(allocator, "}\n");
@@ -2236,10 +2251,10 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\
         \\## Verify after every change:
         \\```
-        \\zig build && zig build test
-        \\zmodu doctor
-        \\zmodu harden
+        \\bash scripts/dev.sh   # fmt + build + forced tests + doctor + harden + audit --json
         \\```
+        \\AI entry points: `zmodu context --json` (project map: stack, modules, rules,
+        \\templates, gates) and `.zmodu/templates/*.zig` (copy & fill, never invent APIs).
         \\
         \\## Digital Life (.life/)
         \\
@@ -2258,6 +2273,8 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\| Router.scope | http.Router.scope(...).get/post/ws | Runtime route registration (outside catalog) |
         \\| SqlxBackend | zmodu.data.SqlxBackend | DB backend |
         \\| Repository(T) | zmodu.data.Repository(T) | Typed ORM repo |
+        \\| scopedQuery(T, exec, tid) | zmodu.data.scopedQuery | Tenant-safe chainable SQL |
+        \\| withTx | zmodu.data.SqlxBackend.withTx | Auto commit/rollback + ctx deadline |
         \\| HealthEndpoint | zmodu.HealthEndpoint | Health checks |
         \\| EventBus(T) | zmodu.EventBus(T) | Typed event bus |
         \\| Application | zmodu.Application | App lifecycle |
@@ -2266,6 +2283,11 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\| BufferPool | zmodu.im.BufferPool | Shared 4KB buffer pool |
         \\| Tool | zmodu.ai.Tool | Agent-callable function |
         \\| SkillRegistry | zmodu.ai.SkillRegistry | Tool registry + dispatch |
+        \\
+        \\## SQL decision card (sqlx vs zent)
+        \\Two orthogonal data stacks — never mix their transactions:
+        \\- **Built-in sqlx** (this scaffold): `Repository(T)` / `ScopedQuery(T, exec, tenant_id)` / `SqlxBackend.withTx(ctx.sqlContext(), R, fn)`; model declares `sql_tenant_column`; `update`/`delete` need a non-tenant predicate or `.unsafeTenantWide()`; raw SQL uses `?` bound args + `queryRowOptional` / `queryRowPartialOptional`.
+        \\- **zent ≥1.2.1** (`zmodu_zent`, `.db = "none"` on zmodu): `zig build export-schema` + `zent.codegen.QueryOptions` / `QueryBuilder.apply` / `setFields` / `paged()` / `withStats(&stats)` / `withPrivacyFromCtx` / `optionsFromZentPool`; raw SQL uses one `?` template via `zent.sql_statement.render` + `zent.scope` + `check_sql --preview` / `check-ai-sql.sh`.
         \\
         \\## IM Module (--with-websocket)
         \\
@@ -8887,8 +8909,9 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
 
     try appendOptionalModuleSchemas(io, allocator, project_dir, sopts, gen_opts);
 
-    // 13. Generate agent skills (.claude/.cursor/.agents)
+    // 13. Generate agent skills (.claude/.cursor/.agents) + AI templates / dev loop
     try generateClaudeSkills(io, allocator, project_dir, gen_opts);
+    try generateAiScaffolding(io, allocator, project_dir, gen_opts);
 
     if (!sopts.dry_run) {
         formatGeneratedTree(io, allocator, project_dir);
@@ -11758,6 +11781,106 @@ fn mirrorAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const 
     }
 }
 
+/// AI coding aids: copy-pasteable, compile-oriented templates plus a one-command
+/// verification loop. `zmodu context --json` advertises these exact paths.
+fn generateAiScaffolding(io: std.Io, allocator: std.mem.Allocator, project_dir: []const u8, gen_opts: GenOptions) !void {
+    const tpl_dir = try allocator.print("{s}/.zmodu/templates", .{project_dir});
+    defer allocator.free(tpl_dir);
+    try ensureDirGen(io, tpl_dir, gen_opts);
+
+    const files = [_]struct { name: []const u8, body: []const u8 }{
+        .{ .name = "module.zig", .body =
+        \\const std = @import("std");
+        \\const zmodu = @import("zmodu");
+        \\
+        \\pub const info = zmodu.api.Module{
+        \\    .name = "<module>",
+        \\    .description = "<what this module owns>",
+        \\    .dependencies = &.{},
+        \\};
+        \\
+        \\pub fn init() !void {}
+        \\pub fn deinit() void {}
+        \\
+        },
+        .{ .name = "route.zig", .body =
+        \\const std = @import("std");
+        \\const http = @import("zmodu").http;
+        \\
+        \\pub const State = struct { /* service pointer from main.zig */ };
+        \\pub const module_name = "<module>";
+        \\pub const nest = .{"<path>"};
+        \\
+        \\pub const routes = [_]http.RouteSpec(State){
+        \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .permission = "<module>:read" } },
+        \\};
+        \\
+        \\fn getOne(ctx: *http.Context, _: *State) !void {
+        \\    const id = try ctx.paramInt(i64, "id");
+        \\    const raw = ctx.tenantId() orelse return http.respondErr(ctx, error.Unauthorized);
+        \\    const tenant_id = std.fmt.parseInt(i64, raw, 10) catch return http.respondErr(ctx, error.Unauthorized);
+        \\    _ = .{ id, tenant_id };
+        \\    try ctx.jsonStruct(200, .{ .ok = true });
+        \\}
+        \\
+        },
+        .{ .name = "transaction.zig", .body =
+        \\// Built-in sqlx stack: tenant-scoped multi-step write inside one tx.
+        \\const data = @import("zmodu").data;
+        \\const model = @import("model.zig");
+        \\
+        \\pub fn updateStatus(backend: data.SqlxBackend, budget: data.sqlx.SqlContext, tenant_id: i64, id: i64, status: i64) !u64 {
+        \\    return try backend.withTx(budget, u64, struct {
+        \\        fn run(tx: *data.sqlx.Transaction) !u64 {
+        \\            var q = data.scopedQuery(model.Entity, tx, tenant_id);
+        \\            defer q.deinit();
+        \\            return try q.set("status", status).whereEq("id", id).update();
+        \\        }
+        \\    }.run);
+        \\}
+        \\
+        },
+        .{ .name = "test.zig", .body =
+        \\const std = @import("std");
+        \\const http = @import("zmodu").http;
+        \\const Testkit = @import("zmodu").http.Testkit;
+        \\
+        \\// Use Testkit.dispatch with signBearerToken + openMemorySqlite; assert
+        \\// tenant B cannot read tenant A's rows (401/403/404 as appropriate).
+        \\test "<module>: tenant isolation" {
+        \\    _ = Testkit;
+        \\    _ = http;
+        \\}
+        \\
+        },
+    };
+    for (files) |f| {
+        const path = try std.fs.path.join(allocator, &.{ tpl_dir, f.name });
+        defer allocator.free(path);
+        try safeWrite(io, allocator, path, f.body, gen_opts);
+    }
+
+    const script_dir = try allocator.print("{s}/scripts", .{project_dir});
+    defer allocator.free(script_dir);
+    try ensureDirGen(io, script_dir, gen_opts);
+    const dev_path = try allocator.print("{s}/dev.sh", .{script_dir});
+    defer allocator.free(dev_path);
+    try safeWrite(io, allocator, dev_path,
+        \\#!/usr/bin/env bash
+        \\# One-command AI verification loop (forces real test execution, never cached replay).
+        \\# Run with `bash scripts/dev.sh` (generated scripts are written 0644).
+        \\set -euo pipefail
+        \\cd "$(dirname "$0")/.."
+        \\zig fmt --check src build.zig
+        \\zig build
+        \\zig build test -Dtest-force-run=true
+        \\zmodu doctor
+        \\zmodu harden
+        \\zmodu audit --json
+        \\
+    , gen_opts);
+}
+
 fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
     const skills_dir = try allocator.print("{s}/.claude/skills", .{out_dir});
     defer allocator.free(skills_dir);
@@ -11795,6 +11918,13 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\- Entropy: `std.Io.randomSecure(io, buf)`.
         \\- Call `productionProfile` before routes. Uploads go through `UploadGuard`.
         \\- Deliver with `zig build test`, `zmodu doctor`, and `zmodu harden`.
+        \\
+        \\## SQL decision card (built-in sqlx stack)
+        \\- Static single-table CRUD → `data.Repository(T)` / scaffold templates; model declares `sql_tenant_column`, use `*ForTenant` or explicit `*Unscoped`.
+        \\- Dynamic conditions → `data.scopedQuery(T, exec, tenant_id)` (comptime column checks, mandatory tenant filter, bound args; `update`/`delete` need a non-tenant predicate or `.unsafeTenantWide()`).
+        \\- Multi-step write → `backend.withTx(ctx.sqlContext(), R, fn(*sqlx.Transaction) !R)`; inside pass `tx` to `scopedQuery`, never call outer `db.exec`.
+        \\- Unavoidable raw SQL → `*data.Client` + `?` bound args + `queryRowOptional` / `queryRowPartialOptional`; `// audit: ignore b3 <reason>` only for non-injectable constants.
+        \\- If this app instead adopts `zmodu_zent` (separate stack, `.db = "none"` on zmodu): use `QueryOptions` + `QueryBuilder.apply` / `setFields` / `paged()` / `withPrivacyFromCtx`, raw SQL via `zent.sql_statement.render` + `zent.scope`, and never mix zent transactions with `data.sqlx`.
         \\
         \\## Forbidden
         \\- `registerRoutes`, `resolve(ctx)`, `group.get("/path")`, `@ptrCast(ctx.user_data)`
