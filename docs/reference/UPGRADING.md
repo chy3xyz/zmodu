@@ -598,7 +598,7 @@ if (try rt.cancelTimerSync(id)) { ... }  // true = pending at call time
 
 ## v0.27.0
 
-- `zmodu audit` and `zmodu ci` audit nested modules (`src/modules/a/b/…`, including `--with-agent` output). Re-run `zmodu audit .` after upgrading and fix new findings; use `// audit: ignore <rule>` for a false positive.
+- `zmodu audit` and `zmodu ci` audit nested modules (`src/modules/a/b/…`, including `--with-agent` output). Re-run `zmodu audit .` after upgrading and fix new findings; use `// audit: ignore <rule>` for a false positive (on Zig `\\` multiline string lines such as SQL, use `-- audit: ignore <rule>` — a real SQL comment, since `//` cannot appear there).
 - Route state comes from `ctx.state(T)`, which returns `error.NoRouteState` instead of letting `orelse unreachable` become UB in ReleaseFast.
 
 ```zig

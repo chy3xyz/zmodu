@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixes
+
+- **#44 — comptime module graph quota**: `ModuleGraph.analyze` now sets `@setEvalBranchQuota(EvalQuota.forUnits(modules.len))` before its O(n²) `inline for` loops, so 46+ (tested with 64) module graphs compile through `validateModuleGraph` / `Application.init` without caller-side `@setEvalBranchQuota`.
+- **#45 — `// audit: ignore b8`**: moved `prior_count` to the top of `lintFile` so b8 cross-module import findings also honour same-line exemptions.
+- **#46 — multiline SQL b3 exemption**: `lineHasIgnore` now accepts `-- audit: ignore <rule>` on Zig `\\` multiline string lines (SQL comments), alongside `// audit: ignore` on normal lines.
+
 ## [0.45.0] - 2026-12-29
 
 ### 依赖：zent v1.0.0 → v1.1.1（含 v1.1.0，**破坏性：否**）

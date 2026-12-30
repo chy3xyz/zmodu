@@ -832,6 +832,9 @@ fn lintFile(
     config: *const RuleConfig,
     violations: *std.ArrayList(Violation),
 ) !void {
+    // Row count before ANY rule in this call emits (b8 included) — line-level
+    // exemption filtering below only touches violations this invocation produced.
+    const prior_count = violations.items.len;
     if (!config.disabled.contains("b8")) {
         try lintCrossModuleImports(allocator, rel_path, content, violations);
     }
@@ -839,9 +842,6 @@ fn lintFile(
     const scan_content = stripUtf8Bom(content);
     var lines = std.mem.splitScalar(u8, scan_content, '\n');
     var idx: usize = 1;
-    // Row count before this call — line-level exemption filtering below only
-    // touches violations this invocation produced.
-    const prior_count = violations.items.len;
     // Reusable scratch buffer for string-literal-stripped code checks (never
     // borrowed across iterations).
     var code_buf = std.ArrayList(u8).empty;
@@ -1469,8 +1469,8 @@ fn lintFile(
 
     // Line-level exemptions: a source line ending with `// audit: ignore`
     // (all rules) or `// audit: ignore b13,b17` (specific rules) drops the
-    // violations reported for that exact line — the precise alternative to
-    // rule-level `--disable` (too broad) and baseline absorption (noisy).
+    // violations reported for that exact line — or `-- audit: ignore ...`
+    // inside a `\\` multiline string line, where Zig `//` comments cannot go.
     // Only violations added by THIS call are considered (violations is shared
     // across lintFile calls; a later content must not re-judge earlier rows).
     var vi: usize = prior_count;
@@ -1587,15 +1587,22 @@ fn stripStringLiterals(allocator: std.mem.Allocator, line: []const u8, buf: *std
 
 /// True when the source `line_no` (1-based, in `content`) carries an
 /// `// audit: ignore` comment covering `rule` — bare marker ignores all rules.
+/// Zig multiline string lines (`\\...`) cannot hold a Zig `//` comment, so they
+/// accept the SQL comment `-- audit: ignore` instead (only that exact marker;
+/// ordinary `--` SQL comments never suppress a finding).
 fn lineHasIgnore(content: []const u8, line_no: usize, rule: []const u8) bool {
     var it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
     var idx: usize = 1;
     while (it.next()) |l| : (idx += 1) {
         if (idx != line_no) continue;
-        const comment_start = findLineComment(l) orelse return false;
-        const comment = l[comment_start..];
-        const cpos = std.mem.indexOf(u8, comment, "// audit: ignore") orelse return false;
-        const rest = std.mem.trim(u8, comment[cpos + "// audit: ignore".len ..], " \t\r");
+        const multiline_str = std.mem.startsWith(u8, std.mem.trimStart(u8, l, " \t"), "\\\\");
+        const marker = if (multiline_str) "-- audit: ignore" else "// audit: ignore";
+        const comment = if (findLineComment(l)) |start| l[start..] else blk: {
+            if (!multiline_str) return false;
+            break :blk l;
+        };
+        const cpos = std.mem.indexOf(u8, comment, marker) orelse return false;
+        const rest = std.mem.trim(u8, comment[cpos + marker.len ..], " \t\r");
         if (rest.len == 0) return true;
         var rit = std.mem.tokenizeAny(u8, rest, ", \t\r");
         while (rit.next()) |r| {
@@ -3440,6 +3447,38 @@ test "audit line-level ignore comment suppresses that line's violations" {
         gop.value_ptr.* += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), rules.get("b10").?);
+}
+
+test "audit line-level ignore covers b8 and multiline SQL b3" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    // #45: b8 is emitted before the old prior_count snapshot, so same-line
+    // `// audit: ignore b8` must now suppress it.
+    try lintFile(allocator, "service.zig", "const b = @import(\"../b/private.zig\"); // audit: ignore b8\n", "src/modules/a/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+    try lintFile(allocator, "service.zig", "const b = @import(\"../b/private.zig\");\n", "src/modules/a/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b8", violations.items[0].rule);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // #46: a Zig `\\` multiline SQL line cannot hold a `//` comment, so
+    // `-- audit: ignore b3` (a real SQL comment) exempts that exact line.
+    try lintFile(allocator, "persistence.zig", "const sql =\n    \\\\ SELECT TO_CHAR(d, 'YYYY-MM') FROM t -- audit: ignore b3\n;\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+    // An ordinary SQL comment must never suppress the finding.
+    try lintFile(allocator, "persistence.zig", "const sql =\n    \\\\ SELECT TO_CHAR(d, 'YYYY-MM') FROM t -- note\n;\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b3", violations.items[0].rule);
 }
 
 test "audit b10 flags empty catch bodies that open on a later line" {

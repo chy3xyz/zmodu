@@ -135,6 +135,11 @@ pub const Report = struct {
 /// Written entirely as comptime value concatenation (no runtime loops, no local
 /// buffers escaping): a `@compileError` is only as good as the analysis behind it.
 pub inline fn analyze(comptime modules: []const type, comptime limits: Limits) Report {
+    // The O(n²) comptime inline loops below (duplicate-name check, cycle DFS)
+    // walk n² pairs; without a scale-aware quota a 46-module graph already
+    // exceeds Zig's default 1000 backwards branches. `findCycle` sets the same
+    // formula, so the innermost quota never narrows this one.
+    @setEvalBranchQuota(EvalQuota.forUnits(modules.len));
     const nodes = collect(modules);
 
     var findings: []const Finding = &.{};
@@ -849,4 +854,27 @@ test "ModuleGraph: analyzeRuntime does not leak on OOM across all finding kinds"
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
+}
+
+fn QuotaModule(comptime i: usize) type {
+    return struct {
+        pub const info = .{
+            .name = "m" ++ std.fmt.comptimePrint("{d}", .{i}),
+            .description = "comptime quota regression",
+            .dependencies = &.{},
+            .is_internal = false,
+            .allowed_dependencies = &.{},
+        };
+    };
+}
+
+test "ModuleGraph: 64-module comptime graph stays within EvalQuota" {
+    const modules = comptime blk: {
+        var arr: [64]type = undefined;
+        for (0..64) |i| arr[i] = QuotaModule(i);
+        break :blk arr;
+    };
+    const report = comptime analyze(&modules, .{});
+    try std.testing.expectEqual(@as(usize, 64), report.nodes.len);
+    try std.testing.expect(report.ok()); // isolated modules produce only advisory orphans
 }
