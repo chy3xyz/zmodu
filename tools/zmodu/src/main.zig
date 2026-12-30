@@ -330,7 +330,7 @@ const zmodu_zon_url = "https://github.com/chy3xyz/zmodu/archive/refs/tags/v" ++ 
 /// "expected .hash = ..." hint is printed verbatim. (`zig fetch <the same url>`
 /// prints the same string directly and is what was used for the last refresh —
 /// `--fetch` alone did not surface the hint unless the dependency was built.)
-const zmodu_zon_hash = "zmodu-0.46.0-gBUSK0M92QCNGNCCOJrWo6T58Fx9nDTUAfj-3RreepaK";
+const zmodu_zon_hash = "zmodu-0.47.0-gBUSKxQb2gADCumlqIEawQMifgd3bONQCcP0o7Vsieo8";
 
 comptime {
     // The pinned hash can only be computed **after** the tag for its version
