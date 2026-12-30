@@ -8722,6 +8722,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
         \\# ZENT_POOL_MAX_WAIT_MS=0
         \\# ZENT_POOL_HEALTH_CHECK_ON_BORROW=true
         \\# ZENT_POOL_HEALTH_CHECK_INTERVAL_MS=5000   # zent >=1.1; 0 = ping every borrow
+        \\# ZENT_POOL_PRESERVE_PREPARED_ON_RESET=false # zent >=1.2; PG only, stable search_path/role/no TEMP/DDL
         \\
         \\# Redis / cache
         \\REDIS_HOST=127.0.0.1

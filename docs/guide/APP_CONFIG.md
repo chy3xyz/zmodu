@@ -40,6 +40,7 @@
 | `ZENT_POOL_QUERY_TIMEOUT_MS` | `query_timeout_ms` | 空 = `null`（驱动默认） | |
 | `ZENT_POOL_HEALTH_CHECK_ON_BORROW` | `health_check_on_borrow` | `true` | 规范名（与 zent BEST_PRACTICES 一致）；短别名 `ZENT_POOL_HEALTH_CHECK` 仍可读 |
 | `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` | `health_check_interval_ms` | preset：`5000`；否则 `0` | zent ≥1.1：距离上次健康检查不足该间隔时跳过 borrow ping；`0` = 每次 borrow 都 ping |
+| `ZENT_POOL_PRESERVE_PREPARED_ON_RESET` | `preserve_prepared_on_reset` | `false` | zent ≥1.2，**仅 PostgreSQL**：复用 release reset 后的命名 prepared statement；仅当 borrower 不改 `search_path`/role 且不用 TEMP 对象/DDL 时开启，否则保持 `false` 避免陈旧 relation OID |
 | `DB_REPLICA_URL` / `PG_REPLICA_DSN` | ReadWritePool 副本 | `""` | `loadReplicaDsn`；URI 与 libpq conninfo 二选一拼写 |
 
 `:memory:` SQLite **不要**开多连接池（每连接独立库）。文件/网络库用 `loadZentPool` + `ConnPool.init`。

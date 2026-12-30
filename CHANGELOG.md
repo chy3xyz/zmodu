@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### 依赖：zent v1.1.1 → v1.2.0（**破坏性：否**）
+
+- `adapters/zent`、`examples/zent-modulith`、`examples/metaverse-creative` 与相关文档统一升级锁定至 **zent v1.2.0**（`2f8819aff7b92dc13d31433aa10bd2cafc3936ab`，hash `zent-1.2.0-oiur-7YtRwAmLmQPFBTnxuc0q8IGUWRk8WnZiwWHM4Be`）；`zmodu zent` CLI 提示同步到 v1.2.0。
+- `AppSettings.ZentPool` / `loadZentPool` 新增 `preserve_prepared_on_reset`（`ZENT_POOL_PRESERVE_PREPARED_ON_RESET`，默认 `false`），`zmodu_zent.optionsFromZentPool` 在目标 `Options` 含该字段时（zent ≥1.2）原样映射；PG-only 复用选项，需 borrower 不改 `search_path`/role 且不用 TEMP/DDL；`.env.example` 同步。
+- 最佳实践完善：`docs/guide/BEST_PRACTICES.md` 与 `docs/reference/ZENT.md` §6.5 补充 v1.2.0 的 `QueryBuilder.apply`、`setFields`（`null` 写 SQL NULL 而非跳过）、`Lease` + `QueryStats` + `paged()` 请求路径，以及 `preserve_prepared_on_reset` 边界和 PG `DEALLOCATE ALL` 单回合重置说明。
+
 ### Fixes
 
 - **#44 — comptime module graph quota**: `ModuleGraph.analyze` now sets `@setEvalBranchQuota(EvalQuota.forUnits(modules.len))` before its O(n²) `inline for` loops, so 46+ (tested with 64) module graphs compile through `validateModuleGraph` / `Application.init` without caller-side `@setEvalBranchQuota`.

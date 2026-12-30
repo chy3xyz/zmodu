@@ -213,6 +213,10 @@ pub const ZentPool = struct {
     /// (zent ≥1.1 `Options.health_check_interval_ms`). `0` pings every borrow;
     /// `ZENT_POOL_PRESET=production` matches zent's 5000 ms recommendation.
     health_check_interval_ms: u64,
+    /// Zent ≥1.2 `ConnPool.Options.preserve_prepared_on_reset` (PostgreSQL only).
+    /// Default false (evict cached statements on release reset); opt in only when
+    /// borrowers never change search_path/role or use TEMP objects / DDL.
+    preserve_prepared_on_reset: bool,
     /// True when `ZENT_POOL_PRESET=production` (or alias `prod`).
     production_preset: bool,
 };
@@ -259,6 +263,7 @@ pub fn loadZentPool(env: *const EnvMap) ZentPool {
         .query_timeout_ms = query_timeout_ms,
         .health_check_on_borrow = health,
         .health_check_interval_ms = parseU64(env, "ZENT_POOL_HEALTH_CHECK_INTERVAL_MS", def_health_interval),
+        .preserve_prepared_on_reset = parseBool(env, "ZENT_POOL_PRESERVE_PREPARED_ON_RESET", false),
         .production_preset = production,
     };
 }
@@ -1014,6 +1019,16 @@ test "zent pool health check interval defaults and env override" {
     try std.testing.expectEqual(@as(u64, 2_500), loadZentPool(&env).health_check_interval_ms);
     try env.put("ZENT_POOL_PRESET", "production");
     try std.testing.expectEqual(@as(u64, 2_500), loadZentPool(&env).health_check_interval_ms);
+}
+
+test "zent pool preserve_prepared_on_reset defaults false and honours env" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(!loadZentPool(&env).preserve_prepared_on_reset);
+    try env.put("ZENT_POOL_PRESET", "production");
+    try std.testing.expect(!loadZentPool(&env).preserve_prepared_on_reset);
+    try env.put("ZENT_POOL_PRESERVE_PREPARED_ON_RESET", "true");
+    try std.testing.expect(loadZentPool(&env).preserve_prepared_on_reset);
 }
 
 test "zent pool max falls back to DB_MAX_OPEN" {

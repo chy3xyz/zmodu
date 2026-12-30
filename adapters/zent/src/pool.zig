@@ -42,6 +42,10 @@ pub fn optionsFromZentPool(comptime Options: type, pool: zmodu.app_settings.Zent
     if (@hasField(Options, "health_check_interval_ms")) {
         opts.health_check_interval_ms = pool.health_check_interval_ms;
     }
+    // zent ≥1.2 only (PostgreSQL opt-in): keep older Options shapes compiling.
+    if (@hasField(Options, "preserve_prepared_on_reset")) {
+        opts.preserve_prepared_on_reset = pool.preserve_prepared_on_reset;
+    }
     return opts;
 }
 
@@ -98,6 +102,7 @@ test "optionsFromZentPool production preset shape" {
         max_lifetime_secs: u32 = 3600,
         health_check_on_borrow: bool = true,
         health_check_interval_ms: u64 = 0,
+        preserve_prepared_on_reset: bool = false,
         query_timeout_ms: ?u32 = null,
 
         pub fn productionRecommended() @This() {
@@ -127,6 +132,7 @@ test "optionsFromZentPool production preset shape" {
         .query_timeout_ms = null,
         .health_check_on_borrow = true,
         .health_check_interval_ms = 5000,
+        .preserve_prepared_on_reset = true,
         .production_preset = true,
     };
     const opts = optionsFromZentPool(Options, zpool);
@@ -134,6 +140,7 @@ test "optionsFromZentPool production preset shape" {
     try std.testing.expect(opts.max_connections == 16);
     try std.testing.expect(opts.max_wait_ms == 2000);
     try std.testing.expectEqual(@as(u64, 5000), opts.health_check_interval_ms);
+    try std.testing.expect(opts.preserve_prepared_on_reset);
 }
 
 test "requireFileSqlite rejects memory path" {
@@ -160,6 +167,7 @@ test "optionsFromZentPool clamps zero and inverted pool bounds" {
         .query_timeout_ms = null,
         .health_check_on_borrow = true,
         .health_check_interval_ms = 0,
+        .preserve_prepared_on_reset = false,
         .production_preset = false,
     };
     const opts_zero = optionsFromZentPool(Options, zero_pool);
@@ -175,6 +183,7 @@ test "optionsFromZentPool clamps zero and inverted pool bounds" {
         .query_timeout_ms = null,
         .health_check_on_borrow = true,
         .health_check_interval_ms = 0,
+        .preserve_prepared_on_reset = false,
         .production_preset = false,
     };
     const opts_inv = optionsFromZentPool(Options, inverted_pool);

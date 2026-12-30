@@ -62,6 +62,8 @@ Every domain module under `src/modules/<name>/` separates concerns across five f
 
 **zent handler checklist (adapter):** `installStdLog` + `installZentErrorMap` at startup → `withPrivacyFromCtx` per request → typed `Query` / `ScanStrict` → `respondScan` or `respondMasked`. Never mix `Scan` ownership with `ScanIn` arenas. Full recipes: [`ZENT.md`](../reference/ZENT.md) §4.7 / §6 / § Adapter.
 
+**zent ≥1.2 request path:** one request-scoped `Lease` holds the connection and prepared-statement cache; attach one `QueryStats` for query count/duration and emit the `zent_pool_*` / `zent_slow_query_*` bridge metrics. Configure runtime options with `QueryBuilder.apply(...)` (`null` optional fields are skipped, unknown fields are a compile error; discard the builder with `defer q.deinit()` on error), fold totals with `paged()` where eligible, and use `setFields()` for multi-field writes (remember `null` writes SQL NULL rather than skipping; strings stay borrowed until `Save()`). Configure pool health checks with `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` (`production` preset → 5000 ms); on PostgreSQL, `ZENT_POOL_PRESERVE_PREPARED_ON_RESET=true` is an opt-in only when borrowers never change `search_path`/role or use TEMP objects/DDL, otherwise keep the default evict-on-reset. See [`ZENT.md`](../reference/ZENT.md) §6.2 / §6.3 / §6.5.
+
 ### 2.3 Propagating Request Deadlines to SQL
 
 `Server.Config.request_timeout_ms` bounds handler execution time, but a slow query will continue running unless the SQL layer receives the deadline. Pass `ctx.sqlContext()` to ORM or SQLx calls:
