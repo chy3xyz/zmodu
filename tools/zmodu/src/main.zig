@@ -41,6 +41,7 @@ const doctor_mod = @import("doctor.zig");
 const harden_mod = @import("harden.zig");
 const runtime_mod = @import("runtime.zig");
 const context_mod = @import("context.zig");
+const ai_templates = @import("ai_templates.zig");
 const ci_mod = @import("ci.zig");
 const saas_mod = @import("saas.zig");
 const market_mod = @import("market.zig");
@@ -1163,6 +1164,7 @@ test "cli submodule coverage gates (saas + market + audit + doctor + verify)" {
     _ = @import("harden.zig");
     _ = @import("runtime.zig");
     _ = @import("context.zig");
+    _ = @import("ai_templates.zig");
     // Without this, verify.zig's tests are not part of the test graph at all
     // (nothing else in it is referenced from a test) and silently never run.
     _ = @import("verify.zig");
@@ -11788,76 +11790,12 @@ fn generateAiScaffolding(io: std.Io, allocator: std.mem.Allocator, project_dir: 
     defer allocator.free(tpl_dir);
     try ensureDirGen(io, tpl_dir, gen_opts);
 
-    const files = [_]struct { name: []const u8, body: []const u8 }{
-        .{ .name = "module.zig", .body =
-        \\const std = @import("std");
-        \\const zmodu = @import("zmodu");
-        \\
-        \\pub const info = zmodu.api.Module{
-        \\    .name = "<module>",
-        \\    .description = "<what this module owns>",
-        \\    .dependencies = &.{},
-        \\};
-        \\
-        \\pub fn init() !void {}
-        \\pub fn deinit() void {}
-        \\
-        },
-        .{ .name = "route.zig", .body =
-        \\const std = @import("std");
-        \\const http = @import("zmodu").http;
-        \\
-        \\pub const State = struct { /* service pointer from main.zig */ };
-        \\pub const module_name = "<module>";
-        \\pub const nest = .{"<path>"};
-        \\
-        \\pub const routes = [_]http.RouteSpec(State){
-        \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .permission = "<module>:read" } },
-        \\};
-        \\
-        \\fn getOne(ctx: *http.Context, _: *State) !void {
-        \\    const id = try ctx.paramInt(i64, "id");
-        \\    const raw = ctx.tenantId() orelse return http.respondErr(ctx, error.Unauthorized);
-        \\    const tenant_id = std.fmt.parseInt(i64, raw, 10) catch return http.respondErr(ctx, error.Unauthorized);
-        \\    _ = .{ id, tenant_id };
-        \\    try ctx.jsonStruct(200, .{ .ok = true });
-        \\}
-        \\
-        },
-        .{ .name = "transaction.zig", .body =
-        \\// Built-in sqlx stack: tenant-scoped multi-step write inside one tx.
-        \\const data = @import("zmodu").data;
-        \\const model = @import("model.zig");
-        \\
-        \\pub fn updateStatus(backend: data.SqlxBackend, budget: data.sqlx.SqlContext, tenant_id: i64, id: i64, status: i64) !u64 {
-        \\    return try backend.withTx(budget, u64, struct {
-        \\        fn run(tx: *data.sqlx.Transaction) !u64 {
-        \\            var q = data.scopedQuery(model.Entity, tx, tenant_id);
-        \\            defer q.deinit();
-        \\            return try q.set("status", status).whereEq("id", id).update();
-        \\        }
-        \\    }.run);
-        \\}
-        \\
-        },
-        .{ .name = "test.zig", .body =
-        \\const std = @import("std");
-        \\const http = @import("zmodu").http;
-        \\const Testkit = @import("zmodu").http.Testkit;
-        \\
-        \\// Use Testkit.dispatch with signBearerToken + openMemorySqlite; assert
-        \\// tenant B cannot read tenant A's rows (401/403/404 as appropriate).
-        \\test "<module>: tenant isolation" {
-        \\    _ = Testkit;
-        \\    _ = http;
-        \\}
-        \\
-        },
-    };
-    for (files) |f| {
-        const path = try std.fs.path.join(allocator, &.{ tpl_dir, f.name });
+    // `zmodu scaffold` emits the built-in sqlx stack; stack selection for zent
+    // projects happens via `zmodu context --init-templates` (#47).
+    for (ai_templates.names) |name| {
+        const path = try std.fs.path.join(allocator, &.{ tpl_dir, name });
         defer allocator.free(path);
-        try safeWrite(io, allocator, path, f.body, gen_opts);
+        try safeWrite(io, allocator, path, ai_templates.bodyFor(name, false), gen_opts);
     }
 
     const script_dir = try allocator.print("{s}/scripts", .{project_dir});

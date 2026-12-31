@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### 第二批（#49 advisory 规则 + 深拷贝 DTO + 第一批合并）
+
+- **`zmodu audit` advisory 级别**：`Violation` 增加 `severity`（默认 `.blocking`），`--json` 输出 `"severity":"warning"`，文本输出标 `[warn]`；advisory 不进入 baseline、不计入 `pass` / `architecture` / `business` 计数，`// audit: ignore` 仍然有效。
+- **新增 advisory 规则**：b30（`.paged()` 所在函数附近无 `OrderBy` / `order_by`）与 b31（非 PK 守卫写 `_ = try ...Save()` / `.update()` 丢弃受影响行数，提示 `SaveOne()`）；默认非阻断，不会把存量项目的 153 处排序提示变成 CI 失败。
+- **`Extract.dupeDto` / `Extract.OwnedDto`**：深拷贝同名字符串字段并返回 RAII `OwnedDto`（`value` + `deinit()`，只释放实际拷贝的字符串，不误释放静态默认值；支持 `?T → T` 可选标量零值策略与字面量字符串），附 OOM 分配失败全路径测试（0 leaks）。
+- 顺带修正 `hasRollbackNearby` 等 3 个 audit 窗口 helper 的 0-based/1-based 行号偏差。
+
+### Fixes / AI 工具链（#47 #48 #49 第一批）
+
+- **#48 `audit` b27 分片漏检与跨栈误指**：b27（sqlx `beginTx`）扩到 `service_*.zig` / `persistence_*.zig` 等非测试业务文件（行为收紧）；新增 **b28** 专查 zent `beginTx` / `beginTxCtx`（`zent_layer` / `.beginTxCtx(`），`fix_hint` 与行级豁免与 b27 完全分开（提示 `defer tx.deinit()` + `errdefer tx.rollback()`，不再误指 sqlx `backend.withTx`）。
+- **#49.2a 新增 b29**：检测 `dupe(u8, ...) catch ""` / `catch .{}` 静默吞 OOM 并混用堆指针与字面量指针；支持 `// audit: ignore b29 <reason>`。`audit --json` 的 `fix_hint` 同步覆盖 b28/b29 与 b23 的 zent 所有权四选一。
+- **#47 模板按栈匹配与可初始化**：新增共享模板模块 `tools/zmodu/src/ai_templates.zig`（新增 zent/sqlx `persistence.zig` golden；zent `transaction.zig` 使用 `defer tx.deinit()` + `errdefer` + `setFields` + `SaveOne()`）。`zmodu context --json` 的 `templates` **只列磁盘上实际存在的文件**，新增 `zmodu context <dir> --init-templates [--force]` 为已有（非 scaffold）项目生成当前栈模板。
+- **#49.1 / #49.3 提示与契约**：`http.Extract.toDto` / `toDtoList` doc comment 首行加显眼借用映射警告（含 `?T → T` 不支持说明）；`context --json` zent `rules` 增补 `paged()` 唯一 tiebreaker 与 `deinitEntity` 前深拷贝 / `SaveOne()` 两条规则。
+
 ## [0.47.0] - 2026-12-30
 
 ### 依赖：zent v1.2.0 → v1.2.1（**破坏性：否**）

@@ -187,7 +187,7 @@ Write operations on `CrudService` automatically publish `CrudEvent{ .created, .u
 ## 5. API / BFF Layer (`api.zig`)
 
 - Depend only on `service.zig`, never on `persistence.zig`. `zmodu doctor` fails when a file outside the service/test set (`service.zig`, `service_*.zig`, `persistence.zig`, `module.zig`, `root.zig`, `test.zig`, `tests.zig`, `test_*.zig`, `tests_*.zig`, `*_test.zig`) imports `persistence.zig`.
-- Map internal models to response DTOs via `http.Extract.toDto` / `respondDto` to avoid leaking internal columns.
+- Map internal models to response DTOs via `http.Extract.toDto` / `respondDto` to avoid leaking internal columns. `toDto` is **borrowed** (strings share memory with `src`; `src` must outlive the DTO); if the source entity is freed first (e.g. `deinitEntity`), use `http.Extract.dupeDto(allocator, Dto, src)` which returns an `OwnedDto` (`defer owned.deinit()`, serialize `owned.value`) that deep-copies strings and supports `?T → T` optional scalars via zero default.
 - BFF modules (`shop_bff`, `admin_bff`) aggregate multiple domain services and own no database tables.
 
 ## 6. Module State Hygiene

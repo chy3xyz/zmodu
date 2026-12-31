@@ -76,11 +76,14 @@ const Cli = struct {
     dir: []const u8 = ".",
 };
 
+pub const Severity = enum { blocking, warning };
+
 pub const Violation = struct {
     rule: []const u8, // static literal
     file: []const u8, // owned relative path
     line: usize,
     message: []const u8, // owned
+    severity: Severity = .blocking,
 
     pub fn deinit(self: *Violation, allocator: std.mem.Allocator) void {
         allocator.free(self.file);
@@ -180,9 +183,11 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         };
     }
 
+    const blocking_items = blockingSlice(allocator, violations.items) catch return 2;
+    defer allocator.free(blocking_items);
     var arch_count: usize = 0;
     var biz_count: usize = 0;
-    for (violations.items) |v| {
+    for (blocking_items) |v| {
         if (v.rule[0] == 'a') arch_count += 1 else biz_count += 1;
     }
 
@@ -191,13 +196,13 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
 
     var baseline = BaselineResult{ .added = 0, .suppressed = 0, .removed = 0 };
     if (cli.update) {
-        writeBaseline(io, allocator, baseline_path, violations.items) catch |err| {
+        writeBaseline(io, allocator, baseline_path, blocking_items) catch |err| {
             std.log.err("audit: cannot write baseline: {s}", .{@errorName(err)});
             return 2;
         };
         baseline.added = 0;
     } else {
-        baseline = compareBaseline(io, allocator, baseline_path, violations.items) catch |err| {
+        baseline = compareBaseline(io, allocator, baseline_path, blocking_items) catch |err| {
             std.log.err("audit: baseline compare failed: {s}", .{@errorName(err)});
             return 2;
         };
@@ -1341,15 +1346,51 @@ fn lintFile(
             {
                 try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — bind values with ? (sqlx: data.scopedQuery / queryRowPartialOptional; zent: QueryOptions + QueryBuilder.apply / setFields / zent.sql_statement.render); // audit: ignore b3 <reason> only for non-injectable constants", .{});
             }
-            // b27 — sqlx beginTx must be paired with errdefer rollback (or use
-            // backend.withTx, which owns the lifecycle). Only inspects sqlx
-            // call shapes so zent projects are unaffected.
-            if (std.mem.indexOf(u8, code_line, ".beginTx(") != null and
+        }
+
+        // b27 / b28 — transaction begin without a nearby errdefer rollback.
+        // Checked on ALL non-test module files (service_*.zig / persistence_*.zig
+        // shards included), with separate rules and fix hints for sqlx vs zent
+        // so line exemptions never cross stacks (#48).
+        const is_test_file = std.mem.eql(u8, file_name, "test.zig") or std.mem.eql(u8, file_name, "tests.zig") or
+            std.mem.startsWith(u8, file_name, "test_") or std.mem.endsWith(u8, file_name, "_test.zig");
+        if (!is_test_file) {
+            const zent_tx = isZentBeginTxLine(code_line);
+            if (!zent_tx and std.mem.indexOf(u8, code_line, ".beginTx(") != null and
                 std.mem.indexOf(u8, code_line, "withTx") == null and
                 !config.disabled.contains("b27") and
                 !hasRollbackNearby(scan_content, idx, 12))
             {
                 try pushViolation(violations, allocator, "b27", rel_path, idx, "sqlx beginTx without a nearby errdefer rollback — prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`", .{});
+            }
+            if (zent_tx and std.mem.indexOf(u8, code_line, "withTx") == null and
+                !config.disabled.contains("b28") and
+                !hasRollbackNearby(scan_content, idx, 12))
+            {
+                try pushViolation(violations, allocator, "b28", rel_path, idx, "zent beginTx without a nearby errdefer rollback — add `defer tx.deinit()` and `errdefer tx.rollback() catch |err| std.log.warn(...)` (never sqlx backend.withTx)", .{});
+            }
+            // b29 — swallowing dupe OOM into a literal/empty slice mixes heap
+            // and static pointers and hides allocation failure.
+            if (std.mem.indexOf(u8, code_line, "dupe(u8,") != null and
+                (std.mem.indexOf(u8, code_line, "catch \"\"") != null or std.mem.indexOf(u8, code_line, "catch .{}") != null) and
+                !config.disabled.contains("b29"))
+            {
+                try pushViolation(violations, allocator, "b29", rel_path, idx, "dupe(u8, ...) catch empty literal hides OOM and mixes heap with literal pointers — propagate with `try` instead of silently substituting a literal", .{});
+            }
+            // Advisory rules (warning, non-blocking): heuristic AI SQL smells
+            // that must never fail `zmodu ci` on legacy code (#49.2).
+            if (std.mem.indexOf(u8, code_line, ".paged(") != null and
+                !config.disabled.contains("b30") and
+                !hasOrderByNearby(scan_content, idx))
+            {
+                try pushAdvisory(violations, allocator, "b30", rel_path, idx, "paged() without ORDER BY — pass a unique order_by tiebreaker (e.g. create_time DESC, id DESC) so pages cannot skip/duplicate rows", .{});
+            }
+            if (std.mem.indexOf(u8, code_line, "_ = try") != null and
+                (std.mem.indexOf(u8, code_line, ".Save(") != null or std.mem.indexOf(u8, code_line, ".update(") != null) and
+                !config.disabled.contains("b31") and
+                hasGuardPredicateNearby(scan_content, idx))
+            {
+                try pushAdvisory(violations, allocator, "b31", rel_path, idx, "guarded write discards affected-row count — a 0-row guard miss is invisible; use SaveOne() (!void, 0 rows -> NotFound) or assert rows_affected", .{});
             }
         }
 
@@ -1495,11 +1536,61 @@ fn lintFile(
     }
 }
 
+/// Zent transaction begin shapes (`zent_layer.beginTx`, `client.beginTxCtx`,
+/// lease `beginTxCtx`) — separated from sqlx `.beginTx()` so b27/b28 hints and
+/// exemptions never cross stacks. `code_line` already strips comments.
+fn isZentBeginTxLine(code_line: []const u8) bool {
+    return std.mem.indexOf(u8, code_line, "zent_layer") != null or
+        std.mem.indexOf(u8, code_line, ".beginTxCtx(") != null;
+}
+
+fn lineWindowHasToken(
+    content: []const u8,
+    line_no: usize,
+    before: usize,
+    after: usize,
+    comptime tokens: []const []const u8,
+) bool {
+    var it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
+    var idx: usize = 1;
+    const start = if (line_no > before) line_no - before else 1;
+    while (it.next()) |l| : (idx += 1) {
+        if (idx < start) continue;
+        if (idx > line_no + after) break;
+        const t = std.mem.trim(u8, l, " \t\r");
+        if (t.len == 0 or std.mem.startsWith(u8, t, "//")) continue;
+        inline for (tokens) |tok| {
+            if (std.mem.indexOf(u8, l, tok) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn hasOrderByNearby(content: []const u8, line_no: usize) bool {
+    return lineWindowHasToken(content, line_no, 30, 12, &.{ "OrderBy", "order_by", "orderBy" });
+}
+
+fn hasGuardPredicateNearby(content: []const u8, line_no: usize) bool {
+    if (lineWindowHasToken(content, line_no, 12, 3, &.{ "GTE(", "LTE(" })) return true;
+    // Non-PK EQ predicates (statusEQ, typeEQ) — exclude plain `idEQ(` lookup.
+    var it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
+    var idx: usize = 1;
+    const start = if (line_no > 12) line_no - 12 else 1;
+    while (it.next()) |l| : (idx += 1) {
+        if (idx < start) continue;
+        if (idx > line_no + 3) break;
+        const t = std.mem.trim(u8, l, " \t\r");
+        if (t.len == 0 or std.mem.startsWith(u8, t, "//")) continue;
+        if (std.mem.indexOf(u8, l, "EQ(") != null and std.mem.indexOf(u8, l, "idEQ(") == null) return true;
+    }
+    return false;
+}
+
 /// True when a line in [line_no, line_no + window] pairs `errdefer` with
 /// `rollback`. Used by b27 to check manual sqlx transaction teardown.
 fn hasRollbackNearby(content: []const u8, line_no: usize, window: usize) bool {
     var it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
-    var idx: usize = 0;
+    var idx: usize = 1;
     while (it.next()) |l| : (idx += 1) {
         if (idx < line_no) continue;
         if (idx > line_no + window) break;
@@ -2584,6 +2675,42 @@ fn pushViolation(
     });
 }
 
+/// Advisory findings print and serialize with `severity: "warning"` but never
+/// enter the baseline or block `zmodu ci`. `// audit: ignore` still suppresses
+/// them at the source line. Use for heuristic AI lint rules (b30, b31).
+fn pushAdvisory(
+    violations: *std.ArrayList(Violation),
+    allocator: std.mem.Allocator,
+    rule: []const u8,
+    file: []const u8,
+    line: usize,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const owned_file = try allocator.dupe(u8, file);
+    errdefer allocator.free(owned_file);
+    const owned_msg = try allocator.print(fmt, args);
+    errdefer allocator.free(owned_msg);
+    try violations.append(allocator, .{
+        .rule = rule,
+        .file = owned_file,
+        .line = line,
+        .message = owned_msg,
+        .severity = .warning,
+    });
+}
+
+/// Shallow borrowed view of blocking findings only — used for baseline
+/// read/write/compare so advisory warnings never affect `pass`.
+fn blockingSlice(allocator: std.mem.Allocator, items: []const Violation) ![]Violation {
+    var out = std.ArrayList(Violation).empty;
+    errdefer out.deinit(allocator);
+    for (items) |v| {
+        if (v.severity == .blocking) try out.append(allocator, v);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 // ==== §4  Baseline ====
 
 const BaselineResult = struct {
@@ -2768,13 +2895,20 @@ fn printHuman(
     try writeSanitizedText(stdout, dir);
     try stdout.writeAll(") ==\n");
     try stdout.print("architecture: {d} violation(s), business: {d} violation(s)\n", .{ arch_count, biz_count });
+    var warn_count: usize = 0;
     for (violations) |v| {
-        try stdout.print("  [{s}] ", .{v.rule});
+        if (v.severity == .warning) warn_count += 1;
+        if (v.severity == .warning) {
+            try stdout.print("  [{s}] [warn] ", .{v.rule});
+        } else {
+            try stdout.print("  [{s}] ", .{v.rule});
+        }
         try writeSanitizedText(stdout, v.file);
         try stdout.print(":{d}  ", .{v.line});
         try writeSanitizedText(stdout, v.message);
         try stdout.writeByte('\n');
     }
+    if (warn_count > 0) try stdout.print("warnings: {d} advisory finding(s) (non-blocking)\n", .{warn_count});
     try stdout.print("baseline: {d} new, {d} suppressed, {d} removed\n", .{ baseline.added, baseline.suppressed, baseline.removed });
     if (pass) {
         try stdout.print("summary: PASS\n", .{});
@@ -2812,7 +2946,11 @@ pub fn fixHint(rule: []const u8) []const u8 {
     if (std.mem.eql(u8, rule, "b8")) return "import the target module's public service.zig (or add it to Module.public); never import another module's persistence.zig";
     if (std.mem.eql(u8, rule, "b22")) return "tenant/user identity comes from JWT aud attr (ctx.tenantId()), then data.scopedQuery(T, backend, tenant_id) / zent withPrivacyFromCtx";
     if (std.mem.eql(u8, rule, "b23")) return "sqlx: release scanned rows with their owner allocator (defer result.deinit / freeScanned); zent four-way ownership: deinitRows/deinitRow, AllOwned.deinit, PagedResult.deinit, *In(arena) only arena.deinit";
-    if (std.mem.eql(u8, rule, "b27")) return "prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`";
+    if (std.mem.eql(u8, rule, "b27")) return "sqlx: prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`";
+    if (std.mem.eql(u8, rule, "b28")) return "zent: add `defer tx.deinit()` and `errdefer tx.rollback() catch |err| std.log.warn(...)`; never use sqlx backend.withTx";
+    if (std.mem.eql(u8, rule, "b29")) return "replace `dupe(u8, ...) catch \"\"` / `catch .{}` with `try allocator.dupe(u8, ...)` so OOM propagates and ownership stays uniform";
+    if (std.mem.eql(u8, rule, "b30")) return "pass order_by / OrderBy with a unique tiebreaker (e.g. create_time DESC, id DESC) before paged() — zent paged() never adds ORDER BY (warning, non-blocking)";
+    if (std.mem.eql(u8, rule, "b31")) return "use SaveOne() (throws error.NotFound on 0 rows) or capture and check the affected-row count instead of `_ = try` (warning, non-blocking)";
     return "see .agents/skills/zmodu/SKILL.md and docs/guide/BEST_PRACTICES.md for the exact fix";
 }
 
@@ -2842,6 +2980,9 @@ pub fn buildJsonString(
         try appendJsonEscaped(&buf, allocator, v.file);
         try appendPrint(&buf, allocator, ",\"line\":{d},\"message\":", .{v.line});
         try appendJsonEscaped(&buf, allocator, v.message);
+        const sev = if (v.severity == .warning) "warning" else "blocking";
+        try buf.appendSlice(allocator, ",\"severity\":");
+        try appendJsonEscaped(&buf, allocator, sev);
         try buf.appendSlice(allocator, ",\"fix_hint\":");
         try appendJsonEscaped(&buf, allocator, fixHint(v.rule));
         try buf.append(allocator, '}');
@@ -2875,17 +3016,19 @@ pub fn auditJsonFor(io: Io, allocator: std.mem.Allocator, project_dir: []const u
     try collectArchitecture(io, allocator, project_dir, cfg.max_deps, &.{}, &cfg, &violations);
     try collectBusiness(io, allocator, project_dir, &cfg, &violations);
 
+    const blocking_items = try blockingSlice(allocator, violations.items);
+    defer allocator.free(blocking_items);
     var arch_count: usize = 0;
     var biz_count: usize = 0;
-    for (violations.items) |v| {
+    for (blocking_items) |v| {
         if (v.rule[0] == 'a') arch_count += 1 else biz_count += 1;
     }
 
     const baseline_path = try std.fs.path.join(allocator, &.{ project_dir, ".zmodu", "audit-baseline.json" });
     defer allocator.free(baseline_path);
-    const baseline = compareBaseline(io, allocator, baseline_path, violations.items) catch |err| blk: {
+    const baseline = compareBaseline(io, allocator, baseline_path, blocking_items) catch |err| blk: {
         std.log.err("audit: baseline compare failed: {s}", .{@errorName(err)});
-        break :blk BaselineResult{ .added = violations.items.len, .suppressed = 0, .removed = 0 };
+        break :blk BaselineResult{ .added = blocking_items.len, .suppressed = 0, .removed = 0 };
     };
 
     return buildJsonString(allocator, project_dir, arch_count, biz_count, violations.items, baseline);
@@ -3509,6 +3652,114 @@ test "audit b27 flags sqlx beginTx without errdefer rollback" {
     try std.testing.expectEqual(@as(usize, 0), violations.items.len);
 
     try lintFile(allocator, "service.zig", "try backend.withTx(.{}, u64, struct { fn run(tx: *Tx) !u64 { return 1; } }.run);\n", "src/modules/x/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+}
+
+test "audit b27/b28 cover shard files and keep zent/sqlx hints and exemptions separate" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    // Shard service_orders.zig with zent_layer.beginTx() -> b28 (never b27).
+    try lintFile(allocator, "service_orders.zig", "pub fn f() !void {\n    var tx = try zent_layer.beginTx();\n    defer tx.deinit();\n    try tx.commit();\n}\n", "src/modules/shop/service_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b28", violations.items[0].rule);
+    try std.testing.expect(std.mem.indexOf(u8, fixHint("b28"), "backend.withTx(ctx") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fixHint("b28"), "deinit") != null);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // Same-line // audit: ignore b28 suppresses b28 only, not b27 on another line.
+    try lintFile(allocator, "service_orders.zig", "var a = try zent_layer.beginTx(); // audit: ignore b28 legacy manual cleanup\nvar b = try db.beginTx();\n", "src/modules/shop/service_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b27", violations.items[0].rule);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // Comment line and test file are not flagged.
+    try lintFile(allocator, "service_orders.zig", "/// Caller must call beginTx() first\n// zent_layer.beginTx();\n", "src/modules/shop/service_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+    try lintFile(allocator, "service_test.zig", "var tx = try db.beginTx();\n", "src/modules/shop/service_test.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+}
+
+test "audit b29 flags dupe catch literal but not try or ignored line" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    try lintFile(allocator, "mapper.zig", "const s = alloc.dupe(u8, src) catch \"\";\n", "src/modules/x/mapper.zig", &cfg, &violations);
+    try lintFile(allocator, "mapper.zig", "const s2 = alloc.dupe(u8, src) catch .{};\n", "src/modules/x/mapper.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 2), violations.items.len);
+    try std.testing.expectEqualStrings("b29", violations.items[0].rule);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    try lintFile(allocator, "mapper.zig", "const ok = try alloc.dupe(u8, src);\nconst ok2 = alloc.dupe(u8, src) catch \"\"; // audit: ignore b29 fixed label\n", "src/modules/x/mapper.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+}
+
+test "audit b30/b31 advisory warnings never block baseline pass" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    try lintFile(allocator, "persistence_orders.zig", "var q = client.user.Query();\nvar page = try q.paged(1, 20);\n", "src/modules/shop/persistence_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b30", violations.items[0].rule);
+    try std.testing.expectEqual(Severity.warning, violations.items[0].severity);
+
+    // Blocking-only baseline compare ignores warnings: pass stays true even
+    // when no baseline file exists.
+    const blocking_items = try blockingSlice(allocator, violations.items);
+    defer allocator.free(blocking_items);
+    try std.testing.expectEqual(@as(usize, 0), blocking_items.len);
+    const base = try compareBaseline(io, allocator, "/nonexistent/audit-baseline.json", blocking_items);
+    try std.testing.expectEqual(@as(usize, 0), base.added);
+    const json = try buildJsonString(allocator, ".", 0, 0, violations.items, base);
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"pass\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"severity\":\"warning\"") != null);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // ORDER BY present -> no b30; explicit ignore also suppresses.
+    try lintFile(allocator, "persistence_orders.zig", "try q.apply(zent.codegen.QueryOptions{ .order_by = &.{sql.OrderAsc(\"id\")} });\nvar page = try q.paged(1, 20);\n", "src/modules/shop/persistence_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+    try lintFile(allocator, "persistence_orders.zig", "var page = try q.paged(1, 20); // audit: ignore b30 legacy order from caller\n", "src/modules/shop/persistence_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    // Guarded write discard -> b31 warning; PK-only update not flagged.
+    try lintFile(allocator, "service_cas.zig", "_ = try u.Where(.{p.statusEQ(.{ .int = 1 })}).Save();\n", "src/modules/shop/service_cas.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b31", violations.items[0].rule);
+    try std.testing.expectEqual(Severity.warning, violations.items[0].severity);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    try lintFile(allocator, "service_pk.zig", "_ = try u.Where(.{p.idEQ(.{ .int = 1 })}).Save();\n", "src/modules/shop/service_pk.zig", &cfg, &violations);
     try std.testing.expectEqual(@as(usize, 0), violations.items.len);
 }
 

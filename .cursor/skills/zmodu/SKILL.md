@@ -47,6 +47,7 @@ description: Encodes current zmodu coding rules for ComptimeRouter routes, Path 
   - Multi-step write → `backend.withTx(ctx.sqlContext(), R, fn(*sqlx.Transaction) !R)`; inside pass `tx` to `scopedQuery`, never call outer `db.exec`.
   - Unavoidable raw SQL → `*data.Client` + `?` bound args + `queryRowOptional` / `queryRowPartialOptional` (`NotFound → null`); `// audit: ignore b3 <reason>` only for non-injectable constants.
   - Stored timestamps → `zmodu.Time.wallClockSeconds(io)`; durations/deadlines use monotonic clock.
+- 审计规则：b27 = sqlx `beginTx` 缺 `errdefer rollback`（含分片文件）；b28 = zent `beginTx`（提示 `defer tx.deinit()` + `errdefer`，互不豁免）；b29 = `dupe(u8, ...) catch ""` / `catch .{}` 吞 OOM。
 - **zmodu + zent ≥1.2.1** (`zmodu_zent` adapter, `.db = "none"` on zmodu; upstream `AI_SQL_CONTRACT.md（zent 上游）` / `SQL_COOKBOOK.md（zent 上游）`):
   - Never mix zent transactions with `data.sqlx` transactions; one data layer per app.
   - Preflight: `zig build export-schema` for logical/physical column names and dialect types; copy golden patterns from `examples/sql_patterns/main.zig` instead of inventing API spellings.

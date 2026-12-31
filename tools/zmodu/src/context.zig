@@ -9,25 +9,38 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const modulith = @import("modulith");
 const build_options = @import("build_options");
+const ai_templates = @import("ai_templates.zig");
 
 pub const usage =
-    \\Usage: zmodu context [dir] [--json]
+    \\Usage: zmodu context [dir] [--json] [--init-templates] [--force]
     \\
     \\Print a JSON project map (stack, modules, rules, templates, gates) for
-    \\AI coding agents and IDE integrations. `--json` is accepted as a no-op
-    \\alias because the output is JSON by default.
+    \\AI coding agents and IDE integrations. `templates` lists only template
+    \\files that exist under `<dir>/.zmodu/templates/`. `--init-templates`
+    \\materializes stack-correct templates (sqlx vs zent) for non-scaffold
+    \\projects; existing files are kept unless `--force` is passed.
     \\
 ;
 
 pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var dir: []const u8 = ".";
     var dir_set = false;
+    var init_templates = false;
+    var force = false;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             std.debug.print("{s}", .{usage});
             return 0;
         }
         if (std.mem.eql(u8, arg, "--json")) continue;
+        if (std.mem.eql(u8, arg, "--init-templates")) {
+            init_templates = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--force")) {
+            force = true;
+            continue;
+        }
         if (arg.len > 0 and arg[0] == '-') {
             std.debug.print("context: unknown flag '{s}'\n{s}", .{ arg, usage });
             return 2;
@@ -43,6 +56,13 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     if (Dir.cwd().access(io, dir, .{})) |_| {} else |err| {
         std.debug.print("context: cannot access '{s}': {s}\n", .{ dir, @errorName(err) });
         return 2;
+    }
+    if (init_templates) {
+        const is_zent = detectZent(io, allocator, dir);
+        _ = ai_templates.write(io, allocator, dir, is_zent, force) catch |err| {
+            std.debug.print("context: cannot write templates under '{s}': {s}\n", .{ dir, @errorName(err) });
+            return 2;
+        };
     }
 
     const json = buildContextJson(allocator, io, dir) catch |err| {
@@ -125,18 +145,22 @@ fn readOptional(allocator: std.mem.Allocator, io: Io, path: []const u8) ?[]u8 {
     return Dir.cwd().readFileAlloc(io, path, allocator, Io.Limit.limited(2 * 1024 * 1024)) catch null;
 }
 
+fn detectZent(io: Io, allocator: std.mem.Allocator, dir: []const u8) bool {
+    const zon_path = std.fs.path.join(allocator, &.{ dir, "build.zig.zon" }) catch return false;
+    defer allocator.free(zon_path);
+    const zon = readOptional(allocator, io, zon_path) orelse return false;
+    defer allocator.free(zon);
+    return hasZentDependency(zon);
+}
+
 /// Build the JSON project map as an owned string.
 pub fn buildContextJson(allocator: std.mem.Allocator, io: Io, dir: []const u8) ![]u8 {
-    const zon_path = try std.fs.path.join(allocator, &.{ dir, "build.zig.zon" });
-    defer allocator.free(zon_path);
     const build_path = try std.fs.path.join(allocator, &.{ dir, "build.zig" });
     defer allocator.free(build_path);
-    const zon = readOptional(allocator, io, zon_path);
-    defer if (zon) |s| allocator.free(s);
     const build_src = readOptional(allocator, io, build_path);
     defer if (build_src) |s| allocator.free(s);
 
-    const has_zent = if (zon) |s| hasZentDependency(s) else false;
+    const has_zent = detectZent(io, allocator, dir);
     const db_none = if (build_src) |s|
         (std.mem.indexOf(u8, s, ".db = \"none\"") != null or std.mem.indexOf(u8, s, "-Ddb=none") != null)
     else
@@ -181,6 +205,8 @@ pub fn buildContextJson(allocator: std.mem.Allocator, io: Io, dir: []const u8) !
             "Raw SQL: one ? template via zent.sql_statement.render (ParamCountMismatch/MixedPlaceholders); raw driver.query*/exec* need zent.scope.forClient + withClause/writeClause or // zent-scope: pass-through <reason>",
             "Verify: check_sql --preview --param N, $ZENT_HOME/scripts/check-ai-sql.sh, ai-sql-review.sh, zent.sql_testing.withSqliteMemory",
             "Ownership four-way: deinitRows/deinitRow, AllOwned.deinit, PagedResult.deinit, *In(arena) only arena.deinit",
+            "paged() does not add ORDER BY: always pass order_by with a unique tiebreaker column (e.g. create_time DESC, id DESC)",
+            "Entity rows own their strings: use Extract.dupeDto (owned, defer owned.deinit) before deinitEntity — never Extract.toDto borrowed strings on freed rows; writes expecting 1 row use SaveOne()",
         });
     } else {
         try appendStrArray(&buf, allocator, &.{
@@ -193,13 +219,27 @@ pub fn buildContextJson(allocator: std.mem.Allocator, io: Io, dir: []const u8) !
         });
     }
 
-    try buf.appendSlice(allocator, ",\"templates\":");
-    try appendStrArray(&buf, allocator, &.{
-        ".zmodu/templates/module.zig",
-        ".zmodu/templates/route.zig",
-        ".zmodu/templates/transaction.zig",
-        ".zmodu/templates/test.zig",
-    });
+    // Only advertise templates that actually exist on disk — never send an AI
+    // agent to read a missing file (#47). Use `--init-templates` to materialize.
+    try buf.appendSlice(allocator, ",\"templates\":[");
+    var listed: usize = 0;
+    for (ai_templates.names) |name| {
+        const rel = try std.fs.path.join(allocator, &.{ ".zmodu", "templates", name });
+        defer allocator.free(rel);
+        const full = try std.fs.path.join(allocator, &.{ dir, rel });
+        defer allocator.free(full);
+        if (Dir.cwd().access(io, full, .{})) |_| {} else |_| continue;
+        if (listed > 0) try buf.append(allocator, ',');
+        listed += 1;
+        // Normalize to forward slashes in the JSON path.
+        const norm = try allocator.dupe(u8, rel);
+        defer allocator.free(norm);
+        for (norm) |*ch| if (ch.* == '\\') {
+            ch.* = '/';
+        };
+        try appendEscaped(&buf, allocator, norm);
+    }
+    try buf.append(allocator, ']');
     try buf.appendSlice(allocator, ",\"gates\":");
     try appendStrArray(&buf, allocator, &.{
         "zig fmt --check src build.zig",
@@ -242,6 +282,23 @@ test "context map detects zent vs sqlx stack and lists modules" {
     try std.testing.expect(std.mem.indexOf(u8, zent_json, "\"stack\":\"zent\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, zent_json, "QueryBuilder.apply") != null);
     try std.testing.expect(std.mem.indexOf(u8, zent_json, "data.scopedQuery") == null);
+    try std.testing.expect(std.mem.indexOf(u8, zent_json, "tiebreaker") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zent_json, "Extract.toDto") != null);
+    // No templates written yet -> context must not advertise missing paths.
+    try std.testing.expect(std.mem.indexOf(u8, zent_json, ".zmodu/templates") == null);
+
+    // Materialize zent templates -> transaction.zig is zent (not sqlx) and listed.
+    _ = try ai_templates.write(io, allocator, dir, true, false);
+    const with_tpl = try buildContextJson(allocator, io, dir);
+    defer allocator.free(with_tpl);
+    try std.testing.expect(std.mem.indexOf(u8, with_tpl, ".zmodu/templates/transaction.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, with_tpl, ".zmodu/templates/persistence.zig") != null);
+    const tx_path = try std.fs.path.join(allocator, &.{ dir, ".zmodu/templates/transaction.zig" });
+    defer allocator.free(tx_path);
+    const tx_tpl = try std.Io.Dir.cwd().readFileAlloc(io, tx_path, allocator, .limited(1 << 20));
+    defer allocator.free(tx_tpl);
+    try std.testing.expect(std.mem.indexOf(u8, tx_tpl, "SaveOne") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tx_tpl, "data.scopedQuery") == null);
 
     // Commented-out dependency must not flip the detected stack.
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = .app, .dependencies = .{ // .zent = .{ .path = \"../zent\" }\n } }\n" });

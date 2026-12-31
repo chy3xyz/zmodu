@@ -400,10 +400,10 @@ pub fn respondErr(ctx: *Context, err: anyerror) !void {
     try respondProblem(ctx, status, detail);
 }
 
-/// Collect a slice of entities into an owned DTO slice via a comptime
-/// converter. `convert` returns DTO values (borrowed strings stay valid as
-/// long as the source entities outlive the DTOs; allocate + own when needed).
-/// Caller frees the returned slice.
+/// BORROWED MAPPING: string/slice fields produced by `convert` share memory with
+/// the source entities — never free source rows (e.g. `deinitEntity`) before
+/// serializing the returned DTO slice. Deep-copy strings for detached DTOs.
+/// Caller frees the returned slice (`allocator.free`).
 pub fn toDtoList(
     allocator: std.mem.Allocator,
     items: anytype,
@@ -432,9 +432,13 @@ test "toDtoList maps entities to DTOs" {
     try std.testing.expectEqual(@as(i64, 2), out[1].id);
 }
 
-/// Convention-based DTO mapping: copy same-name fields from `src` into a Dto
-/// struct. Dto fields must exist on the source (or carry a default value);
-/// anything else is a compile error — this keeps the output contract explicit.
+/// BORROWED MAPPING (shallow copy): target strings share pointers with `src`.
+/// Never free `src` (or its owning `entity`) before using the result — e.g.
+/// `deinitEntity` then `ctx.jsonStruct(dto)` is use-after-free. `respondDto`
+/// serializes immediately while `src` is alive, which is safe; to keep a DTO
+/// after freeing `src`, deep-copy strings explicitly (owned copy, no alias).
+/// `src` fields must match `Dto` types (optional scalar → non-optional is a
+/// compile error; map with explicit policy in your own function).
 pub fn toDto(comptime Dto: type, src: anytype) Dto {
     const info = @typeInfo(Dto);
     if (info != .@"struct") @compileError("toDto target must be a struct");
@@ -451,6 +455,112 @@ pub fn toDto(comptime Dto: type, src: anytype) Dto {
     return out;
 }
 
+/// RAII owner for a DTO produced by `dupeDto`. Strings in `value` are deep
+/// copies; call `defer owned.deinit()` and serialize `owned.value` while the
+/// `OwnedDto` is still alive.
+pub fn OwnedDto(comptime Dto: type) type {
+    return struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        value: Dto,
+        allocations: std.ArrayList([]const u8),
+
+        pub fn deinit(self: *Self) void {
+            for (self.allocations.items) |s| self.allocator.free(s);
+            self.allocations.deinit(self.allocator);
+            self.* = undefined;
+        }
+    };
+}
+
+fn isStringLike(comptime S: type) bool {
+    if (S == []const u8) return true;
+    return switch (@typeInfo(S)) {
+        .pointer => |p| switch (p.size) {
+            .slice => p.child == u8 or p.child == [:0]u8,
+            .one => switch (@typeInfo(p.child)) {
+                .array => |a| a.child == u8,
+                else => false,
+            },
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn dupeDtoField(comptime T: type, comptime field_name: []const u8, allocator: std.mem.Allocator, src_val: anytype, list: *std.ArrayList([]const u8)) !T {
+    const S = @TypeOf(src_val);
+    if (comptime T == []const u8) {
+        if (comptime !isStringLike(S)) {
+            @compileError("dupeDto string field '" ++ field_name ++ "' requires matching non-optional string source");
+        }
+        const dup = try allocator.dupe(u8, src_val);
+        list.append(allocator, dup) catch |err| {
+            allocator.free(dup);
+            return err;
+        };
+        return dup;
+    }
+    if (comptime T == ?[]const u8) {
+        if (comptime S == ?[]const u8) {
+            const opt: ?[]const u8 = src_val;
+            if (opt) |s| {
+                const dup = try allocator.dupe(u8, s);
+                list.append(allocator, dup) catch |err| {
+                    allocator.free(dup);
+                    return err;
+                };
+                return dup;
+            }
+            return null;
+        }
+        if (comptime isStringLike(S)) {
+            const dup = try allocator.dupe(u8, src_val);
+            list.append(allocator, dup) catch |err| {
+                allocator.free(dup);
+                return err;
+            };
+            return dup;
+        }
+        @compileError("dupeDto optional string field '" ++ field_name ++ "' requires string source");
+    }
+    if (comptime T == S) return src_val;
+    if (@typeInfo(S) == .comptime_int and @typeInfo(T) == .int) return @intCast(src_val);
+    if (@typeInfo(S) == .comptime_float and @typeInfo(T) == .float) return @floatCast(src_val);
+    if (@typeInfo(S) == .optional and @typeInfo(S).optional.child == T) {
+        // Explicit policy: optional scalar into non-optional uses zero value.
+        return src_val orelse std.mem.zeroes(T);
+    }
+    @compileError("dupeDto unsupported field mapping for '" ++ field_name ++ "' (" ++ @typeName(S) ++ " -> " ++ @typeName(T) ++ ") — write a custom mapper");
+}
+
+/// Deep-copy same-name fields from `src` into an owned `Dto` (strings are
+/// `dupe`d, so the result stays valid after source entity rows are freed).
+/// Optional scalar fields mapping to non-optional scalar DTO fields use the
+/// zero value when `src` is `null`. Unsupported field shapes are a compile
+/// error — write a custom mapper instead. Always pair with `defer owned.deinit()`.
+pub fn dupeDto(allocator: std.mem.Allocator, comptime Dto: type, src: anytype) !OwnedDto(Dto) {
+    const info = @typeInfo(Dto);
+    if (info != .@"struct") @compileError("dupeDto target must be a struct");
+    var allocations = std.ArrayList([]const u8).empty;
+    errdefer {
+        for (allocations.items) |s| allocator.free(s);
+        allocations.deinit(allocator);
+    }
+    var out: Dto = undefined;
+    inline for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs) |field_name, field_type, attrs| {
+        if (@hasField(@TypeOf(src), field_name)) {
+            @field(out, field_name) = try dupeDtoField(field_type, field_name, allocator, @field(src, field_name), &allocations);
+        } else if (comptime attrs.defaultValue(field_type)) |def| {
+            // Static default values are not duplicated and not tracked for free.
+            @field(out, field_name) = def;
+        } else {
+            @compileError("dupeDto field '" ++ field_name ++ "' is missing on the source type");
+        }
+    }
+    return .{ .allocator = allocator, .value = out, .allocations = allocations };
+}
+
 /// Respond with the convention-mapped DTO (e.g. hide internal columns).
 pub fn respondDto(ctx: *Context, src: anytype, comptime Dto: type) !void {
     try ctx.jsonStruct(200, toDto(Dto, src));
@@ -463,6 +573,38 @@ test "toDto maps same-name fields and hides extras" {
     const dto = toDto(Dto, src);
     try std.testing.expectEqual(@as(i64, 5), dto.id);
     try std.testing.expectEqualStrings("alice", dto.name);
+}
+
+test "dupeDto deep copies strings, handles optional scalars and survives source free" {
+    const allocator = std.testing.allocator;
+    const Dto = struct {
+        id: i64,
+        name: []const u8,
+        note: ?[]const u8 = null,
+        created_at: i64 = 0,
+        label: []const u8 = "default",
+    };
+    const Src = struct { id: i64, name: []const u8, note: ?[]const u8, created_at: ?i64 };
+
+    const src_name = try allocator.dupe(u8, "alice-owned");
+    var owned = try dupeDto(allocator, Dto, Src{ .id = 9, .name = src_name, .note = null, .created_at = null });
+    allocator.free(src_name); // source freed BEFORE using dto
+
+    try std.testing.expectEqualStrings("alice-owned", owned.value.name);
+    try std.testing.expect(owned.value.note == null);
+    try std.testing.expectEqual(@as(i64, 0), owned.value.created_at);
+    try std.testing.expectEqualStrings("default", owned.value.label); // static default not freed
+    owned.deinit();
+
+    const Run = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var d = try dupeDto(a, Dto, .{ .id = 1, .name = "nm", .note = @as(?[]const u8, "nt"), .created_at = @as(?i64, 42) });
+            defer d.deinit();
+            try std.testing.expectEqual(@as(i64, 42), d.value.created_at);
+            try std.testing.expectEqualStrings("nt", d.value.note.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Run.run, .{});
 }
 
 // ── tests ──
