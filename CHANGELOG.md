@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### 第四批（swarm 并行：#52 离线 SQL 检查 + #53 多租户规则精化 + #55 MCP / 规则文档闭环）
+
+- **#52 `zmodu check-sql`**：新增 `tools/zmodu/src/check_sql.zig` 与 CLI `zmodu check-sql`——离线扫描 `src/**/*.zig` 中 `.queryRow*` / `.queryRows*` / `.exec*` / `.execute*` 的 SQL 字面量（支持多行 `\\`），用轻量 lexer 跳过 SQL 字符串、注释、双引号标识符与 dollar quote 后核对 `?` 数量与 `$N` 最大编号/跳号/多余参数；`--json` 输出 `{"checked","errors","advisory"}` 结构。变量参数或插值降级为 advisory；支持 `// audit: ignore` / `// check-sql: ignore` / `-- audit: ignore` 行豁免。可选 `--db <url> --prepare` 通过外部 `psql` 在事务内 `PREPARE ... ROLLBACK` 预检静态 SQL（不给 CLI 链接 libpq）。
+- **#53 多租户检测与守卫豁免**：
+  - `audit b22`：函数体内有超管/平台管理/接入访问守卫（`requireSuperAdmin` / `requirePlatformAdmin` / `requireAdmin` / `requireOnboardingAccess` 或 `isSuperAdmin` 配提前返回）或仅为 `?userId=` 查询目标参数时降为 `warning` advisory（不进 baseline、不影响 `pass`）。
+  - 新增 **b32**（阻断、进 baseline）：对模型声明了租户列的表执行按 id 的 `SELECT ... WHERE id` / `UPDATE` / `DELETE` 且 `WHERE` 不含该租户列时拦截（支持多行 SQL 窗口、`// tenant: global` 与行级 `// audit: ignore b32` 豁免；模型缺 `sql_tenant_column` 但有 repo 按 ID 写调用时给 b32 非阻断提示）。
+  - 新增 **b33**（非阻断 advisory）：`getTenantId` / `tenant_id` 解析处硬编码 `catch 1` / `orelse 1` / `return 1` 回落默认租户 1 的提示。
+  - `harden`：`tenant-from-body` / `tenant-from-query` 在超管守卫函数内自动降级为非阻断 advisory；统一认 `// audit: ignore` / `// audit: ignore b22`；`.zmodu/rules.json` 支持 `rules` 或 `harden` 对象的 `severity:"warn"` 与 `enabled:false` 覆盖（`harden` 优先）。
+- **#55 MCP 与规则解释闭环**：`fixHint` 补齐到全部规则（不再统一返回通用占位文案）；新增 `zmodu explain-rule <id>`（以及 `--list`）输出 `summary` / `exact_condition` / `bad_example` / `good_example` / `ignore_syntax` / `fix_hint`。MCP 新增 `zmodu_context`（项目栈与规则映射）、`zmodu_explain_rule`（规则详情）、`zmodu_check`（聚合 audit 新增基线条目与 doctor/可选 build/harden/自定义 checks 的精简门禁报告）。
+
+### 第三批（#50 context 判栈与门禁 + #51 audit 指纹基线/增量参数 + #54 audit 误报与规则参数）
+
+- **编码 skill 只输出到 `.agents/skills/`（行为变化）**：`zmodu new` / `zmodu scaffold` 的 `generateAgentSkills` 直接写 `.agents/skills/`，删除 `mirrorAgentSkills` 镜像逻辑与生成目录里的 `.claude/skills`、`.cursor/skills`；框架仓库同步删除 `.claude/skills/zmodu` 与 `.cursor/skills/zmodu` 镜像文件，只保留 `.agents/skills/zmodu` 一份。`.claude/prompts/` 模板目录保持不变。
+
+- **#50 `zmodu context --json` 按源码实际使用判数据栈**：扫描 `src/**/*.zig` 的 `@import("zent")` / `@import("zmodu_zent")` 与 `SqlxBackend` / `scopedQuery` / `sql_tenant_column` / `sqlx.Client` 等使用面，输出 `stack`（`sqlx` / `zent` / `mixed`）、`zent_import_files`、`sqlx_usage_files`；`build.zig.zon` 里锁定 zent 不再让纯 sqlx 项目误收 zent 规则（保留 `.db = "none"` 且无 sqlx 源码信号时按 zent 处理的特判）。`rules` 与 `--init-templates` 均按真实栈分叉（`mixed` 输出“禁止跨栈共享事务”提示 + 两套规则）。`gates` 仅在 `scripts/dev.sh` 存在时列出它；项目未声明 `test-force-run` option 时给出 `zig build test`（而非必失败的 `-Dtest-force-run=true`）；支持 `.zmodu/gates.json`（字符串数组或 `{"gates":[...]}`）或 `.zmodu/config.json` 的 `{"gates":[...]}` 覆盖默认门禁。新增 `cli_version`、`zmodu_package_hash`（精确取自 `.zmodu` 依赖块）便于发现全局 CLI 与包 pin 漂移。
+- **#51 audit baseline 内容指纹二级匹配 + `--new-only` / `--files`**：
+  - `.zmodu/audit-baseline.json` 写入 `"hash"`（`sha256(rule + NUL + trim(line_text) + NUL + nearest_fn_sig)`）；匹配先按 `(rule,file,line)` 精确配对，再对未配对项按 `(rule,file,hash)` 贪心一对一配对（取行号偏移最小者）；无 `"hash"` 的旧格式继续按精确三元组匹配（向后兼容）。上方加注释导致行号平移不再产生假 `added`/`removed`。
+  - 新增 `--new-only`（文本与 JSON 只输出未命中 baseline 的新增阻断项 + baseline 计数）与 `--files a,b`（可重复、支持逗号分隔、路径前缀或目录前缀；只对这些文件跑 business lint、只对比该部分 baseline；配合 `-u` 时**保留其它文件的 baseline 条目**）。
+  - summary 失败文案改为提醒“先 review 新增项，确认非真实问题后才 `--update`”。
+- **#54 audit 误报收敛与 `rules.json` 细粒度配置**：
+  - b3 默认豁免已知 PG 格式化/元数据函数中写死的格式参数：`to_char`/`to_timestamp`/`to_date`/`string_agg` 的第 2 参、`date_trunc`/`to_regclass` 的第 1 参、`extract('<part>' from ...)`；带 `{s}` 插值、`++` 拼接、数据位字面量（如 `to_timestamp('2024-01-01', fmt)` 的第 1 参）或同行其它非安全字面量仍正常拦截。
+  - b27 / b28 支持多行 `errdefer { ... rollback ... }` 块；窗口扩到 120 行（遇到同一/更浅作用域的 `commit` 或离开 `beginTx` 所在 block 即停），且不再被内层嵌套 block 里的 `errdefer` 误豁免。
+  - `.zmodu/rules.json` 在保持 `max_deps` / `disabled` 兼容的同时支持 `rules` 对象：`{"rules":{"b3":{"allow_format_literals":true},"b22":{"severity":"warn"},"b27":{"enabled":true}}}`（也兼容顶层 `"b3_allow_format_literals"`）。`enabled:false` 等价加入 `disabled`；`severity:"warn"`（或 `"warning"`）复用 advisory 机制——照常打印并带 `"severity":"warning"` 输出 JSON，但不进 baseline、不影响 `pass` / `zmodu ci` / `zmodu audit` 退出码。
+
 ### 第二批（#49 advisory 规则 + 深拷贝 DTO + 第一批合并）
 
 - **`zmodu audit` advisory 级别**：`Violation` 增加 `severity`（默认 `.blocking`），`--json` 输出 `"severity":"warning"`，文本输出标 `[warn]`；advisory 不进入 baseline、不计入 `pass` / `architecture` / `business` 计数，`// audit: ignore` 仍然有效。

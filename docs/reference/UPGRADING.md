@@ -112,6 +112,11 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
+## v0.47.0 之后（未发布批次）
+
+1. **编码 skill 只写单一主目录 `.agents/skills/`（行为变化）**：`zmodu new` 与 `zmodu scaffold` 不再生成 `.claude/skills/` 或 `.cursor/skills/` 镜像目录；框架仓库本身也只保留 `.agents/skills/zmodu/`。旧项目里已生成的 `.claude`/`.cursor` 目录不会被自动删除，不依赖它们的 agent 直接读 `.agents/skills/` 即可；如继续使用只扫旧目录的客户端，手工复制一次 `.agents/skills` 即可。
+2. **`zmodu audit` baseline 与规则参数（向后兼容）**：baseline 写入 `"hash"` 做内容指纹二级匹配（旧无 `hash` 文件仍按行号精确匹配），新增 `--new-only` / `--files`；`.zmodu/rules.json` 的 `rules` 支持 `enabled`、`severity: "warn"` 与 `b3.allow_format_literals`（默认 `true`，b3 新增豁免 PG 格式函数固定格式串，b27/b28 多行 `errdefer` 块视为合规——存量项目重跑 audit 时这些误报会从新增列表消失，属误报收敛）。新增 `zmodu check-sql`（离线占位符检查）、`zmodu explain-rule` / MCP `zmodu_explain_rule`（规则解释）、`zmodu check` / MCP `zmodu_check`（增量聚合门禁）与 MCP `zmodu_context`。
+
 ## v0.44.0
 
 安全审计修复（破坏性：部分，见下）。

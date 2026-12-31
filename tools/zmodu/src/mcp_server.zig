@@ -8,6 +8,9 @@ const sql_diff = @import("sql_diff.zig");
 const audit_mod = @import("audit.zig");
 const doctor_mod = @import("doctor.zig");
 const harden_mod = @import("harden.zig");
+const context_mod = @import("context.zig");
+const rule_docs = @import("rule_docs.zig");
+const mcp_check = @import("mcp_check.zig");
 
 /// Start the MCP server loop on stdin/stdout.
 /// Blocks until stdin is closed.
@@ -154,6 +157,17 @@ fn buildToolsList(allocator: std.mem.Allocator, id: std.json.Value) !std.json.Va
     try tools.append(try makeToolSchema(allocator, "zmodu_harden", "Run performance and security best-practice scan (auth, uploads, timeouts, entropy, tenant isolation)", &.{
         .{ .name = "project_dir", .type = "string", .desc = "Path to the project directory" },
     }));
+    try tools.append(try makeToolSchema(allocator, "zmodu_context", "Get project context (data stack, modules, stack-specific rules, templates, gates)", &.{
+        .{ .name = "project_dir", .type = "string", .desc = "Project root directory (default .)", .opt = true },
+    }));
+    try tools.append(try makeToolSchema(allocator, "zmodu_explain_rule", "Explain an audit rule (a0-a7, b1-b33) with exact condition, examples, ignore syntax and fix hint", &.{
+        .{ .name = "rule_id", .type = "string", .desc = "Audit rule id (for example b3, a4, b27, b32)" },
+    }));
+    try tools.append(try makeToolSchema(allocator, "zmodu_check", "Aggregated incremental check (audit + doctor; optional zig build and harden) as compact JSON", &.{
+        .{ .name = "project_dir", .type = "string", .desc = "Project root directory (default .)", .opt = true },
+        .{ .name = "include_build", .type = "boolean", .desc = "Also run zig build in project_dir (default false)", .opt = true },
+        .{ .name = "harden", .type = "boolean", .desc = "Also run harden scan (default false)", .opt = true },
+    }));
 
     var result: std.json.ObjectMap = .{};
     try result.put(allocator, "tools", .{ .array = tools });
@@ -196,6 +210,12 @@ fn buildToolsCallResponse(io: Io, allocator: std.mem.Allocator, id: std.json.Val
         try callDoctor(io, allocator, arguments)
     else if (std.mem.eql(u8, tool_name, "zmodu_harden"))
         try callHarden(io, allocator, arguments)
+    else if (std.mem.eql(u8, tool_name, "zmodu_context"))
+        try callContext(io, allocator, arguments)
+    else if (std.mem.eql(u8, tool_name, "zmodu_explain_rule"))
+        try callExplainRule(allocator, arguments)
+    else if (std.mem.eql(u8, tool_name, "zmodu_check"))
+        try callCheck(io, allocator, arguments)
     else
         return buildErrorResponseValue(allocator, id, -32602, "Unknown tool");
 
@@ -478,6 +498,43 @@ fn callHarden(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) 
     };
 }
 
+fn getBoolArg(arguments: ?std.json.Value, key: []const u8) ?bool {
+    const args_val = arguments orelse return null;
+    if (args_val != .object) return null;
+    const v = args_val.object.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+fn callContext(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
+    return context_mod.buildContextJson(allocator, io, project_dir) catch |err| {
+        return allocator.print("{{\"error\":\"context failed: {s}\"}}", .{@errorName(err)});
+    };
+}
+
+fn callExplainRule(allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
+    const rule_id = (getStringArg(arguments, "rule_id") catch return callStub(allocator, "Invalid rule_id")) orelse
+        return callStub(allocator, "Missing rule_id");
+    if (try rule_docs.explainJson(allocator, rule_id)) |json| return json;
+    const esc_id = try jsonEscape(allocator, rule_id);
+    defer allocator.free(esc_id);
+    const ids_json = try rule_docs.allIdsJson(allocator);
+    defer allocator.free(ids_json);
+    return allocator.print("{{\"error\":\"unknown rule id {s}\",\"rules\":{s}}}", .{ esc_id, ids_json });
+}
+
+fn callCheck(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
+    const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
+    const include_build = getBoolArg(arguments, "include_build") orelse false;
+    const include_harden = getBoolArg(arguments, "harden") orelse false;
+    return mcp_check.runCheck(io, allocator, project_dir, .{
+        .include_build = include_build,
+        .include_harden = include_harden,
+    }) catch |err| {
+        return allocator.print("{{\"error\":\"check failed: {s}\"}}", .{@errorName(err)});
+    };
+}
+
 fn callDiff(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
     const old_sql_path = (getStringArg(arguments, "old_sql") catch return callStub(allocator, "Invalid old_sql")) orelse
         return callStub(allocator, "Missing old_sql");
@@ -690,6 +747,9 @@ test "handleMessage dispatches tools/list" {
     try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_diff") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_doctor") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_harden") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_context") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_explain_rule") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "zmodu_check") != null);
 }
 
 test "handleMessage dispatches tools/call for doctor and harden" {
@@ -724,6 +784,30 @@ test "handleMessage dispatches tools/call for doctor and harden" {
     const harden_resp = try handleMessage(io, allocator, harden_req);
     defer allocator.free(harden_resp);
     try std.testing.expect(std.mem.indexOf(u8, harden_resp, "\\\"pass\\\":true") != null);
+}
+
+test "handleMessage dispatches tools/call for zmodu_explain_rule" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_explain_rule\",\"arguments\":{\"rule_id\":\"b3\"}}}";
+    const resp = try handleMessage(io, allocator, req);
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "summary") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "exact_condition") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "data.scopedQuery") != null);
+
+    const bad_req = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_explain_rule\",\"arguments\":{\"rule_id\":\"not-a-rule\"}}}";
+    const bad_resp = try handleMessage(io, allocator, bad_req);
+    defer allocator.free(bad_resp);
+    try std.testing.expect(std.mem.indexOf(u8, bad_resp, "unknown rule id") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad_resp, "rules") != null);
+
+    const miss_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"zmodu_explain_rule\",\"arguments\":{}}}";
+    const miss_resp = try handleMessage(io, allocator, miss_req);
+    defer allocator.free(miss_resp);
+    try std.testing.expect(std.mem.indexOf(u8, miss_resp, "Missing rule_id") != null);
 }
 
 test "handleMessage returns error for unknown method" {

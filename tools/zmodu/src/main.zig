@@ -41,6 +41,9 @@ const doctor_mod = @import("doctor.zig");
 const harden_mod = @import("harden.zig");
 const runtime_mod = @import("runtime.zig");
 const context_mod = @import("context.zig");
+const check_sql_mod = @import("check_sql.zig");
+const rule_docs_mod = @import("rule_docs.zig");
+const mcp_check_mod = @import("mcp_check.zig");
 const ai_templates = @import("ai_templates.zig");
 const ci_mod = @import("ci.zig");
 const saas_mod = @import("saas.zig");
@@ -81,6 +84,9 @@ const Command = enum {
     deadcode,
     runtime,
     context,
+    check_sql,
+    explain_rule,
+    check,
     help,
     version,
 };
@@ -457,6 +463,9 @@ fn runCommand(io: std.Io, allocator: std.mem.Allocator, command: Command, cmd_ar
         .deadcode => cmdDeadcode(io, allocator, cmd_args),
         .runtime => cmdRuntime(io, allocator, cmd_args),
         .context => cmdContext(io, allocator, cmd_args),
+        .check_sql => cmdCheckSql(io, allocator, cmd_args),
+        .explain_rule => try cmdExplainRule(io, allocator, cmd_args),
+        .check => try cmdCheck(io, allocator, cmd_args),
         .help => {
             if (cmd_args.len != 0) {
                 std.log.err("`zmodu help` does not accept arguments (got {d}).", .{cmd_args.len});
@@ -582,6 +591,9 @@ fn parseCommand(cmd: []const u8) ?Command {
     if (std.mem.eql(u8, cmd, "deadcode")) return .deadcode;
     if (std.mem.eql(u8, cmd, "runtime")) return .runtime;
     if (std.mem.eql(u8, cmd, "context")) return .context;
+    if (std.mem.eql(u8, cmd, "check-sql")) return .check_sql;
+    if (std.mem.eql(u8, cmd, "explain-rule")) return .explain_rule;
+    if (std.mem.eql(u8, cmd, "check")) return .check;
     if (std.mem.eql(u8, cmd, "help")) return .help;
     if (std.mem.eql(u8, cmd, "version")) return .version;
     if (std.mem.eql(u8, cmd, "--help")) return .help;
@@ -618,6 +630,9 @@ fn printUsage() void {
         \\  ai                AI skill registry: export-skills | openapi | audit
         \\  zent              Forward to zent CLI: gen-schema | check-sql
         \\  audit [dir]       Best-practice audit: architecture rules + business lint
+        \\  check-sql [dir]   Offline SQL placeholder / $N checker (--json, optional --db + --prepare)
+        \\  explain-rule <id>  Explain an audit rule (exact condition, examples, fix_hint, ignore syntax)
+        \\  check [dir]         Aggregate audit (new-only) + doctor gates into one compact JSON (--build, --harden)
         \\  graph [dir]       Render module dependency graph (Mermaid; --dot, --out <file>)
         \\  doctor [dir]      Architecture health: graph + imports + wiring (exit 1 on errors)
         \\  harden [dir]      Performance and security best-practice scan (exit 1 on blocking findings)
@@ -1034,6 +1049,73 @@ fn cmdContext(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8
     if (code != 0) std.process.exit(code);
 }
 
+fn cmdCheck(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var dir: []const u8 = ".";
+    var include_build = false;
+    var include_harden = false;
+    var saw_dir = false;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--build")) {
+            include_build = true;
+        } else if (std.mem.eql(u8, a, "--harden")) {
+            include_harden = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            continue;
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try writeStdoutLine(io, "usage: zmodu check [dir] [--json] [--build] [--harden]");
+            return;
+        } else if (a.len > 0 and a[0] == '-') {
+            std.log.err("unknown flag for zmodu check: {s}", .{a});
+            return error.CliUsage;
+        } else {
+            if (saw_dir) return error.CliUsage;
+            dir = a;
+            saw_dir = true;
+        }
+    }
+    const json = try mcp_check_mod.runCheck(io, allocator, dir, .{ .include_build = include_build, .include_harden = include_harden });
+    defer allocator.free(json);
+    try writeStdoutLine(io, json);
+    if (!std.mem.startsWith(u8, json, "{\"pass\":true")) std.process.exit(1);
+}
+
+fn cmdCheckSql(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) void {
+    const code = check_sql_mod.run(io, allocator, args);
+    if (code != 0) std.process.exit(code);
+}
+
+fn cmdExplainRule(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    if (args.len == 0 or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "--help")) {
+        std.debug.print("usage: zmodu explain-rule <rule_id|--list>\n", .{});
+        if (args.len == 0) return error.CliUsage;
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "--list")) {
+        const list_json = try rule_docs_mod.allIdsJson(allocator);
+        defer allocator.free(list_json);
+        try writeStdoutLine(io, list_json);
+        return;
+    }
+    if (args.len != 1) return error.CliUsage;
+    const doc_json = try rule_docs_mod.explainJson(allocator, args[0]);
+    if (doc_json) |j| {
+        defer allocator.free(j);
+        try writeStdoutLine(io, j);
+        return;
+    }
+    std.log.err("unknown rule id '{s}'; pass --list to see supported ids", .{args[0]});
+    return error.CliUsage;
+}
+
+fn writeStdoutLine(io: std.Io, text: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var f = std.Io.File.stdout();
+    var w = f.writer(io, &buf);
+    try w.interface.writeAll(text);
+    try w.interface.writeAll("\n");
+    try w.interface.flush();
+}
+
 /// `zmodu saas <model.json> [--out <dir>] [--tenant-column <col>] [--dialect <sqlite|postgres|mysql>] [--dry-run] [--force]`
 /// — emit an org-scoped schema from a business model and feed it to the
 /// canonical `zmodu orm` pipeline (model/persistence/service/api + routes).
@@ -1164,6 +1246,10 @@ test "cli submodule coverage gates (saas + market + audit + doctor + verify)" {
     _ = @import("harden.zig");
     _ = @import("runtime.zig");
     _ = @import("context.zig");
+    _ = @import("check_sql.zig");
+    _ = @import("tenant_audit.zig");
+    _ = @import("rule_docs.zig");
+    _ = @import("mcp_check.zig");
     _ = @import("ai_templates.zig");
     // Without this, verify.zig's tests are not part of the test graph at all
     // (nothing else in it is referenced from a test) and silently never run.
@@ -1662,7 +1748,7 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
     try generateLifeDir(io, allocator, project_name, project_name, 0, 0, .{ .dry_run = false, .force = true });
 
     // Generate agent skills for Claude, Cursor, and other agentskills hosts
-    try generateClaudeSkills(io, allocator, project_name, .{ .dry_run = false, .force = true });
+    try generateAgentSkills(io, allocator, project_name, .{ .dry_run = false, .force = true });
 
     std.log.info("Project {s} created successfully!", .{project_name});
     std.log.info("  cd {s} && zig build run", .{project_name});
@@ -2143,7 +2229,7 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\zmodu ci        # build + fmt + verify + audit + deadcode + doctor + harden
         \\```
         \\Auth: `jwtAuthFromCatalogWithPermissions` + `permissionGateWith(.rbac)`. Tenant comes from JWT `aud` attr. Entropy: `std.Io.randomSecure`. Call `productionProfile` before routes.
-        \\Skills: `.agents/skills/`, `.cursor/skills/`, `.claude/skills/`. If a skill and this file disagree, follow this file.
+        \\Skills: `.agents/skills/` (single canonical directory). If a skill and this file disagree, follow this file.
         \\
         \\## Environment Variables
         \\Standard keys: see zmodu `docs/guide/APP_CONFIG.md` (sqlx and zent share the same names).
@@ -8911,8 +8997,8 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
 
     try appendOptionalModuleSchemas(io, allocator, project_dir, sopts, gen_opts);
 
-    // 13. Generate agent skills (.claude/.cursor/.agents) + AI templates / dev loop
-    try generateClaudeSkills(io, allocator, project_dir, gen_opts);
+    // 13. Generate agent skills (.agents/skills) + AI templates / dev loop
+    try generateAgentSkills(io, allocator, project_dir, gen_opts);
     try generateAiScaffolding(io, allocator, project_dir, gen_opts);
 
     if (!sopts.dry_run) {
@@ -11760,29 +11846,6 @@ fn generateLifeDir(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
     try safeWrite(io, allocator, fp, "genesis-v0.1.0\n", gen_opts);
 }
 
-fn mirrorAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
-    const names = [_][]const u8{ "zmodu", "zmodu-build", "zmodu-life", "zmodu-project", "zmodu-module", "zmodu-api", "zmodu-orm", "zmodu-analyze", "zmodu-translate", "zmodu-harness", "zmodu-plugin" };
-    const dests = [_][]const u8{ ".cursor/skills", ".agents/skills" };
-    for (dests) |dest_rel| {
-        const dest_root = try allocator.print("{s}/{s}", .{ out_dir, dest_rel });
-        defer allocator.free(dest_root);
-        try ensureDirGen(io, dest_root, gen_opts);
-        for (names) |name| {
-            const src = try allocator.print("{s}/.claude/skills/{s}/SKILL.md", .{ out_dir, name });
-            defer allocator.free(src);
-            const dest_dir = try allocator.print("{s}/{s}", .{ dest_root, name });
-            defer allocator.free(dest_dir);
-            try ensureDirGen(io, dest_dir, gen_opts);
-            if (gen_opts.dry_run) continue;
-            const body = try std.Io.Dir.cwd().readFileAlloc(io, src, allocator, std.Io.Limit.limited(256 * 1024));
-            defer allocator.free(body);
-            const dest = try allocator.print("{s}/SKILL.md", .{dest_dir});
-            defer allocator.free(dest);
-            try safeWrite(io, allocator, dest, body, gen_opts);
-        }
-    }
-}
-
 /// AI coding aids: copy-pasteable, compile-oriented templates plus a one-command
 /// verification loop. `zmodu context --json` advertises these exact paths.
 fn generateAiScaffolding(io: std.Io, allocator: std.mem.Allocator, project_dir: []const u8, gen_opts: GenOptions) !void {
@@ -11819,8 +11882,8 @@ fn generateAiScaffolding(io: std.Io, allocator: std.mem.Allocator, project_dir: 
     , gen_opts);
 }
 
-fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
-    const skills_dir = try allocator.print("{s}/.claude/skills", .{out_dir});
+fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
+    const skills_dir = try allocator.print("{s}/.agents/skills", .{out_dir});
     defer allocator.free(skills_dir);
     try ensureDirGen(io, skills_dir, gen_opts);
 
@@ -12338,8 +12401,6 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\
     , gen_opts);
 
-    try mirrorAgentSkills(io, allocator, out_dir, gen_opts);
-
     // 14. Generate .opencode/ — OpenCode AI compatibility
     const opencode_dir = try allocator.print("{s}/.opencode", .{out_dir});
     defer allocator.free(opencode_dir);
@@ -12349,7 +12410,7 @@ fn generateClaudeSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []con
         \\# OpenCode AI Support
         \\
         \\This project uses the agent skills format (agentskills.io spec).
-        \\The same skills are written to .agents/skills/, .cursor/skills/, and .claude/skills/.
+        \\Skills are written once to .agents/skills/ (single canonical directory; no .claude or .cursor mirror).
         \\Prompts live in .claude/prompts/. Follow AGENTS.md when a skill disagrees.
         \\
         \\To use with OpenCode, configure your OpenCode workspace to read from:
@@ -15330,7 +15391,7 @@ test "generateAgentsMd teaches current routes and delivery gates" {
     try std.testing.expect(std.mem.indexOf(u8, md, "@ptrCast") == null);
 }
 
-test "generateClaudeSkills writes current coding skills to agent roots" {
+test "generateAgentSkills writes current coding skills to .agents/skills only" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -15340,15 +15401,12 @@ test "generateClaudeSkills writes current coding skills to agent roots" {
     const dir_len = try tmp.dir.realPath(io, &path_buf);
     const root = path_buf[0..dir_len];
 
-    try generateClaudeSkills(io, allocator, root, .{ .force = true });
+    try generateAgentSkills(io, allocator, root, .{ .force = true });
 
     const skill_paths = [_][]const u8{
-        ".claude/skills/zmodu/SKILL.md",
-        ".cursor/skills/zmodu/SKILL.md",
         ".agents/skills/zmodu/SKILL.md",
-        ".claude/skills/zmodu-api/SKILL.md",
         ".agents/skills/zmodu-api/SKILL.md",
-        ".cursor/skills/zmodu-module/SKILL.md",
+        ".agents/skills/zmodu-module/SKILL.md",
     };
     for (skill_paths) |rel| {
         const file = try tmp.dir.openFile(io, rel, .{});
@@ -15371,6 +15429,10 @@ test "generateClaudeSkills writes current coding skills to agent roots" {
             try std.testing.expect(std.mem.indexOf(u8, body, "admin.mount") != null);
         }
     }
+
+    // Single canonical skill root: no legacy .claude or .cursor mirror trees.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, ".claude", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, ".cursor", .{}));
 }
 
 test "skipWhitespaceAndComments: unterminated block comment does not panic" {

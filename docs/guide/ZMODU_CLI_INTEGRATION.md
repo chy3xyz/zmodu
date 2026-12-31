@@ -149,7 +149,7 @@ Static scan of application `src/`. Blocking findings exit 1. Advisory findings p
 | `hot-path-log` | advisory | `std.log.*` with request fields (`ctx.`) in the request path; prefer `ctx.logScope` / `loggingWith(.{ .sample_rate, .level })` |
 | `borrow-health-check` | advisory | `ZENT_POOL_HEALTH_CHECK_ON_BORROW` enabled without a health-check interval; a health query runs on every checkout unless `ZENT_POOL_HEALTH_CHECK_INTERVAL_MS` (zent ≥1.1) skips recent checks |
 
-`tenantResolver(.{ .query_keys = &.{} })` is not a query-tenant finding. A tenant id read from a request header is not blocking. Ignore a single finding with `// harden: ignore <rule>` on that line. `tenant-from-query` and `weak-entropy` also honour `// audit: ignore b22` and `// audit: ignore b24`.
+`tenantResolver(.{ .query_keys = &.{} })` is not a query-tenant finding. A tenant id read from a request header is not blocking. Ignore a single finding with `// harden: ignore <rule>` or `// audit: ignore <rule>` (or `// audit: ignore b22` / `b24` for the matching categories). `tenant-from-query` and `tenant-from-body` inside a function guarded by `requireSuperAdmin` / `requirePlatformAdmin` / `requireOnboardingAccess` (or `isSuperAdmin` + `return`) are downgraded to non-blocking advisories, and `.zmodu/rules.json` can override per-category severity via `"rules": { "tenant-from-body": { "severity": "warn" } }` or `"harden": { ... }` (`enabled: false` skips a category; the top-level `harden` object wins over `rules`).
 
 ### `zmodu doctor` — Module Graph & Import Entanglement Check
 
@@ -172,14 +172,50 @@ Checks architecture rules and business layer rules (raw SQL in handlers, non-par
 ```bash
 ./zig-out/bin/zmodu audit [dir]
 ./zig-out/bin/zmodu audit -g business -j
-./zig-out/bin/zmodu audit --update   # Write baseline to .zmodu/audit-baseline.json
+./zig-out/bin/zmodu audit --update   # Write baseline (with content hash) to .zmodu/audit-baseline.json
+./zig-out/bin/zmodu audit --new-only # Only print findings NOT in the baseline
+./zig-out/bin/zmodu audit --files src/modules/shop/service.zig,src/modules/order --new-only
 ```
+
+Baseline matching pairs on `(rule, file, line)` first and then on `(rule, file, hash)` (line text + nearest enclosing `fn` signature), so adding a comment above a function does not turn suppressed findings into "new" ones. Old baselines without `hash` still match by exact line. Review new items before running `--update`; with `--files`, `--update` only replaces baseline entries for the selected paths and preserves other files' entries.
 
 Configure per-project overrides in `.zmodu/rules.json`:
 
 ```json
-{ "max_deps": 8, "disabled": ["b3", "b9"] }
+{
+  "max_deps": 8,
+  "disabled": ["b9"],
+  "rules": {
+    "b3": { "allow_format_literals": true },
+    "b22": { "severity": "warn" },
+    "b27": { "enabled": true }
+  }
+}
 ```
+
+`rules.<name>.enabled: false` is equivalent to listing the rule in `disabled`. `severity: "warn"` keeps printing the finding (JSON `"severity": "warning"`) without entering the baseline or failing `audit` / `ci`. For b3, `allow_format_literals` (default `true`) exempts fixed literal format arguments of `to_char` / `to_timestamp` / `to_date` / `string_agg` (2nd arg), `date_trunc` / `to_regclass` (1st arg) and `extract(part from ...)`; interpolated (`{s}`) or concatenated (`++`) SQL is never exempted.
+
+### `zmodu check-sql` — Offline SQL Placeholder Checker
+
+```bash
+./zig-out/bin/zmodu check-sql [dir] [--json]
+./zig-out/bin/zmodu check-sql . --db postgresql://... --prepare   # optional online PREPARE (via psql, rolled back)
+```
+
+Scans `src/**/*.zig` SQL string literals passed to `.queryRow*` / `.queryRows*` / `.exec*` / `.execute*` (including `\\` multiline strings) and checks `?` count and `$N` max/sequence against `&.{...}` bound-argument count. Mismatches are errors (exit 1); variable `args` parameters, `{...}` interpolation and mixed styles are advisory (never fail). Line exemptions: `// audit: ignore`, `// check-sql: ignore` (`// audit: ignore check-sql` also matches); SQL `\\` lines accept `-- audit: ignore`. `--json` returns `{"checked", "errors", "advisory"}`. `--db` + `--prepare` only PREPAREs static SQL inside `BEGIN ... ROLLBACK` via external `psql` (no libpq linked into the CLI).
+
+### `zmodu explain-rule`
+
+```bash
+./zig-out/bin/zmodu explain-rule b3       # fix_hint, exact condition, good/bad examples, ignore syntax
+./zig-out/bin/zmodu explain-rule --list   # JSON array of all rule ids
+```
+
+### `zmodu check` — Compact Aggregated Gate Report
+
+`zmodu check [dir] [--json] [--build] [--harden]` runs `audit` (baseline-new blocking items only, capped at 20) plus `doctor` in-process and prints one compact JSON object `{"pass":true|false,"gates":[...]}`, exiting 1 when `pass` is false. `--build` also runs `zig build` (opt-in, timeout 180s) and `--harden` also includes blocking harden findings. Additional project check commands listed in `<dir>/.zmodu/rules.json` `"checks": ["..."]` are run via `/bin/sh -c` in the project directory (60s timeout, output capped at 2 KB each).
+
+MCP (`zmodu mcp`) exposes the same loop to MCP-only agents: `zmodu_context` (`project_dir`), `zmodu_explain_rule` (`rule_id`), and `zmodu_check` (`project_dir`, `include_build`, `harden`), alongside the existing 9 tools. Paths follow the shared MCP `validateSafePath` rule (relative safe paths inside the workspace).
 
 ### `zmodu deadcode` — Reachability Analyzer
 
@@ -202,7 +238,7 @@ Reports all `spawn` sites, mailbox capacities, worker pool settings (`max_pooled
 
 ## 6. Coding-agent skills
 
-`zmodu new` and `zmodu scaffold` write the same coding skills to `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. The master skill is `zmodu`. Generated `AGENTS.md` is the authority when a skill disagrees. Framework contributors use `.agents/skills/zmodu/SKILL.md` in this repository.
+`zmodu new` and `zmodu scaffold` write coding skills only to `.agents/skills/` (single canonical directory, recognized across agents; no `.claude` or `.cursor` mirror copies are written). The master skill is `zmodu`. Generated `AGENTS.md` is the authority when a skill disagrees. Framework contributors use `.agents/skills/zmodu/SKILL.md` in this repository.
 
 The `zmodu ai export-skills` command below exports **product** runtime skills (`db.query`, `entity.create`, …), not the coding-agent skill.
 

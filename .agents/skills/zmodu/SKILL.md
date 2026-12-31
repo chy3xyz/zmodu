@@ -48,6 +48,7 @@ description: Encodes current zmodu coding rules for ComptimeRouter routes, Path 
   - Unavoidable raw SQL → `*data.Client` + `?` bound args + `queryRowOptional` / `queryRowPartialOptional` (`NotFound → null`); `// audit: ignore b3 <reason>` only for non-injectable constants.
   - Stored timestamps → `zmodu.Time.wallClockSeconds(io)`; durations/deadlines use monotonic clock.
 - 审计规则：b27 = sqlx `beginTx` 缺 `errdefer rollback`（含分片文件）；b28 = zent `beginTx`（提示 `defer tx.deinit()` + `errdefer`，互不豁免）；b29 = `dupe(u8, ...) catch ""` / `catch .{}` 吞 OOM。
+- Audit 工程化：baseline 带内容 `hash`（行号平移不误判新增，先 review 再 `-u`）；增量用 `--new-only` / `--files a,b`（局部 `-u` 保留其它文件 baseline）；`.zmodu/rules.json` 的 `rules` 支持 `enabled` / `severity: "warn"`（非阻断）与 `b3.allow_format_literals`（默认放行 PG 格式函数固定格式串）；b27/b28 认多行同作用域 `errdefer { ... rollback ... }`。b32 拦带租户列的表按 ID 读写漏 `tenant_id` 条件（可豁免 `// tenant: global`），b33 提示硬编码租户 1 兜底（warning）；b22 与 harden `tenant-from-*` 认超管守卫降为 warning。手写 SQL 上线前跑 `zmodu check-sql`，不懂规则跑 `zmodu explain-rule <id>`，改完跑 `zmodu check`（或 MCP `zmodu_check`）一次拿新增问题。
 - **zmodu + zent ≥1.2.1** (`zmodu_zent` adapter, `.db = "none"` on zmodu; upstream `AI_SQL_CONTRACT.md（zent 上游）` / `SQL_COOKBOOK.md（zent 上游）`):
   - Never mix zent transactions with `data.sqlx` transactions; one data layer per app.
   - Preflight: `zig build export-schema` for logical/physical column names and dialect types; copy golden patterns from `examples/sql_patterns/main.zig` instead of inventing API spellings.

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const tenant_audit = @import("tenant_audit.zig");
 
 pub const usage =
     \\Usage: zmodu harden [dir] [--json]
@@ -100,6 +101,34 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
     }
     const src = try std.fs.path.join(allocator, &.{ root, "src" });
     defer allocator.free(src);
+
+    // Optional `.zmodu/rules.json` severity/enablement overrides for harden
+    // rules. A `harden` object overrides the shared `rules` object.
+    const rules_path = try std.fs.path.join(allocator, &.{ root, ".zmodu", "rules.json" });
+    defer allocator.free(rules_path);
+    var rules_bytes: ?[]u8 = null;
+    defer if (rules_bytes) |b| allocator.free(b);
+    var rules_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (rules_parsed) |pr| pr.deinit();
+    var hrules = HardenRules{};
+    if (std.Io.Dir.cwd().readFileAlloc(io, rules_path, allocator, .limited(1024 * 1024))) |bytes| {
+        rules_bytes = bytes;
+        if (std.json.parseFromSlice(std.json.Value, allocator, bytes, .{})) |pr| {
+            rules_parsed = pr;
+            if (pr.value == .object) {
+                if (pr.value.object.get("rules")) |v| {
+                    if (v == .object) hrules.rules_obj = v.object;
+                }
+                if (pr.value.object.get("harden")) |v| {
+                    if (v == .object) hrules.harden_obj = v.object;
+                }
+            }
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+        }
+    } else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
     var identity_types: std.ArrayList([]const u8) = .empty;
     defer freeNames(allocator, &identity_types);
     var tenant_types: std.ArrayList([]const u8) = .empty;
@@ -109,7 +138,7 @@ pub fn scan(io: Io, allocator: std.mem.Allocator, root: []const u8) !Report {
         try collectTypeAliases(io, allocator, root, "src", &identity_types);
         try collectTenantTypes(io, allocator, root, "src", 0, &tenant_types);
         try collectTypeAliases(io, allocator, root, "src", &tenant_types);
-        try walk(io, allocator, root, "src", 0, &state, &findings, identity_types.items, tenant_types.items);
+        try walk(io, allocator, root, "src", 0, &state, &findings, identity_types.items, tenant_types.items, hrules);
     } else {
         try appendOwnedName(allocator, &notes, "n/a: no src/ directory; nothing to scan");
     }
@@ -215,6 +244,7 @@ fn walk(
     findings: *std.ArrayList(Finding),
     identity_types: []const []const u8,
     tenant_types: []const []const u8,
+    rules: HardenRules,
 ) !void {
     if (depth >= max_walk_depth) return;
     const abs = try std.fs.path.join(allocator, &.{ root, rel });
@@ -227,7 +257,7 @@ fn walk(
             if (skipDir(entry.name)) continue;
             const child = try std.fs.path.join(allocator, &.{ rel, entry.name });
             defer allocator.free(child);
-            try walk(io, allocator, root, child, depth + 1, state, findings, identity_types, tenant_types);
+            try walk(io, allocator, root, child, depth + 1, state, findings, identity_types, tenant_types, rules);
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
@@ -241,7 +271,7 @@ fn walk(
             continue;
         };
         defer allocator.free(content);
-        try scanFile(allocator, file_rel, entry.name, content, state, findings, identity_types, tenant_types);
+        try scanFile(allocator, file_rel, entry.name, content, state, findings, identity_types, tenant_types, rules);
     }
 }
 
@@ -254,6 +284,7 @@ fn scanFile(
     findings: *std.ArrayList(Finding),
     identity_types: []const []const u8,
     tenant_types: []const []const u8,
+    rules: HardenRules,
 ) !void {
     const code = try stripComments(allocator, content);
     defer allocator.free(code);
@@ -266,12 +297,12 @@ fn scanFile(
     if (std.mem.eql(u8, base, "main.zig")) state.main_seen = true;
     try scanRouteTable(allocator, rel, code, state);
     const reconciled = fileReconcilesIdentity(code);
-    try scanExtractQuery(allocator, rel, content, code, identity_types, findings);
+    try scanExtractQuery(allocator, rel, content, code, identity_types, findings, rules);
     try scanExtractPath(allocator, rel, content, code, identity_types, findings, reconciled);
-    try scanJsonIdentity(allocator, rel, content, code, identity_types, tenant_types, findings);
-    try scanBoundIdentity(allocator, rel, content, code, identity_types, findings);
-    try scanParsedBody(allocator, rel, content, code, identity_types, findings);
-    try scanJsonLookup(allocator, rel, content, code, findings);
+    try scanJsonIdentity(allocator, rel, content, code, identity_types, tenant_types, findings, rules);
+    try scanBoundIdentity(allocator, rel, content, code, identity_types, findings, rules);
+    try scanParsedBody(allocator, rel, content, code, identity_types, findings, rules);
+    try scanJsonLookup(allocator, rel, content, code, findings, rules);
 
     var upload_line: usize = 0;
     var guarded = false;
@@ -381,8 +412,8 @@ fn scanFile(
         const map_alias = (aliasMapRead(trimmed, query_maps.items) or aliasMapRead(trimmed, form_maps.items)) and
             (identityKeyIn(window) or aliasKeyUsed(window, key_aliases.items));
         const resolver_query = std.mem.indexOf(u8, trimmed, "tenantResolver") != null and tenantResolverFromQuery(window);
-        if (!ignored(raw_line, "tenant-from-query") and ((startsTenantRead(trimmed) and (tenantFromQuery(window) or alias_key)) or map_alias or resolver_query)) {
-            try addFinding(allocator, findings, "tenant-from-query", true, rel, idx, "tenant or user identity is read from the query string");
+        if ((startsTenantRead(trimmed) and (tenantFromQuery(window) or alias_key)) or map_alias or resolver_query) {
+            try addTenantFinding(allocator, findings, rules, "tenant-from-query", content, rel, idx, "tenant or user identity is read from the query string");
         }
         const path_alias = startsPathRead(trimmed) and aliasKeyUsed(window, key_aliases.items);
         const param_alias = aliasMapRead(trimmed, param_maps.items) and (identityKeyIn(window) or aliasKeyUsed(window, key_aliases.items));
@@ -400,6 +431,67 @@ fn scanFile(
     if (profile_line != 0 and route_line != 0 and profile_line > route_line and !lineIgnored(content, profile_line, "profile-after-route")) {
         try addFinding(allocator, findings, "profile-after-route", true, rel, profile_line, "productionProfile runs after routes are registered, so its middleware is not on those routes");
     }
+}
+
+const HardenRules = struct {
+    rules_obj: ?std.json.ObjectMap = null,
+    harden_obj: ?std.json.ObjectMap = null,
+
+    fn setting(self: HardenRules, rule: []const u8) ?std.json.ObjectMap {
+        if (self.harden_obj) |h| {
+            if (h.get(rule)) |v| {
+                if (v == .object) return v.object;
+            }
+        }
+        if (self.rules_obj) |r| {
+            if (r.get(rule)) |v| {
+                if (v == .object) return v.object;
+            }
+        }
+        return null;
+    }
+
+    fn enabled(self: HardenRules, rule: []const u8) bool {
+        const obj = self.setting(rule) orelse return true;
+        if (obj.get("enabled")) |v| {
+            if (v == .bool and !v.bool) return false;
+        }
+        return true;
+    }
+
+    fn blocking(self: HardenRules, rule: []const u8, default_blocking: bool) bool {
+        const obj = self.setting(rule) orelse return default_blocking;
+        if (obj.get("severity")) |v| {
+            if (v == .string) {
+                if (std.ascii.eqlIgnoreCase(v.string, "warn") or std.ascii.eqlIgnoreCase(v.string, "warning")) return false;
+            }
+        }
+        return default_blocking;
+    }
+};
+
+/// Emit a tenant-from-query / tenant-from-body finding honoring line ignores,
+/// `.zmodu/rules.json` overrides, and super-admin guard advisory downgrade.
+fn addTenantFinding(
+    allocator: std.mem.Allocator,
+    findings: *std.ArrayList(Finding),
+    rules: HardenRules,
+    rule: []const u8,
+    content: []const u8,
+    rel: []const u8,
+    line: usize,
+    message: []const u8,
+) !void {
+    if (lineIgnored(content, line, rule)) return;
+    if (!rules.enabled(rule)) return;
+    var blocking = rules.blocking(rule, true);
+    var buf: [256]u8 = undefined;
+    var final_message: []const u8 = message;
+    if (tenant_audit.hasSuperAdminGuard(content, line)) {
+        blocking = false;
+        final_message = std.fmt.bufPrint(&buf, "{s} (superadmin-guarded (advisory))", .{message}) catch message;
+    }
+    try addFinding(allocator, findings, rule, blocking, rel, line, final_message);
 }
 
 fn addFinding(
@@ -790,14 +882,14 @@ fn scanExtractQuery(
     code: []const u8,
     identity_types: []const []const u8,
     findings: *std.ArrayList(Finding),
+    rules: HardenRules,
 ) !void {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, code, from, "extractQuery")) |at| {
         from = at + "extractQuery".len;
         if (!callTypeHasIdentity(code, from, true, identity_types)) continue;
         const line = lineOf(code, at);
-        if (lineIgnored(content, line, "tenant-from-query")) continue;
-        try addFinding(allocator, findings, "tenant-from-query", true, rel, line, "tenant or user identity is read from the query string");
+        try addTenantFinding(allocator, findings, rules, "tenant-from-query", content, rel, line, "tenant or user identity is read from the query string");
     }
 }
 
@@ -828,6 +920,7 @@ fn scanJsonLookup(
     content: []const u8,
     code: []const u8,
     findings: *std.ArrayList(Finding),
+    rules: HardenRules,
 ) !void {
     if (std.mem.indexOf(u8, code, "ctx.body") == null) return;
     if (std.mem.indexOf(u8, code, "parseFromSlice") == null) return;
@@ -849,8 +942,7 @@ fn scanJsonLookup(
         if (std.mem.indexOf(u8, window, "query.get") != null or std.mem.indexOf(u8, window, "form.get") != null) continue;
         if (!identityKeyIn(window)) continue;
         const line = i + 1;
-        if (lineIgnored(content, line, "tenant-from-body")) continue;
-        try addFinding(allocator, findings, "tenant-from-body", true, rel, line, "tenant or user identity is read from the request body");
+        try addTenantFinding(allocator, findings, rules, "tenant-from-body", content, rel, line, "tenant or user identity is read from the request body");
     }
 }
 
@@ -875,6 +967,7 @@ fn scanJsonIdentity(
     identity_types: []const []const u8,
     tenant_types: []const []const u8,
     findings: *std.ArrayList(Finding),
+    rules: HardenRules,
 ) !void {
     const calls = [_]struct { name: []const u8, second: bool }{
         .{ .name = "extractJsonValidated", .second = true },
@@ -896,8 +989,7 @@ fn scanJsonIdentity(
             const type_start = typeArgStart(code, from, call.second) orelse continue;
             if (!typeHasTenantIdentity(code, type_start, tenant_types) and functionStampsCallerUser(code, at)) continue;
             const line = lineOf(code, at);
-            if (lineIgnored(content, line, "tenant-from-body")) continue;
-            try addFinding(allocator, findings, "tenant-from-body", true, rel, line, "tenant or user identity is read from the request body");
+            try addTenantFinding(allocator, findings, rules, "tenant-from-body", content, rel, line, "tenant or user identity is read from the request body");
         }
     }
 }
@@ -1080,6 +1172,7 @@ fn scanBoundIdentity(
     code: []const u8,
     identity_types: []const []const u8,
     findings: *std.ArrayList(Finding),
+    rules: HardenRules,
 ) !void {
     const names = [_][]const u8{ "bindMultipart", "bindQuery", "bindForm" };
     for (names) |name| {
@@ -1089,8 +1182,7 @@ fn scanBoundIdentity(
             if (at > 0 and identChar(code[at - 1])) continue;
             if (!callTypeHasIdentity(code, from, false, identity_types)) continue;
             const line = lineOf(code, at);
-            if (lineIgnored(content, line, "tenant-from-query")) continue;
-            try addFinding(allocator, findings, "tenant-from-query", true, rel, line, "tenant or user identity is read from the query string");
+            try addTenantFinding(allocator, findings, rules, "tenant-from-query", content, rel, line, "tenant or user identity is read from the query string");
         }
     }
 }
@@ -1102,6 +1194,7 @@ fn scanParsedBody(
     code: []const u8,
     identity_types: []const []const u8,
     findings: *std.ArrayList(Finding),
+    rules: HardenRules,
 ) !void {
     const names = [_][]const u8{ "parseFromSliceLeaky", "parseFromSlice" };
     for (names) |name| {
@@ -1113,8 +1206,7 @@ fn scanParsedBody(
             const call = callText(code, from) orelse continue;
             if (!callReadsBody(code, call)) continue;
             const line = lineOf(code, at);
-            if (lineIgnored(content, line, "tenant-from-body")) continue;
-            try addFinding(allocator, findings, "tenant-from-body", true, rel, line, "tenant or user identity is read from the request body");
+            try addTenantFinding(allocator, findings, rules, "tenant-from-body", content, rel, line, "tenant or user identity is read from the request body");
         }
     }
 }
@@ -2080,14 +2172,23 @@ fn ignored(line: []const u8, rule: []const u8) bool {
     if (std.mem.indexOf(u8, comment, "harden: ignore ")) |at| {
         if (hasIgnoreToken(comment[at + "harden: ignore ".len ..], rule)) return true;
     }
-    // Demo exemptions already written for audit stay valid here, so a line
-    // does not need a second marker to say the same thing.
-    if (std.mem.indexOf(u8, comment, "audit: ignore ")) |at| {
-        const rest = comment[at + "audit: ignore ".len ..];
-        if (std.mem.eql(u8, rule, "tenant-from-query") and hasIgnoreToken(rest, "b22")) return true;
+    // Exact `audit: ignore` marker (also shared with `zmodu audit`).
+    if (std.mem.indexOf(u8, comment, "audit: ignore")) |at| {
+        const rest_raw = comment[at + "audit: ignore".len ..];
+        // Reject `audit: ignored` or other non-delimiter continuations.
+        if (rest_raw.len > 0 and rest_raw[0] != ' ' and rest_raw[0] != '\t' and rest_raw[0] != ',' and rest_raw[0] != '\r') return false;
+        const rest = std.mem.trim(u8, rest_raw, " \t\r");
+        // Bare `// audit: ignore` follows audit.zig lineHasIgnore convention.
+        if (rest.len == 0) return true;
+        if (hasIgnoreToken(rest, rule)) return true;
+        if (isTenantIdentityRule(rule) and hasIgnoreToken(rest, "b22")) return true;
         if (std.mem.eql(u8, rule, "weak-entropy") and hasIgnoreToken(rest, "b24")) return true;
     }
     return false;
+}
+
+fn isTenantIdentityRule(rule: []const u8) bool {
+    return std.mem.eql(u8, rule, "tenant-from-query") or std.mem.eql(u8, rule, "tenant-from-body");
 }
 
 fn lineIgnored(content: []const u8, line_no: usize, rule: []const u8) bool {
@@ -3760,4 +3861,152 @@ test "harden scopes caller stamping exemption to the same handler" {
     var report = try scanTmp(io, allocator, &tmp);
     defer report.deinit(allocator);
     try std.testing.expect(report.hasRule("tenant-from-body"));
+}
+
+test "#53 harden superadmin guard downgrades tenant-from-query and body to advisory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/im/api.zig", .data =
+        \\pub fn adminOnline(ctx: *Ctx) !void {
+        \\    try requireSuperAdmin(ctx);
+        \\    const tid = ctx.queryParam("tenant_id") orelse return;
+        \\    _ = tid;
+        \\}
+        \\pub fn adminBind(ctx: *Ctx) !void {
+        \\    if (!isSuperAdmin(ctx)) return error.Forbidden;
+        \\    const body = http.extractJson(ctx, Body) catch return;
+        \\    _ = body;
+        \\}
+        \\const Body = struct { tenant_id: i64 };
+        \\pub fn normalQuery(ctx: *Ctx) !void {
+        \\    const tid = ctx.queryParam("tenant_id") orelse return;
+        \\    _ = tid;
+        \\}
+        \\pub fn commentOnlyGuard(ctx: *Ctx) !void {
+        \\    // requireSuperAdmin(ctx) in a comment is not a guard
+        \\    const tid = ctx.queryParam("tenant_id") orelse return;
+        \\    _ = tid;
+        \\}
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+
+    var advisory_guarded: usize = 0;
+    var blocking_plain: usize = 0;
+    for (report.findings) |f| {
+        if (!std.mem.eql(u8, f.rule, "tenant-from-query") and !std.mem.eql(u8, f.rule, "tenant-from-body")) continue;
+        if (f.line == 3 or f.line == 8) {
+            try std.testing.expect(!f.blocking);
+            try std.testing.expect(std.mem.indexOf(u8, f.message, "superadmin-guarded (advisory)") != null);
+            advisory_guarded += 1;
+        } else if (f.line == 13 or f.line == 18) {
+            try std.testing.expect(f.blocking);
+            blocking_plain += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), advisory_guarded);
+    try std.testing.expectEqual(@as(usize, 2), blocking_plain);
+    try std.testing.expectEqual(@as(usize, 2), report.blockingCount());
+}
+
+test "#53 harden audit b22 and bare audit ignore markers exempt tenant body and query" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeProject(io, tmp.dir, &.{
+        .{ .path = "src/modules/order/api.zig", .data =
+        \\const Body = struct { tenant_id: i64 };
+        \\const a = ctx.queryParam("tenant_id"); // audit: ignore b22
+        \\const b = http.extractJson(ctx, Body) catch return; // audit: ignore tenant-from-body
+        \\const c = ctx.queryParam("tenant_id"); // audit: ignore
+        \\const d = http.extractJson(ctx, Body) catch return; // harden: ignore tenant-from-body
+        \\_ = a;
+        \\_ = b;
+        \\_ = c;
+        \\_ = d;
+        \\
+        },
+    });
+    var report = try scanTmp(io, allocator, &tmp);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.hasRule("tenant-from-query"));
+    try std.testing.expect(!report.hasRule("tenant-from-body"));
+    try std.testing.expectEqual(@as(usize, 0), report.blockingCount());
+}
+
+test "#53 harden rules.json severity warn and enabled false control blocking and findings" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeProject(io, tmp.dir, &.{
+            .{ .path = ".zmodu/rules.json", .data = "{\"max_deps\": 5, \"rules\": {\"tenant-from-query\": {\"severity\": \"warn\"}, \"tenant-from-body\": {\"severity\": \"warning\"}}}" },
+            .{ .path = "src/api.zig", .data =
+            \\const Body = struct { tenant_id: i64 };
+            \\const q = ctx.queryParam("tenant_id");
+            \\const b = http.extractJson(ctx, Body) catch return;
+            \\_ = q;
+            \\_ = b;
+            \\
+            },
+        });
+        var report = try scanTmp(io, allocator, &tmp);
+        defer report.deinit(allocator);
+        try std.testing.expect(report.hasRule("tenant-from-query"));
+        try std.testing.expect(report.hasRule("tenant-from-body"));
+        try std.testing.expectEqual(@as(usize, 0), report.blockingCount());
+        for (report.findings) |f| {
+            if (std.mem.eql(u8, f.rule, "tenant-from-query") or std.mem.eql(u8, f.rule, "tenant-from-body")) {
+                try std.testing.expect(!f.blocking);
+            }
+        }
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const plen = try tmp.dir.realPath(io, &path_buf);
+        try std.testing.expectEqual(@as(u8, 0), run(io, allocator, &.{path_buf[0..plen]}));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeProject(io, tmp.dir, &.{
+            .{ .path = ".zmodu/rules.json", .data = "{\"rules\": {\"tenant-from-query\": {\"enabled\": false}}}" },
+            .{ .path = "src/api.zig", .data = "const q = ctx.queryParam(\"tenant_id\");\n" },
+        });
+        var report = try scanTmp(io, allocator, &tmp);
+        defer report.deinit(allocator);
+        try std.testing.expect(!report.hasRule("tenant-from-query"));
+        try std.testing.expectEqual(@as(usize, 0), report.blockingCount());
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeProject(io, tmp.dir, &.{
+            .{ .path = ".zmodu/rules.json", .data = "{\"rules\": {\"tenant-from-query\": {\"severity\": \"warn\"}}, \"harden\": {\"tenant-from-query\": {\"enabled\": false}}}" },
+            .{ .path = "src/api.zig", .data = "const q = ctx.queryParam(\"tenant_id\");\n" },
+        });
+        var report = try scanTmp(io, allocator, &tmp);
+        defer report.deinit(allocator);
+        try std.testing.expect(!report.hasRule("tenant-from-query"));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeProject(io, tmp.dir, &.{
+            .{ .path = "src/api.zig", .data = "const q = ctx.queryParam(\"tenant_id\");\n" },
+        });
+        var report = try scanTmp(io, allocator, &tmp);
+        defer report.deinit(allocator);
+        try std.testing.expect(report.hasRule("tenant-from-query"));
+        try std.testing.expect(report.blockingCount() >= 1);
+    }
 }

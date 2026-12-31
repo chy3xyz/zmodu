@@ -26,6 +26,8 @@ const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
 const modulith = @import("modulith");
+const tenant_audit = @import("tenant_audit.zig");
+const rule_docs = @import("rule_docs.zig");
 
 // ==== §1  CLI entry, args & rule config ====
 
@@ -53,13 +55,15 @@ pub const usage =
     \\
     \\Options:
     \\  -j, --json              machine-readable JSON output
+    \\      --new-only           Only print/serialize newly added blocking findings (+ baseline counts)
+    \\      --files <a,b,...>    Only lint/baseline-compare these paths (repeatable; never wipes other files' baseline)
     \\  -g, --group <group>     architecture | business | all (default all)
     \\      --max-deps <n>      architecture dependency limit (default 5)
     \\      --base-modules <csv> base modules (must not depend on business)
     \\  -u, --update            update the baseline file
     \\  -h, --help              show this help
     \\
-    \\Rule config: <dir>/.zmodu/rules.json — {"max_deps":8,"disabled":["b3"]}
+    \\Rule config: <dir>/.zmodu/rules.json — {"max_deps":8,"disabled":["b3"],"rules":{"b3":{"allow_format_literals":true},"b22":{"severity":"warn"}}}
     \\
 ;
 
@@ -72,6 +76,8 @@ const Cli = struct {
     max_deps_set: bool = false,
     base_modules: []const []const u8 = &.{},
     update: bool = false,
+    new_only: bool = false,
+    files: []const []u8 = &.{},
     help: bool = false,
     dir: []const u8 = ".",
 };
@@ -114,17 +120,33 @@ pub const ModuleRec = struct {
 pub const RuleConfig = struct {
     max_deps: usize = 5,
     disabled: std.StringHashMap(void) = undefined,
+    /// Rules configured with `severity: "warn"` in `.zmodu/rules.json`.
+    /// Lazily allocated so `RuleConfig{}` literals in tests stay valid.
+    warn_rules: ?std.StringHashMap(void) = null,
+    /// b3: exempt known PG format/metadata function literal args (default on).
+    b3_allow_format_literals: bool = true,
+    /// When non-empty, business lint only visits matching file paths (#51).
+    only_files: []const []const u8 = &.{},
     /// Model type symbol table: `pub const NAME = struct { … }` → whether the
     /// struct body mentions a `[]const u8` field. Populated by the audit
     /// runner from `src/modules/*/model.zig`; used by b17 to skip named types
     /// that own no strings (scalar rows cannot leak). `null` = conservative
     /// (report everything).
     model_symbols: ?*const std.StringHashMap(bool) = null,
+    /// Tables carrying a tenant column, collected once per project for b32 (#53).
+    tenant_tables: []const tenant_audit.TenantTable = &.{},
+    /// Set per module when its model declares `tenant_id` without `sql_tenant_column`.
+    model_missing_sql_tenant: bool = false,
 
     pub fn deinit(self: *RuleConfig, allocator: std.mem.Allocator) void {
         var it = self.disabled.iterator();
         while (it.next()) |entry| allocator.free(entry.key_ptr.*);
         self.disabled.deinit();
+        if (self.warn_rules) |*m| {
+            var wit = m.iterator();
+            while (wit.next()) |entry| allocator.free(entry.key_ptr.*);
+            m.deinit();
+        }
         self.* = undefined;
     }
 };
@@ -139,6 +161,8 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         allocator.free(cli.dir);
         for (cli.base_modules) |b| allocator.free(b);
         allocator.free(cli.base_modules);
+        for (cli.files) |f| allocator.free(f);
+        allocator.free(cli.files);
     }
     if (cli.help) {
         std.log.info("{s}", .{usage});
@@ -163,6 +187,7 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         break :blk rc;
     };
     defer rule_config.deinit(allocator);
+    rule_config.only_files = cli.files;
     if (!cli.max_deps_set) {
         // config file wins over the built-in default; CLI --max-deps wins over both.
         if (rule_config.max_deps != 5 or cli.max_deps == 5) {
@@ -170,7 +195,8 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
         }
     }
 
-    if (cli.group == .all or cli.group == .architecture) {
+    // --files narrows the run to business lint of the requested paths (#51).
+    if ((cli.group == .all or cli.group == .architecture) and cli.files.len == 0) {
         collectArchitecture(io, allocator, cli.dir, cli.max_deps, cli.base_modules, &rule_config, &violations) catch |err| {
             std.log.err("audit: architecture scan failed: {s}", .{@errorName(err)});
             return 2;
@@ -182,37 +208,62 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
             return 2;
         };
     }
+    applyRuleSeverity(&rule_config, violations.items);
 
-    const blocking_items = blockingSlice(allocator, violations.items) catch return 2;
-    defer allocator.free(blocking_items);
-    var arch_count: usize = 0;
-    var biz_count: usize = 0;
-    for (blocking_items) |v| {
-        if (v.rule[0] == 'a') arch_count += 1 else biz_count += 1;
+    var blocking_all = std.ArrayList(Violation).empty;
+    defer blocking_all.deinit(allocator);
+    for (violations.items) |v| {
+        if (v.severity == .blocking) blocking_all.append(allocator, v) catch return 2;
     }
 
     const baseline_path = std.fs.path.join(allocator, &.{ cli.dir, ".zmodu", "audit-baseline.json" }) catch return 2;
     defer allocator.free(baseline_path);
 
-    var baseline = BaselineResult{ .added = 0, .suppressed = 0, .removed = 0 };
-    if (cli.update) {
-        writeBaseline(io, allocator, baseline_path, blocking_items) catch |err| {
-            std.log.err("audit: cannot write baseline: {s}", .{@errorName(err)});
-            return 2;
-        };
-        baseline.added = 0;
-    } else {
-        baseline = compareBaseline(io, allocator, baseline_path, blocking_items) catch |err| {
+    var ev = blk: {
+        if (cli.update) {
+            writeBaselineScoped(io, allocator, baseline_path, cli.dir, blocking_all.items, cli.files) catch |err| {
+                std.log.err("audit: cannot write baseline: {s}", .{@errorName(err)});
+                return 2;
+            };
+            const flags = allocator.alloc(bool, blocking_all.items.len) catch return 2;
+            @memset(flags, false);
+            break :blk Evaluation{ .result = .{ .added = 0, .suppressed = 0, .removed = 0 }, .is_new = flags, .allocator = allocator };
+        }
+        break :blk evaluateBaseline(io, allocator, baseline_path, cli.dir, blocking_all.items, cli.files) catch |err| {
             std.log.err("audit: baseline compare failed: {s}", .{@errorName(err)});
             return 2;
         };
+    };
+    defer ev.deinit();
+    const baseline = ev.result;
+
+    var display = std.ArrayList(Violation).empty;
+    defer display.deinit(allocator);
+    var bi: usize = 0;
+    for (violations.items) |v| {
+        if (v.severity == .warning) {
+            if (!cli.new_only and fileInFilter(v.file, cli.files)) display.append(allocator, v) catch return 2;
+            continue;
+        }
+        const is_new_item = if (bi < ev.is_new.len) ev.is_new[bi] else true;
+        bi += 1;
+        if (!fileInFilter(v.file, cli.files)) continue;
+        if (cli.new_only and !is_new_item and !cli.update) continue;
+        display.append(allocator, v) catch return 2;
+    }
+
+    var arch_count: usize = 0;
+    var biz_count: usize = 0;
+    for (display.items) |v| {
+        if (v.severity == .warning) continue;
+        if (v.rule[0] == 'a') arch_count += 1 else biz_count += 1;
     }
 
     const pass = baseline.added == 0;
     if (cli.json) {
-        printJson(io, allocator, cli.dir, arch_count, biz_count, violations.items, baseline) catch return 2;
+        printJson(io, allocator, cli.dir, arch_count, biz_count, display.items, baseline) catch return 2;
     } else {
-        printHuman(io, cli.dir, arch_count, biz_count, violations.items, baseline, pass) catch return 2;
+        printHuman(io, cli.dir, arch_count, biz_count, display.items, baseline, pass) catch return 2;
     }
     return if (pass) 0 else 1;
 }
@@ -221,6 +272,11 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Cli {
     var cli = Cli{};
     var saw_dir = false;
     var base = std.ArrayList([]const u8).empty;
+    var fbase = std.ArrayList([]u8).empty;
+    errdefer {
+        for (fbase.items) |f| allocator.free(f);
+        fbase.deinit(allocator);
+    }
     // The list owns its copies, so this guard releases them too — the
     // per-append guard below only covers the copy the failing append refused.
     errdefer {
@@ -237,6 +293,21 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Cli {
             cli.json = true;
         } else if (std.mem.eql(u8, arg, "-u") or std.mem.eql(u8, arg, "--update")) {
             cli.update = true;
+        } else if (std.mem.eql(u8, arg, "--new-only")) {
+            cli.new_only = true;
+        } else if (std.mem.eql(u8, arg, "--files")) {
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return error.CliUsage;
+            i += 1;
+            var it = std.mem.splitScalar(u8, args[i], ',');
+            while (it.next()) |part| {
+                const t = std.mem.trim(u8, part, " \t");
+                if (t.len == 0) continue;
+                const copy = try allocator.dupe(u8, t);
+                fbase.append(allocator, copy) catch |err| {
+                    allocator.free(copy);
+                    return err;
+                };
+            }
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             cli.help = true;
         } else if (std.mem.eql(u8, arg, "-g") or std.mem.eql(u8, arg, "--group")) {
@@ -279,8 +350,19 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Cli {
             dir_owned = next;
         }
     }
+    const base_owned = try base.toOwnedSlice(allocator);
+    errdefer {
+        for (base_owned) |b| allocator.free(b);
+        allocator.free(base_owned);
+    }
+    const files_owned = try fbase.toOwnedSlice(allocator);
+    errdefer {
+        for (files_owned) |f| allocator.free(f);
+        allocator.free(files_owned);
+    }
     cli.dir = dir_owned;
-    cli.base_modules = try base.toOwnedSlice(allocator);
+    cli.base_modules = base_owned;
+    cli.files = files_owned;
     return cli;
 }
 
@@ -315,19 +397,52 @@ fn loadRuleConfig(io: Io, allocator: std.mem.Allocator, project_dir: []const u8)
     if (parsed.value.object.get("disabled")) |dis| {
         if (dis == .array) {
             for (dis.array.items) |item| {
-                if (item == .string and !rc.disabled.contains(item.string)) {
-                    // The map's keys are separate allocations (`RuleConfig.deinit`
-                    // frees them); building the copy inside the `put` argument
-                    // list strands it whenever the map refuses the entry. Skipping
-                    // duplicates also prevents `put` from stranding a duplicate key.
-                    const owned = try allocator.dupe(u8, item.string);
-                    errdefer allocator.free(owned);
-                    try rc.disabled.put(owned, {});
+                if (item == .string) try putOwnedSetKey(allocator, &rc.disabled, item.string);
+            }
+        }
+    }
+    if (parsed.value.object.get("b3_allow_format_literals")) |bv| {
+        if (bv == .bool) rc.b3_allow_format_literals = bv.bool;
+    }
+    if (parsed.value.object.get("rules")) |rules_val| {
+        if (rules_val == .object) {
+            var rit = rules_val.object.iterator();
+            while (rit.next()) |entry| {
+                const rname = entry.key_ptr.*;
+                if (entry.value_ptr.* != .object) continue;
+                const ro = entry.value_ptr.object;
+                if (ro.get("enabled")) |ev| {
+                    if (ev == .bool and !ev.bool) try putOwnedSetKey(allocator, &rc.disabled, rname);
+                }
+                if (ro.get("severity")) |sv| {
+                    if (sv == .string and (std.mem.eql(u8, sv.string, "warn") or std.mem.eql(u8, sv.string, "warning"))) {
+                        if (rc.warn_rules == null) rc.warn_rules = std.StringHashMap(void).init(allocator);
+                        try putOwnedSetKey(allocator, &rc.warn_rules.?, rname);
+                    }
+                }
+                if (std.mem.eql(u8, rname, "b3")) {
+                    if (ro.get("allow_format_literals")) |av| {
+                        if (av == .bool) rc.b3_allow_format_literals = av.bool;
+                    }
                 }
             }
         }
     }
     return rc;
+}
+
+fn putOwnedSetKey(allocator: std.mem.Allocator, map: *std.StringHashMap(void), key: []const u8) !void {
+    if (map.contains(key)) return;
+    const owned = try allocator.dupe(u8, key);
+    errdefer allocator.free(owned);
+    try map.put(owned, {});
+}
+
+fn applyRuleSeverity(config: *const RuleConfig, items: []Violation) void {
+    const wm = config.warn_rules orelse return;
+    for (items) |*v| {
+        if (v.severity == .blocking and wm.contains(v.rule)) v.severity = .warning;
+    }
 }
 
 // ==== §2  Architecture rules ====
@@ -755,8 +870,56 @@ fn lintModuleTree(
         defer allocator.free(rel_display);
 
         scanModuleFlags(content, saw_test, saw_autocrud);
-        try lintFile(allocator, entry.name, content, rel_display, config, violations);
+        if (fileInFilter(rel_display, config.only_files)) {
+            try lintFile(allocator, entry.name, content, rel_display, config, violations);
+        }
     }
+}
+
+fn buildSqlWindow(allocator: std.mem.Allocator, content: []const u8, line_1based: usize, buf: *std.ArrayList(u8)) ![]const u8 {
+    buf.clearRetainingCapacity();
+    var raw_lines = std.ArrayList([]const u8).empty;
+    defer raw_lines.deinit(allocator);
+    var split_it = std.mem.splitScalar(u8, content, '\n');
+    while (split_it.next()) |l| try raw_lines.append(allocator, l);
+    const lines = raw_lines.items;
+    const start: usize = line_1based -| 1;
+    if (start >= lines.len) return "";
+    const first_t = std.mem.trim(u8, stripTrailingComment(lines[start]), " \t\r");
+    if (!std.mem.startsWith(u8, first_t, "\\\\")) {
+        // Plain Zig string / single-line SQL: never pull in the NEXT statement's
+        // WHERE clause, or another line's tenant_id would mask this one (#53).
+        try buf.appendSlice(allocator, first_t);
+        return buf.items;
+    }
+    // Contiguous Zig multiline string lines belong to one SQL template: join
+    // them, stripping SQL `--` comments per line before flattening.
+    var k: usize = start;
+    while (k < lines.len and k < start + 32) : (k += 1) {
+        var t = std.mem.trim(u8, lines[k], " \t\r");
+        if (!std.mem.startsWith(u8, t, "\\\\")) break;
+        t = std.mem.trim(u8, t[2..], " \t\r");
+        if (std.mem.indexOf(u8, t, "--")) |at| t = std.mem.trimEnd(u8, t[0..at], " \t\r");
+        if (t.len == 0) continue;
+        if (buf.items.len > 0) try buf.append(allocator, ' ');
+        try buf.appendSlice(allocator, t);
+    }
+    return buf.items;
+}
+
+fn moduleHasTenantModelWithoutColumn(io: Io, allocator: std.mem.Allocator, abs_dir: []const u8) bool {
+    var dir = Dir.cwd().openDir(io, abs_dir, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "model") or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        const full = std.fs.path.join(allocator, &.{ abs_dir, entry.name }) catch continue;
+        defer allocator.free(full);
+        const content = Dir.cwd().readFileAlloc(io, full, allocator, .limited(1024 * 1024)) catch continue;
+        defer allocator.free(content);
+        if (tenant_audit.modelDeclaresTenantWithoutColumn(content)) return true;
+    }
+    return false;
 }
 
 fn scanModuleFlags(content: []const u8, saw_test: *bool, saw_autocrud: *bool) void {
@@ -805,9 +968,18 @@ fn collectBusiness(
         defer scan_dir.close(io);
         try collectModelStructsTree(io, allocator, abs_dir, "", scan_dir, 0, &model_symbols);
     }
+    // Tenant-bearing tables for b32 SQL predicate checks (#53).
+    const src_abs = try std.fs.path.join(allocator, &.{ project_dir, "src" });
+    defer allocator.free(src_abs);
+    const tenant_tables = if (config.disabled.contains("b32"))
+        try allocator.alloc(tenant_audit.TenantTable, 0)
+    else
+        try tenant_audit.collectTenantTables(allocator, io, src_abs);
+    defer tenant_audit.deinitTenantTables(allocator, tenant_tables);
+
     var effective_cfg = config.*;
     effective_cfg.model_symbols = &model_symbols;
-    const lint_cfg = &effective_cfg;
+    effective_cfg.tenant_tables = tenant_tables;
 
     for (modules.items) |rec| {
         const module_rel = std.fs.path.dirname(rec.file) orelse continue;
@@ -816,14 +988,19 @@ fn collectBusiness(
         var mod_dir = Dir.cwd().openDir(io, abs_dir, .{ .iterate = true }) catch continue;
         defer mod_dir.close(io);
 
+        effective_cfg.model_missing_sql_tenant = if (config.disabled.contains("b32"))
+            false
+        else
+            moduleHasTenantModelWithoutColumn(io, allocator, abs_dir);
+
         // b14 — autoCrud modules must ship tests (generated `tests.zig` or
         // hand-written `test "…"` blocks). Scoped to modules using
         // http.CrudApi / data.CrudService so hand-written legacy modules
         // (tenant-mgmt/tenant-shop style) aren't gated before migration.
         var module_has_test = false;
         var module_uses_autocrud = false;
-        try lintModuleTree(io, allocator, abs_dir, module_rel, "", mod_dir, 0, lint_cfg, violations, &module_has_test, &module_uses_autocrud);
-        if (module_uses_autocrud and !module_has_test and !config.disabled.contains("b14")) {
+        try lintModuleTree(io, allocator, abs_dir, module_rel, "", mod_dir, 0, &effective_cfg, violations, &module_has_test, &module_uses_autocrud);
+        if (module_uses_autocrud and !module_has_test and config.only_files.len == 0 and !config.disabled.contains("b14")) {
             try pushViolation(violations, allocator, "b14", module_rel, 1, "autoCrud module has no tests — add a smoke test (generated projects ship tests.zig; run via zig build test)", .{});
         }
     }
@@ -851,6 +1028,8 @@ fn lintFile(
     // borrowed across iterations).
     var code_buf = std.ArrayList(u8).empty;
     defer code_buf.deinit(allocator);
+    var b32_win = std.ArrayList(u8).empty;
+    defer b32_win.deinit(allocator);
     // Track an unused `catch |X|` capture to report `_ = X;` a few lines later.
     var pending_catch: ?[]const u8 = null;
     var pending_line: usize = 0;
@@ -912,7 +1091,7 @@ fn lintFile(
         // Zig code — only b3 (SQL string literal check) inspects them.
         if (std.mem.startsWith(u8, raw_trimmed, "\\\\")) {
             if ((std.mem.eql(u8, file_name, "persistence.zig") or std.mem.eql(u8, file_name, "service.zig")) and !config.disabled.contains("b3")) {
-                if (looksLikeSql(raw_trimmed) and hasNonEmptyStringLiteral(raw_trimmed) and !onlyConstantStringComparisons(raw_trimmed)) {
+                if (looksLikeSql(raw_trimmed) and hasNonEmptyStringLiteral(raw_trimmed) and !onlySafeSqlLiterals(raw_trimmed, config.b3_allow_format_literals)) {
                     try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — bind values with ? (sqlx: data.scopedQuery / queryRowPartialOptional; zent: QueryOptions + QueryBuilder.apply / setFields / zent.sql_statement.render); // audit: ignore b3 <reason> only for non-injectable constants", .{});
                 }
             }
@@ -1016,7 +1195,13 @@ fn lintFile(
                 std.mem.indexOf(u8, trimmed, "queryInt(i64, \"shop_id\"") != null or
                 std.mem.indexOf(u8, trimmed, "queryStr(\"shop_id\"") != null;
             if (std.mem.indexOf(u8, trimmed, "tenant_source = .query") != null or query_identity) {
-                try pushViolation(violations, allocator, "b22", rel_path, idx, "租户/用户身份取自 query 参数（客户端可任意篡改，改一个 URL 即可跨租户/冒用用户）— 租户改走 JWT aud → attr（.attr / ctx.tenantId()），用户改走 ctx.userIdInt / requireUserIdInt；仅公开 demo 可用 // audit: ignore b22 豁免", .{});
+                if (tenant_audit.hasSuperAdminGuard(scan_content, idx)) {
+                    try pushAdvisory(violations, allocator, "b22", rel_path, idx, "query identity inside superadmin-guarded function (non-blocking advisory) — verify guard covers this branch or add // audit: ignore b22 <reason>", .{});
+                } else if (tenant_audit.isNonIdentityTargetParam(trimmed)) {
+                    try pushAdvisory(violations, allocator, "b22", rel_path, idx, "query target parameter (e.g. userId filter) rather than tenant identity assignment (non-blocking advisory) — ensure downstream filters by tenant (#53)", .{});
+                } else {
+                    try pushViolation(violations, allocator, "b22", rel_path, idx, "租户/用户身份取自 query 参数（客户端可任意篡改，改一个 URL 即可跨租户/冒用用户）— 租户改走 JWT aud → attr（.attr / ctx.tenantId()），用户改走 ctx.userIdInt / requireUserIdInt；仅公开 demo 可用 // audit: ignore b22 豁免", .{});
+                }
             }
         }
 
@@ -1342,7 +1527,7 @@ fn lintFile(
         // (`++`) or non-`=`-position literals are still reported.
         if (std.mem.eql(u8, file_name, "persistence.zig") or std.mem.eql(u8, file_name, "service.zig")) {
             if (looksLikeSql(trimmed) and hasNonEmptyStringLiteral(trimmed) and
-                !onlyConstantStringComparisons(trimmed) and !config.disabled.contains("b3"))
+                !onlySafeSqlLiterals(trimmed, config.b3_allow_format_literals) and !config.disabled.contains("b3"))
             {
                 try pushViolation(violations, allocator, "b3", rel_path, idx, "SQL statement contains string literals — bind values with ? (sqlx: data.scopedQuery / queryRowPartialOptional; zent: QueryOptions + QueryBuilder.apply / setFields / zent.sql_statement.render); // audit: ignore b3 <reason> only for non-injectable constants", .{});
             }
@@ -1359,13 +1544,13 @@ fn lintFile(
             if (!zent_tx and std.mem.indexOf(u8, code_line, ".beginTx(") != null and
                 std.mem.indexOf(u8, code_line, "withTx") == null and
                 !config.disabled.contains("b27") and
-                !hasRollbackNearby(scan_content, idx, 12))
+                !(try hasRollbackNearby(allocator, scan_content, idx, 120)))
             {
                 try pushViolation(violations, allocator, "b27", rel_path, idx, "sqlx beginTx without a nearby errdefer rollback — prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`", .{});
             }
             if (zent_tx and std.mem.indexOf(u8, code_line, "withTx") == null and
                 !config.disabled.contains("b28") and
-                !hasRollbackNearby(scan_content, idx, 12))
+                !(try hasRollbackNearby(allocator, scan_content, idx, 120)))
             {
                 try pushViolation(violations, allocator, "b28", rel_path, idx, "zent beginTx without a nearby errdefer rollback — add `defer tx.deinit()` and `errdefer tx.rollback() catch |err| std.log.warn(...)` (never sqlx backend.withTx)", .{});
             }
@@ -1391,6 +1576,28 @@ fn lintFile(
                 hasGuardPredicateNearby(scan_content, idx))
             {
                 try pushAdvisory(violations, allocator, "b31", rel_path, idx, "guarded write discards affected-row count — a 0-row guard miss is invisible; use SaveOne() (!void, 0 rows -> NotFound) or assert rows_affected", .{});
+            }
+            // b32 — SQL by-id / UPDATE / DELETE on a tenant-bearing table without tenant column (#53).
+            if (!config.disabled.contains("b32") and config.tenant_tables.len > 0) {
+                const is_sql_file = (std.mem.startsWith(u8, file_name, "persistence") or std.mem.startsWith(u8, file_name, "service")) and std.mem.endsWith(u8, file_name, ".zig");
+                if (is_sql_file) {
+                    const win = try buildSqlWindow(allocator, scan_content, idx, &b32_win);
+                    for (config.tenant_tables) |t| {
+                        if (!containsIgnoreCase(win, t.name)) continue;
+                        if (tenant_audit.isTenantTableUnscopedSql(win, t.name, t.tenant_col)) {
+                            try pushViolation(violations, allocator, "b32", rel_path, idx, "unscoped SQL on tenant table '{s}' — add '{s}' predicate in WHERE (or // tenant: global <reason> / // audit: ignore b32 <reason>)", .{ t.name, t.tenant_col });
+                            break;
+                        }
+                    }
+                }
+            }
+            // b32 advisory — repo by-id write on a module model missing sql_tenant_column.
+            if (!config.disabled.contains("b32") and config.model_missing_sql_tenant and tenant_audit.hasRepoByIdWrite(code_line)) {
+                try pushAdvisory(violations, allocator, "b32", rel_path, idx, "repo by-id write on a model declaring tenant_id without sql_tenant_column — add `pub const sql_tenant_column` to enable compile-time *ForTenant enforcement (advisory)", .{});
+            }
+            // b33 — hardcoded default tenant 1 fallback on tenant resolution failure (#53).
+            if (!config.disabled.contains("b33") and tenant_audit.isTenantDefaultOneFallback(scan_content, idx)) {
+                try pushAdvisory(violations, allocator, "b33", rel_path, idx, "tenant resolution falls back to literal tenant 1 (cross-tenant default pollution) — propagate error or use auth/JWT tenant attr (warning, non-blocking)", .{});
             }
         }
 
@@ -1586,15 +1793,135 @@ fn hasGuardPredicateNearby(content: []const u8, line_no: usize) bool {
     return false;
 }
 
-/// True when a line in [line_no, line_no + window] pairs `errdefer` with
-/// `rollback`. Used by b27 to check manual sqlx transaction teardown.
-fn hasRollbackNearby(content: []const u8, line_no: usize, window: usize) bool {
-    var it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
-    var idx: usize = 1;
-    while (it.next()) |l| : (idx += 1) {
-        if (idx < line_no) continue;
-        if (idx > line_no + window) break;
-        if (std.mem.indexOf(u8, l, "errdefer") != null and std.mem.indexOf(u8, l, "rollback") != null) return true;
+/// Scan from the `beginTx` line (`line_no`, 1-based) forward for an `errdefer`
+/// in the SAME block scope that contains `rollback` (single-line statement or
+/// multi-line `{ ... }` block). Stops when leaving the enclosing block or upon
+/// reaching a `commit` at the same/shallower depth — inner nested-block errdefers
+/// do not protect an outer transaction (#54).
+fn hasRollbackNearby(allocator: std.mem.Allocator, content: []const u8, line_no: usize, window: usize) !bool {
+    var raw_lines = std.ArrayList([]const u8).empty;
+    defer raw_lines.deinit(allocator);
+    var split_it = std.mem.splitScalar(u8, stripUtf8Bom(content), '\n');
+    while (split_it.next()) |l| try raw_lines.append(allocator, l);
+    const lines = raw_lines.items;
+
+    var buf1 = std.ArrayList(u8).empty;
+    defer buf1.deinit(allocator);
+    var buf2 = std.ArrayList(u8).empty;
+    defer buf2.deinit(allocator);
+
+    const max_idx = @min(lines.len, line_no + window);
+    var depth: isize = 0;
+    var base_depth: isize = 0;
+    var k: usize = 0;
+    while (k < max_idx) : (k += 1) {
+        const code = try codeLineOnly(allocator, lines[k], &buf1);
+        if (k + 1 < line_no) {
+            depth += braceDelta(code);
+            continue;
+        }
+        if (k + 1 == line_no) {
+            base_depth = depth + braceDelta(code);
+            continue;
+        }
+        const line_start_depth = depth;
+        depth += braceDelta(code);
+        if (line_start_depth < base_depth) break; // left enclosing fn/block
+        if (line_start_depth <= base_depth and
+            (std.mem.indexOf(u8, code, ".commit(") != null or std.mem.indexOf(u8, code, "commitTx(") != null))
+        {
+            break;
+        }
+
+        // Scan `errdefer` occurrences that open at the transaction's scope depth.
+        var pos: usize = 0;
+        var local_depth = line_start_depth;
+        while (pos < code.len) {
+            const c = code[pos];
+            if (c == '{') {
+                local_depth += 1;
+                pos += 1;
+                continue;
+            }
+            if (c == '}') {
+                local_depth -= 1;
+                pos += 1;
+                continue;
+            }
+            if (local_depth == base_depth and std.mem.startsWith(u8, code[pos..], "errdefer") and
+                (pos == 0 or !isWordChar(code[pos - 1])) and
+                (pos + 8 >= code.len or !isWordChar(code[pos + 8])))
+            {
+                if (try errdeferStatementHasRollback(allocator, lines, k, max_idx, pos, &buf2)) return true;
+            }
+            pos += 1;
+        }
+    }
+    return false;
+}
+
+fn codeLineOnly(allocator: std.mem.Allocator, raw: []const u8, buf: *std.ArrayList(u8)) ![]const u8 {
+    const trimmed = std.mem.trim(u8, stripTrailingComment(raw), " \t\r");
+    if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "\\\\")) {
+        buf.clearRetainingCapacity();
+        return "";
+    }
+    return stripStringLiterals(allocator, trimmed, buf);
+}
+
+fn braceDelta(code: []const u8) isize {
+    var d: isize = 0;
+    for (code) |c| {
+        if (c == '{') d += 1 else if (c == '}') d -= 1;
+    }
+    return d;
+}
+
+/// Read-only across `lines` starting at line index `k` (0-based) where `errdefer`
+/// begins at byte `pos` of the code-only form of line `k`.
+fn errdeferStatementHasRollback(
+    allocator: std.mem.Allocator,
+    lines: []const []const u8,
+    k: usize,
+    max_idx: usize,
+    pos: usize,
+    buf2: *std.ArrayList(u8),
+) !bool {
+    const first = try codeLineOnly(allocator, lines[k], buf2);
+    if (pos > first.len) return false;
+    const rest = first[pos..];
+    const brace_pos = std.mem.indexOfScalar(u8, rest, '{');
+    const semi_pos = std.mem.indexOfScalar(u8, rest, ';');
+
+    // Single-line statement: `errdefer ...;` with no `{` before `;`.
+    if (semi_pos != null and (brace_pos == null or semi_pos.? < brace_pos.?)) {
+        return std.mem.indexOf(u8, rest[0 .. semi_pos.? + 1], "rollback") != null;
+    }
+    if (brace_pos == null) {
+        if (std.mem.indexOf(u8, rest, "rollback") != null) return true;
+        // Block `{` on a following line: find it first.
+        var j = k + 1;
+        while (j < max_idx and j < lines.len) : (j += 1) {
+            const code_j = try codeLineOnly(allocator, lines[j], buf2);
+            if (std.mem.indexOf(u8, code_j, "rollback") != null and std.mem.indexOfScalar(u8, code_j, '{') == null) return true;
+            if (std.mem.indexOfScalar(u8, code_j, '{') != null) break;
+            if (std.mem.indexOfScalar(u8, code_j, ';') != null) return false;
+        }
+        if (j >= max_idx or j >= lines.len) return false;
+        return blockHasRollback(allocator, lines, j, max_idx, buf2);
+    }
+    return blockHasRollback(allocator, lines, k, max_idx, buf2);
+}
+
+fn blockHasRollback(allocator: std.mem.Allocator, lines: []const []const u8, start_j: usize, max_idx: usize, buf2: *std.ArrayList(u8)) !bool {
+    var block_depth: isize = 0;
+    var j = start_j;
+    while (j < max_idx and j < lines.len) : (j += 1) {
+        const code_j = try codeLineOnly(allocator, lines[j], buf2);
+        if (std.mem.indexOf(u8, code_j, "rollback") != null) return true;
+        block_depth += braceDelta(code_j);
+        if (j == start_j and block_depth <= 0) return false;
+        if (j > start_j and block_depth <= 0) return false;
     }
     return false;
 }
@@ -2645,6 +2972,106 @@ fn onlyConstantStringComparisons(line: []const u8) bool {
     return seen;
 }
 
+/// b3 literal guard: RHS comparisons (`status = 'active'`) are always exempt;
+/// when `allow_format_literals` is true, fixed literal arguments in known PG
+/// format/metadata functions (`to_char(expr, 'fmt')`, `to_date`, `to_timestamp`,
+/// `string_agg`, `date_trunc`, `to_regclass`, `extract(part from ...)`) are also
+/// exempt. Interpolation (`{s}`) or Zig concatenation (`++`) always fails (#54).
+fn onlySafeSqlLiterals(line: []const u8, allow_format_literals: bool) bool {
+    if (onlyConstantStringComparisons(line)) return true;
+    if (containsAny(line, &.{ "{s}", "{d}", "{any}", "{f}", "++" })) return false;
+    var seen = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] != '\'') continue;
+        if (i + 1 < line.len and line[i + 1] == '\'') {
+            i += 1;
+            continue;
+        }
+        var close = i + 1;
+        while (close < line.len and line[close] != '\'') : (close += 1) {}
+        // Skip escaped `''` pairs inside a SQL literal.
+        while (close + 1 < line.len and line[close] == '\'' and line[close + 1] == '\'') {
+            close += 2;
+            while (close < line.len and line[close] != '\'') : (close += 1) {}
+        }
+        if (close >= line.len) return false;
+
+        // (a) comparison RHS?
+        var j = i;
+        while (j > 0 and (line[j - 1] == ' ' or line[j - 1] == '\t')) j -= 1;
+        var is_cmp = false;
+        if (j > 0 and line[j - 1] == '=') {
+            if (j < 2 or line[j - 2] != '+') is_cmp = true;
+        }
+        if (is_cmp and close + 1 < line.len and (line[close + 1] == '+' or line[close + 1] == '\'')) is_cmp = false;
+
+        // (b) known format function argument?
+        const is_fmt = allow_format_literals and isSafeFormatFunctionArg(line, i, close + 1);
+        if (!is_cmp and !is_fmt) return false;
+        seen = true;
+        i = close;
+    }
+    return seen;
+}
+
+fn isSafeFormatFunctionArg(line: []const u8, lit_start: usize, lit_end: usize) bool {
+    const Frame = struct { name_start: usize, name_end: usize, arg_idx: usize, arg_start: usize };
+    var stack: [64]Frame = undefined;
+    var sp: usize = 0;
+    var i: usize = 0;
+    while (i < lit_start) : (i += 1) {
+        if (line[i] == '\'') {
+            // Skip SQL literal already scanned (escaped `''` inside).
+            i += 1;
+            while (i < lit_start and line[i] != '\'') : (i += 1) {}
+            continue;
+        }
+        if (line[i] == '(') {
+            if (sp >= stack.len) return false;
+            var e = i;
+            while (e > 0 and (line[e - 1] == ' ' or line[e - 1] == '\t')) e -= 1;
+            var s_idx = e;
+            while (s_idx > 0 and (std.ascii.isAlphabetic(line[s_idx - 1]) or std.ascii.isDigit(line[s_idx - 1]) or line[s_idx - 1] == '_')) s_idx -= 1;
+            stack[sp] = .{ .name_start = s_idx, .name_end = e, .arg_idx = 0, .arg_start = i + 1 };
+            sp += 1;
+        } else if (line[i] == ',') {
+            if (sp > 0) {
+                stack[sp - 1].arg_idx += 1;
+                stack[sp - 1].arg_start = i + 1;
+            }
+        } else if (line[i] == ')') {
+            if (sp > 0) sp -= 1;
+        }
+    }
+    if (sp == 0) return false;
+    const top = stack[sp - 1];
+    const fname = line[top.name_start..top.name_end];
+
+    // Literal must be the whole argument (only whitespace before it in arg).
+    if (std.mem.trim(u8, line[top.arg_start..lit_start], " \t").len != 0) return false;
+
+    var after = lit_end;
+    while (after < line.len and (line[after] == ' ' or line[after] == '\t')) after += 1;
+
+    if (std.ascii.eqlIgnoreCase(fname, "extract")) {
+        return top.arg_idx == 0 and after + 4 <= line.len and
+            std.ascii.eqlIgnoreCase(line[after .. after + 4], "from") and
+            (after + 4 == line.len or line[after + 4] == ' ' or line[after + 4] == '(');
+    }
+
+    // For comma-separated args the literal must be immediately followed by `,` or `)`.
+    if (after >= line.len or (line[after] != ',' and line[after] != ')')) return false;
+
+    if (std.ascii.eqlIgnoreCase(fname, "to_char")) return top.arg_idx == 1;
+    if (std.ascii.eqlIgnoreCase(fname, "to_timestamp")) return top.arg_idx == 1;
+    if (std.ascii.eqlIgnoreCase(fname, "to_date")) return top.arg_idx == 1;
+    if (std.ascii.eqlIgnoreCase(fname, "string_agg")) return top.arg_idx == 1;
+    if (std.ascii.eqlIgnoreCase(fname, "date_trunc")) return top.arg_idx == 0;
+    if (std.ascii.eqlIgnoreCase(fname, "to_regclass")) return top.arg_idx == 0;
+    return false;
+}
+
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0 or haystack.len < needle.len) return false;
     var i: usize = 0;
@@ -2719,8 +3146,195 @@ const BaselineResult = struct {
     removed: usize,
 };
 
-fn baselineKey(rule: []const u8, file: []const u8, line: usize, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}:{s}:{d}", .{ rule, file, line }) catch "";
+const BaseEntry = struct {
+    rule: []const u8,
+    file: []const u8,
+    line: usize,
+    digest: ?[32]u8,
+};
+
+const Evaluation = struct {
+    result: BaselineResult,
+    is_new: []bool,
+    allocator: std.mem.Allocator,
+
+    fn deinit(self: *Evaluation) void {
+        self.allocator.free(self.is_new);
+        self.is_new = &.{};
+    }
+};
+
+fn projectDirFromBaseline(baseline_path: []const u8) []const u8 {
+    const d = std.fs.path.dirname(baseline_path) orelse ".";
+    if (std.mem.eql(u8, std.fs.path.basename(d), ".zmodu")) return std.fs.path.dirname(d) orelse ".";
+    return d;
+}
+
+fn fileInFilter(file: []const u8, filters: []const []const u8) bool {
+    if (filters.len == 0) return true;
+    for (filters) |raw_f| {
+        var f = std.mem.trim(u8, raw_f, " \t");
+        while (std.mem.startsWith(u8, f, "./")) f = f[2..];
+        f = std.mem.trimEnd(u8, f, "/");
+        if (f.len == 0) continue;
+        if (std.mem.eql(u8, file, f)) return true;
+        if (file.len > f.len and std.mem.endsWith(u8, file, f) and file[file.len - f.len - 1] == '/') return true;
+        // Directory prefix: `--files src/modules/shop` lints that subtree.
+        if (file.len > f.len and std.mem.startsWith(u8, file, f) and file[f.len] == '/') return true;
+    }
+    return false;
+}
+
+fn hexDigestBytes(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        out[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch return null;
+    }
+    return out;
+}
+
+/// Content fingerprint independent of line numbers: normalized source line +
+/// nearest enclosing `fn ...(` prefix + rule. Two duplicate lines inside the
+/// same function still match 1-to-1 (greedy), never duplicating suppression.
+fn violationDigest(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, v: Violation) !?[32]u8 {
+    const path = try std.fs.path.join(allocator, &.{ project_dir, v.file });
+    defer allocator.free(path);
+    const content = Dir.cwd().readFileAlloc(io, path, allocator, Io.Limit.limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer allocator.free(content);
+
+    var it = std.mem.splitScalar(u8, content, '\n');
+    var cur: usize = 0;
+    var target: []const u8 = "";
+    var fn_sig: []const u8 = "<top-level>";
+    while (it.next()) |line| {
+        cur += 1;
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.indexOf(u8, t, "fn ") != null and t.len > 3) {
+            const end = std.mem.indexOfScalar(u8, t, '(') orelse t.len;
+            fn_sig = t[0..end];
+        }
+        if (cur == v.line) target = t;
+    }
+    if (target.len == 0) return null;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(v.rule);
+    h.update(&[_]u8{0});
+    h.update(target);
+    h.update(&[_]u8{0});
+    h.update(fn_sig);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn evaluateBaseline(
+    io: Io,
+    allocator: std.mem.Allocator,
+    baseline_path: []const u8,
+    project_dir: []const u8,
+    violations: []const Violation,
+    filters: []const []const u8,
+) !Evaluation {
+    const is_new = try allocator.alloc(bool, violations.len);
+    errdefer allocator.free(is_new);
+    @memset(is_new, true);
+
+    var entries = std.ArrayList(BaseEntry).empty;
+    defer entries.deinit(allocator);
+    const content = Dir.cwd().readFileAlloc(io, baseline_path, allocator, Io.Limit.limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (content) |c| allocator.free(c);
+    var parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed) |p| p.deinit();
+    if (content) |c| {
+        parsed = try std.json.parseFromSlice(std.json.Value, allocator, c, .{});
+    }
+
+    if (parsed) |p| {
+        if (p.value == .object) {
+            if (p.value.object.get("items")) |items| {
+                if (items == .array) {
+                    for (items.array.items) |item| {
+                        if (item != .object) continue;
+                        const r = item.object.get("rule") orelse continue;
+                        const f = item.object.get("file") orelse continue;
+                        const ln = item.object.get("line") orelse continue;
+                        if (r != .string or f != .string or ln != .integer) continue;
+                        const ln_u = std.math.cast(usize, ln.integer) orelse continue;
+                        var digest: ?[32]u8 = null;
+                        if (item.object.get("hash")) |hv| {
+                            if (hv == .string) digest = hexDigestBytes(hv.string);
+                        }
+                        try entries.append(allocator, .{ .rule = r.string, .file = f.string, .line = ln_u, .digest = digest });
+                    }
+                }
+            }
+        }
+    }
+
+    const used = try allocator.alloc(bool, entries.items.len);
+    defer allocator.free(used);
+    @memset(used, false);
+
+    // Pass 1: exact (rule, file, line) match (backwards-compatible with old
+    // baseline files that have no "hash" field).
+    for (violations, 0..) |v, vi| {
+        if (!fileInFilter(v.file, filters)) {
+            is_new[vi] = false;
+            continue;
+        }
+        for (entries.items, 0..) |entry, bi| {
+            if (used[bi]) continue;
+            if (entry.line == v.line and std.mem.eql(u8, entry.rule, v.rule) and std.mem.eql(u8, entry.file, v.file)) {
+                used[bi] = true;
+                is_new[vi] = false;
+                break;
+            }
+        }
+    }
+
+    // Pass 2: content fingerprint match for remaining unmatched items.
+    for (violations, 0..) |v, vi| {
+        if (!is_new[vi]) continue;
+        const d = (try violationDigest(io, allocator, project_dir, v)) orelse continue;
+        var best: ?usize = null;
+        var best_dist: usize = std.math.maxInt(usize);
+        for (entries.items, 0..) |entry, bi| {
+            if (used[bi]) continue;
+            const ed = entry.digest orelse continue;
+            if (!std.mem.eql(u8, &ed, &d)) continue;
+            if (!std.mem.eql(u8, entry.file, v.file) or !std.mem.eql(u8, entry.rule, v.rule)) continue;
+            const dist = if (entry.line > v.line) entry.line - v.line else v.line - entry.line;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = bi;
+            }
+        }
+        if (best) |bi| {
+            used[bi] = true;
+            is_new[vi] = false;
+        }
+    }
+
+    var added: usize = 0;
+    var suppressed: usize = 0;
+    for (violations, 0..) |_, vi| {
+        if (!fileInFilter(violations[vi].file, filters)) continue;
+        if (is_new[vi]) added += 1 else suppressed += 1;
+    }
+    var removed: usize = 0;
+    for (entries.items, 0..) |entry, bi| {
+        if (used[bi]) continue;
+        if (!fileInFilter(entry.file, filters)) continue;
+        removed += 1;
+    }
+    return .{ .result = .{ .added = added, .suppressed = suppressed, .removed = removed }, .is_new = is_new, .allocator = allocator };
 }
 
 fn compareBaseline(
@@ -2729,95 +3343,34 @@ fn compareBaseline(
     baseline_path: []const u8,
     violations: []const Violation,
 ) !BaselineResult {
-    const content = Dir.cwd().readFileAlloc(io, baseline_path, allocator, Io.Limit.limited(16 * 1024 * 1024)) catch |err| {
-        if (err == error.FileNotFound) {
-            return .{ .added = violations.len, .suppressed = 0, .removed = 0 };
-        }
-        return err;
-    };
-    defer allocator.free(content);
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
-    defer parsed.deinit();
-
-    var baseline = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = baseline.iterator();
-        while (it.next()) |entry| allocator.free(entry.key_ptr.*);
-        baseline.deinit();
-    }
-    var key_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-    if (parsed.value == .object) {
-        if (parsed.value.object.get("items")) |items| {
-            if (items == .array) {
-                for (items.array.items) |item| {
-                    if (item != .object) continue;
-                    const rule = item.object.get("rule") orelse continue;
-                    const file = item.object.get("file") orelse continue;
-                    const line = item.object.get("line") orelse continue;
-                    if (rule != .string or file != .string or line != .integer) continue;
-                    const line_no = std.math.cast(usize, line.integer) orelse continue;
-                    const key = baselineKey(rule.string, file.string, line_no, &key_buf);
-                    if (key.len > 0 and !baseline.contains(key)) {
-                        // `baseline` holds its keys as separate allocations (the
-                        // `defer` above frees them), so the copy must exist
-                        // before the `put`, and duplicates must be skipped so
-                        // `put` cannot strand a second allocation.
-                        const owned = try allocator.dupe(u8, key);
-                        errdefer allocator.free(owned);
-                        try baseline.put(owned, {});
-                    }
-                }
-            }
-        }
-    }
-
-    var added: usize = 0;
-    var suppressed: usize = 0;
-    for (violations) |v| {
-        const key = baselineKey(v.rule, v.file, v.line, &key_buf);
-        if (key.len > 0 and baseline.contains(key)) {
-            suppressed += 1;
-        } else {
-            added += 1;
-        }
-    }
-
-    // Removed = baseline entries that no longer appear in the current run.
-    var current = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = current.iterator();
-        while (it.next()) |entry| allocator.free(entry.key_ptr.*);
-        current.deinit();
-    }
-    for (violations) |v| {
-        const key = baselineKey(v.rule, v.file, v.line, &key_buf);
-        if (key.len > 0 and !current.contains(key)) {
-            // Same shape as `baseline` above: the `defer` frees the keys held by
-            // `current`, so the copy is made before the `put` and duplicates are
-            // skipped.
-            const owned = try allocator.dupe(u8, key);
-            errdefer allocator.free(owned);
-            try current.put(owned, {});
-        }
-    }
-    var removed: usize = 0;
-    var it = baseline.iterator();
-    while (it.next()) |entry| {
-        if (!current.contains(entry.key_ptr.*)) removed += 1;
-    }
-    return .{ .added = added, .suppressed = suppressed, .removed = removed };
+    var ev = try evaluateBaseline(io, allocator, baseline_path, projectDirFromBaseline(baseline_path), violations, &.{});
+    defer ev.deinit();
+    return ev.result;
 }
 
-fn writeBaseline(
+fn appendBaselineItemJson(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, io: Io, project_dir: []const u8, v: Violation) !void {
+    try buf.appendSlice(allocator, "{\"rule\":");
+    try appendJsonEscaped(buf, allocator, v.rule);
+    try buf.appendSlice(allocator, ",\"file\":");
+    try appendJsonEscaped(buf, allocator, v.file);
+    try appendPrint(buf, allocator, ",\"line\":{d}", .{v.line});
+    if (try violationDigest(io, allocator, project_dir, v)) |d| {
+        const hex = std.fmt.bytesToHex(d, .lower);
+        try buf.appendSlice(allocator, ",\"hash\":\"");
+        try buf.appendSlice(allocator, &hex);
+        try buf.append(allocator, '"');
+    }
+    try buf.append(allocator, '}');
+}
+
+fn writeBaselineScoped(
     io: Io,
     allocator: std.mem.Allocator,
     baseline_path: []const u8,
+    project_dir: []const u8,
     violations: []const Violation,
+    filters: []const []const u8,
 ) !void {
-    // Ensure parent dir exists. Best-effort: if this fails the createFile below
-    // reports the same underlying error with the path attached, so only a debug
-    // line is warranted here.
     const parent = std.fs.path.dirname(baseline_path) orelse ".";
     Dir.cwd().createDirPath(io, parent) catch |err| {
         std.log.debug("[audit] baseline parent dir '{s}' not created ({s})", .{ parent, @errorName(err) });
@@ -2826,20 +3379,58 @@ fn writeBaseline(
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"items\":[");
-    for (violations, 0..) |v, i| {
-        if (i > 0) try buf.appendSlice(allocator, ",");
-        try buf.appendSlice(allocator, "{\"rule\":");
-        try appendJsonEscaped(&buf, allocator, v.rule);
-        try buf.appendSlice(allocator, ",\"file\":");
-        try appendJsonEscaped(&buf, allocator, v.file);
-        try appendPrint(&buf, allocator, ",\"line\":{d}}}", .{v.line});
+
+    var first = true;
+    // Partial --files update: keep baseline entries for files NOT being linted
+    // so scanning one module never wipes another module's baseline (#51).
+    if (filters.len > 0) {
+        if (Dir.cwd().readFileAlloc(io, baseline_path, allocator, Io.Limit.limited(16 * 1024 * 1024))) |old_content| {
+            defer allocator.free(old_content);
+            if (std.json.parseFromSlice(std.json.Value, allocator, old_content, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("items")) |items| {
+                        if (items == .array) {
+                            for (items.array.items) |item| {
+                                if (item != .object) continue;
+                                const f = item.object.get("file") orelse continue;
+                                if (f != .string or fileInFilter(f.string, filters)) continue;
+                                if (!first) try buf.append(allocator, ',');
+                                first = false;
+                                const s = try std.json.Stringify.valueAlloc(allocator, item, .{});
+                                defer allocator.free(s);
+                                try buf.appendSlice(allocator, s);
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    var written: usize = 0;
+    for (violations) |v| {
+        if (!fileInFilter(v.file, filters)) continue;
+        if (!first) try buf.append(allocator, ',');
+        first = false;
+        try appendBaselineItemJson(&buf, allocator, io, project_dir, v);
+        written += 1;
     }
     try buf.appendSlice(allocator, "]}\n");
 
     const file = try Dir.cwd().createFile(io, baseline_path, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, buf.items);
-    std.log.info("audit: baseline updated: {d} violations -> {s}", .{ violations.len, baseline_path });
+    std.log.info("audit: baseline updated: {d} violations -> {s}", .{ written, baseline_path });
+}
+
+fn writeBaseline(
+    io: Io,
+    allocator: std.mem.Allocator,
+    baseline_path: []const u8,
+    violations: []const Violation,
+) !void {
+    try writeBaselineScoped(io, allocator, baseline_path, projectDirFromBaseline(baseline_path), violations, &.{});
 }
 
 // ==== §5  Output (text / JSON / exit codes) ====
@@ -2913,7 +3504,7 @@ fn printHuman(
     if (pass) {
         try stdout.print("summary: PASS\n", .{});
     } else {
-        try stdout.print("summary: FAIL — {d} new violation(s); fix or run `zmodu audit --update`\n", .{baseline.added});
+        try stdout.print("summary: FAIL — {d} new violation(s); review first, only run `zmodu audit --update` after confirming none are real\n", .{baseline.added});
     }
     try stdout.flush();
 }
@@ -2942,15 +3533,8 @@ fn printJson(
 /// AI coding agents can repair violations without reading the full rulebook.
 /// Two-stack aware: sqlx and zent get distinct guidance.
 pub fn fixHint(rule: []const u8) []const u8 {
-    if (std.mem.eql(u8, rule, "b3")) return "sqlx: bind with ? via data.scopedQuery(T, exec, tenant_id).whereEq(...) or queryRowPartialOptional; zent >=1.2.1: QueryOptions + QueryBuilder.apply / setFields, raw SQL via zent.sql_statement.render + zent.scope + check_sql --preview; // audit: ignore b3 <reason> only for non-injectable constants";
-    if (std.mem.eql(u8, rule, "b8")) return "import the target module's public service.zig (or add it to Module.public); never import another module's persistence.zig";
-    if (std.mem.eql(u8, rule, "b22")) return "tenant/user identity comes from JWT aud attr (ctx.tenantId()), then data.scopedQuery(T, backend, tenant_id) / zent withPrivacyFromCtx";
-    if (std.mem.eql(u8, rule, "b23")) return "sqlx: release scanned rows with their owner allocator (defer result.deinit / freeScanned); zent four-way ownership: deinitRows/deinitRow, AllOwned.deinit, PagedResult.deinit, *In(arena) only arena.deinit";
-    if (std.mem.eql(u8, rule, "b27")) return "sqlx: prefer backend.withTx(ctx.sqlContext(), R, fn) or add `errdefer tx.rollback() catch |err| std.log.debug(...)`";
-    if (std.mem.eql(u8, rule, "b28")) return "zent: add `defer tx.deinit()` and `errdefer tx.rollback() catch |err| std.log.warn(...)`; never use sqlx backend.withTx";
-    if (std.mem.eql(u8, rule, "b29")) return "replace `dupe(u8, ...) catch \"\"` / `catch .{}` with `try allocator.dupe(u8, ...)` so OOM propagates and ownership stays uniform";
-    if (std.mem.eql(u8, rule, "b30")) return "pass order_by / OrderBy with a unique tiebreaker (e.g. create_time DESC, id DESC) before paged() — zent paged() never adds ORDER BY (warning, non-blocking)";
-    if (std.mem.eql(u8, rule, "b31")) return "use SaveOne() (throws error.NotFound on 0 rows) or capture and check the affected-row count instead of `_ = try` (warning, non-blocking)";
+    const hint = rule_docs.fixHint(rule);
+    if (hint.len != 0) return hint;
     return "see .agents/skills/zmodu/SKILL.md and docs/guide/BEST_PRACTICES.md for the exact fix";
 }
 
@@ -3015,6 +3599,7 @@ pub fn auditJsonFor(io: Io, allocator: std.mem.Allocator, project_dir: []const u
     }
     try collectArchitecture(io, allocator, project_dir, cfg.max_deps, &.{}, &cfg, &violations);
     try collectBusiness(io, allocator, project_dir, &cfg, &violations);
+    applyRuleSeverity(&cfg, violations.items);
 
     const blocking_items = try blockingSlice(allocator, violations.items);
     defer allocator.free(blocking_items);
@@ -3032,6 +3617,63 @@ pub fn auditJsonFor(io: Io, allocator: std.mem.Allocator, project_dir: []const u
     };
 
     return buildJsonString(allocator, project_dir, arch_count, biz_count, violations.items, baseline);
+}
+
+/// Compact JSON for MCP `zmodu_check` (#55): returns only NEW blocking
+/// findings (capped at `max_items`) plus baseline counters, never dumping
+/// all baseline-suppressed findings.
+pub fn auditSummaryJson(io: Io, allocator: std.mem.Allocator, project_dir: []const u8, max_items: usize) ![]u8 {
+    var cfg = loadRuleConfig(io, allocator, project_dir) catch blk: {
+        var rc = RuleConfig{};
+        rc.disabled = std.StringHashMap(void).init(allocator);
+        break :blk rc;
+    };
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+    try collectArchitecture(io, allocator, project_dir, cfg.max_deps, &.{}, &cfg, &violations);
+    try collectBusiness(io, allocator, project_dir, &cfg, &violations);
+    applyRuleSeverity(&cfg, violations.items);
+
+    var blocking = std.ArrayList(Violation).empty;
+    defer blocking.deinit(allocator);
+    for (violations.items) |v| {
+        if (v.severity == .blocking) try blocking.append(allocator, v);
+    }
+
+    const baseline_path = try std.fs.path.join(allocator, &.{ project_dir, ".zmodu", "audit-baseline.json" });
+    defer allocator.free(baseline_path);
+    var ev = try evaluateBaseline(io, allocator, baseline_path, project_dir, blocking.items, &.{});
+    defer ev.deinit();
+
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "{\"pass\":");
+    try buf.appendSlice(allocator, if (ev.result.added == 0) "true" else "false");
+    try appendPrint(&buf, allocator, ",\"new_count\":{d},\"suppressed\":{d},\"removed\":{d},\"items\":[", .{ ev.result.added, ev.result.suppressed, ev.result.removed });
+
+    var emitted: usize = 0;
+    for (blocking.items, 0..) |v, i| {
+        if (!ev.is_new[i]) continue;
+        if (emitted >= max_items) break;
+        if (emitted > 0) try buf.append(allocator, ',');
+        emitted += 1;
+        try buf.appendSlice(allocator, "{\"rule\":");
+        try appendJsonEscaped(&buf, allocator, v.rule);
+        try buf.appendSlice(allocator, ",\"file\":");
+        try appendJsonEscaped(&buf, allocator, v.file);
+        try appendPrint(&buf, allocator, ",\"line\":{d},\"message\":", .{v.line});
+        try appendJsonEscaped(&buf, allocator, v.message);
+        try buf.appendSlice(allocator, ",\"fix_hint\":");
+        try appendJsonEscaped(&buf, allocator, fixHint(v.rule));
+        try buf.append(allocator, '}');
+    }
+    try buf.appendSlice(allocator, "]}");
+    return buf.toOwnedSlice(allocator);
 }
 
 fn appendMermaidId(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
@@ -3787,10 +4429,11 @@ test "audit line-level ignore covers b8 and multiline SQL b3" {
 
     // #46: a Zig `\\` multiline SQL line cannot hold a `//` comment, so
     // `-- audit: ignore b3` (a real SQL comment) exempts that exact line.
-    try lintFile(allocator, "persistence.zig", "const sql =\n    \\\\ SELECT TO_CHAR(d, 'YYYY-MM') FROM t -- audit: ignore b3\n;\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    // Use a non-format, non-comparison literal so b3 still fires without ignore.
+    try lintFile(allocator, "persistence.zig", "const sql =\n    \\\\ SELECT 'legacy' FROM t -- audit: ignore b3\n;\n", "src/modules/x/persistence.zig", &cfg, &violations);
     try std.testing.expectEqual(@as(usize, 0), violations.items.len);
     // An ordinary SQL comment must never suppress the finding.
-    try lintFile(allocator, "persistence.zig", "const sql =\n    \\\\ SELECT TO_CHAR(d, 'YYYY-MM') FROM t -- note\n;\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    try lintFile(allocator, "persistence.zig", "const sql =\n    \\\\ SELECT 'legacy' FROM t -- note\n;\n", "src/modules/x/persistence.zig", &cfg, &violations);
     try std.testing.expectEqual(@as(usize, 1), violations.items.len);
     try std.testing.expectEqualStrings("b3", violations.items[0].rule);
 }
@@ -4120,6 +4763,286 @@ test "audit buildJsonString and writeBaseline escape quotes, backslashes, and co
     const res = try compareBaseline(io, allocator, base_path, violations.items);
     try std.testing.expectEqual(@as(usize, 0), res.added);
     try std.testing.expectEqual(@as(usize, 1), res.suppressed);
+}
+
+test "audit baseline content hash survives line shifts and partial --files preserves others (#51)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/shop");
+    const code = "pub fn demo() void {\n    foo() catch {};\n}\nfn foo() !void {}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/service_a.zig", .data = code });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/service_b.zig", .data = code });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir = path_buf[0..dir_len];
+    const baseline_path = try std.fs.path.join(allocator, &.{ dir, ".zmodu", "audit-baseline.json" });
+    defer allocator.free(baseline_path);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+    for ([_][]const u8{ "src/modules/shop/service_a.zig", "src/modules/shop/service_b.zig" }) |file| {
+        const owned_file = try allocator.dupe(u8, file);
+        const owned_msg = try allocator.dupe(u8, "empty catch");
+        try violations.append(allocator, .{ .rule = "b10", .file = owned_file, .line = 2, .message = owned_msg });
+    }
+    try writeBaselineScoped(io, allocator, baseline_path, dir, violations.items, &.{});
+
+    // Prepend a comment line to BOTH files -> line numbers shift by 1.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/service_a.zig", .data = "// top comment\n" ++ code });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/shop/service_b.zig", .data = "// top comment\n" ++ code });
+    for (violations.items) |*v| v.line = 3;
+    const after = try compareBaseline(io, allocator, baseline_path, violations.items);
+    try std.testing.expectEqual(@as(usize, 0), after.added);
+    try std.testing.expectEqual(@as(usize, 2), after.suppressed);
+    try std.testing.expectEqual(@as(usize, 0), after.removed);
+
+    // Partial update of only file A must keep file B's baseline entry.
+    try writeBaselineScoped(io, allocator, baseline_path, dir, violations.items[0..1], &.{"src/modules/shop/service_a.zig"});
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, baseline_path, allocator, .limited(1 << 20));
+    defer allocator.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "service_b.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"hash\"") != null);
+
+    // Filtered evaluateBaseline only reports added for target files.
+    var only_ev = try evaluateBaseline(io, allocator, baseline_path, dir, violations.items, &.{"src/modules/shop/service_a.zig"});
+    defer only_ev.deinit();
+    try std.testing.expectEqual(@as(usize, 0), only_ev.result.added);
+}
+
+test "audit b3 format literals, b27 multiline errdefer and rules.json severity (#54)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+    const clear = struct {
+        fn go(v: *std.ArrayList(Violation), a: std.mem.Allocator) void {
+            for (v.items) |*x| x.deinit(a);
+            v.clearRetainingCapacity();
+        }
+    }.go;
+
+    // Known PG format/metadata args are exempt by default.
+    try lintFile(allocator, "persistence.zig", "SELECT to_char(NOW(), 'YYYY-MM-DD') AS d\n" ++
+        "SELECT TO_CHAR(generate_series, 'YYYY-MM') FROM g\n" ++
+        "SELECT to_date(col, 'YYYYMMDD'), to_timestamp(col2, 'YYYY-MM-DD HH24:MI:SS')\n" ++
+        "SELECT string_agg(name, ',') FROM t\n" ++
+        "SELECT date_trunc('day', ts), extract('month' from ts) FROM t\n" ++
+        "SELECT to_regclass('public.users')\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    // Still flagged: format literal in data arg position, interpolation/concat, non-format literal on same line.
+    try lintFile(allocator, "persistence.zig", "SELECT to_timestamp('2024-01-01', 'YYYY-MM-DD')\n" ++
+        "const h = a.print(\"SELECT to_char(NOW(), '{s}')\", .{fmt});\n" ++
+        "const i = \"SELECT date_trunc('day', ts) FROM t WHERE k = '\" ++ k ++ \"'\";\n" ++
+        "SELECT to_char(NOW(), 'HH24:MI'), 'extra'\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 4), violations.items.len);
+    clear(&violations, allocator);
+
+    // Config opt-out turns format-literal exemption back off.
+    cfg.b3_allow_format_literals = false;
+    try lintFile(allocator, "persistence.zig", "SELECT to_char(NOW(), 'YYYY-MM-DD')\n", "src/modules/x/persistence.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    clear(&violations, allocator);
+    cfg.b3_allow_format_literals = true;
+
+    // b27: multiline errdefer block is recognized.
+    try lintFile(allocator, "service.zig", "pub fn ok(backend: data.SqlxBackend) !void {\n" ++
+        "    var t = try backend.beginTx();\n" ++
+        "    errdefer {\n        t.rollback() catch {};\n    }\n" ++
+        "    _ = try t.exec(\"UPDATE t SET x = 1\", &.{});\n" ++
+        "    try t.commit();\n}\n", "src/modules/x/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    // b27: errdefer beyond 12 lines (before commit, same block) is recognized.
+    var long_src = std.ArrayList(u8).empty;
+    defer long_src.deinit(allocator);
+    try long_src.appendSlice(allocator, "pub fn ok2(backend: data.SqlxBackend) !void {\n    var t = try backend.beginTx();\n");
+    for (0..16) |_| try long_src.appendSlice(allocator, "    try prepareStep();\n");
+    try long_src.appendSlice(allocator, "    errdefer t.rollback() catch |err| std.log.warn(\"{}\", .{err});\n    try t.commit();\n}\n");
+    try lintFile(allocator, "service.zig", long_src.items, "src/modules/x/service.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    // b27: inner nested-scope errdefer must NOT protect outer tx; commit before errdefer stops scan.
+    try lintFile(allocator, "service.zig", "pub fn bad1(backend: data.SqlxBackend) !void {\n" ++
+        "    var t = try backend.beginTx();\n" ++
+        "    if (t.id > 0) {\n        errdefer t.rollback() catch {};\n    }\n" ++
+        "    try t.commit();\n}\n" ++
+        "pub fn bad2(backend: data.SqlxBackend) !void {\n" ++
+        "    var t = try backend.beginTx();\n" ++
+        "    try t.commit();\n" ++
+        "    errdefer t.rollback() catch {};\n}\n", "src/modules/x/service.zig", &cfg, &violations);
+    var b27_count: usize = 0;
+    for (violations.items) |v| if (std.mem.eql(u8, v.rule, "b27")) {
+        b27_count += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), b27_count);
+    clear(&violations, allocator);
+
+    // rules.json: nested rules config for allow_format_literals, enabled, severity warn.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".zmodu");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".zmodu/rules.json",
+        .data = "{\"rules\":{\"b3\":{\"allow_format_literals\":false},\"b22\":{\"severity\":\"warn\"},\"b27\":{\"enabled\":false}}}",
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    var rc2 = try loadRuleConfig(io, allocator, dir);
+    defer rc2.deinit(allocator);
+    try std.testing.expect(!rc2.b3_allow_format_literals);
+    try std.testing.expect(rc2.disabled.contains("b27"));
+    try std.testing.expect(!rc2.disabled.contains("b22"));
+
+    try pushViolation(&violations, allocator, "b22", "src/modules/x/api.zig", 3, "tenant from query", .{});
+    try pushViolation(&violations, allocator, "b10", "src/modules/x/service.zig", 4, "empty catch", .{});
+    applyRuleSeverity(&rc2, violations.items);
+    const blk = try blockingSlice(allocator, violations.items);
+    defer allocator.free(blk);
+    try std.testing.expectEqual(@as(usize, 1), blk.len);
+    try std.testing.expectEqualStrings("b10", blk[0].rule);
+}
+
+test "audit --new-only / --files parsing and filter behavior (#51)" {
+    const allocator = std.testing.allocator;
+    const cli = try parseArgs(allocator, &.{ "--new-only", "--files", "a.zig, ./src/modules/b/service.zig", "--files", "src/modules/c" });
+    defer {
+        allocator.free(cli.dir);
+        for (cli.base_modules) |b| allocator.free(b);
+        allocator.free(cli.base_modules);
+        for (cli.files) |f| allocator.free(f);
+        allocator.free(cli.files);
+    }
+    try std.testing.expect(cli.new_only);
+    try std.testing.expectEqual(@as(usize, 3), cli.files.len);
+    try std.testing.expect(!fileInFilter("src/modules/a/other.zig", cli.files));
+    try std.testing.expect(fileInFilter("src/modules/b/service.zig", cli.files));
+    try std.testing.expect(fileInFilter("src/modules/c/api.zig", cli.files));
+    try std.testing.expect(!fileInFilter("src/modules/d/service.zig", cli.files));
+
+    // Missing --files argument returns CliUsage without leaking partial lists.
+    try std.testing.expectError(error.CliUsage, parseArgs(allocator, &.{ "--files", "a.zig", "--files" }));
+}
+
+test "auditSummaryJson returns only new blocking findings after baseline (#55)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/shop");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/shop/module.zig",
+        .data = "pub const info = .{ .name = \"shop\", .description = \"shop\", .dependencies = &.{} };\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/modules/shop/service.zig",
+        .data = "pub fn f() void { foo() catch {}; }\nfn foo() !void {}\n",
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    // Before baseline: the empty catch (b10) is new; summary is capped but accurate.
+    const j1 = try auditSummaryJson(io, allocator, dir, 20);
+    defer allocator.free(j1);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, j1, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("pass").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("new_count").?.integer);
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("items").?.array.items.len);
+    }
+
+    // Write baseline via run(-u): subsequent summary has new_count 0 and empty items.
+    try std.testing.expectEqual(@as(u8, 0), run(io, allocator, &.{ "-u", dir }));
+    const j2 = try auditSummaryJson(io, allocator, dir, 20);
+    defer allocator.free(j2);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, j2, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("pass").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("new_count").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("items").?.array.items.len);
+    }
+}
+
+test "audit b22 superadmin guard / target param advisory and b32/b33 tenant checks (#53)" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    // Superadmin-guarded tenantId query -> advisory warning, not blocking.
+    try lintFile(allocator, "api.zig", "pub fn allTenants(ctx: *http.Context) !void {\n" ++
+        "    const tid = ctx.queryInt(i64, \"tenantId\", 0);\n" ++
+        "    try requireSuperAdmin(ctx);\n" ++
+        "    _ = tid;\n}\n", "src/modules/x/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqualStrings("b22", violations.items[0].rule);
+    try std.testing.expectEqual(Severity.warning, violations.items[0].severity);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // Target ?userId= lookup -> advisory, not blocking.
+    try lintFile(allocator, "api.zig", "const target = ctx.queryInt(i64, \"userId\", 0);\n", "src/modules/x/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expectEqual(Severity.warning, violations.items[0].severity);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // b32 unscoped UPDATE by id on tenant table -> blocking b32; with tenant_id or global marker -> none.
+    var tt = [_]tenant_audit.TenantTable{.{ .name = @constCast("member_user"), .tenant_col = @constCast("tenant_id") }};
+    cfg.tenant_tables = tt[0..];
+    try lintFile(allocator, "persistence.zig", "UPDATE member_user SET name = ? WHERE id = ?\n" ++
+        "UPDATE member_user SET name = ? WHERE id = ? AND tenant_id = ?\n" ++
+        "DELETE FROM member_user WHERE id = ? -- tenant: global system purge\n" ++
+        "SELECT * FROM member_user WHERE id = ?\n", "src/modules/member/persistence.zig", &cfg, &violations);
+    var b32_block: usize = 0;
+    var b32_warn: usize = 0;
+    for (violations.items) |v| {
+        if (std.mem.eql(u8, v.rule, "b32") and v.severity == .blocking) b32_block += 1;
+        if (std.mem.eql(u8, v.rule, "b32") and v.severity == .warning) b32_warn += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), b32_block);
+    try std.testing.expectEqual(@as(usize, 0), b32_warn);
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+
+    // Multi-line SQL with tenant_id on next line must not false-positive b32.
+    try lintFile(allocator, "persistence.zig", "    \\\\ UPDATE member_user SET deleted = 1\n" ++
+        "    \\\\ WHERE id = ? AND tenant_id = ?\n", "src/modules/member/persistence.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    // Repo by-id advisory + b33 default-tenant-1 advisory.
+    cfg.model_missing_sql_tenant = true;
+    try lintFile(allocator, "persistence.zig", "const row = try self.repo.findById(id);\n" ++
+        "fn getTenantId(ctx: *Ctx) i64 { return resolve(ctx) catch 1; }\n", "src/modules/member/persistence.zig", &cfg, &violations);
+    var saw_b32w = false;
+    var saw_b33w = false;
+    for (violations.items) |v| {
+        if (std.mem.eql(u8, v.rule, "b32") and v.severity == .warning) saw_b32w = true;
+        if (std.mem.eql(u8, v.rule, "b33") and v.severity == .warning) saw_b33w = true;
+    }
+    try std.testing.expect(saw_b32w);
+    try std.testing.expect(saw_b33w);
 }
 
 test "audit loadRuleConfig and compareBaseline handle negative ints and duplicate keys" {

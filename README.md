@@ -162,7 +162,7 @@ zig build zmodu
 cd /tmp/my_app && zig build run
 ```
 
-`scaffold` generates `model`, `persistence`, `service`, and `api` per table (add `--with-agent` to also generate read-only, fail-closed `EntitySpec` agent bindings), plus `AGENTS.md` and coding skills under `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. Before shipping, run `zmodu doctor` and `zmodu harden`. For field deployments, see the [FDE Playbook](docs/ai/FDE_PLAYBOOK.md).
+`scaffold` generates `model`, `persistence`, `service`, and `api` per table (add `--with-agent` to also generate read-only, fail-closed `EntitySpec` agent bindings), plus `AGENTS.md` and coding skills under `.agents/skills/` (single canonical directory). Before shipping, run `zmodu doctor` and `zmodu harden`. For field deployments, see the [FDE Playbook](docs/ai/FDE_PLAYBOOK.md).
 
 ### 3. Add zmodu to your project
 

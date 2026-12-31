@@ -45,7 +45,7 @@ Generate a complete modulith project from a SQL schema:
   --with-metrics
 ```
 
-The generated project includes `build.zig`, `build.zig.zon`, `src/main.zig`, domain modules under `src/modules/<name>/` (`model.zig`, `persistence.zig`, `service.zig`, `api.zig`, `module.zig`), `AGENTS.md`, and coding skills under `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. See [CLI & Code Generation](./ZMODU_CLI_INTEGRATION.md) for all subcommands.
+The generated project includes `build.zig`, `build.zig.zon`, `src/main.zig`, domain modules under `src/modules/<name>/` (`model.zig`, `persistence.zig`, `service.zig`, `api.zig`, `module.zig`), `AGENTS.md`, and coding skills under `.agents/skills/` (single canonical directory). See [CLI & Code Generation](./ZMODU_CLI_INTEGRATION.md) for all subcommands.
 
 ## 3. Option B: Create a Project Manually
 

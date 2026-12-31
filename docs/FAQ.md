@@ -90,4 +90,4 @@ zmodu ci        # build, fmt, verify, audit, deadcode, doctor, harden
 
 ## What does scaffold write for coding agents?
 
-`zmodu new` and `zmodu scaffold` write `AGENTS.md` and the same coding skills to `.agents/skills/`, `.cursor/skills/`, and `.claude/skills/`. Existing apps keep whatever files they already have until you regenerate or replace them.
+`zmodu new` and `zmodu scaffold` write `AGENTS.md` and coding skills to `.agents/skills/` only (single canonical directory; `.claude` and `.cursor` skill mirrors are no longer generated). Existing apps keep whatever files they already have until you regenerate or replace them.

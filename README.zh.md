@@ -162,7 +162,7 @@ zig build zmodu
 cd /tmp/my_app && zig build run
 ```
 
-`scaffold` 按表生成 `model`、`persistence`、`service`、`api`（加上 `--with-agent` 同步生成只读、默认拒绝的 `EntitySpec` Agent 绑定），并写入 `AGENTS.md` 及 `.agents/skills/`、`.cursor/skills/`、`.claude/skills/` 下的编码 skill。上线前跑 `zmodu doctor` 和 `zmodu harden`；现场交付流程见 [FDE 交付手册](docs/ai/FDE_PLAYBOOK.md)。
+`scaffold` 按表生成 `model`、`persistence`、`service`、`api`（加上 `--with-agent` 同步生成只读、默认拒绝的 `EntitySpec` Agent 绑定），并写入 `AGENTS.md` 及唯一主目录 `.agents/skills/` 下的编码 skill（不再写 `.claude`/`.cursor` 镜像）。上线前跑 `zmodu doctor` 和 `zmodu harden`；现场交付流程见 [FDE 交付手册](docs/ai/FDE_PLAYBOOK.md)。
 
 ### 3. 在自己的项目中引入
 
