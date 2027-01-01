@@ -27,7 +27,9 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const modulith = @import("modulith");
 const tenant_audit = @import("tenant_audit.zig");
+const layer_audit = @import("layer_audit.zig");
 const rule_docs = @import("rule_docs.zig");
+const route_policy = @import("route_policy.zig");
 
 // ==== §1  CLI entry, args & rule config ====
 
@@ -1030,6 +1032,11 @@ fn lintFile(
     defer code_buf.deinit(allocator);
     var b32_win = std.ArrayList(u8).empty;
     defer b32_win.deinit(allocator);
+    var jwt_no_perm: ?[]usize = null;
+    defer if (jwt_no_perm) |s| allocator.free(s);
+    if (layer_audit.isApiLayerFile(file_name) and !config.disabled.contains("b34") and std.mem.indexOf(u8, scan_content, ".auth") != null) {
+        jwt_no_perm = try route_policy.findJwtMissingPermissionLines(allocator, scan_content);
+    }
     // Track an unused `catch |X|` capture to report `_ = X;` a few lines later.
     var pending_catch: ?[]const u8 = null;
     var pending_line: usize = 0;
@@ -1111,7 +1118,7 @@ fn lintFile(
         // Writing via client/backend after beginTx auto-commits on the pool
         // connection; tx.rollback() becomes a no-op. Everything inside the
         // transaction must go through the tx handle (tx.exec / execTx).
-        if ((std.mem.eql(u8, file_name, "service.zig") or std.mem.eql(u8, file_name, "persistence.zig")) and !config.disabled.contains("b18")) {
+        if ((layer_audit.isServiceLayerFile(file_name) or layer_audit.isPersistenceLayerFile(file_name)) and !config.disabled.contains("b18")) {
             if (pubFnName(trimmed)) |_| {
                 b18_begin_seen = false;
             } else {
@@ -1304,17 +1311,18 @@ fn lintFile(
 
         // b16 — track the current service method: count write calls, look for
         // a transaction, and flag 2+ writes without one when the method ends.
-        if (std.mem.eql(u8, file_name, "service.zig") and !config.disabled.contains("b16")) {
+        if (layer_audit.isServiceLayerFile(file_name) and !config.disabled.contains("b16")) {
             if (pubFnName(trimmed)) |fn_name| {
                 try flushMultiWrite(fn_open, fn_open_name, fn_open_line, fn_write_count, fn_tx_seen, rel_path, allocator, violations);
                 fn_open = true;
                 fn_open_name = fn_name;
                 fn_open_line = idx;
                 fn_write_count = 0;
-                fn_tx_seen = false;
+                fn_tx_seen = layer_audit.hasTxParam(code_line);
             } else if (fn_open) {
-                if (containsAny(code_line, &.{ "transact", "beginTx", ".begin(" }) or
-                    std.mem.indexOf(u8, code_line, "tx.") != null)
+                if (containsAny(code_line, &.{ "transact", "beginTx", ".begin(", "withTx" }) or
+                    std.mem.indexOf(u8, code_line, "tx.") != null or
+                    layer_audit.hasTxParam(code_line))
                 {
                     fn_tx_seen = true;
                 }
@@ -1682,7 +1690,7 @@ fn lintFile(
         // `self.persistence.<sameName>(...)`. Prefer
         // `data.CrudService(Entity, Persistence)` (writes auto-publish
         // CrudEvent) or keep the service only when it adds real logic.
-        if (std.mem.eql(u8, file_name, "service.zig") and !config.disabled.contains("b12")) {
+        if (layer_audit.isServiceLayerFile(file_name) and !config.disabled.contains("b12")) {
             if (pubFnName(trimmed)) |fn_name| {
                 pending_fn = null;
                 const crudish = isCrudName(fn_name);
@@ -1708,7 +1716,25 @@ fn lintFile(
         // hide internal columns (secret/org_id/…).
         if (std.mem.eql(u8, file_name, "api.zig") and !config.disabled.contains("b13")) {
             if (bareJsonStructArg(code_line)) |payload| {
-                try pushViolation(violations, allocator, "b13", rel_path, idx, "handler serializes raw value '{s}' — respond through a DTO (Extract.toDto/respondDto hides internal columns)", .{payload});
+                try pushViolation(violations, allocator, "b13", rel_path, idx, "handler serializes raw value '{s}' — respond through a DTO (Extract.toDto/respondDto hides internal columns, or Extract.dupeDto for owned deep copy)", .{payload});
+            }
+        }
+
+        // b35 — wide response literal fields (advisory): `.{ .list = rows }`
+        // can still smuggle raw entities/row lists inside an envelope, which
+        // b13 deliberately skips. Non-blocking warning, never in baseline.
+        if (layer_audit.isApiLayerFile(file_name) and !config.disabled.contains("b35")) {
+            if (layer_audit.jsonStructLiteralRawField(code_line)) |field_val| {
+                try pushAdvisory(violations, allocator, "b35", rel_path, idx, "response literal field value '{s}' may expose a raw entity — map fields to an explicit DTO or use Extract.dupeDto (warning, non-blocking); // audit: ignore b35 <reason>", .{field_val});
+            }
+        }
+        // b34 — explicit JWT route missing .permission (advisory, non-blocking, #60).
+        if (jwt_no_perm) |ln_list| {
+            for (ln_list) |ln| {
+                if (ln == idx) {
+                    try pushAdvisory(violations, allocator, "b34", rel_path, idx, "route has .auth = .jwt without explicit .permission — RBAC permissionGate may fall back to default policy; declare .permission or // audit: ignore b34 <reason> (warning, non-blocking)", .{});
+                    break;
+                }
             }
         }
 
@@ -2396,20 +2422,11 @@ fn isPoolExec(line: []const u8) bool {
     return containsAny(line, &.{ "client.exec", "backend.exec", "self.db.exec", ".client.exec" });
 }
 
-/// A write-shaped call inside a service method: a persistence write helper or
-/// a CrudService write (create/update/delete). Reads (list/get/query) don't
-/// count — they don't need a transaction.
+/// A write-shaped call inside a service method (delegates to layer_audit).
+/// Reads (list/get/query) and bare `tx.exec(` don't count — they don't need a
+/// new transaction here.
 fn isWriteCall(line: []const u8) bool {
-    const prefixes = [_][]const u8{ "self.crud.", "self.persistence." };
-    const write_names = [_][]const u8{ "create", "insert", "update", "delete", "upsert", "save", "exec" };
-    for (prefixes) |prefix| {
-        const pos = std.mem.indexOf(u8, line, prefix) orelse continue;
-        const after = line[pos + prefix.len ..];
-        for (write_names) |name| {
-            if (std.mem.startsWith(u8, after, name) and after.len > name.len and after[name.len] == '(') return true;
-        }
-    }
-    return false;
+    return layer_audit.isWriteCall(line);
 }
 
 fn isCrudName(name: []const u8) bool {
@@ -5154,4 +5171,222 @@ test "leftover batch4: audit rejects option-looking base-modules value" {
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.CliUsage, parseArgs(allocator, &.{ "--base-modules", "--json" }));
     try std.testing.expectError(error.CliUsage, parseArgs(allocator, &.{ "--base-modules", "--update" }));
+}
+
+fn resetRuleViolations(allocator: std.mem.Allocator, violations: *std.ArrayList(Violation)) void {
+    for (violations.items) |*v| v.deinit(allocator);
+    violations.clearRetainingCapacity();
+}
+
+fn countRuleViolations(items: []const Violation, rule: []const u8) usize {
+    var n: usize = 0;
+    for (items) |v| {
+        if (std.mem.eql(u8, v.rule, rule)) n += 1;
+    }
+    return n;
+}
+
+test "audit b16 detects shard service writes, domain prefixes and zent Save, exempts tx param and withTx" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    // Shard service_orders.zig: p.updateOrderStatus + self.persistence.createOrder without tx.
+    try lintFile(allocator, "service_orders.zig",
+        \\pub fn place(self: *@This(), p: *Repo, order_id: i64) !void {
+        \\    _ = self;
+        \\    try p.updateOrderStatus(order_id, 1);
+        \\    try self.persistence.createOrder(order_id);
+        \\}
+        \\
+    , "src/modules/order/service_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b16"));
+    resetRuleViolations(allocator, &violations);
+
+    // Same two writes inside a function receiving a caller-provided `tx` param -> no b16.
+    const body_writes = "    try p.updateOrderStatus(order_id, 1);\n    try self.persistence.createOrder(order_id);\n}\n";
+    const sigs = [_][]const u8{
+        "pub fn place(tx: anytype, p: *Repo, order_id: i64) !void {\n",
+        "pub fn place(tx : *Tx, p: *Repo, order_id: i64) !void {\n",
+    };
+    for (sigs) |sig| {
+        const src = try std.mem.concat(allocator, u8, &.{ sig, body_writes });
+        defer allocator.free(src);
+        try lintFile(allocator, "service_orders.zig", src, "src/modules/order/service_orders.zig", &cfg, &violations);
+        try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b16"));
+        resetRuleViolations(allocator, &violations);
+    }
+
+    // `ctx:` parameter must NOT be mistaken for `tx:` — still flags multi-write.
+    try lintFile(allocator, "service_orders.zig",
+        \\pub fn place(ctx: *Ctx, p: *Repo, order_id: i64) !void {
+        \\    _ = ctx;
+        \\    try p.updateOrderStatus(order_id, 1);
+        \\    try self.persistence.createOrder(order_id);
+        \\}
+        \\
+    , "src/modules/order/service_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b16"));
+    resetRuleViolations(allocator, &violations);
+
+    // zent builder Save() + SaveOne() without a transaction -> b16.
+    try lintFile(allocator, "service_billing.zig",
+        \\pub fn settle(self: *@This()) !void {
+        \\    _ = self;
+        \\    _ = try cb.Save();
+        \\    _ = try ub.SaveOne();
+        \\}
+        \\
+    , "src/modules/order/service_billing.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b16"));
+    resetRuleViolations(allocator, &violations);
+
+    // zent Save() wrapped in backend.withTx -> transactional, no b16.
+    try lintFile(allocator, "service_billing.zig",
+        \\pub fn settle(self: *@This()) !void {
+        \\    _ = self;
+        \\    try backend.withTx(.{}, void, run);
+        \\    _ = try cb.Save();
+        \\    _ = try ub.SaveOne();
+        \\}
+        \\
+    , "src/modules/order/service_billing.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b16"));
+    resetRuleViolations(allocator, &violations);
+
+    // Test shard files are not service production files.
+    try lintFile(allocator, "service_test.zig",
+        \\pub fn f(p: *Repo) !void {
+        \\    try p.updateOrderStatus(1, 1);
+        \\    try p.updateOrderStatus(2, 1);
+        \\}
+        \\
+    , "src/modules/order/service_test.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b16"));
+}
+
+test "audit b18 and b12 cover service and persistence shard files" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    const pseudo_tx =
+        \\pub fn pay(self: *@This()) !void {
+        \\    _ = self;
+        \\    var t = try self.client.beginTx();
+        \\    errdefer t.rollback() catch {};
+        \\    _ = self.db.exec("UPDATE orders SET paid = 1", &.{});
+        \\    try t.commit();
+        \\}
+        \\
+    ;
+    for ([_][]const u8{ "service_orders.zig", "persistence_orders.zig" }) |fname| {
+        const rel = try std.fs.path.join(allocator, &.{ "src/modules/order", fname });
+        defer allocator.free(rel);
+        try lintFile(allocator, fname, pseudo_tx, rel, &cfg, &violations);
+        try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b18"));
+        try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b27"));
+        resetRuleViolations(allocator, &violations);
+    }
+
+    // Pure CRUD passthrough in service_orders.zig -> b12.
+    try lintFile(allocator, "service_orders.zig",
+        \\pub fn list(self: *@This(), a: std.mem.Allocator) !T {
+        \\    return self.persistence.list(a);
+        \\}
+        \\
+    , "src/modules/order/service_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b12"));
+}
+
+test "audit b34 warns on jwt route missing permission but never blocks (#60)" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    const src =
+        "pub const routes = [_]http.RouteSpec(State){" ++ "\n" ++
+        "    .{ .method = .GET, .path = \"stats\", .handler = stats, .meta = .{ .auth = .jwt } }," ++ "\n" ++
+        "    .{ .method = .GET, .path = \"ok\", .handler = ok, .meta = .{ .auth = .jwt, .permission = \"stats:read\" } }," ++ "\n" ++
+        "    .{ .method = .GET, .path = \"me\", .handler = me, .meta = .{ .auth = .jwt, .permission = \"\" } }," ++ "\n" ++
+        "    .{ .method = .GET, .path = \"logout\", .handler = out, .meta = .{ .auth = .jwt } }, // audit: ignore b34 login-only logout" ++ "\n" ++
+        "};" ++ "\n";
+    try lintFile(allocator, "api.zig", src, "src/modules/stats/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b34"));
+    for (violations.items) |v| {
+        if (std.mem.eql(u8, v.rule, "b34")) try std.testing.expectEqual(Severity.warning, v.severity);
+    }
+    const blk = try blockingSlice(allocator, violations.items);
+    defer allocator.free(blk);
+    try std.testing.expectEqual(@as(usize, 0), blk.len);
+}
+
+test "audit b35 advisory literal fields and b13 legacy bare identifier" {
+    const allocator = std.testing.allocator;
+    var cfg = RuleConfig{};
+    cfg.disabled = std.StringHashMap(void).init(allocator);
+    defer cfg.deinit(allocator);
+
+    var violations = std.ArrayList(Violation).empty;
+    defer {
+        for (violations.items) |*v| v.deinit(allocator);
+        violations.deinit(allocator);
+    }
+
+    // Raw entity rows inside `.{ ... }` -> b35 warning advisory, non-blocking, not b13.
+    try lintFile(allocator, "api.zig", "fn h(ctx: *C) !void { try ctx.jsonStruct(200, .{ .list = rows, .total = n }); }\n", "src/modules/x/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b35"));
+    try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b13"));
+    try std.testing.expectEqual(Severity.warning, violations.items[0].severity);
+    const blk1 = try blockingSlice(allocator, violations.items);
+    defer allocator.free(blk1);
+    try std.testing.expectEqual(@as(usize, 0), blk1.len);
+    resetRuleViolations(allocator, &violations);
+
+    // Inline exemption `// audit: ignore b35` on the jsonStruct line drops b35.
+    try lintFile(allocator, "api.zig", "try ctx.jsonStruct(200, .{ .list = rows }); // audit: ignore b35 known-safe internal rows\n", "src/modules/x/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b35"));
+
+    // Pure literal envelope, DTO field values and conversion calls never fire b35.
+    try lintFile(allocator, "api.zig", "try ctx.jsonStruct(200, .{ .ok = true, .count = 0 });\ntry ctx.jsonStruct(200, .{ .list = dtos, .total = n });\ntry ctx.jsonStruct(200, .{ .list = toDtoList(rows) });\n", "src/modules/x/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+
+    // Shard api_orders.zig is covered by b35; api_test.zig is excluded.
+    try lintFile(allocator, "api_orders.zig", "try ctx.jsonStruct(200, .{ .user = user });\n", "src/modules/x/api_orders.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b35"));
+    resetRuleViolations(allocator, &violations);
+    try lintFile(allocator, "api_test.zig", "try ctx.jsonStruct(200, .{ .user = user });\n", "src/modules/x/api_test.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b35"));
+
+    // Legacy b13 bare identifier still blocking and message mentions dupeDto.
+    try lintFile(allocator, "api.zig", "try ctx.jsonStruct(200, e);\n", "src/modules/x/api.zig", &cfg, &violations);
+    try std.testing.expectEqual(@as(usize, 1), countRuleViolations(violations.items, "b13"));
+    try std.testing.expectEqual(@as(usize, 0), countRuleViolations(violations.items, "b35"));
+    for (violations.items) |v| {
+        if (std.mem.eql(u8, v.rule, "b13")) {
+            try std.testing.expectEqual(Severity.blocking, v.severity);
+            try std.testing.expect(std.mem.indexOf(u8, v.message, "or Extract.dupeDto for owned deep copy") != null);
+        }
+    }
 }

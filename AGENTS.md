@@ -115,6 +115,8 @@ CI、`scripts/ci-*.sh`、本文件都用那个。`cd tools/zmodu && zig build` �
 | 共享注册表：`zmodu.FrozenMap/FrozenStringMap`，启动期填充后 `freeze()` | 文件作用域裸 HashMap 在 worker 池上并发写（撕裂元数据 → 进程崩溃） |
 | Runtime：模块里 `ctx.runtime()`（app 拥有：首次创建即启动 ticker；`stop()` 先 join worker 再停模块） | 模块里自己 `Runtime.init`（线程没人 join）；在模块里 `rt.shutdown()`（提前打断别的模块的 worker） |
 | 文档/注释里的 builder 片段：先 `var b = zmodu.builder(allocator, io); defer b.deinit();` 再链式 | 写 `builder(…).withName(…)`（临时值是 `*const`，编译不过）；注意 `src/test/DocSnippets.zig` 只抽查围栏代码块/文档注释里的 5 种形状（builder 临时值直链、`try app.runtime().…`、`Application.init(allocator…)`、`ctx.json(<数字>, .{…})`、`ctx.paramInt("…")`），并非全量编译文档 |
+| 跨模块查公开契约用 `zmodu context --module <name>`（或 MCP `zmodu_context` 带 `module`）：只返回公开面文件、`pub fn` 签名、`pub` 类型、`routes` 与 `dependencies`，无需读对方整个 `service.zig` | 为找一个公开方法 Read 对方整个实现文件再 import 私有 `persistence.zig` |
+| 写路由 `.auth = .jwt` 时：必须同写 `.permission`（login-only 接口写 `.permission = ""`）——生成模板/SKILL 已对齐；`audit` b34 非阻断提醒缺失项 | 只写 `.auth = .jwt` 不写 `.permission`（在 RBAC 门下走默认/登录策略） |
 | audit 基线与增量：`zmodu audit` baseline 按行号+内容 hash 二级匹配（上方加行不误报新增），日常用 `--new-only` / `--files a,b`；`rules.json` `rules` 支持 `severity:"warn"` 与 `b3.allow_format_literals`，`-u` 前先 review | 看到 FAIL 就无脑 `zmodu audit -u`（会把真违规洗进基线） |
 | 错误体统一：启动期 `http.useRfc7807Errors()`（链内 + 路由前一次到位） | 写链尾中间件改 404 体（需把 `moduleGate` 降成 `.unknown = .allow`）；靠 `curl` 才发现形状不一致 |
 | 单 gate 换形状：`.reject = http.problemReject`（`ModuleGateConfig` 也支持 `reject`） | 为改 404 体而放弃 `.unknown = .deny` |
@@ -506,7 +508,7 @@ filter 是**测试全限定名的子串**（形如 `core.cluster.RaftElection.te
   已存在的 tag 补发：`bash scripts/release.sh --publish-release <x.y.z>`（只建
   Release、不动树；tag 须已存在且已推 origin）。不带 `--tag-only` 的完整
   release.sh 调用 = tag + Release 一起发，等同于 `--tag-only` 后再 publish。
-- 业务项目发布前置门禁：`zmodu ci`（build + fmt + verify + audit + deadcode + **doctor** + **harden**，共 **7 步**）。
+- 业务项目发布前置门禁：`zmodu ci`（默认 build + fmt + **test（`zig build test`）** + verify + audit + deadcode + **doctor** + **harden**，共 **8 步**；无 test step 的项目自动记为 skipped；显式跳过用 `--skip-tests` 且报告标 `tests: skipped`；`--json` 输出精简门禁摘要；编译/测试失败完整日志落盘 `.zmodu/ci-build.log` / `ci-test.log`，stdout 只打印限流后的前几条 `error:` / `FAIL` 摘要）。
 
 ### 发布节奏（第 158 批起；**自用优先修订**）
 

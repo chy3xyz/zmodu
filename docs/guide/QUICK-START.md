@@ -268,7 +268,7 @@ zig build -Doptimize=ReleaseSafe   # Production build with safety checks
 zig fmt src/                       # Format source files
 zmodu doctor                       # Module graph and import boundaries
 zmodu harden                       # Production wiring and module security scan
-zmodu ci                           # build + fmt + verify + audit + deadcode + doctor + harden
+zmodu ci                           # build + fmt + test + verify + audit + deadcode + doctor + harden (--skip-tests to skip tests)
 ```
 
 ## Next Steps

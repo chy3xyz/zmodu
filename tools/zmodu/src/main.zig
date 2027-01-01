@@ -45,6 +45,7 @@ const check_sql_mod = @import("check_sql.zig");
 const rule_docs_mod = @import("rule_docs.zig");
 const mcp_check_mod = @import("mcp_check.zig");
 const ai_templates = @import("ai_templates.zig");
+const skill_cards = @import("skill_cards.zig");
 const ci_mod = @import("ci.zig");
 const saas_mod = @import("saas.zig");
 const market_mod = @import("market.zig");
@@ -636,7 +637,7 @@ fn printUsage() void {
         \\  graph [dir]       Render module dependency graph (Mermaid; --dot, --out <file>)
         \\  doctor [dir]      Architecture health: graph + imports + wiring (exit 1 on errors)
         \\  harden [dir]      Performance and security best-practice scan (exit 1 on blocking findings)
-        \\  ci [dir]          One-shot gate: build + fmt + verify + audit + deadcode + doctor + harden (--ai adds ai audit; --life records issues)
+        \\  ci [dir]          One-shot gate: build + fmt + test + verify + audit + deadcode + doctor + harden (--skip-tests skips tests)
         \\  saas <model.json>  SaaS backend module from a business model (org-scoped)
         \\  market             Curated module catalog: list | search <q> | info <id>
         \\  deadcode          Scan for unused declarations (dead code)
@@ -1251,6 +1252,12 @@ test "cli submodule coverage gates (saas + market + audit + doctor + verify)" {
     _ = @import("rule_docs.zig");
     _ = @import("mcp_check.zig");
     _ = @import("ai_templates.zig");
+    _ = @import("skill_cards.zig");
+    _ = @import("layer_audit.zig");
+    _ = @import("ci_log_filter.zig");
+    _ = @import("ci.zig");
+    _ = @import("module_contract.zig");
+    _ = @import("route_policy.zig");
     // Without this, verify.zig's tests are not part of the test graph at all
     // (nothing else in it is referenced from a test) and silently never run.
     _ = @import("verify.zig");
@@ -1272,8 +1279,8 @@ test "cli submodule coverage gates (saas + market + audit + doctor + verify)" {
 /// `scripts/check-test-collection.sh`, so the list cannot be used to silence a
 /// file whose tests nothing runs.
 const tests_in_other_artifacts = [_][]const u8{
-    "deadcode/analyze.zig", // addTest in tools/zmodu/build.zig
-    "deadcode/scanner.zig", // addTest in tools/zmodu/build.zig
+    // Formerly deadcode files were listed here; they are now also collected
+    // in this binary through the ci.zig tests, so no exclusion is claimed.
 };
 
 // The gate that keeps the list above honest: the coverage-gates test is a manual
@@ -1287,6 +1294,7 @@ test "test-collection gate: every source file with tests is collected" {
     _ = @import("ai_cli.zig");
     _ = @import("ai_audit.zig");
     _ = @import("zent_cli.zig");
+    _ = @import("skill_cards.zig");
     try test_collection.assertAllCollected(std.testing.io, std.testing.allocator, .{
         .label = "tools/zmodu/src",
         .root_candidates = &.{ "tools/zmodu/src", "src" },
@@ -1642,7 +1650,7 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
     try writeFile(io, tests_path, tests_zig);
 
     // Generate AGENTS.md — AI development guide
-    const agents_md = try generateAgentsMd(allocator, project_name);
+    const agents_md = try generateAgentsMd(allocator, io, project_name, project_name);
     defer allocator.free(agents_md);
     const agents_path = try allocator.print("{s}/AGENTS.md", .{project_name});
     defer allocator.free(agents_path);
@@ -1682,9 +1690,9 @@ fn cmdNew(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !v
         \\
         \\## In api.zig `pub const routes`
         \\```zig
-        \\.{ .method = .GET, .path = "", .handler = listHandler, .meta = .{ .auth = .jwt } },
-        \\.{ .method = .GET, .path = "{id}", .handler = getHandler, .meta = .{ .auth = .jwt } },
-        \\.{ .method = .POST, .path = "", .handler = createHandler, .meta = .{ .permission = "thing:write" } },
+        \\.{ .method = .GET, .path = "", .handler = listHandler, .meta = .{ .auth = .jwt, .permission = "thing:read" } },
+        \\.{ .method = .GET, .path = "{id}", .handler = getHandler, .meta = .{ .auth = .jwt, .permission = "thing:read" } },
+        \\.{ .method = .POST, .path = "", .handler = createHandler, .meta = .{ .auth = .jwt, .permission = "thing:write" } },
         \\```
         \\
         \\## Handler pattern
@@ -2147,7 +2155,13 @@ fn finalizeBuildZigZonFingerprint(io: std.Io, allocator: std.mem.Allocator, proj
     try writeFile(io, zon_path, zon);
 }
 
-fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]const u8 {
+fn generateAgentsMd(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, project_name: []const u8) ![]const u8 {
+    const usage_info = try context_mod.scanUsage(allocator, io, project_dir);
+    const stack_kind: skill_cards.StackKind = switch (usage_info.stack) {
+        .sqlx => .sqlx,
+        .zent => .zent,
+        .mixed => .mixed,
+    };
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try buf.print(allocator, "# AGENTS.md — AI Development Guide\n\n## Project: {s}\n## Framework: zmodu v{s} (Zig 0.17.1)\n\n", .{ project_name, ZMODU_VERSION });
@@ -2211,8 +2225,8 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\## Adding an API Endpoint
         \\```zig
         \\pub const routes = [_]http.RouteSpec(State){
-        \\    .{ .method = .GET, .path = "", .handler = listThings, .meta = .{ .auth = .jwt } },
-        \\    .{ .method = .POST, .path = "", .handler = createThing, .meta = .{ .permission = "thing:write" } },
+        \\    .{ .method = .GET, .path = "", .handler = listThings, .meta = .{ .auth = .jwt, .permission = "things:read" } },
+        \\    .{ .method = .POST, .path = "", .handler = createThing, .meta = .{ .auth = .jwt, .permission = "thing:write" } },
         \\};
         \\
         \\fn listThings(ctx: *http.Context, self: *State) !void {
@@ -2226,7 +2240,7 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\```
         \\zmodu doctor    # module graph + public-surface imports
         \\zmodu harden    # auth, tenant, upload, entropy, production wiring
-        \\zmodu ci        # build + fmt + verify + audit + deadcode + doctor + harden
+        \\zmodu ci        # build + fmt + test + verify + audit + deadcode + doctor + harden
         \\```
         \\Auth: `jwtAuthFromCatalogWithPermissions` + `permissionGateWith(.rbac)`. Tenant comes from JWT `aud` attr. Entropy: `std.Io.randomSecure`. Call `productionProfile` before routes.
         \\Skills: `.agents/skills/` (single canonical directory). If a skill and this file disagree, follow this file.
@@ -2372,11 +2386,10 @@ fn generateAgentsMd(allocator: std.mem.Allocator, project_name: []const u8) ![]c
         \\| Tool | zmodu.ai.Tool | Agent-callable function |
         \\| SkillRegistry | zmodu.ai.SkillRegistry | Tool registry + dispatch |
         \\
-        \\## SQL decision card (sqlx vs zent)
-        \\Two orthogonal data stacks — never mix their transactions:
-        \\- **Built-in sqlx** (this scaffold): `Repository(T)` / `ScopedQuery(T, exec, tenant_id)` / `SqlxBackend.withTx(ctx.sqlContext(), R, fn)`; model declares `sql_tenant_column`; `update`/`delete` need a non-tenant predicate or `.unsafeTenantWide()`; raw SQL uses `?` bound args + `queryRowOptional` / `queryRowPartialOptional`.
-        \\- **zent ≥1.2.1** (`zmodu_zent`, `.db = "none"` on zmodu): `zig build export-schema` + `zent.codegen.QueryOptions` / `QueryBuilder.apply` / `setFields` / `paged()` / `withStats(&stats)` / `withPrivacyFromCtx` / `optionsFromZentPool`; raw SQL uses one `?` template via `zent.sql_statement.render` + `zent.scope` + `check_sql --preview` / `check-ai-sql.sh`.
         \\
+    );
+    try buf.appendSlice(allocator, skill_cards.agentsSqlCard(stack_kind));
+    try buf.appendSlice(allocator,
         \\## IM Module (--with-websocket)
         \\
         \\Real-time messaging with WebSocket push:
@@ -2639,7 +2652,7 @@ const module_api_tpl =
     \\        pub const State = Self;
     \\
     \\        pub const routes = [_]http.RouteSpec(State){
-    \\            .{ .method = .GET, .path = "ping", .handler = ping, .meta = .{ .auth = .jwt } },
+    \\            .{ .method = .GET, .path = "ping", .handler = ping, .meta = .{ .auth = .jwt, .permission = "{{NAME}}:read" } },
     \\        };
     \\
     \\        fn ping(ctx: *http.Context, self: *State) !void {
@@ -6359,8 +6372,8 @@ fn generateModuleApi(allocator: std.mem.Allocator, module_name: []const u8, tabl
         };
         defer if (tables.len > 1) allocator.free(path_prefix);
 
-        const read_meta = if (with_auth) ", .meta = .{ .permission = \"system:read\" }" else ", .meta = .{ .auth = .public }";
-        const write_meta = if (with_auth) ", .meta = .{ .permission = \"system:write\" }" else ", .meta = .{ .auth = .public }";
+        const read_meta = if (with_auth) ", .meta = .{ .auth = .jwt, .permission = \"system:read\" }" else ", .meta = .{ .auth = .public }";
+        const write_meta = if (with_auth) ", .meta = .{ .auth = .jwt, .permission = \"system:write\" }" else ", .meta = .{ .auth = .public }";
         try buf.print(allocator, "        .{{ .method = .GET, .path = \"{s}list\", .handler = list{s}{s}{s} }},\n", .{ path_prefix, model_name, pl_sfx, read_meta });
         try buf.print(allocator, "        .{{ .method = .GET, .path = \"{s}get\", .handler = get{s}{s} }},\n", .{ path_prefix, model_name, read_meta });
         try buf.print(allocator, "        .{{ .method = .POST, .path = \"{s}create\", .handler = create{s}{s} }},\n", .{ path_prefix, model_name, write_meta });
@@ -8899,7 +8912,7 @@ pub fn cmdScaffold(io: std.Io, allocator: std.mem.Allocator, args: []const []con
     try safeWrite(io, allocator, env_path, env_full, gen_opts);
 
     // 11. Generate AGENTS.md — AI development guide
-    const agents_md = try generateAgentsMd(allocator, sopts.project_name);
+    const agents_md = try generateAgentsMd(allocator, io, project_dir, sopts.project_name);
     defer allocator.free(agents_md);
     const agents_path = try allocator.print("{s}/AGENTS.md", .{project_dir});
     defer allocator.free(agents_path);
@@ -11883,6 +11896,12 @@ fn generateAiScaffolding(io: std.Io, allocator: std.mem.Allocator, project_dir: 
 }
 
 fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, gen_opts: GenOptions) !void {
+    const usage_info = try context_mod.scanUsage(allocator, io, out_dir);
+    const stack_kind: skill_cards.StackKind = switch (usage_info.stack) {
+        .sqlx => .sqlx,
+        .zent => .zent,
+        .mixed => .mixed,
+    };
     const skills_dir = try allocator.print("{s}/.agents/skills", .{out_dir});
     defer allocator.free(skills_dir);
     try ensureDirGen(io, skills_dir, gen_opts);
@@ -11897,7 +11916,9 @@ fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []cons
     // zmodu (master coding skill — current best practices)
     const sz = try allocator.print("{s}/zmodu/SKILL.md", .{skills_dir});
     defer allocator.free(sz);
-    try safeWrite(io, allocator, sz,
+    var master: std.ArrayList(u8) = .empty;
+    defer master.deinit(allocator);
+    try master.appendSlice(allocator,
         \\---
         \\name: zmodu
         \\description: Encodes current zmodu coding rules for ComptimeRouter routes, Path A JWT, module layers, tenant isolation, Zig 0.17, and doctor/harden gates. Use when writing, reviewing, scaffolding, or fixing a zmodu application, including modules, HTTP APIs, auth, and SQL.
@@ -11920,13 +11941,10 @@ fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []cons
         \\- Call `productionProfile` before routes. Uploads go through `UploadGuard`.
         \\- Deliver with `zig build test`, `zmodu doctor`, and `zmodu harden`.
         \\
-        \\## SQL decision card (built-in sqlx stack)
-        \\- Static single-table CRUD → `data.Repository(T)` / scaffold templates; model declares `sql_tenant_column`, use `*ForTenant` or explicit `*Unscoped`.
-        \\- Dynamic conditions → `data.scopedQuery(T, exec, tenant_id)` (comptime column checks, mandatory tenant filter, bound args; `update`/`delete` need a non-tenant predicate or `.unsafeTenantWide()`).
-        \\- Multi-step write → `backend.withTx(ctx.sqlContext(), R, fn(*sqlx.Transaction) !R)`; inside pass `tx` to `scopedQuery`, never call outer `db.exec`.
-        \\- Unavoidable raw SQL → `*data.Client` + `?` bound args + `queryRowOptional` / `queryRowPartialOptional`; `// audit: ignore b3 <reason>` only for non-injectable constants.
-        \\- If this app instead adopts `zmodu_zent` (separate stack, `.db = "none"` on zmodu): use `QueryOptions` + `QueryBuilder.apply` / `setFields` / `paged()` / `withPrivacyFromCtx`, raw SQL via `zent.sql_statement.render` + `zent.scope`, and never mix zent transactions with `data.sqlx`.
         \\
+    );
+    try master.appendSlice(allocator, skill_cards.sqlSection(stack_kind));
+    try master.appendSlice(allocator,
         \\## Forbidden
         \\- `registerRoutes`, `resolve(ctx)`, `group.get("/path")`, `@ptrCast(ctx.user_data)`
         \\- Re-checking Bearer in handlers; `sendSuccess` / `sendFail`; string-built SQL
@@ -11938,7 +11956,7 @@ fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []cons
         \\## Handler shape
         \\```zig
         \\pub const routes = [_]http.RouteSpec(State){
-        \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .auth = .jwt } },
+        \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .auth = .jwt, .permission = "things:read" } },
         \\};
         \\
         \\fn getOne(ctx: *http.Context, self: *State) !void {
@@ -11949,7 +11967,8 @@ fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []cons
         \\}
         \\```
         \\
-    , gen_opts);
+    );
+    try safeWrite(io, allocator, sz, master.items, gen_opts);
 
     // zmodu-build (master skill — always start here)
     const sb = try allocator.print("{s}/zmodu-build/SKILL.md", .{skills_dir});
@@ -12167,9 +12186,9 @@ fn generateAgentSkills(io: std.Io, allocator: std.mem.Allocator, out_dir: []cons
         \\pub const State = @This();
         \\
         \\pub const routes = [_]http.RouteSpec(State){
-        \\    .{ .method = .GET, .path = "", .handler = listThings, .meta = .{ .auth = .jwt } },
-        \\    .{ .method = .GET, .path = "{id}", .handler = getThing, .meta = .{ .auth = .jwt } },
-        \\    .{ .method = .POST, .path = "", .handler = createThing, .meta = .{ .permission = "thing:write" } },
+        \\    .{ .method = .GET, .path = "", .handler = listThings, .meta = .{ .auth = .jwt, .permission = "things:read" } },
+        \\    .{ .method = .GET, .path = "{id}", .handler = getThing, .meta = .{ .auth = .jwt, .permission = "things:read" } },
+        \\    .{ .method = .POST, .path = "", .handler = createThing, .meta = .{ .auth = .jwt, .permission = "things:write" } },
         \\};
         \\```
         \\Mount in main with `Router.mountAll`. Paths have no leading `/`.
@@ -13971,8 +13990,9 @@ test "generateModuleApi with auth stamps RBAC permissions" {
     };
     const table = TableDef{ .name = "orders", .columns = cols[0..], .foreign_keys = &.{} };
     const code = try generateModuleApi(a, "order", &.{table}, 0, "tenant_id", true, .snake);
-    try std.testing.expect(std.mem.indexOf(u8, code, ".permission = \"system:read\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, code, ".permission = \"system:write\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, ".meta = .{ .auth = .jwt, .permission = \"system:read\" }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, ".meta = .{ .auth = .jwt, .permission = \"system:write\" }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, ".meta = .{ .permission") == null);
 }
 
 test "generateModuleApi keeps a table without the tenant column unscoped" {
@@ -15379,16 +15399,33 @@ test "detectSubsystems: OOM at any point leaves nothing behind" {
 }
 
 test "generateAgentsMd teaches current routes and delivery gates" {
-    const md = try generateAgentsMd(std.testing.allocator, "demo");
-    defer std.testing.allocator.free(md);
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..dir_len];
+
+    const md = try generateAgentsMd(allocator, io, root, "demo");
+    defer allocator.free(md);
     try std.testing.expect(std.mem.indexOf(u8, md, "pub const routes") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "mountAll") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "zmodu doctor") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "zmodu harden") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "jwtAuthFromCatalogWithPermissions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "Built-in sqlx") != null and std.mem.indexOf(u8, md, "(this scaffold)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, ".meta = .{ .auth = .jwt, .permission =") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "\n\n## IM Module (--with-websocket)") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "registerRoutes") == null);
     try std.testing.expect(std.mem.indexOf(u8, md, "resolve(ctx)") == null);
     try std.testing.expect(std.mem.indexOf(u8, md, "@ptrCast") == null);
+
+    try tmp.dir.createDirPath(io, "src/modules/order");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/order/persistence.zig", .data = "const zent = @import(\"zent\");\n" });
+    const zent_md = try generateAgentsMd(allocator, io, root, "demo");
+    defer allocator.free(zent_md);
+    try std.testing.expect(std.mem.indexOf(u8, zent_md, "Zent (detected in src/)") != null);
 }
 
 test "generateAgentSkills writes current coding skills to .agents/skills only" {
@@ -15421,6 +15458,12 @@ test "generateAgentSkills writes current coding skills to .agents/skills only" {
         if (std.mem.indexOf(u8, rel, "/zmodu/SKILL.md") != null) {
             try std.testing.expect(std.mem.indexOf(u8, body, "pub const routes") != null);
             try std.testing.expect(std.mem.indexOf(u8, body, "zmodu harden") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "## SQL decision card (built-in sqlx stack)") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "sql_tenant_column") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "data.scopedQuery") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "QueryBuilder.apply") == null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "\n\n## Forbidden") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, ".meta = .{ .auth = .jwt, .permission =") != null);
         }
         if (std.mem.indexOf(u8, rel, "zmodu-api") != null) {
             try std.testing.expect(std.mem.indexOf(u8, body, "pub const routes") != null);
@@ -15433,6 +15476,21 @@ test "generateAgentSkills writes current coding skills to .agents/skills only" {
     // Single canonical skill root: no legacy .claude or .cursor mirror trees.
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, ".claude", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, ".cursor", .{}));
+
+    // A pure zent source tree gets the zent SQL decision card (no sqlx scopedQuery).
+    var ztmp = std.testing.tmpDir(.{});
+    defer ztmp.cleanup();
+    try ztmp.dir.createDirPath(io, "src/modules/order");
+    try ztmp.dir.writeFile(io, .{ .sub_path = "src/modules/order/persistence.zig", .data = "const zent = @import(\"zent\");\n" });
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const zlen = try ztmp.dir.realPath(io, &zbuf);
+    try generateAgentSkills(io, allocator, zbuf[0..zlen], .{ .force = true });
+    const zskill = try ztmp.dir.readFileAlloc(io, ".agents/skills/zmodu/SKILL.md", allocator, .limited(4 << 20));
+    defer allocator.free(zskill);
+    try std.testing.expect(std.mem.indexOf(u8, zskill, "## SQL decision card (zent stack)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zskill, "QueryOptions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zskill, "setFields") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zskill, "data.scopedQuery") == null);
 }
 
 test "skipWhitespaceAndComments: unterminated block comment does not panic" {

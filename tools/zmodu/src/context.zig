@@ -10,15 +10,19 @@ const Dir = Io.Dir;
 const modulith = @import("modulith");
 const build_options = @import("build_options");
 const ai_templates = @import("ai_templates.zig");
+const module_contract = @import("module_contract.zig");
 
 pub const usage =
-    \\Usage: zmodu context [dir] [--json] [--init-templates] [--force]
+    \\Usage: zmodu context [dir] [--json] [--module <name>] [--format json|compact] [--init-templates] [--force]
     \\
     \\Print a JSON project map (stack, modules, rules, templates, gates) for
     \\AI coding agents and IDE integrations. `templates` lists only template
     \\files that exist under `<dir>/.zmodu/templates/`. `--init-templates`
     \\materializes stack-correct templates (sqlx vs zent) for non-scaffold
     \\projects; existing files are kept unless `--force` is passed.
+    \\With `--module <name>`, print only that module's public contract summary
+    \\(name, stack, public_files, dependencies, public_functions, public_types,
+    \\routes) instead of the project map. `--format compact` prints terse text.
     \\
 ;
 
@@ -27,12 +31,57 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var dir_set = false;
     var init_templates = false;
     var force = false;
-    for (args) |arg| {
+    var module_name: ?[]const u8 = null;
+    var compact_format = false;
+    var arg_idx: usize = 0;
+    while (arg_idx < args.len) : (arg_idx += 1) {
+        const arg = args[arg_idx];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             std.debug.print("{s}", .{usage});
             return 0;
         }
         if (std.mem.eql(u8, arg, "--json")) continue;
+        if (std.mem.eql(u8, arg, "--module")) {
+            if (arg_idx + 1 >= args.len) {
+                std.debug.print("context: --module requires a module name\n{s}", .{usage});
+                return 2;
+            }
+            arg_idx += 1;
+            if (args[arg_idx].len == 0) {
+                std.debug.print("context: --module requires a non-empty module name\n", .{});
+                return 2;
+            }
+            module_name = args[arg_idx];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--module=")) {
+            const v = arg["--module=".len..];
+            if (v.len == 0) {
+                std.debug.print("context: --module= requires a non-empty value\n", .{});
+                return 2;
+            }
+            module_name = v;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+            const val: []const u8 = if (std.mem.eql(u8, arg, "--format")) blk: {
+                if (arg_idx + 1 >= args.len) {
+                    std.debug.print("context: --format requires json or compact\n", .{});
+                    return 2;
+                }
+                arg_idx += 1;
+                break :blk args[arg_idx];
+            } else arg["--format=".len..];
+            if (std.mem.eql(u8, val, "json")) {
+                compact_format = false;
+            } else if (std.mem.eql(u8, val, "compact")) {
+                compact_format = true;
+            } else {
+                std.debug.print("context: unsupported format '{s}' (expected json or compact)\n", .{val});
+                return 2;
+            }
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--init-templates")) {
             init_templates = true;
             continue;
@@ -66,6 +115,24 @@ pub fn run(io: Io, allocator: std.mem.Allocator, args: []const []const u8) u8 {
             std.debug.print("context: cannot write templates under '{s}': {s}\n", .{ dir, @errorName(err) });
             return 2;
         };
+    }
+
+    if (module_name) |mod_name| {
+        const text = if (compact_format)
+            buildModuleContextCompact(allocator, io, dir, mod_name)
+        else
+            buildModuleContextJson(allocator, io, dir, mod_name);
+        const out = text catch |err| {
+            std.debug.print("context: cannot summarize module '{s}': {s}\n", .{ mod_name, @errorName(err) });
+            return 2;
+        };
+        defer allocator.free(out);
+        var mod_buf: [4096]u8 = undefined;
+        var mod_out = Io.File.stdout();
+        var mod_writer = mod_out.writer(io, &mod_buf);
+        mod_writer.interface.writeAll(out) catch return 2;
+        mod_writer.interface.flush() catch return 2;
+        return 0;
     }
 
     const json = buildContextJson(allocator, io, dir) catch |err| {
@@ -481,6 +548,223 @@ test "context map detects zent vs sqlx stack and lists modules" {
     try std.testing.expect(std.mem.indexOf(u8, commented_json, "\"stack\":\"sqlx\"") != null);
 }
 
+const ModuleContractFormat = enum { json, compact };
+
+/// Build one module's public contract JSON (#59).
+/// Shared exact signature with MCP `zmodu_context` and external callers.
+pub fn buildModuleContextJson(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, module_name: []const u8) ![]u8 {
+    return buildModuleContext(allocator, io, dir, module_name, .json);
+}
+
+/// Terse line-oriented counterpart for `zmodu context --module <name> --format compact`.
+pub fn buildModuleContextCompact(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, module_name: []const u8) ![]u8 {
+    return buildModuleContext(allocator, io, dir, module_name, .compact);
+}
+
+fn isValidModuleName(module_name: []const u8) bool {
+    if (module_name.len == 0) return false;
+    if (module_name[0] == '/' or module_name[0] == '\\') return false;
+    if (std.mem.indexOfScalar(u8, module_name, 0) != null) return false;
+    var it = std.mem.tokenizeAny(u8, module_name, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn isExistingDir(io: Io, abs_path: []const u8) bool {
+    const st = Dir.cwd().statFile(io, abs_path, .{}) catch return false;
+    return st.kind == .directory;
+}
+
+/// Internal basenames never enter the public surface (`ModulithVerify.staysInsideModule`).
+fn isModuleInternalFile(rel_path: []const u8) bool {
+    const base = std.fs.path.basename(rel_path);
+    return std.mem.eql(u8, base, "persistence.zig") or
+        std.mem.eql(u8, base, "root.zig") or
+        std.mem.eql(u8, base, "module.zig");
+}
+
+fn hasBadPublicPath(rel_path: []const u8) bool {
+    if (rel_path.len == 0 or rel_path[0] == '/' or rel_path[0] == '\\') return true;
+    var it = std.mem.tokenizeAny(u8, rel_path, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+fn stringListContains(items: []const []const u8, needle: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn addPublicCandidate(aa: std.mem.Allocator, io: Io, mod_abs: []const u8, out: *std.ArrayList([]const u8), name: []const u8) !void {
+    if (name.len == 0 or isModuleInternalFile(name) or hasBadPublicPath(name)) return;
+    if (stringListContains(out.items, name)) return;
+    const full = try std.fs.path.join(aa, &.{ mod_abs, name });
+    const st = Dir.cwd().statFile(io, full, .{}) catch return;
+    if (st.kind != .file) return;
+    const copy = try aa.dupe(u8, name);
+    out.append(aa, copy) catch |err| {
+        aa.free(copy);
+        return err;
+    };
+}
+
+/// Effective public files, matching `ModulithVerify.isPublicFile` policy:
+/// defaults plus `Module.public` (or only `Module.public` when
+/// `.public_mode = .replace`), minus internal files and non-existent paths.
+fn computeModulePublicFiles(
+    aa: std.mem.Allocator,
+    io: Io,
+    mod_abs: []const u8,
+    listed: []const []const u8,
+    public_replace: bool,
+) ![]const []const u8 {
+    var out = std.ArrayList([]const u8).empty;
+    if (!public_replace or listed.len == 0) {
+        for (module_contract.default_public_files) |name| {
+            try addPublicCandidate(aa, io, mod_abs, &out, name);
+        }
+    }
+    for (listed) |name| {
+        try addPublicCandidate(aa, io, mod_abs, &out, name);
+    }
+    return out.toOwnedSlice(aa);
+}
+
+fn detectModuleStack(allocator: std.mem.Allocator, io: Io, mod_abs: []const u8) ![]const u8 {
+    var zent_files: usize = 0;
+    var sqlx_files: usize = 0;
+    var dir = Dir.cwd().openDir(io, mod_abs, .{ .iterate = true }) catch return "sqlx";
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const full = try std.fs.path.join(allocator, &.{ mod_abs, entry.path });
+        defer allocator.free(full);
+        const content = readOptional(allocator, io, full) orelse continue;
+        defer allocator.free(content);
+        if (std.mem.indexOf(u8, content, "@import(\"zent\")") != null or std.mem.indexOf(u8, content, "@import(\"zmodu_zent\")") != null) {
+            zent_files += 1;
+        }
+        if (std.mem.indexOf(u8, content, "SqlxBackend") != null or
+            std.mem.indexOf(u8, content, "scopedQuery") != null or
+            std.mem.indexOf(u8, content, "sql_tenant_column") != null or
+            std.mem.indexOf(u8, content, "sqlx.Client") != null or
+            std.mem.indexOf(u8, content, "data.Client") != null or
+            std.mem.indexOf(u8, content, "data.Repository(") != null)
+        {
+            sqlx_files += 1;
+        }
+    }
+    if (zent_files > 0 and sqlx_files > 0) return "mixed";
+    if (zent_files > 0) return "zent";
+    return "sqlx";
+}
+
+fn buildModuleContext(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    module_name: []const u8,
+    format: ModuleContractFormat,
+) ![]u8 {
+    if (!isValidModuleName(module_name)) return error.InvalidModuleName;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var report = modulith.verify(io, allocator, .{ .root = dir }) catch |err| switch (err) {
+        error.FileNotFound => modulith.Report{ .modules = &.{}, .findings = &.{} },
+        else => return err,
+    };
+    defer report.deinit(allocator);
+
+    const rel_modules = try std.fmt.allocPrint(aa, "src/modules/{s}", .{module_name});
+    const rel_apps = try std.fmt.allocPrint(aa, "src/apps/{s}", .{module_name});
+
+    var found: ?modulith.Module = null;
+    for (report.modules) |m| {
+        if (std.mem.eql(u8, m.name, module_name) or
+            std.mem.eql(u8, m.dir, rel_modules) or
+            std.mem.eql(u8, m.dir, rel_apps))
+        {
+            found = m;
+            break;
+        }
+    }
+
+    var mod_rel: []const u8 = undefined;
+    var listed_public: []const []const u8 = &.{};
+    var public_replace = false;
+    var deps_list = std.ArrayList([]const u8).empty;
+
+    if (found) |f| {
+        mod_rel = f.dir;
+        listed_public = f.public;
+        public_replace = f.public_replace;
+        for (f.deps) |d| try deps_list.append(aa, d);
+    } else {
+        // Module directory exists but had no parseable module.zig: probe directly.
+        const abs_m = try std.fs.path.join(aa, &.{ dir, rel_modules });
+        const abs_a = try std.fs.path.join(aa, &.{ dir, rel_apps });
+        if (isExistingDir(io, abs_m)) {
+            mod_rel = rel_modules;
+        } else if (isExistingDir(io, abs_a)) {
+            mod_rel = rel_apps;
+        } else {
+            return error.ModuleNotFound;
+        }
+        const mod_zig = try std.fs.path.join(aa, &.{ dir, mod_rel, "module.zig" });
+        if (readOptional(aa, io, mod_zig)) |msrc| {
+            const extracted = try module_contract.extractDependencies(aa, msrc);
+            for (extracted) |d| try deps_list.append(aa, d);
+        }
+    }
+
+    const mod_abs = try std.fs.path.join(aa, &.{ dir, mod_rel });
+    const stack = try detectModuleStack(allocator, io, mod_abs);
+    const pub_files = try computeModulePublicFiles(aa, io, mod_abs, listed_public, public_replace);
+
+    var functions = std.ArrayList(module_contract.FnInfo).empty;
+    var types_list = std.ArrayList([]const u8).empty;
+    var routes_list = std.ArrayList(module_contract.RouteInfo).empty;
+
+    for (pub_files) |pf| {
+        const full = try std.fs.path.join(aa, &.{ mod_abs, pf });
+        const content = readOptional(aa, io, full) orelse continue;
+        const fns = try module_contract.extractPublicFunctions(aa, pf, content);
+        for (fns) |f| try functions.append(aa, f);
+
+        const ts = try module_contract.extractPublicTypes(aa, content);
+        for (ts) |t| {
+            if (!stringListContains(types_list.items, t)) try types_list.append(aa, t);
+        }
+
+        const rs = try module_contract.extractRoutes(aa, content);
+        for (rs) |r| try routes_list.append(aa, r);
+    }
+
+    const c = module_contract.ModuleContract{
+        .name = module_name,
+        .stack = stack,
+        .public_files = pub_files,
+        .dependencies = deps_list.items,
+        .functions = functions.items,
+        .types = types_list.items,
+        .routes = routes_list.items,
+    };
+    return switch (format) {
+        .json => module_contract.renderJson(allocator, c),
+        .compact => module_contract.renderCompact(allocator, c),
+    };
+}
+
 test "context classifies stack by source imports not lockfile and filters gates (#50)" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -537,4 +821,143 @@ test "context classifies stack by source imports not lockfile and filters gates 
 
 test "context rejects a missing directory" {
     try std.testing.expectEqual(@as(u8, 2), run(std.testing.io, std.testing.allocator, &.{"/nonexistent/zmodu-context-dir"}));
+}
+
+fn jsonHasString(items: anytype, expected: anytype) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item.string, expected)) return true;
+    }
+    return false;
+}
+
+test "context --module summarizes public contract below quarter service size" {
+    _ = @import("module_contract.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/user");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/module.zig", .data = "pub const info = .{ .name = \"user\", .dependencies = &.{ \"auth\", \"tenant\" } };\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/model.zig", .data = "pub const sql_tenant_column = \"tenant_id\";\npub const UserDto = struct { id: i64 };\npub const info = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/extra_api.zig", .data = "pub fn privateApiFileFn() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/persistence.zig", .data = "pub fn persistenceHiddenFn() void {}\n" });
+    const api_src =
+        \\pub const routes = [_]http.RouteSpec(S){
+        \\    .{ .method = .GET, .path = "users/{id}", .handler = getUser, .meta = .{ .auth = .jwt, .permission = "user:read" } },
+        \\    .{ .method = .POST, .path = "users", .handler = createUser, .meta = .{ .auth = .jwt } },
+        \\};
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/api.zig", .data = api_src });
+    var svc = std.ArrayList(u8).empty;
+    defer svc.deinit(allocator);
+    try svc.appendSlice(allocator,
+        \\pub fn getUser(id: u64) !u64 { return id; }
+        \\pub fn createUser(
+        \\    name: []const u8,
+        \\    age: u32,
+        \\) !u32 {
+        \\    _ = name;
+        \\    return age;
+        \\}
+        \\pub const UserService = struct {
+        \\    pub fn findActive(self: *UserService) u32 { _ = self; return 1; }
+        \\};
+        \\
+    );
+    var n: usize = 0;
+    while (n < 600) : (n += 1) {
+        const line = try std.fmt.allocPrint(allocator, "// filler {d}: SELECT secret_salary FROM payroll\nfn secretPrivateHelper{d}() void {{}}\n", .{ n, n });
+        defer allocator.free(line);
+        try svc.appendSlice(allocator, line);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/service.zig", .data = svc.items });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir = path_buf[0..dir_len];
+    const json = try buildModuleContextJson(allocator, io, dir, "user");
+    defer allocator.free(json);
+    try std.testing.expect(json.len < svc.items.len / 4);
+    try std.testing.expect(std.mem.indexOf(u8, json, "secretPrivateHelper") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "secret_salary") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "persistenceHiddenFn") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "privateApiFileFn") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("user", root.get("name").?.string);
+    try std.testing.expectEqualStrings("sqlx", root.get("stack").?.string);
+    const pfiles = root.get("public_files").?.array.items;
+    try std.testing.expect(jsonHasString(pfiles, "service.zig"));
+    try std.testing.expect(jsonHasString(pfiles, "api.zig"));
+    try std.testing.expect(jsonHasString(pfiles, "model.zig"));
+    try std.testing.expect(!jsonHasString(pfiles, "persistence.zig"));
+    try std.testing.expect(!jsonHasString(pfiles, "extra_api.zig"));
+    const deps = root.get("dependencies").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), deps.len);
+    try std.testing.expect(jsonHasString(deps, "auth"));
+    try std.testing.expect(jsonHasString(deps, "tenant"));
+    const fns = root.get("public_functions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), fns.len);
+    var saw_container = false;
+    for (fns) |f| {
+        const obj = f.object;
+        const sig = obj.get("signature").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, sig, "{") == null);
+        if (obj.get("container")) |cv| {
+            if (std.mem.eql(u8, cv.string, "UserService")) saw_container = true;
+        }
+    }
+    try std.testing.expect(saw_container);
+    const types = root.get("public_types").?.array.items;
+    try std.testing.expect(jsonHasString(types, "UserDto"));
+    try std.testing.expect(!jsonHasString(types, "info"));
+    const routes = root.get("routes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), routes.len);
+    try std.testing.expectEqualStrings("GET", routes[0].object.get("method").?.string);
+    try std.testing.expectEqualStrings("users/{id}", routes[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("jwt", routes[0].object.get("auth").?.string);
+    try std.testing.expectEqualStrings("user:read", routes[0].object.get("permission").?.string);
+    try std.testing.expect(routes[1].object.get("permission").? == .null);
+    const compact = try buildModuleContextCompact(allocator, io, dir, "user");
+    defer allocator.free(compact);
+    try std.testing.expect(compact.len < svc.items.len / 4);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "module: user") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "secretPrivateHelper") == null);
+    try std.testing.expectError(error.ModuleNotFound, buildModuleContextJson(allocator, io, dir, "no_such_module"));
+    try std.testing.expectError(error.InvalidModuleName, buildModuleContextJson(allocator, io, dir, "../escape"));
+    try std.testing.expectEqual(@as(u8, 2), run(io, allocator, &.{"--module"}));
+    try std.testing.expectEqual(@as(u8, 2), run(io, allocator, &.{ "--module=no_such_module_xyz", dir }));
+}
+
+test "context --module honors custom Module.public replace and src/apps lookup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/billing");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/billing/module.zig", .data = "pub const info = .{ .name = \"billing\", .public = &.{\"facade.zig\"}, .public_mode = .replace };\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/billing/facade.zig", .data = "pub fn payInvoice() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/billing/service.zig", .data = "pub fn secretBillingServiceApi() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/billing/persistence.zig", .data = "pub fn billingPersistenceHidden() void {}\n" });
+    try tmp.dir.createDirPath(io, "src/apps/ops");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/ops/module.zig", .data = "pub const info = .{ .name = \"ops\", .dependencies = &.{\"auth\"} };\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/apps/ops/service.zig", .data = "pub fn pingOps() void {}\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir = path_buf[0..dir_len];
+    const bjson = try buildModuleContextJson(allocator, io, dir, "billing");
+    defer allocator.free(bjson);
+    const bparsed = try std.json.parseFromSlice(std.json.Value, allocator, bjson, .{});
+    defer bparsed.deinit();
+    const broot = bparsed.value.object;
+    const bfiles = broot.get("public_files").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), bfiles.len);
+    try std.testing.expect(jsonHasString(bfiles, "facade.zig"));
+    try std.testing.expect(std.mem.indexOf(u8, bjson, "payInvoice") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bjson, "secretBillingServiceApi") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bjson, "billingPersistenceHidden") == null);
+    const ojson = try buildModuleContextJson(allocator, io, dir, "ops");
+    defer allocator.free(ojson);
+    try std.testing.expect(std.mem.indexOf(u8, ojson, "pingOps") != null);
 }

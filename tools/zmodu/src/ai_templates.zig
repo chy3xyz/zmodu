@@ -37,7 +37,7 @@ pub fn bodyFor(name: []const u8, is_zent: bool) []const u8 {
     \\pub const nest = .{"<path>"};
     \\
     \\pub const routes = [_]http.RouteSpec(State){
-    \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .permission = "<module>:read" } },
+    \\    .{ .method = .GET, .path = "{id}", .handler = getOne, .meta = .{ .auth = .jwt, .permission = "<module>:read" } },
     \\};
     \\
     \\fn getOne(ctx: *http.Context, _: *State) !void {
@@ -170,4 +170,13 @@ test "ai_templates switch transaction body by stack and write files" {
     const len = try tmp.dir.realPath(io, &buf);
     const n = try write(io, std.testing.allocator, buf[0..len], true, false);
     try std.testing.expectEqual(@as(usize, names.len), n);
+}
+
+test "ai_templates route golden declares both auth and permission" {
+    for ([_]bool{ false, true }) |is_zent| {
+        const route = bodyFor("route.zig", is_zent);
+        try std.testing.expect(std.mem.indexOf(u8, route, ".meta = .{ .auth = .jwt, .permission = \"<module>:read\" }") != null);
+        try std.testing.expect(std.mem.indexOf(u8, route, ".auth = .jwt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, route, ".permission =") != null);
+    }
 }

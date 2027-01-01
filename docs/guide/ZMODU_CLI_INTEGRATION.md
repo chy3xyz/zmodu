@@ -116,11 +116,13 @@ pub const OrdersApi = zmodu.http.CrudApi(model.Orders, service.OrdersService, .{
 
 ### `zmodu ci` — One-Command Project Gate
 
-Runs `zig build` → `zig fmt --check` → `verify` → `audit` → `deadcode` → `doctor` → `harden`:
+By default `zmodu ci` runs `zig build` → `zig fmt --check` → `zig build test` → `verify` → `audit` → `deadcode` → `doctor` → `harden` (8 steps):
 
 ```bash
 ./zig-out/bin/zmodu ci [dir]
 ./zig-out/bin/zmodu ci --ai [dir]   # also run `zmodu ai audit` (blocking findings fail)
+./zig-out/bin/zmodu ci --skip-tests  # explicitly skip tests (report marks tests: skipped, never pass)
+./zig-out/bin/zmodu ci --json         # compact per-step pass/status/summary JSON
 ```
 
 ### `zmodu harden` — Performance & Security Best-Practice Scan
@@ -194,6 +196,17 @@ Configure per-project overrides in `.zmodu/rules.json`:
 ```
 
 `rules.<name>.enabled: false` is equivalent to listing the rule in `disabled`. `severity: "warn"` keeps printing the finding (JSON `"severity": "warning"`) without entering the baseline or failing `audit` / `ci`. For b3, `allow_format_literals` (default `true`) exempts fixed literal format arguments of `to_char` / `to_timestamp` / `to_date` / `string_agg` (2nd arg), `date_trunc` / `to_regclass` (1st arg) and `extract(part from ...)`; interpolated (`{s}`) or concatenated (`++`) SQL is never exempted.
+
+`zmodu ci` output bounding: compile failure writes the full compiler output to `.zmodu/ci-build.log` and prints at most the first 5 `error:` blocks (≤40 lines); test failure writes `.zmodu/ci-test.log` and prints bounded failure lines; audit/doctor/harden failures print at most 20 items. Projects without a `test` step record test as skipped (`no test step`), not failed.
+
+### `zmodu context --module` — Single-Module Public Contract Summary
+
+```bash
+./zig-out/bin/zmodu context [dir] --module user              # JSON public contract
+./zig-out/bin/zmodu context [dir] --module user --format compact
+```
+
+Returns `name`, `stack`, `public_files` (the module's public import surface, excluding private files such as `persistence.zig`/`module.zig`), `dependencies`, `public_functions` (`file`, `line`, `signature`, optional `container` for struct methods), `public_types`, and `routes` (`method`, `path`, `handler`, `auth`, `permission`). Only public declarations are extracted — private functions and SQL implementation bodies never appear. MCP tool `zmodu_context` accepts optional `module` for the same summary.
 
 ### `zmodu check-sql` — Offline SQL Placeholder Checker
 

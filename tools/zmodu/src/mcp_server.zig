@@ -159,6 +159,7 @@ fn buildToolsList(allocator: std.mem.Allocator, id: std.json.Value) !std.json.Va
     }));
     try tools.append(try makeToolSchema(allocator, "zmodu_context", "Get project context (data stack, modules, stack-specific rules, templates, gates)", &.{
         .{ .name = "project_dir", .type = "string", .desc = "Project root directory (default .)", .opt = true },
+        .{ .name = "module", .type = "string", .desc = "Optional module name for public contract summary (e.g. user)", .opt = true },
     }));
     try tools.append(try makeToolSchema(allocator, "zmodu_explain_rule", "Explain an audit rule (a0-a7, b1-b33) with exact condition, examples, ignore syntax and fix hint", &.{
         .{ .name = "rule_id", .type = "string", .desc = "Audit rule id (for example b3, a4, b27, b32)" },
@@ -507,6 +508,13 @@ fn getBoolArg(arguments: ?std.json.Value, key: []const u8) ?bool {
 
 fn callContext(io: Io, allocator: std.mem.Allocator, arguments: ?std.json.Value) ![]const u8 {
     const project_dir = extractProjectDir(io, arguments) catch return callStub(allocator, "Invalid project_dir");
+    const module_name = (getStringArg(arguments, "module") catch return callStub(allocator, "Invalid module")) orelse "";
+    if (module_name.len > 0) {
+        return context_mod.buildModuleContextJson(allocator, io, project_dir, module_name) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return callStub(allocator, "module not found or invalid");
+        };
+    }
     return context_mod.buildContextJson(allocator, io, project_dir) catch |err| {
         return allocator.print("{{\"error\":\"context failed: {s}\"}}", .{@errorName(err)});
     };
@@ -995,4 +1003,63 @@ test "leftover batch26: mcp doctor refuses a missing project directory" {
     defer allocator.free(resp);
     try std.testing.expect(std.mem.indexOf(u8, resp, "\\\"ok\\\":true") == null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":true") != null or std.mem.indexOf(u8, resp, "error") != null);
+}
+
+test "zmodu_context MCP tool supports optional module argument" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const list_raw = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/list\"}";
+    const list_resp = try handleMessage(io, allocator, list_raw);
+    defer allocator.free(list_resp);
+    const lp = try std.json.parseFromSlice(std.json.Value, allocator, list_resp, .{});
+    defer lp.deinit();
+    const tools_arr = lp.value.object.get("result").?.object.get("tools").?.array.items;
+    var found_ctx = false;
+    for (tools_arr) |tv| {
+        const tobj = tv.object;
+        if (std.mem.eql(u8, tobj.get("name").?.string, "zmodu_context")) {
+            found_ctx = true;
+            const props = tobj.get("inputSchema").?.object.get("properties").?.object;
+            try std.testing.expect(props.get("module") != null);
+            const req_arr = tobj.get("inputSchema").?.object.get("required");
+            if (req_arr) |ra| {
+                for (ra.array.items) |rv| {
+                    try std.testing.expect(!std.mem.eql(u8, rv.string, "module"));
+                }
+            }
+        }
+    }
+    try std.testing.expect(found_ctx);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/modules/user");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/module.zig", .data = "pub const info = .{ .name = \"user\", .dependencies = &.{\"auth\"} };\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/modules/user/service.zig", .data = "pub fn mcpPublicGetUser() void {}\nfn mcpPrivateSecretHelper() void {}\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    const req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"tools/call\",\"params\":{{\"name\":\"zmodu_context\",\"arguments\":{{\"project_dir\":\"{s}\",\"module\":\"user\"}}}}}}", .{dir_path});
+    defer allocator.free(req);
+    const resp = try handleMessage(io, allocator, req);
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "mcpPublicGetUser") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "mcpPrivateSecretHelper") == null);
+
+    const req_all = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":79,\"method\":\"tools/call\",\"params\":{{\"name\":\"zmodu_context\",\"arguments\":{{\"project_dir\":\"{s}\"}}}}}}", .{dir_path});
+    defer allocator.free(req_all);
+    const resp_all = try handleMessage(io, allocator, req_all);
+    defer allocator.free(resp_all);
+    try std.testing.expect(std.mem.indexOf(u8, resp_all, "\"isError\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_all, "rules") != null);
+
+    const bad_req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"tools/call\",\"params\":{{\"name\":\"zmodu_context\",\"arguments\":{{\"project_dir\":\"{s}\",\"module\":\"nope_mod\"}}}}}}", .{dir_path});
+    defer allocator.free(bad_req);
+    const bad_resp = try handleMessage(io, allocator, bad_req);
+    defer allocator.free(bad_resp);
+    try std.testing.expect(std.mem.indexOf(u8, bad_resp, "\"isError\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad_resp, "module not found or invalid") != null);
 }

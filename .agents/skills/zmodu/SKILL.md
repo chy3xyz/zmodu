@@ -24,7 +24,7 @@ description: Encodes current zmodu coding rules for ComptimeRouter routes, Path 
 - 上传：`http.extractMultipart` + `http.UploadGuard.checkForm`（或 `extractMultipartGuarded`）。限额与 `max_body_size` 用同一个数。
 - 模块状态：`initWith(ctx)` + `ctx.state(T)`。builder 先 `var b = zmodu.builder(...)` 再链式。
 - sqlx 只链实际驱动：应用用 `-Ddb=`；框架自测保持默认 `all`。
-- 交付前跑 `zmodu doctor` 与 `zmodu harden`（阻断项 exit 1）。应用门禁是 `zmodu ci`。
+- 交付前跑 `zmodu doctor` 与 `zmodu harden`（阻断项 exit 1）。应用门禁是 `zmodu ci`（默认含 `zig build test` 共 8 步；确需跳过才显式 `--skip-tests`，编译/测试日志在 `.zmodu/ci-build.log` / `ci-test.log`）。
 
 ## 禁止
 

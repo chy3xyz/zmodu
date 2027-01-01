@@ -88,7 +88,7 @@ zmodu doctor --max-deps 6    # Warn when a module exceeds N dependencies
 zmodu doctor --allow a->b    # Acknowledge a missing dependency; private files still fail
 zmodu graph --out graph.mmd  # Export Mermaid dependency diagram
 zmodu harden                 # Exit 1 on blocking production or security findings
-zmodu ci                     # build + fmt + verify + audit + deadcode + doctor + harden
+zmodu ci                     # build + fmt + test + verify + audit + deadcode + doctor + harden
 ```
 
 Severity rules:

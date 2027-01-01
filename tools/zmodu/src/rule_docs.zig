@@ -1,4 +1,4 @@
-//! Rule documentation and fix hints for `zmodu audit` rules (`a0`..`a7`, `b1`..`b33`).
+//! Rule documentation and fix hints for `zmodu audit` rules (`a0`..`a7`, `b1`..`b35`).
 //! Pure `std` module so it can be unit-tested and reused standalone.
 
 const std = @import("std");
@@ -201,7 +201,7 @@ const rule_docs = [_]RuleDoc{
         .bad_example = "const user = try state.service.getUser(id);\ntry ctx.jsonStruct(200, user); // leaks internal columns",
         .good_example = "const user = try state.service.getUser(id);\ntry ctx.jsonStruct(200, .{ .id = user.id, .name = user.name }); // explicit field whitelist",
         .ignore_syntax = "Rule line-level exemption: append `// audit: ignore b13` on the exact reported line (or `// audit: ignore` for all rules on that line, or `// audit: ignore b1,b2` list). Above-line comments are NOT matched. For `\\\\` multiline string lines Zig `//` is string text, so put `-- audit: ignore b13` at the end of that line. Project-wide: `.zmodu/rules.json` `{\"disabled\":[\"b13\"]}`.",
-        .fix_hint = "Serialize a whitelisted DTO literal or conversion call instead of the raw model variable: `try ctx.jsonStruct(200, .{ .id = u.id, .name = u.name })` or `try ctx.jsonStruct(200, toUserDto(u))`. (Both a struct literal and a function call are exempt from the bare-identifier check.)",
+        .fix_hint = "Serialize an explicit DTO projection or conversion instead of the raw model variable: `try ctx.jsonStruct(200, .{ .id = u.id, .name = u.name })`, `Extract.toDto` (borrows strings — use before rows are freed), or `Extract.dupeDto` for an owned deep copy (`defer owned.deinit()`). Struct literals and function calls are exempt from b13 (b35 warns on raw entity fields inside `.{ ... }`).",
     },
     .{
         .id = "b14",
@@ -383,6 +383,24 @@ const rule_docs = [_]RuleDoc{
         .ignore_syntax = "`// audit: ignore b33` on the exact reported line (above-line comments not matched), or `.zmodu/rules.json` `disabled` list.",
         .fix_hint = "Fail closed on missing or invalid tenant: use `try ctx.tenantId()` or return `http.respondErr(ctx, 401 or 403, ...)` instead of `catch 1` or `orelse 1`. Never silently serve tenant 1 data to callers whose tenant could not be verified.",
     },
+    .{
+        .id = "b34",
+        .summary = "JWT route declares .auth = .jwt without an explicit .permission (advisory)",
+        .exact_condition = "Inside a RouteSpec route literal whose block (including multi-line .meta = .{ ... }) contains `.auth = .jwt`, no `.permission` field is present. Explicit `.permission = \"\"` counts as present (intentional login-only endpoint). Advisory: severity `warning`, never enters baseline and never fails `audit` / `ci`. Reported at the `.auth = .jwt` line.",
+        .bad_example = ".{ .method = .GET, .path = \"admin/stats\", .handler = stats, .meta = .{ .auth = .jwt } },",
+        .good_example = ".{ .method = .GET, .path = \"admin/stats\", .handler = stats, .meta = .{ .auth = .jwt, .permission = \"stats:read\" } },",
+        .ignore_syntax = "Line-level: put `// audit: ignore b34 <reason>` on the `.auth = .jwt` line, or declare `.permission = \"\"` for an intentional login-only endpoint. Project-wide: `disabled` in `.zmodu/rules.json`.",
+        .fix_hint = "Declare an explicit RBAC permission on the route, e.g. `.meta = .{ .auth = .jwt, .permission = \"<module>:<action>\" }`, matching permissionGateWith(.rbac); for login-only endpoints like GET /me either declare `.permission = \"\"` or add `// audit: ignore b34 <reason>` (non-blocking warning).",
+    },
+    .{
+        .id = "b35",
+        .summary = "Response struct literal field may serialize a raw entity (advisory)",
+        .exact_condition = "In `api*.zig` (excluding tests), `ctx.jsonStruct(..., .{ ... })` has a top-level `.field = value` entry where `value` is a bare identifier (no field access like `u.id`, no call `f()`, no literal) whose name lacks `dto` (case-insensitive) and contains a raw-ish word (`row`, `item`, `user`, `entity`, `entities`, `product`, `order`, `record`, `data`, `list`, `result`, `model`), and the line contains no `toDto(`/`dupeDto(`/`toDtoList(`/`dupeDtoList(` call. Complements blocking `b13` (bare top-level identifier). Advisory: severity `warning`, never enters baseline.",
+        .bad_example = "const rows = try state.service.listUsers(ctx); // raw model rows\ntry ctx.jsonStruct(200, .{ .list = rows, .total = 10 });",
+        .good_example = "const dto = try Extract.dupeDto(allocator, UserDto, row); // owned deep copy\ndefer dto.deinit();\ntry ctx.jsonStruct(200, .{ .list = dtos, .total = n }); // or project explicit fields .{ .id = u.id }",
+        .ignore_syntax = "Line-level `// audit: ignore b35 <reason>` on the `ctx.jsonStruct` line, or `.zmodu/rules.json` `disabled` list.",
+        .fix_hint = "Project response fields explicitly (`.{ .id = r.id, .name = r.name }`) or convert entities to DTOs before putting them into `.{ ... }`; if source rows are freed early use `Extract.dupeDto` (owned) rather than borrowed `Extract.toDto` (warning, non-blocking).",
+    },
 };
 
 pub const all_ids = blk: {
@@ -419,11 +437,11 @@ pub fn allIdsJson(allocator: std.mem.Allocator) ![]u8 {
 }
 
 test "rule_docs: all_ids resolves to complete non-empty docs and fix hints" {
-    try std.testing.expectEqual(@as(usize, 41), all_ids.len);
+    try std.testing.expectEqual(@as(usize, 43), all_ids.len);
     try std.testing.expectEqualStrings("a0", all_ids[0]);
     try std.testing.expectEqualStrings("a7", all_ids[7]);
     try std.testing.expectEqualStrings("b1", all_ids[8]);
-    try std.testing.expectEqualStrings("b33", all_ids[40]);
+    try std.testing.expectEqualStrings("b35", all_ids[42]);
     for (all_ids) |id| {
         const doc = explain(id) orelse return error.MissingDoc;
         try std.testing.expectEqualStrings(id, doc.id);

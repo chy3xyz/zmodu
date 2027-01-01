@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### 第五批（#56–#60：栈感知 skill/模板 + ci 跑测试与限流 + 分层审计修复 + 模块契约摘要 + 路由权限提示）
+
+- **#56 栈感知生成 skill 与 AGENTS**：新增 `skill_cards.zig`；`generateAgentSkills` 与 `generateAgentsMd` 通过 `context.scanUsage` 按源码实际数据栈输出 SQL 主卡（纯 zent 主卡只写 zent `QueryOptions`/`setFields`/`render` 等契约、不再把 `data.Repository`/`scopedQuery` 写进主卡；纯 sqlx 不再附 zent 卡；mixed 并列两卡并强调禁止跨栈共享事务）。
+- **#57 `zmodu ci` 纳入测试与日志限流**：默认在 `zig build` 通过后执行 `zig build test`（无 `test` step 的项目记为 skipped）；`--skip-tests` 显式跳过并在文本/JSON 中明确标 `skipped`；新增 `--json` 精简报告。编译失败完整输出写 `<dir>/.zmodu/ci-build.log`、stdout 仅展示前 5 个 `error:` 块（≤40 行）；测试失败写 `.zmodu/ci-test.log`；`audit`/`doctor`/`harden` 失败摘要最多 20 条（新增纯函数模块 `ci_log_filter.zig`）。
+- **#58 分层规则覆盖分片与 zent 写法**：`b12`/`b16`/`b18` 覆盖 `service_*.zig`/`persistence_*.zig` 分片（排除测试文件）；`b16` 支持领域写方法前缀（`createOrder` 等）、`p.`/`crud.` 等前缀与 zent `.Save()`/`.SaveOne()`，函数带 `tx:` 参数视为在事务内豁免；`b13` message 补充 `Extract.dupeDto`；新增非阻断 advisory **b35** 检查 `.{ ... }` 响应字面量中疑似裸实体字段（不进 baseline，支持 `// audit: ignore b35`）。
+- **#59 单模块公开契约摘要**：`zmodu context --module <name> [--format json|compact]` 与 MCP `zmodu_context` 可选 `module` 参数；提取 `public_files`（遵循 `Module.public` 与默认公开面）、`public_functions`（含多行签名拼接与 struct `container` 归属）、`public_types`、`routes`（method/path/handler/auth/permission）与 `dependencies`，不输出私有函数和实现体（新增纯模块 `module_contract.zig`）。
+- **#60 JWT 路由权限提示与 golden 对齐**：新增非阻断 advisory **b34**（显式 `.auth = .jwt` 的 RouteSpec 缺 `.permission` 时提醒，显式 `.permission = ""` 视为有意 login-only 豁免，支持行级 `// audit: ignore b34`，不进 baseline）；`route.zig` golden、SKILL.md Handler shape、模块/API 骨架路由 `.meta` 统一对齐为 `.{ .auth = .jwt, .permission = ... }`（检测器在纯模块 `route_policy.zig`）。
+
 ### 第四批（swarm 并行：#52 离线 SQL 检查 + #53 多租户规则精化 + #55 MCP / 规则文档闭环）
 
 - **#52 `zmodu check-sql`**：新增 `tools/zmodu/src/check_sql.zig` 与 CLI `zmodu check-sql`——离线扫描 `src/**/*.zig` 中 `.queryRow*` / `.queryRows*` / `.exec*` / `.execute*` 的 SQL 字面量（支持多行 `\\`），用轻量 lexer 跳过 SQL 字符串、注释、双引号标识符与 dollar quote 后核对 `?` 数量与 `$N` 最大编号/跳号/多余参数；`--json` 输出 `{"checked","errors","advisory"}` 结构。变量参数或插值降级为 advisory；支持 `// audit: ignore` / `// check-sql: ignore` / `-- audit: ignore` 行豁免。可选 `--db <url> --prepare` 通过外部 `psql` 在事务内 `PREPARE ... ROLLBACK` 预检静态 SQL（不给 CLI 链接 libpq）。

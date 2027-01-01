@@ -115,6 +115,10 @@ The full removed list for framework contributors, including POSIX signals and `c
 ## v0.47.0 之后（未发布批次）
 
 1. **编码 skill 只写单一主目录 `.agents/skills/`（行为变化）**：`zmodu new` 与 `zmodu scaffold` 不再生成 `.claude/skills/` 或 `.cursor/skills/` 镜像目录；框架仓库本身也只保留 `.agents/skills/zmodu/`。旧项目里已生成的 `.claude`/`.cursor` 目录不会被自动删除，不依赖它们的 agent 直接读 `.agents/skills/` 即可；如继续使用只扫旧目录的客户端，手工复制一次 `.agents/skills` 即可。
+3. **`zmodu ci` 默认执行 `zig build test`（行为变化）**：一键门禁从 7 步变为 8 步（`build` → `fmt` → `test` → `verify` → `audit` → `deadcode` → `doctor` → `harden`）。单测失败会让 `zmodu ci` 失败（以前只编译不跑测试）；没有 `test` step 的项目自动记为 skipped 不判失败；确需跳过的显式传 `--skip-tests`（输出与 JSON 中标明 `tests: skipped`）。编译/测试失败日志完整写 `.zmodu/ci-build.log` / `ci-test.log`，stdout 只打印限流摘要；新增 `--json` 精简输出。
+4. **`zmodu audit` 分层覆盖与新规则（行为收紧 + 新增非阻断提示）**：`b16`/`b18`/`b12` 现覆盖 `service_*.zig` / `persistence_*.zig` 分片文件；`b16` 识别领域前缀写方法（`createOrder`/`updateOrderStatus`）与 zent `.Save()`/`.SaveOne()`，函数参数带 `tx:` 视为已在事务内豁免。新增阻断规则 **b32**（带租户列的表按 ID 读写缺租户谓词，进 baseline，支持 `// tenant: global` 豁免）；新增非阻断 warning advisory **b33**（硬编码租户 1 兜底）、**b34**（`.auth = .jwt` 路由未声明 `.permission`）、**b35**（`ctx.jsonStruct` 的 `.{ ... }` 字段里疑似裸实体变量）——advisory 不进 baseline、不影响 `ci`/`audit` 退出码。b22 在超管守卫函数内或纯目标参数场景降为 warning。b3 格式函数参数默认豁免（可用 `rules.b3.allow_format_literals: false` 关闭）。
+5. **生成 skill 主卡与模板按项目栈匹配**：`zmodu new`/`scaffold` 生成的 `.agents/skills/zmodu/SKILL.md` 与 `AGENTS.md` SQL 主卡改为按 `src/` 实际使用的数据栈生成（zent 项目主卡不再写死 sqlx）。路由 golden、Handler shape 与 API 骨架统一写成 `.meta = .{ .auth = .jwt, .permission = "..." }`。框架仓库的编码 skill 只保留在单一目录 `.agents/skills/`（不再同步 `.claude`/`.cursor` 副本）。
+
 2. **`zmodu audit` baseline 与规则参数（向后兼容）**：baseline 写入 `"hash"` 做内容指纹二级匹配（旧无 `hash` 文件仍按行号精确匹配），新增 `--new-only` / `--files`；`.zmodu/rules.json` 的 `rules` 支持 `enabled`、`severity: "warn"` 与 `b3.allow_format_literals`（默认 `true`，b3 新增豁免 PG 格式函数固定格式串，b27/b28 多行 `errdefer` 块视为合规——存量项目重跑 audit 时这些误报会从新增列表消失，属误报收敛）。新增 `zmodu check-sql`（离线占位符检查）、`zmodu explain-rule` / MCP `zmodu_explain_rule`（规则解释）、`zmodu check` / MCP `zmodu_check`（增量聚合门禁）与 MCP `zmodu_context`。
 
 ## v0.44.0
