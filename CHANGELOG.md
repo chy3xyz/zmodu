@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### 依赖：zent v1.2.1 → v1.3.0（**破坏性：否**）
+
+- `adapters/zent`、`examples/zent-modulith`、`examples/metaverse-creative` 统一升级锁定至 **zent v1.3.0**（`38d5107b216412476397c252f7d7fba48c843a70`，hash `zent-1.3.0-oiur--KQSACj6AElGn7C8y8Xf_e7QNynQ6j5KpoE0wBj`）；`zmodu zent` CLI 提示、示例与 adapter README 同步到 v1.3.0。
+- 按上游 v1.3.0 `AI_SQL_CONTRACT.md` / `SQL_COOKBOOK.md`（zent 上游）更新 AI SQL 契约与规则卡（`context --json` zent rules、`skill_cards` zent 主卡、`SKILL.md`/`AGENTS.md`、`ZENT.md`、`BEST_PRACTICES.md`、`rule_docs` b3/b13 hint、`ai_templates` 注释）：
+  - 查 schema 改为小查两步 `zig build export-schema -- --search <kw>` → `--table <name>`；
+  - **裸 SQL + scope 首选 `zent.scope.renderScoped`**（自动把 scope 的 PG `$n` 重编号到 `head_args` 之后，避免旧 `render` + `withClause` 手工拼接时 `$1` 撞号把参数绑进租户条件），裸 Zig/`?T` 参数用 `renderArgs`（手工组合必须 `.arg_index = head_args.len + 1`）；
+  - 实体转纯 DTO 推荐官方 `zent.dto.dupeRow` / `dupeRowOpts` + `freeRowStrings`；明确 **`.Sensitive()` 不会阻止 `ctx.json`/`jsonStruct`/`std.json` 泄漏**，对外返回用 `client.<entity>.toMaskedJson` 或不含敏感字段的 DTO；
+  - `field.Decimal` 为精确十进制文本切片，用 `zent.decimal` 整数运算（禁止 `f64`）；并发冲突重试用 `retryTx`/`retryTxCtx`、HTTP 状态映射用 `classify`；`check-ai-sql.sh` 默认开启 `limit-without-order`；单行写 `SaveOne()`/`ExecOne()`。
+- 验证：`adapters/zent` `zig build test` 24/24 通过；`zent-modulith` `zig build test`（真实服务 `smoke.sh`）45/45 通过、干净关闭无泄漏；`metaverse-creative` `zig build` 通过。
+
 ### 第五批（#56–#60：栈感知 skill/模板 + ci 跑测试与限流 + 分层审计修复 + 模块契约摘要 + 路由权限提示）
 
 - **#56 栈感知生成 skill 与 AGENTS**：新增 `skill_cards.zig`；`generateAgentSkills` 与 `generateAgentsMd` 通过 `context.scanUsage` 按源码实际数据栈输出 SQL 主卡（纯 zent 主卡只写 zent `QueryOptions`/`setFields`/`render` 等契约、不再把 `data.Repository`/`scopedQuery` 写进主卡；纯 sqlx 不再附 zent 卡；mixed 并列两卡并强调禁止跨栈共享事务）。

@@ -9,8 +9,8 @@
         // keep their own zmodu / zent pins in sync with the ones below.
         .zmodu = .{ .path = "../.." },
         .zent = .{
-            .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.1#c13a2d1216de40fd6992609f0cd183215e73647d",
-            .hash = "zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be",
+            .url = "git+https://github.com/chy3xyz/zent?ref=v1.3.0#38d5107b216412476397c252f7d7fba48c843a70",
+            .hash = "zent-1.3.0-oiur--KQSACj6AElGn7C8y8Xf_e7QNynQ6j5KpoE0wBj",
         },
     },
     .paths = .{

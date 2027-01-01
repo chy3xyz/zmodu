@@ -180,15 +180,16 @@ fn appendRuleElements(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, ite
 }
 
 const zent_rules = [_][]const u8{
-    "zent >=1.2.1 AI SQL contract: never mix zent transactions with data.sqlx transactions; .db = \"none\" on zmodu",
-    "Preflight: zig build export-schema for logical/physical column names; copy golden patterns from zent 上游 SQL_COOKBOOK.md",
-    "Declarative queries: zent.codegen.QueryOptions + QueryBuilder.apply(opts); writes: Create/Update/Bulk*.setFields (null writes SQL NULL)",
-    "Request scope: pool.leaseCtx(&ctx) + withStats(&stats) + paged(); tenant: withPrivacyFromCtx / zent.scope; pool via optionsFromZentPool",
-    "Raw SQL: one ? template via zent.sql_statement.render (ParamCountMismatch/MixedPlaceholders); raw driver.query*/exec* need zent.scope.forClient + withClause/writeClause or // zent-scope: pass-through <reason>",
-    "Verify: check_sql --preview --param N, $ZENT_HOME/scripts/check-ai-sql.sh, ai-sql-review.sh, zent.sql_testing.withSqliteMemory",
-    "Ownership four-way: deinitRows/deinitRow, AllOwned.deinit, PagedResult.deinit, *In(arena) only arena.deinit",
-    "paged() does not add ORDER BY: always pass order_by with a unique tiebreaker column (e.g. create_time DESC, id DESC)",
-    "Entity rows own their strings: use Extract.dupeDto (owned, defer owned.deinit) before deinitEntity — never Extract.toDto borrowed strings on freed rows; writes expecting 1 row use SaveOne()",
+    "zent >=1.3.0 AI SQL contract: never mix zent transactions with data.sqlx transactions; .db = \"none\" on zmodu",
+    "Schema lookup small-first: zig build export-schema -- --search <kw> then -- --table <name> (toJsonDocFiltered / toCompactTablesJson); trust column_name and zig_type; copy golden patterns from zent upstream SQL_COOKBOOK.md",
+    "Declarative queries: zent.codegen.QueryOptions + QueryBuilder.apply(opts); writes: setFields (null -> SQL NULL); single-row writes expecting one row use SaveOne() / ExecOne() (!void)",
+    "Request scope & pagination: pool.leaseCtx(&ctx) + withStats(&stats) + paged() with explicit order_by and unique tiebreaker (paged never adds ORDER BY); tenant via withPrivacyFromCtx / zent.scope",
+    "Raw SQL: one ? template — prefer zent.scope.renderScoped(scope, alloc, template, head_args, has_where) (auto PG $n rebase, avoids $1 collision) or renderArgs for plain Zig/?T tuples; manual render+withClause must pass .arg_index = head_args.len + 1",
+    "Scope lint: raw driver.query*/exec* need zent.scope or zent-scope pass-through comment reason; check-ai-sql.sh flags limit-without-order by default (exempt with pagination deterministic reason comment)",
+    "Ownership four-way: deinitRows/deinitRow, AllOwned.deinit, PagedResult.deinit, *In(arena) only arena.deinit — never mix allocators",
+    "Entity to plain DTO: zent.dto.dupeRow / dupeRowOpts + freeRowStrings (deep-copies strings and optionals, preserves null) before freeing entities; never use borrowed Extract.toDto on freed rows",
+    "Sensitive fields: .Sensitive() only masks query logs — ctx.json/jsonStruct/std.json still emit raw values; use client.<entity>.toMaskedJson(allocator, &e) or a zent.dto DTO omitting sensitive fields",
+    "Decimal & retry: field.Decimal is decimal-text (not f64) -> compute with zent.decimal.parseCents/formatCents; retry deadlocks/serialization failures via zent.sql_driver.retryTx (reentrant body, external side effects after commit) and map HTTP status via classify",
 };
 
 const sqlx_rules = [_][]const u8{

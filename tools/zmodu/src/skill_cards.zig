@@ -19,12 +19,14 @@ pub fn sqlSection(stack: StackKind) []const u8 {
         ,
         .zent =>
         \\## SQL decision card (zent stack)
-        \\- Schema precheck: run `zig build export-schema` before writing queries and verify column names from its output.
-        \\- Typed queries: `zent.codegen.QueryOptions` + `QueryBuilder.apply` (column names must match schema); updates use `setFields` (`.field = null` writes SQL NULL).
+        \\- Schema precheck (small first): `zig build export-schema -- --search <kw>` then `zig build export-schema -- --table <name>`; trust `column_name` and `zig_type` in output.
+        \\- Typed queries: `zent.codegen.QueryOptions` + `QueryBuilder.apply` (column names must match schema); updates use `setFields` (`.field = null` writes SQL NULL). Single-row writes expecting one row use `try u.SaveOne()` / `try d.ExecOne()` (`!void`).
         \\- Leases and pagination: borrow leases via `pool.leaseCtx`; `paged()` never adds ORDER BY, so always pass `order_by` with a unique tiebreaker such as `id`; apply `withPrivacyFromCtx` and `zent.scope` for tenant/privacy scope.
-        \\- Raw SQL: build one `?` template with `zent.sql_statement.render` + `zent.scope`, and check it with `check_sql --preview` / `check-ai-sql.sh` (never concatenate user input).
+        \\- Raw SQL: one `?` template — prefer `zent.scope.renderScoped(scope, alloc, sql_tpl, head_args, has_where)` (rebases PG `$n` automatically; avoids `$1` collision between head and scope args); for bare Zig/`?T` values use `zent.sql_statement.renderArgs`. If combining `render` + `withClause` manually, pass `.arg_index = head_args.len + 1` on scope. Check with `check_sql --preview` and `check-ai-sql.sh` (`limit-without-order` default on).
         \\- Ownership (pick one, never mix): `deinitRows` / `deinitRow` on driver-scanned rows, `deinitRowWith(allocator, ...)` on `getOwned` rows, `AllOwned.deinit` on `AllOwned` lists, `PagedResult.deinit` on `paged()` results, or `arena.deinit` only on `*In(arena)` results (never `deinitRow`).
-        \\- Single-row updates use `SaveOne()` (`!void`; 0 rows -> `error.NotFound`). Use zent `tx` with `defer tx.deinit()` and `errdefer` rollback; NEVER mix zent transactions with `data.sqlx` transactions.
+        \\- Entity to plain DTO / Sensitive: deep-copy via `zent.dto.dupeRow` + `zent.dto.freeRowStrings` (keeps `null`, supports rename); `.Sensitive()` does NOT mask `ctx.json`/`jsonStruct`/`std.json` — return `try client.<entity>.toMaskedJson(allocator, &e)` or a DTO without sensitive fields.
+        \\- Decimal and retries: `field.Decimal` is a decimal-text string slice (not `f64`) — compute with `zent.decimal.parseCents`/`formatCents`; retry deadlocks/serialization failures via `zent.sql_driver.retryTx` (idempotent body, side effects after commit) and map HTTP status with `classify`.
+        \\- Transactions: use zent `tx` with `defer tx.deinit()` and `errdefer` rollback; NEVER mix zent transactions with `data.sqlx` transactions.
         \\
         \\
         ,
@@ -37,10 +39,11 @@ pub fn sqlSection(stack: StackKind) []const u8 {
         \\- Dynamic filters: `data.scopedQuery(T, exec, tenant_id)` with a non-tenant predicate on update/delete.
         \\- Multi-step write: `backend.withTx(ctx.sqlContext(), R, fn)` passing `tx` to `scopedQuery`.
         \\
-        \\### zent sub-card
-        \\- Run `zig build export-schema`; query with `zent.codegen.QueryOptions` + `QueryBuilder.apply` and update with `setFields` (`null` writes SQL NULL).
-        \\- Use `pool.leaseCtx` leases; `paged()` requires `order_by` with a unique tiebreaker; apply `withPrivacyFromCtx` / `zent.scope`; raw SQL via `zent.sql_statement.render` + `zent.scope`.
-        \\- Ownership: `deinitRows`/`deinitRow`, `AllOwned.deinit`, `PagedResult.deinit`, or `arena.deinit` for `*In(arena)`. Single-row update: `SaveOne()`. Never mix with `data.sqlx` transactions.
+        \\### zent sub-card (v1.3.0+)
+        \\- Schema via `zig build export-schema -- --search <kw>` then `--table <name>`; query with `zent.codegen.QueryOptions` + `QueryBuilder.apply` and update with `setFields` (`null` writes SQL NULL).
+        \\- Use `pool.leaseCtx` leases; `paged()` requires `order_by` with a unique tiebreaker; apply `withPrivacyFromCtx` / `zent.scope`; raw SQL prefers `zent.scope.renderScoped` (auto `$n` rebase) or `renderArgs`.
+        \\- Entity to plain DTO: `zent.dto.dupeRow` + `freeRowStrings`; sensitive fields: `client.<entity>.toMaskedJson` (`.Sensitive()` alone still leaks via JSON).
+        \\- Ownership: `deinitRows`/`deinitRow`, `AllOwned.deinit`, `PagedResult.deinit`, or `arena.deinit` for `*In(arena)`. Single-row write: `SaveOne()` / `ExecOne()`. Never mix with `data.sqlx` transactions.
         \\
         \\
         ,
@@ -59,8 +62,8 @@ pub fn agentsSqlCard(stack: StackKind) []const u8 {
         ,
         .zent =>
         \\## SQL decision card (zent stack)
-        \\- **Zent (detected in src/)**: `zmodu_zent` adapter (`.db = "none"` on `zmodu`); run `zig build export-schema` precheck, then `zent.codegen.QueryOptions` + `QueryBuilder.apply` / `setFields` (`null` = SQL NULL) / `pool.leaseCtx` / `paged()` with unique `order_by` tiebreaker / `withPrivacyFromCtx` / `zent.scope`; raw SQL via `zent.sql_statement.render` + `zent.scope` + `check_sql --preview`.
-        \\- Ownership: `deinitRows`/`deinitRow` or `AllOwned.deinit` or `PagedResult.deinit` or `arena.deinit` for `*In(arena)`; `SaveOne()` for single-row updates. Never mix zent transactions with `data.sqlx` transactions.
+        \\- **Zent (detected in src/)** (zent >=1.3.0): `zmodu_zent` adapter (`.db = "none"` on `zmodu`); schema precheck via `zig build export-schema -- --search <kw>` then `--table <name>`, then `zent.codegen.QueryOptions` + `QueryBuilder.apply` / `setFields` (`null` = SQL NULL) / `pool.leaseCtx` / `paged()` with unique `order_by` tiebreaker / `withPrivacyFromCtx` / `zent.scope`; raw SQL prefers `zent.scope.renderScoped` (auto PG `$n` rebase) or `renderArgs`, verified by `check_sql --preview`.
+        \\- Ownership & DTO: `deinitRows`/`deinitRow` or `AllOwned.deinit` or `PagedResult.deinit` or `arena.deinit` for `*In(arena)`; entity to plain DTO via `zent.dto.dupeRow` + `freeRowStrings`; `.Sensitive()` needs `client.<entity>.toMaskedJson` before JSON; `SaveOne()`/`ExecOne()` for single-row writes. Never mix zent transactions with `data.sqlx` transactions.
         \\
         \\
         ,
@@ -68,7 +71,7 @@ pub fn agentsSqlCard(stack: StackKind) []const u8 {
         \\## SQL decision card (mixed sqlx + zent)
         \\This project uses both stacks in `src/` — choose one backend per module and NEVER share or mix transactions across stacks.
         \\- **Built-in sqlx**: `Repository(T)` / `ScopedQuery(T, exec, tenant_id)` / `SqlxBackend.withTx(ctx.sqlContext(), R, fn)`; `sql_tenant_column` on models.
-        \\- **zent**: `zig build export-schema` + `zent.codegen.QueryOptions` / `QueryBuilder.apply` / `setFields` / `pool.leaseCtx` / `paged()` (unique `order_by` tiebreaker) / `withPrivacyFromCtx` / `zent.scope`; raw SQL via `zent.sql_statement.render` + `zent.scope`.
+        \\- **zent**: `zig build export-schema` + `zent.codegen.QueryOptions` / `QueryBuilder.apply` / `setFields` / `pool.leaseCtx` / `paged()` (unique `order_by` tiebreaker) / `withPrivacyFromCtx` / `zent.scope`; raw SQL via `zent.scope.renderScoped` (or `renderArgs`) + `zent.dto`/`toMaskedJson` for DTO/sensitive output.
         \\
         \\
         ,

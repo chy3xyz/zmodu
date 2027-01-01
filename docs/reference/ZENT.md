@@ -2,7 +2,7 @@
 
 zent ([chy3xyz/zent](https://github.com/chy3xyz/zent)) is an ent-style, schema-as-code ORM for Zig. This page covers how to use it in zmodu modules and where it stops.
 
-- zent **v1.2.1** (pinned by both examples and `adapters/zent`), zmodu **v0.46.0+**, Zig **0.17.1**
+- zent **v1.3.0** (pinned by both examples and `adapters/zent`), zmodu **v0.46.0+**, Zig **0.17.1**
 - Reference implementation: [`examples/zent-modulith/`](../../examples/zent-modulith/); upstream examples: `zig build run-start` / `run-complex` / `run-pool`
 - Related: [MODULE_LAYERS.md](../guide/MODULE_LAYERS.md) · [MODULITH.md](../guide/MODULITH.md) · [BEST_PRACTICES.md](../guide/BEST_PRACTICES.md) · [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md)
 
@@ -293,12 +293,15 @@ Rules that prevent subtle bugs:
 - `paged()` folds `COUNT(*) OVER()` into the page statement for eligible single-table reads (fallback `Count()` + `All()`), and saturates overflowing offsets instead of panicking.
 - Prepared statements across connection releases: PostgreSQL `resetSession` now folds `DEALLOCATE ALL` into one round trip; if pooled borrowers never change `search_path`/role and never use TEMP objects or DDL, `ZENT_POOL_PRESERVE_PREPARED_ON_RESET=true` (mapped to `Options.preserve_prepared_on_reset` by `optionsFromZentPool`) reuses cached statements across leases. Keep the default `false` otherwise to avoid stale relation OIDs; SQLite already preserves, MySQL cannot.
 
-**zent ≥1.2.1 — AI SQL contract (upstream `AI_SQL_CONTRACT.md（zent 上游）` / `SQL_COOKBOOK.md（zent 上游）`):**
+**zent ≥1.3.0 — AI SQL contract (upstream `AI_SQL_CONTRACT.md（zent 上游）` / `SQL_COOKBOOK.md（zent 上游）`):**
 
-- Before writing SQL, get the machine-readable schema snapshot (`zig build export-schema` / `zent.graph.doc_exporter.toJsonDoc`) instead of grepping physical column names.
-- Use `zent.codegen.QueryOptions` as the named option bag for `QueryBuilder.apply(opts)` (completion-checked fields; `UnknownField` shows the closest declared field); copy golden patterns from `examples/sql_patterns/main.zig` / `SQL_COOKBOOK.md` instead of inventing API spellings.
-- For unavoidable raw SQL, write one `?` template and call `zent.sql_statement.render(dialect, alloc, template, args)` (PG `$N` translation + `ParamCountMismatch` / `MixedPlaceholders`), and scope raw `driver.query*` / `exec*` through `zent.scope.forClient` + `withClause` / `writeClause` (legit pass-through: `// zent-scope: pass-through <reason>`). Never string-interpolate tenant ids.
-- Verify offline first: `check_sql --preview --sql "…" --param N`, then `$ZENT_HOME/scripts/check-ai-sql.sh` / `ai-sql-review.sh`, and `zent.sql_testing.withSqliteMemory` for leak-checked SQL tests (published zent package omits `examples/` / `scripts/`, so those CLIs live in a zent checkout via `ZENT_HOME`).
+- Schema lookup small-first: `zig build export-schema -- --search <kw>` to find table names, then `zig build export-schema -- --table <name>` (repeatable `--table` prints compact field JSON; library APIs `toJsonDocFiltered` / `toCompactTablesJson`) instead of reading the whole `schema.json`. Trust physical `column_name` and `zig_type` (notably `field.Decimal` has `zig_type` as a decimal-text string slice, not `f64`).
+- Declarative queries use `zent.codegen.QueryOptions` + `QueryBuilder.apply(opts)` (completion-checked fields; `UnknownField` closest-name hints); multi-field writes use `setFields` (`null` writes SQL NULL). Single-row writes expecting exactly one row use `try u.SaveOne()` / `try d.ExecOne()` (`!void`: `NotFound` / `NotSingular` / `RowsAffectedUnknown`). Copy golden patterns from `examples/sql_patterns/main.zig` / `SQL_COOKBOOK.md（zent 上游）` instead of inventing API spellings.
+- Raw SQL: one `?` template. **Prefer `zent.scope.renderScoped(scope, alloc, template, head_args, has_where)`** when combining with a `forClient`/`forTable` scope: it runs the head `render` and automatically rebases the scope's PG `$n` numbers past `head_args`, eliminating the `$1` collision that can bind head parameters into the tenant predicate. For plain Zig / `?T` tuples or slices use `zent.sql_statement.renderArgs(dialect, alloc, template, args)` (`null` → SQL NULL, `r.deinit(alloc)` frees wrapper args). If combining `render` + `withClause` manually, `scope.forClient` **must** pass `.arg_index = head_args.len + 1`. Legit non-tenant raw calls use `// zent-scope: pass-through <reason>`.
+- Entity → plain DTO: use `zent.dto.dupeRow` / `dupeRowOpts` + `zent.dto.freeRowStrings` (deep-copies strings and optionals, keeps `null`, `names` rename, `.null_policy = .zero|.strict`) or `pageResult` (`page.free()`) — never serialize borrowed `Extract.toDto` strings after `deinitEntity`, and never `dupe(...) catch ""`.
+- Sensitive fields: `.Sensitive()` masks query logs / `formatEntity` only — `std.json` / `ctx.json` / `ctx.jsonStruct` still serialize raw values. Return sensitive entities via `try client.<entity>.toMaskedJson(allocator, &e)` (or flat `zent.toMaskedJson`) or a `zent.dto` DTO omitting sensitive fields.
+- Decimal & concurrency: compute `field.Decimal` with `zent.decimal.parseCents` / `parseScaledInt` / `formatCents` (integer cents/fixed-point, never `f64 * 100`). For deadlocks/serialization failures wrap the whole reentrant body with `zent.sql_driver.retryTx` / `retryTxCtx` (never put external HTTP/payment side effects inside the retried body; place them after commit), check wider error sets with `zent.sql_driver.isRetryable(err)` (`anyerror`), and map HTTP status codes with `zent.sql_driver.classify(err)` (`classify` classes).
+- Verify offline first: `check_sql --preview --sql "…" --param N`, then `$ZENT_HOME/scripts/check-ai-sql.sh` (`limit-without-order` runs by default; `--check-pagination` also checks unique tiebreakers; exemptions `// pagination: deterministic <reason>` or `--no-pagination`) / `ai-sql-review.sh`, and `zent.sql_testing.withSqliteMemory` for leak-checked SQL tests (published zent package omits `examples/` / `scripts/`, so those CLIs live in a zent checkout via `ZENT_HOME`).
 
 ## 7. Schema and edges
 
@@ -384,8 +387,8 @@ zent ships a `build.zig.zon` module named `zent`. Pin a git tag in production; a
 
 ```zon
 .zent = .{
-    .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.1#c13a2d1216de40fd6992609f0cd183215e73647d",
-    .hash = "zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be",
+    .url = "git+https://github.com/chy3xyz/zent?ref=v1.3.0#38d5107b216412476397c252f7d7fba48c843a70",
+    .hash = "zent-1.3.0-oiur--KQSACj6AElGn7C8y8Xf_e7QNynQ6j5KpoE0wBj",
 },
 ```
 
@@ -403,7 +406,7 @@ Disabling a driver you do import fails at first use (`no module named 'pg_c'`), 
 
 On the zmodu side, path dependencies still `addImport("zmodu")` and use `db_link.Features.sqlite_only` so zmodu's sqlx does not link libpq or mysql. Full rules: [SQLX_DRIVERS.md](../guide/SQLX_DRIVERS.md) §8.
 
-Upgrade procedure: change the pin → delete `.zig-cache` and `zig-pkg/` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v1.0.0 → v1.1.0 → v1.1.1 → v1.2.0 → v1.2.1 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
+Upgrade procedure: change the pin → delete `.zig-cache` and `zig-pkg/` → rebuild. Zig 0.17 incremental caches reuse the previously fetched module, so "it compiled" may still be the old version. v1.0.0 → v1.1.0 → v1.1.1 → v1.2.0 → v1.2.1 → v1.3.0 was verified this way for `adapters/zent`, `zent-modulith` (45/45 smoke), and `metaverse-creative`.
 
 ## Adapter (`zmodu_zent`)
 
@@ -411,7 +414,7 @@ Opt-in package at [`adapters/zent`](../../adapters/zent/). **Not** part of zmodu
 
 ```zon
 .zmodu = .{ .path = "…" },
-.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.1#c13a2d1216de40fd6992609f0cd183215e73647d", .hash = "zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be" },
+.zent = .{ .url = "git+https://github.com/chy3xyz/zent?ref=v1.3.0#38d5107b216412476397c252f7d7fba48c843a70", .hash = "zent-1.3.0-oiur--KQSACj6AElGn7C8y8Xf_e7QNynQ6j5KpoE0wBj" },
 .zmodu_zent = .{ .path = "…/adapters/zent" },
 ```
 
@@ -434,10 +437,10 @@ Reference wiring: [`examples/zent-modulith`](../../examples/zent-modulith/) (`in
 
 ### zent CLI via `zmodu zent`
 
-zent v1.2.1 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
+zent v1.3.0 ships `gen_schema` and `check_sql` only in a git checkout (`examples/` is omitted from the published package). `zmodu` does **not** link zent. It forwards arguments to those binaries:
 
 ```bash
-# After `zig build` in a zent v1.2.1 checkout:
+# After `zig build` in a zent v1.3.0 checkout:
 export ZENT_HOME=/path/to/zent
 # or point at the binaries directly:
 # export ZENT_GEN_SCHEMA=/path/to/zent/zig-out/bin/gen_schema
@@ -487,6 +490,7 @@ zig build test                # shape and error-set snapshots, including doc-cod
 
 | Version | Contract | Consumer action |
 |---------|----------|-----------------|
+| v1.3.0 | **低 token 契约摘要 + 安全作用域渲染 + 官方实体 DTO 深拷贝 + 敏感字段序列化红线** — `export-schema -- --search/--table`（`toJsonDocFiltered` / `toCompactTablesJson`）；`zent.scope.renderScoped` 自动重编号 PG `$n`（修复 `render` + `withClause` 手工拼接时 `$1` 撞号导致跨租户参数错绑的风险）；`zent.sql_statement.renderArgs`（裸 Zig/`?T` 值转 `Value`）；`zent.dto.dupeRow` / `dupeRowOpts` / `freeRowStrings` / `pageResult`；`client.<entity>.toMaskedJson`（明确 `.Sensitive()` 不挡 `std.json`）；`zent.decimal`（`parseCents`/`formatCents` 等）；`isRetryable(anyerror)` / `retryTx` / `classify` 指引；`check-ai-sql.sh` 默认开启 `limit-without-order`。 | Non-breaking from v1.2.1。重新 pin 后删除 `.zig-cache` 与 `zig-pkg/` 再构建。AI 规则卡同步改为小查 schema、裸 SQL 优先 `renderScoped`、实体转纯 DTO 用 `zent.dto`、敏感实体用 `toMaskedJson`；池 `ZENT_POOL_*` 选项与 `optionsFromZentPool` 不变。 |
 | v1.2.1 | **AI SQL contract + portable raw-SQL rendering + offline preview/lint** — `AI_SQL_CONTRACT.md（zent 上游）` and `SQL_COOKBOOK.md（zent 上游）`; `zent.sql_statement.render(dialect, alloc, "… ? …", args)` translates `?` → `$N` on PostgreSQL and checks `error.ParamCountMismatch` / `error.MixedPlaceholders`; `check_sql --preview`, `scripts/check-ai-sql.sh`, `scripts/ai-sql-review.sh`, `zig build export-schema` (`toJsonDoc`) and `zent.sql_testing.withSqliteMemory`; `zent.codegen.QueryOptions` for completion-checked `QueryBuilder.apply` + `UnknownField` closest-name hints; `$` inside PG identifiers no longer fakes mixed placeholders. | Non-breaking from v1.2.0. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild. For AI-written SQL, follow the zent branch of the SQL decision card (`zmodu context --json` / `.agents/skills/zmodu/SKILL.md`): export schema JSON first, use `QueryOptions`, `render` + `zent.scope` for raw SQL, and run offline preview / scope lint. |
 | v1.2.0 | **`QueryBuilder.apply` + `setFields` + PG prepared-cache reset fix** — `apply` configures runtime query options from one struct (`where`, `where_entql`, `order_by`, `group_by`, `having`, `limit`, `offset`, `distinct`, `with_trashed`, `for_update*`, `timeout_ms`, `stats`), skipping `null` optionals and rejecting unknown fields at comptime; `Create` / `Update` / `BulkInsert` / `BulkUpdate` `setFields` sets multiple entity fields via `setFieldValue`; PG `resetSession` folds `DEALLOCATE ALL` into the existing cleanup round trip (1 instead of N+1). `ConnPool.Options.preserve_prepared_on_reset` (default `false`, PG only) keeps cached named statements across release resets; SQLite already preserves, MySQL cannot. | Non-breaking from v1.1.1. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild. For PG pools with stable `search_path`/role and no TEMP objects/DDL, opt into `ZENT_POOL_PRESERVE_PREPARED_ON_RESET=true` via `optionsFromZentPool`; keep `false` by default. |
 | v1.1.1 | **Pool metric monotonicity + lease ping timestamp** — `ConnPool.Stats.cache_*` (and `zent_pool_prepare_*` / `zent_pool_statement_*` counters) retire closed connections' counters into lifetime totals so exported `*_total` series never go backwards on idle reap, max-lifetime eviction, or dead-connection drop; `Lease.asDriver().ping()` now stamps `last_health_check_at`, so `last_health_check_age_ms` and `health_check_interval_ms` observe explicit lease pings. | Non-breaking from v1.1.0. Repin, delete `.zig-cache` + `zig-pkg/`, rebuild; no code change required. |

@@ -4,11 +4,11 @@ Best-practice glue for apps that combine **zmodu** (HTTP / JWT / modules) with
 **zent** (schema-as-code ORM). The framework core stays free of a zent
 dependency; this package is opt-in.
 
-Pin the same **zent** commit the adapter uses (currently **v1.2.1**, `c13a2d1`). See
+Pin the same **zent** commit the adapter uses (currently **v1.3.0**, `38d5107`). See
 [`docs/reference/ZENT.md`](../../docs/reference/ZENT.md) § Adapter.
 
 zent's published package does not include `gen_schema` / `check_sql`. Build those
-CLIs from a v1.2.1 checkout and invoke them through `zmodu zent gen-schema` /
+CLIs from a v1.3.0 checkout and invoke them through `zmodu zent gen-schema` /
 `zmodu zent check-sql` (`ZENT_HOME` or `ZENT_GEN_SCHEMA` / `ZENT_CHECK_SQL`).
 
 ## Depend
@@ -17,8 +17,8 @@ CLIs from a v1.2.1 checkout and invoke them through `zmodu zent gen-schema` /
 .dependencies = .{
     .zmodu = .{ .path = "…" }, // or git tag (with .db = "none" when zent owns the DB)
     .zent = .{
-        .url = "git+https://github.com/chy3xyz/zent?ref=v1.2.1#c13a2d1216de40fd6992609f0cd183215e73647d",
-        .hash = "zent-1.2.1-oiur-9S6RwD-P3CqeejGmj4EIAoXWGLZuYnoXT4oK0Be",
+        .url = "git+https://github.com/chy3xyz/zent?ref=v1.3.0#38d5107b216412476397c252f7d7fba48c843a70",
+        .hash = "zent-1.3.0-oiur--KQSACj6AElGn7C8y8Xf_e7QNynQ6j5KpoE0wBj",
     },
     .zmodu_zent = .{ .path = "…/adapters/zent" },
 },

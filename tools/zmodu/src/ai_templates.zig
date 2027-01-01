@@ -86,8 +86,8 @@ pub fn bodyFor(name: []const u8, is_zent: bool) []const u8 {
     }
     if (std.mem.eql(u8, name, "persistence.zig")) {
         if (is_zent) return
-        \\// zent persistence golden (1.2.1): QueryOptions + apply + tiebreaker order_by + paged + setFields.
-        \\// Replace `client.user` and columns with your entity accessor (check `zig build export-schema`).
+        \\// zent persistence golden (1.3.0): QueryOptions + apply + tiebreaker order_by + paged + setFields.
+        \\// Replace `client.user` and columns with your entity accessor (precheck via `zig build export-schema -- --search user` then `--table <name>`).
         \\const zent = @import("zent");
         \\const sql = @import("zent").sql;
         \\
