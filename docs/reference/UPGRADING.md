@@ -112,7 +112,7 @@ Removed outright in 0.17 — compile errors, not deprecation warnings:
 
 The full removed list for framework contributors, including POSIX signals and `crc.Crc32Iscsi`, is in [AGENTS.md](../../AGENTS.md) under "Zig 0.17.0 — what's REMOVED".
 
-## v0.47.0 之后（未发布批次）
+## v0.48.0
 
 1. **zent 锁定 v1.2.1 → v1.3.0（依赖升级，代码 API 非破坏）**：`adapters/zent` 与两个 zent 示例统一 pin 到 zent `v1.3.0`（`38d5107`），`zmodu zent` CLI 提示同步。消费方重新 pin 后需删 `.zig-cache` 与 `zig-pkg/`。虽然 API 不破坏，v1.3.0 修掉了旧 `render` + `withClause` 在 PG 上 `$1` 撞号的风险并明确 `.Sensitive()` 不会脱敏 `std.json`/`jsonStruct`，因此 `context --json` 规则卡、`SKILL.md`/`AGENTS.md` SQL 决策卡与 `rule_docs` 的 AI 指引更新为：裸 SQL 组合 scope 优先 `renderScoped`（或 `renderArgs`），实体转纯 DTO 用 `zent.dto.dupeRow`，含 `Sensitive` 字段实体用 `toMaskedJson`，查 schema 用 `export-schema -- --search/--table` 小查。
 1. **编码 skill 只写单一主目录 `.agents/skills/`（行为变化）**：`zmodu new` 与 `zmodu scaffold` 不再生成 `.claude/skills/` 或 `.cursor/skills/` 镜像目录；框架仓库本身也只保留 `.agents/skills/zmodu/`。旧项目里已生成的 `.claude`/`.cursor` 目录不会被自动删除，不依赖它们的 agent 直接读 `.agents/skills/` 即可；如继续使用只扫旧目录的客户端，手工复制一次 `.agents/skills` 即可。

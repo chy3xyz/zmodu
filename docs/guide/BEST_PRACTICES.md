@@ -1,6 +1,6 @@
 # Engineering Best Practices
 
-Version: zmodu **v0.47.0** · Zig 0.17.1
+Version: zmodu **v0.48.0** · Zig 0.17.1
 
 This guide consolidates the architectural, security, concurrency, resilience, and testing practices for building production services with zmodu.
 
@@ -199,4 +199,4 @@ bash scripts/test-fast.sh --force-run
 - [ ] `zmodu harden` reports no blocking findings. Missing `productionProfile`, `panicHook`, or `Preflight` is advisory today; the checklist still expects those three in `src/main.zig`.
 
 ---
-Version: zmodu **v0.47.0**
+Version: zmodu **v0.48.0**
