@@ -774,7 +774,7 @@ test "context classifies stack by source imports not lockfile and filters gates 
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{
         .sub_path = "build.zig.zon",
-        .data = ".{ .name = .demo, .dependencies = .{ .zmodu = .{ .hash = \"zmodu-0.47.0-test\" }, .zent = .{ .hash = \"zent-1.2.1-test\" } } }\n",
+        .data = ".{ .name = .demo, .dependencies = .{ .zmodu = .{ .hash = \"zmodu-test-hash\" }, .zent = .{ .hash = \"zent-1.3.0-test\" } } }\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "build.zig",
@@ -795,7 +795,7 @@ test "context classifies stack by source imports not lockfile and filters gates 
     try std.testing.expect(std.mem.indexOf(u8, j1, "QueryOptions") == null);
     try std.testing.expect(std.mem.indexOf(u8, j1, "scripts/dev.sh") == null);
     try std.testing.expect(std.mem.indexOf(u8, j1, "\"test-force-run\"") != null or std.mem.indexOf(u8, j1, "zig build test\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, j1, "zmodu-0.47.0-test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, j1, "zmodu-test-hash") != null);
 
     // Both imports present -> mixed stack emits both rule sets + mixed warning.
     try tmp.dir.writeFile(io, .{
@@ -817,7 +817,7 @@ test "context classifies stack by source imports not lockfile and filters gates 
     try std.testing.expect(std.mem.indexOf(u8, j3, "\"gates\":[\"make verify\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, j3, "zmodu doctor") == null);
     // zmodu_package_hash must come from .zmodu block, not the first .hash in zon.
-    try std.testing.expect(std.mem.indexOf(u8, j3, "zmodu-0.47.0-test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, j3, "zmodu-test-hash") != null);
 }
 
 test "context rejects a missing directory" {
